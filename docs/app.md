@@ -58,5 +58,24 @@ that run or wait, with the terminal UI's figures:
   the other columns leave, so that every column shows in the narrowest window.
   The list scrolls.
 
+## Memory
+
+Memory shows the Mac's installed memory as a map of tiles, each as large as
+its bytes. The tiles, their bytes and their layout are the terminal UI's
+(`status-view/`).
+
+- Each model is its name bar, in a dark shade of its color, with its parts
+  below in light tints of that color: its weights, experts, workspace and
+  states. The name bar names the model's memory without its states, as the
+  terminal UI's title does.
+- The rest of the memory is gray, lighter for memory that is free to take: the
+  server's other memory, the guard pool while it holds memory, other programs,
+  the file cache that the system keeps, the free file cache, the reserve and
+  the free memory.
+- Tiles have 2-pixel gaps between them. The tiles have no labels yet.
+- The line above the map gives the memory installed, all models' memory
+  against their limit (with the setting, when there is one), their states, the
+  wired memory and the swap in use.
+
 The other tabs' views and the footer's buttons are not built yet: each view
 says so, or why the server gives no status.

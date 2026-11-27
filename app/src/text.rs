@@ -1,7 +1,7 @@
-//! The text that the views share: a section's label, and figures written as
-//! the terminal UI writes them.
+//! The text that the views share: a section's label, a view's message, and
+//! figures written as the terminal UI writes them.
 
-use gpui::{FontWeight, IntoElement, ParentElement, Styled, div, rgb};
+use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, rgb};
 
 use crate::theme;
 
@@ -15,6 +15,18 @@ pub fn section_label(text: &'static str) -> impl IntoElement {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(theme::INK_TERTIARY))
         .child(text.to_uppercase())
+}
+
+/// Returns `text` as a view's message, in the middle of the view's room.
+pub fn render_message(text: String) -> AnyElement {
+    div()
+        .flex_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(theme::INK_TERTIARY))
+        .child(SharedString::from(text))
+        .into_any_element()
 }
 
 /// Returns `share` as a whole percent.
