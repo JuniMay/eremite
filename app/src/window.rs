@@ -13,6 +13,7 @@ use gpui::{
 };
 
 use crate::feed::{Reading, ServerStatus, start_feed};
+use crate::history;
 use crate::memory;
 use crate::overview;
 use crate::settings::ServerSettings;
@@ -244,7 +245,8 @@ impl MainWindow {
             match self.tab {
                 Tab::Overview => return overview::render_overview(status, samples),
                 Tab::Memory => return memory::render_memory(status),
-                Tab::History | Tab::Models | Tab::Library => {}
+                Tab::History => return history::render_history(status, samples),
+                Tab::Models | Tab::Library => {}
             }
         }
         let text = match (&self.trouble, &self.status) {
