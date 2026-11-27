@@ -1,11 +1,13 @@
 //! The app's window: the header with the app's name and its tabs, the chosen
-//! tab's view, and the footer with the buttons that act on the server.
+//! tab's view, and the footer with the server's address and the buttons that
+//! act on the server.
 
 use gpui::{
     ClickEvent, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled,
     Window, div, prelude::*, rgb, rgba,
 };
 
+use crate::settings::ServerSettings;
 use crate::theme;
 
 /// A view of the window's tab row.
@@ -45,16 +47,43 @@ impl Tab {
     }
 }
 
-/// The window's view: the tab that it shows.
+/// The window's view: the tab that it shows, and the server that it is for.
 pub struct MainWindow {
     /// The tab whose view the window shows.
     tab: Tab,
+    /// The server's host and port, or None when its settings could not be
+    /// read.
+    address: Option<String>,
+    /// Why the server's settings could not be read. None when they were.
+    trouble: Option<String>,
 }
 
 impl MainWindow {
-    /// Returns a window view that shows the Overview tab.
-    pub fn new() -> Self {
-        Self { tab: Tab::Overview }
+    /// Returns a window view that shows the Overview tab, for the server of
+    /// `settings`, or that shows why the settings could not be read.
+    pub fn new(settings: Result<ServerSettings, String>) -> Self {
+        match settings {
+            Ok(settings) => Self {
+                tab: Tab::Overview,
+                address: Some(settings.address),
+                trouble: None,
+            },
+            Err(trouble) => Self {
+                tab: Tab::Overview,
+                address: None,
+                trouble: Some(trouble),
+            },
+        }
+    }
+
+    /// Returns what the footer's left side says: the server's address, or why
+    /// its settings could not be read.
+    fn describe_server(&self) -> String {
+        match (&self.address, &self.trouble) {
+            (_, Some(trouble)) => trouble.clone(),
+            (Some(address), None) => address.clone(),
+            (None, None) => String::new(),
+        }
     }
 
     /// Returns the tab row: one button per tab, the chosen one in the accent.
@@ -113,22 +142,24 @@ impl MainWindow {
             .child(self.render_tabs(cx))
     }
 
-    /// Returns the chosen tab's view.
+    /// Returns the chosen tab's view, or why the server's settings could not
+    /// be read.
     fn render_view(&self) -> impl IntoElement {
+        let text = match &self.trouble {
+            Some(trouble) => format!("The server's settings cannot be read: {trouble}"),
+            None => format!("{} is not built yet", self.tab.name()),
+        };
         div()
             .flex_1()
             .flex()
             .items_center()
             .justify_center()
             .text_color(rgb(theme::INK_TERTIARY))
-            .child(SharedString::from(format!(
-                "{} waits for the server",
-                self.tab.name()
-            )))
+            .child(SharedString::from(text))
     }
 
-    /// Returns the footer: the buttons that open the settings and stop the
-    /// server, at the right.
+    /// Returns the footer: the server's address at the left, and the buttons
+    /// that open the settings and stop the server at the right.
     fn render_footer(&self) -> impl IntoElement {
         div()
             .h(theme::FOOTER_HEIGHT)
@@ -137,10 +168,18 @@ impl MainWindow {
             .px(theme::MARGIN)
             .flex()
             .items_center()
-            .justify_end()
             .gap_2p5()
             .border_t_1()
             .border_color(rgba(theme::HAIRLINE))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme::SMALL_TEXT_SIZE)
+                    .text_color(rgb(theme::INK_TERTIARY))
+                    .child(SharedString::from(self.describe_server())),
+            )
             .child(footer_button(
                 "settings",
                 "Settings…",
