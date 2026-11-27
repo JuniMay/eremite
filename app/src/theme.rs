@@ -22,6 +22,8 @@ pub const HAIRLINE: u32 = 0x0000001F;
 pub const ACCENT: u32 = 0x1C3F94;
 /// The ground of a chosen item: the accent at 12%.
 pub const ACCENT_TINT: u32 = 0x1C3F941F;
+/// The outline of a chosen chip or label: the accent at 45%.
+pub const ACCENT_OUTLINE: u32 = 0x1C3F9473;
 /// The red of actions that stop or delete.
 pub const DANGER: u32 = 0xC2362F;
 /// The outline of a button that stops or deletes: the red at 50%.

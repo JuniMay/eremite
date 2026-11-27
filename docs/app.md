@@ -116,5 +116,19 @@ request began to run. The rows scroll when there are more than the room
 holds. Under them are the time axis, at the window's quarters and "now", and
 a key of the colors.
 
+## Models
+
+Models shows one model at a time. A row of chips names each model, in its
+color, with what it does now: loading, not loaded, failed to load, idle,
+prefill, decoding, generating or held. A model that is not loaded has a ring
+for a dot. Arrows slide the row by one chip when it holds more chips than fit.
+A click on a chip chooses its model.
+
+Under the chips is the line of the chosen model's states' figures, as the
+terminal UI's States has it: the model's sessions, the GiB that the state
+cache counts for them, the share of the prompt tokens that came from the
+state cache, and how many requests started with each plan: cold, continued,
+repeated, forked or loaded.
+
 The other tabs' views and the footer's buttons are not built yet: each view
 says so, or why the server gives no status.
