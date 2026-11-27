@@ -80,5 +80,21 @@ its bytes. The tiles, their bytes and their layout are the terminal UI's
   against their limit (with the setting, when there is one), their states, the
   wired memory and the swap in use.
 
+## History
+
+History shows the speeds of the terminal UI's History, from the same samples:
+
+- Decoding and Prefill, in tokens per second: the mean over the "now" window,
+  the recent mean and the mean since the start, of all models and, with
+  several models, of each one, by its dot in its color.
+- Served: what the ended requests of all models served since the start: the
+  requests, their prompts' tokens, the share of those reused from the state
+  cache, and the generated tokens.
+
+Every name in the tables shows whole, on one line. A table that has no room
+beside the others goes on the next line.
+
+History has no charts yet.
+
 The other tabs' views and the footer's buttons are not built yet: each view
 says so, or why the server gives no status.
