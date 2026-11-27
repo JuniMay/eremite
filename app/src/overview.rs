@@ -1,13 +1,14 @@
-//! The Overview tab: the work and the memory of the whole system. Its
-//! figures are the terminal UI's Overview's, from the same samples.
+//! The Overview tab: the work and the memory of the whole system, and the
+//! requests that run or wait. Its figures are the terminal UI's Overview's,
+//! from the same samples.
 
 use eremite_status_view::samples::{
     Sample, Samples, find_gpu_busy_since_start, find_ssd_read_since_start,
 };
-use eremite_status_view::status::ModelStatus;
+use eremite_status_view::status::{Activity, ModelStatus, Request};
 use gpui::{
     AnyElement, Bounds, FontWeight, IntoElement, ParentElement, Pixels, SharedString, Styled,
-    canvas, div, fill, point, relative, rgb, rgba, size,
+    canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 use crate::feed::ServerStatus;
@@ -57,7 +58,237 @@ pub fn render_overview(status: &ServerStatus, samples: &Samples) -> AnyElement {
                 .child(render_memory_tile(status))
                 .child(render_states_tile(status)),
         )
+        .child(section_label("Requests"))
+        .child(render_requests(status, samples))
         .into_any_element()
+}
+
+/// The widths of the requests' columns, in their order: the number, the
+/// model, the session, the status, the progress, the speed and the amount.
+/// Each holds its widest likely text, as the system font measures it at the
+/// text size: "#123456" 53 points, a model's dot and "deepseek-v4.1-flash" 128,
+/// "session 12345" 82, the status's badge 84, "1,234.5 tok/s" 73 and
+/// "1,048,576 tokens" 97. The progress, its bar and "layer 31 of 43" 207 at
+/// least, takes the room that the others leave. The columns add up to the
+/// narrowest window's room.
+const COLUMN_WIDTHS: [f32; 7] = [56.0, 150.0, 88.0, 96.0, 234.0, 90.0, 106.0];
+/// The column of the progress, which takes the room that the others leave.
+const PROGRESS_COLUMN: usize = 4;
+/// The height of the requests' header row.
+const HEAD_HEIGHT: f32 = 22.0;
+/// The height of a request's status.
+const STATUS_HEIGHT: f32 = 20.0;
+
+/// Returns the requests that run or wait, of every model: a header, then a
+/// row per request. The list scrolls.
+fn render_requests(status: &ServerStatus, samples: &Samples) -> impl IntoElement {
+    let latest = samples.samples.back();
+    let mut rows: Vec<AnyElement> = vec![render_request_head().into_any_element()];
+    for (i, model) in status.models.iter().enumerate() {
+        let prefill = latest
+            .and_then(|sample| sample.models.get(i))
+            .and_then(|sample| sample.prefill);
+        for request in &model.status.requests {
+            rows.push(render_request_row(
+                i,
+                &model.id,
+                &model.status,
+                request,
+                samples,
+                prefill,
+            ));
+        }
+    }
+    if rows.len() == 1 {
+        rows.push(
+            div()
+                .h(theme::ROW_HEIGHT)
+                .flex()
+                .items_center()
+                .text_color(rgb(theme::INK_TERTIARY))
+                .child("No request runs or waits.")
+                .into_any_element(),
+        );
+    }
+    div()
+        .id("requests")
+        .debug_selector(|| "requests".into())
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .children(rows)
+}
+
+/// Returns the row named `name` of `cells`, each in its column's width, the
+/// progress's at least, `height` high.
+fn render_row(name: SharedString, cells: [AnyElement; 7], height: Pixels) -> impl IntoElement {
+    div()
+        .h(height)
+        .flex_none()
+        .flex()
+        .items_center()
+        .border_b_1()
+        .border_color(rgba(theme::HAIRLINE))
+        .children(cells.into_iter().zip(COLUMN_WIDTHS).enumerate().map(
+            |(column, (cell, width))| {
+                let name = name.clone();
+                let cell = div()
+                    .debug_selector(move || format!("{name}-{column}"))
+                    .child(cell);
+                if column == PROGRESS_COLUMN {
+                    cell.flex_1().min_w(px(width))
+                } else {
+                    cell.w(px(width)).flex_none()
+                }
+            },
+        ))
+}
+
+/// Returns the requests' header row.
+fn render_request_head() -> impl IntoElement {
+    let head = |text: &'static str| {
+        div()
+            .text_size(theme::SMALL_TEXT_SIZE)
+            .text_color(rgb(theme::INK_TERTIARY))
+            .child(text)
+            .into_any_element()
+    };
+    render_row(
+        "requests-head".into(),
+        [
+            head("#"),
+            head("Model"),
+            head("Session"),
+            head("Status"),
+            head("Progress"),
+            head("Speed"),
+            head("Amount"),
+        ],
+        px(HEAD_HEIGHT),
+    )
+}
+
+/// Returns the row of `request`, a request of the model at `index` named
+/// `id` with `status`: what it does, how far it is, its speed and its amount,
+/// as the terminal UI's Overview words them. `prefill` is the model's prefill
+/// speed in the latest sample.
+fn render_request_row(
+    index: usize,
+    id: &str,
+    status: &ModelStatus,
+    request: &Request,
+    samples: &Samples,
+    prefill: Option<f64>,
+) -> AnyElement {
+    let counters = &status.engine_counters;
+    let (word, ink, tint) = match request.status {
+        Activity::Waiting => ("waiting", theme::WAITING_INK, theme::WAITING_TINT),
+        Activity::Prefill => ("prefill", theme::PREFILL_INK, theme::PREFILL_TINT),
+        Activity::Decoding => ("decoding", theme::DECODING_INK, theme::DECODING_TINT),
+        Activity::Generating => ("generating", theme::GENERATING_INK, theme::GENERATING_TINT),
+    };
+    let progress = match request.status {
+        Activity::Prefill if counters.prefill_layer > 0 && counters.layers > 0 => {
+            Some(("layer", counters.prefill_layer, counters.layers))
+        }
+        Activity::Generating if counters.image_step > 0 && counters.image_steps_total > 0 => {
+            Some(("step", counters.image_step, counters.image_steps_total))
+        }
+        Activity::Generating if counters.video_step > 0 && counters.video_steps_total > 0 => {
+            Some(("step", counters.video_step, counters.video_steps_total))
+        }
+        _ => None,
+    };
+    let (speed, tokens) = match request.status {
+        Activity::Decoding => (
+            samples
+                .find_request_speed(request.id)
+                .map(|speed| format!("{speed:.1} tok/s")),
+            request.generated_tokens,
+        ),
+        Activity::Prefill => (
+            prefill.map(|speed| format!("{} tok/s", format_count(speed))),
+            request.prompt_tokens,
+        ),
+        Activity::Generating | Activity::Waiting => (None, request.prompt_tokens),
+    };
+    let amount = if request.images_requested > 0 {
+        format!(
+            "{} of {} images",
+            request.generated_images, request.images_requested
+        )
+    } else if request.videos_requested > 0 {
+        format!(
+            "{} of {} videos",
+            request.generated_videos, request.videos_requested
+        )
+    } else {
+        format!("{} tokens", format_count(tokens as f64))
+    };
+    let text = |text: String| div().child(SharedString::from(text)).into_any_element();
+    let progress_cell = match progress {
+        Some((unit, done, total)) => div()
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .child(div().w(theme::PROGRESS_WIDTH).child(render_bar(vec![(
+                done as f64 / total as f64,
+                theme::PREFILL,
+            )])))
+            .child(
+                div()
+                    .text_color(rgb(theme::INK_TERTIARY))
+                    .child(SharedString::from(format!("{unit} {done} of {total}"))),
+            )
+            .into_any_element(),
+        None => div().into_any_element(),
+    };
+    let model = div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(
+            div()
+                .size(theme::DOT_SIZE)
+                .rounded_full()
+                .bg(rgb(theme::model_color(index))),
+        )
+        .child(SharedString::from(id.to_string()));
+    let state = div()
+        .w(theme::STATUS_WIDTH)
+        .h(px(STATUS_HEIGHT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(rgba(tint))
+        .text_color(rgb(ink))
+        .text_size(theme::SMALL_TEXT_SIZE)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(word);
+    render_row(
+        format!("request-{}", request.id).into(),
+        [
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(SharedString::from(format!("#{}", request.id)))
+                .into_any_element(),
+            model.into_any_element(),
+            text(
+                request
+                    .session
+                    .map_or(String::new(), |n| format!("session {n}")),
+            ),
+            state.into_any_element(),
+            progress_cell,
+            text(speed.unwrap_or_default()),
+            text(amount),
+        ],
+        theme::ROW_HEIGHT,
+    )
+    .into_any_element()
 }
 
 /// Returns a section's label, in small capitals.
@@ -266,9 +497,32 @@ fn format_gib(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / GIB)
 }
 
+/// Returns `count`, rounded, with commas between its thousands.
+fn format_count(count: f64) -> String {
+    /// The digits between two commas: a thousand's.
+    const DIGITS_PER_GROUP: usize = 3;
+    let digits = (count.round() as u64).to_string();
+    let mut grouped = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(DIGITS_PER_GROUP) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts take commas between their thousands.
+    #[test]
+    fn counts_take_commas_between_their_thousands() {
+        assert_eq!(format_count(12_000.0), "12,000");
+        assert_eq!(format_count(1_048_576.0), "1,048,576");
+        assert_eq!(format_count(999.4), "999");
+    }
 
     /// Shares read as whole percents; bytes read in GiB.
     #[test]
