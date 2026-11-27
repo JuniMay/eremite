@@ -12,13 +12,12 @@ use gpui::{
 };
 
 use crate::feed::ServerStatus;
+use crate::text::{format_count, format_gib, format_percent, section_label};
 use crate::theme;
 
 /// The columns of a tile's chart: the history window's samples, as the
 /// terminal UI's history charts hold them.
 const CHART_COLUMNS: usize = 120;
-/// The bytes of a GiB.
-const GIB: f64 = (1u64 << 30) as f64;
 /// The share of a chart column's width that its bar fills; the rest is the
 /// gap to the next column.
 const COLUMN_FILL: f32 = 0.8;
@@ -291,15 +290,6 @@ fn render_request_row(
     .into_any_element()
 }
 
-/// Returns a section's label, in small capitals.
-fn section_label(text: &'static str) -> impl IntoElement {
-    div()
-        .text_size(theme::LABEL_SIZE)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(theme::INK_TERTIARY))
-        .child(text.to_uppercase())
-}
-
 /// Returns a tile of the system: its name and `note` on its first line, its
 /// main figure, and `body` under them.
 fn tile(name: &'static str, note: String, figure: String, body: AnyElement) -> impl IntoElement {
@@ -485,49 +475,4 @@ fn render_states_tile(status: &ServerStatus) -> impl IntoElement {
         format!("{total:.1} GiB"),
         render_bar(parts).into_any_element(),
     )
-}
-
-/// Returns `share` as a whole percent.
-fn format_percent(share: f64) -> String {
-    format!("{:.0}%", share * 100.0)
-}
-
-/// Returns `bytes` in GiB with one decimal.
-fn format_gib(bytes: u64) -> String {
-    format!("{:.1}", bytes as f64 / GIB)
-}
-
-/// Returns `count`, rounded, with commas between its thousands.
-fn format_count(count: f64) -> String {
-    /// The digits between two commas: a thousand's.
-    const DIGITS_PER_GROUP: usize = 3;
-    let digits = (count.round() as u64).to_string();
-    let mut grouped = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(DIGITS_PER_GROUP) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Counts take commas between their thousands.
-    #[test]
-    fn counts_take_commas_between_their_thousands() {
-        assert_eq!(format_count(12_000.0), "12,000");
-        assert_eq!(format_count(1_048_576.0), "1,048,576");
-        assert_eq!(format_count(999.4), "999");
-    }
-
-    /// Shares read as whole percents; bytes read in GiB.
-    #[test]
-    fn figures_read_as_the_terminal_ui_writes_them() {
-        assert_eq!(format_percent(0.874), "87%");
-        assert_eq!(format_gib(3 << 29), "1.5");
-    }
 }

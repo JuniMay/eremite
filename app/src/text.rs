@@ -1,0 +1,63 @@
+//! The text that the views share: a section's label, and figures written as
+//! the terminal UI writes them.
+
+use gpui::{FontWeight, IntoElement, ParentElement, Styled, div, rgb};
+
+use crate::theme;
+
+/// The bytes of a GiB.
+const GIB: f64 = (1u64 << 30) as f64;
+
+/// Returns a section's label, in small capitals.
+pub fn section_label(text: &'static str) -> impl IntoElement {
+    div()
+        .text_size(theme::LABEL_SIZE)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::INK_TERTIARY))
+        .child(text.to_uppercase())
+}
+
+/// Returns `share` as a whole percent.
+pub fn format_percent(share: f64) -> String {
+    format!("{:.0}%", share * 100.0)
+}
+
+/// Returns `bytes` in GiB with one decimal.
+pub fn format_gib(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / GIB)
+}
+
+/// Returns `count`, rounded, with commas between its thousands.
+pub fn format_count(count: f64) -> String {
+    /// The digits between two commas: a thousand's.
+    const DIGITS_PER_GROUP: usize = 3;
+    let digits = (count.round() as u64).to_string();
+    let mut grouped = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(DIGITS_PER_GROUP) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Counts take commas between their thousands.
+    #[test]
+    fn counts_take_commas_between_their_thousands() {
+        assert_eq!(format_count(12_000.0), "12,000");
+        assert_eq!(format_count(1_048_576.0), "1,048,576");
+        assert_eq!(format_count(999.4), "999");
+    }
+
+    /// Shares read as whole percents; bytes read in GiB.
+    #[test]
+    fn figures_read_as_the_terminal_ui_writes_them() {
+        assert_eq!(format_percent(0.874), "87%");
+        assert_eq!(format_gib(3 << 29), "1.5");
+    }
+}
