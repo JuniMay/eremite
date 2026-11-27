@@ -300,8 +300,9 @@ pub struct SystemMemory {
     pub free: u64,
     /// The file cache.
     pub file: u64,
-    /// The part of the file cache that the system keeps rather than give up
-    /// for other memory. The rest of the file cache counts as free.
+    /// The file cache from before the server started, which the server leaves
+    /// to the system: the smallest file cache read since the start. The file
+    /// cache above it counts as available.
     pub file_kept: u64,
     /// Bytes held by the platform policy's releasable guard pool.
     pub occupied: u64,

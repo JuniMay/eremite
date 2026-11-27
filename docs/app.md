@@ -86,8 +86,9 @@ bytes. The tiles, their bytes and their layout are the terminal UI's
   title does.
 - The rest of the memory is gray, lighter for memory that is free to take: the
   server's other memory, the guard pool while it holds memory, other programs,
-  the file cache that the system keeps, the free file cache, the reserve and
-  the free memory.
+  the file cache from before the server started, which it leaves to macOS,
+  the reclaimable file cache above it, which counts as available, the reserve
+  and the free memory.
 - Tiles have 2-pixel gaps between them. A label shrinks to fit its tile: the
   name and the size, else the name above the size, else the size alone, else
   none.

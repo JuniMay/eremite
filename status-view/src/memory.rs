@@ -1,9 +1,9 @@
 //! The memory map: the Mac's installed memory as tiles, each as large as its
 //! bytes. Each model is a tile with its weights, experts, workspace and states
 //! inside it. Beside the models are the server's other memory, the guard pool,
-//! other programs, the file cache that the system keeps, the free file cache
-//! (the rest of the file cache, which counts as free), the reserve and the free
-//! memory.
+//! other programs, the file cache from before the server started, which it
+//! leaves to the system, the reclaimable file cache above it, which counts as
+//! available, the reserve and the free memory.
 
 use crate::status::ModelStatus;
 
@@ -29,10 +29,11 @@ pub enum TileKind {
     GuardPool,
     /// The memory in use by other programs and the system.
     OtherPrograms,
-    /// The part of the file cache that the system keeps.
+    /// The file cache from before the server started, which the server
+    /// leaves to the system: the smallest file cache read since the start.
     FileCache,
-    /// The rest of the file cache, which counts as free.
-    FreeFileCache,
+    /// The file cache above that, which counts as available.
+    ReclaimableFileCache,
     /// The part of the free memory kept for other programs.
     Reserve,
     /// The rest of the free memory.
@@ -60,7 +61,7 @@ impl TileKind {
             TileKind::GuardPool => "guard pool",
             TileKind::OtherPrograms => "other programs",
             TileKind::FileCache => "file cache",
-            TileKind::FreeFileCache => "free file cache",
+            TileKind::ReclaimableFileCache => "reclaimable file cache",
             TileKind::Reserve => "reserve",
             TileKind::Free => "free",
         }
@@ -155,7 +156,10 @@ pub fn list_memory_tiles(status: &ModelStatus) -> Vec<MemoryTile> {
         (TileKind::OtherServer, other_server),
         (TileKind::OtherPrograms, others),
         (TileKind::FileCache, kept_file_cache),
-        (TileKind::FreeFileCache, memory.file - kept_file_cache),
+        (
+            TileKind::ReclaimableFileCache,
+            memory.file - kept_file_cache,
+        ),
         (TileKind::Reserve, reserve),
         (TileKind::Free, memory.free - reserve),
     ];
@@ -217,7 +221,7 @@ mod tests {
                 "guard pool",
                 "other programs",
                 "file cache",
-                "free file cache",
+                "reclaimable file cache",
                 "reserve",
                 "free"
             ]
@@ -248,7 +252,7 @@ mod tests {
         assert_eq!(find(TileKind::OtherPrograms), Some(in_use - bytes(69.2)));
         assert_eq!(find(TileKind::FileCache), Some(bytes(15.0)));
         assert_eq!(
-            find(TileKind::FreeFileCache),
+            find(TileKind::ReclaimableFileCache),
             Some(bytes(30.0) - bytes(15.0))
         );
         assert_eq!(find(TileKind::Reserve), Some(bytes(10.0)));

@@ -68,10 +68,11 @@ const SERVER_GRAY: u32 = 0xBDBDC2;
 const GUARD_POOL_GRAY: u32 = 0xC7C7CC;
 /// The gray of other programs' memory.
 const PROGRAMS_GRAY: u32 = 0xD1D1D6;
-/// The gray of the file cache that the system keeps.
+/// The gray of the file cache that the server leaves to the system.
 const FILE_CACHE_GRAY: u32 = 0xE3E3E8;
-/// The gray of the free file cache: lighter, as it is free to take.
-const FREE_FILE_CACHE_GRAY: u32 = 0xECECF0;
+/// The gray of the reclaimable file cache: lighter, as it counts as
+/// available.
+const RECLAIMABLE_FILE_CACHE_GRAY: u32 = 0xECECF0;
 /// The gray of the reserve.
 const RESERVE_GRAY: u32 = 0xF0F0F3;
 /// The gray of the free memory: the lightest.
@@ -419,7 +420,7 @@ fn find_colors(kind: TileKind, color: u32) -> (u32, u32) {
         TileKind::GuardPool => (GUARD_POOL_GRAY, theme::INK),
         TileKind::OtherPrograms => (PROGRAMS_GRAY, theme::INK),
         TileKind::FileCache => (FILE_CACHE_GRAY, theme::INK),
-        TileKind::FreeFileCache => (FREE_FILE_CACHE_GRAY, theme::INK_SECONDARY),
+        TileKind::ReclaimableFileCache => (RECLAIMABLE_FILE_CACHE_GRAY, theme::INK_SECONDARY),
         TileKind::Reserve => (RESERVE_GRAY, theme::INK_SECONDARY),
         TileKind::Free => (FREE_GRAY, theme::INK_SECONDARY),
     }
@@ -525,7 +526,7 @@ mod tests {
             part(TileKind::OtherServer, 0.9),
             part(TileKind::OtherPrograms, 19.4),
             part(TileKind::FileCache, 3.6),
-            part(TileKind::FreeFileCache, 6.2),
+            part(TileKind::ReclaimableFileCache, 6.2),
             part(TileKind::Reserve, 10.0),
             part(TileKind::Free, 0.0),
         ]
@@ -646,7 +647,10 @@ mod tests {
         assert_eq!(label(80.0, 30.0), ["44.1 GiB"]);
         assert_eq!(label(40.0, 60.0), Vec::<String>::new());
         assert_eq!(label(200.0, 10.0), Vec::<String>::new());
-        assert_eq!(capitalize_first("free file cache"), "Free file cache");
+        assert_eq!(
+            capitalize_first("reclaimable file cache"),
+            "Reclaimable file cache"
+        );
         assert_eq!(capitalize_first(""), "");
     }
 
