@@ -1,12 +1,13 @@
 //! The Models tab: one model at a time. A row of chips names each model, in
 //! its color, with what it does; arrows slide the row when it holds more
-//! chips than fit. Under it are the chosen model's States: the line of its
-//! states' figures, and the tree of its sessions along the token positions,
+//! chips than fit, and the chosen model's states' memory stands at its right.
+//! Under it is the tree of the model's sessions along the token positions,
 //! the terminal UI's tree. A run that several sessions share is dark, and
 //! thicker for more sessions, up to a ceiling. A session's own run is in the
-//! accent while a request runs in it, and gray while it is idle. A dot marks
+//! accent while a request runs in it, and gray while it is idle. A ring marks
 //! where runs part, and a tick each session's latest prompt-end snapshot. A
-//! label at each session's end chooses the session.
+//! label at each session's end chooses the session. Resting the pointer on a
+//! run, a tick or a label tells its details.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -20,8 +21,9 @@ use gpui::{
 };
 
 use crate::feed::{ServedModel, ServerStatus};
-use crate::text::{format_count, format_duration, format_percent, render_message};
+use crate::text::{format_count, format_duration, render_message};
 use crate::theme;
+use crate::tooltip::show_tooltip;
 
 /// The bytes of a GiB.
 const GIB: f64 = (1u64 << 30) as f64;
@@ -69,14 +71,12 @@ const GRID_WIDTH: f32 = 1.0;
 const LABEL_HEIGHT: f32 = 22.0;
 /// The space between a session's end and its label.
 const LABEL_GAP: f32 = 8.0;
-/// The height of a shared run's note, above its line.
-const NOTE_HEIGHT: f32 = 18.0;
-/// The space between a shared run's note and its line.
-const NOTE_GAP: f32 = 6.0;
-/// The height of the positions' axis and of the key.
+/// The height of the band around a run's line that shows the run's tooltip.
+const HOVER_BAND: f32 = 16.0;
+/// The width around a snapshot's tick that shows the tick's tooltip.
+const TICK_HOVER_WIDTH: f32 = 8.0;
+/// The height of the positions' axis.
 const AXIS_HEIGHT: f32 = 16.0;
-/// The size of a swatch of the key: its width and its height.
-const SWATCH_SIZE: (f32, f32) = (16.0, 5.0);
 /// The most marks of the positions' axis.
 const AXIS_MARKS_MOST: u64 = 5;
 /// The least space between the name of a mark of the positions' axis and the
@@ -88,9 +88,6 @@ const AXIS_STEP_MULTIPLES: [u64; 3] = [1, 2, 5];
 const DECIMAL_BASE: u64 = 10;
 /// The gray of an idle session's run.
 const IDLE_RUN: u32 = 0xAEAEB2;
-/// The words of the plans of a request's start, in the order that the
-/// terminal UI shows them.
-const PLAN_WORDS: [&str; 5] = ["cold", "continued", "repeated", "forked", "loaded"];
 
 /// What the Models tab chose.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -123,7 +120,19 @@ pub fn render_models<V: 'static>(
         .gap(theme::GAP)
         .px(theme::MARGIN)
         .pb(theme::MARGIN)
-        .child(render_chips(status, choice, choice_of, cx))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::GAP)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_chips(status, choice, choice_of, cx)),
+                )
+                .child(render_states_memory(&status.models[model].status)),
+        )
         .child(render_states(
             &status.models[model].status,
             choice.session,
@@ -276,56 +285,38 @@ fn describe_model(status: &ModelStatus) -> &'static str {
     }
 }
 
-/// Returns the States of the model of `status`: the line of its states'
-/// figures, then the tree of its sessions with its axis and its key, or a
-/// note while it has no sessions. `session` is the chosen session's number.
+/// Returns the memory of the states of the model of `status`, which tells
+/// the model's state room on hover.
+fn render_states_memory(status: &ModelStatus) -> impl IntoElement {
+    div()
+        .id("states-memory")
+        .flex_none()
+        .text_size(theme::SMALL_TEXT_SIZE)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(SharedString::from(format!(
+            "{:.2} GiB",
+            status.state_cache_gib
+        )))
+        .tooltip(show_tooltip(format!(
+            "States in memory: {:.2} of {:.2} GiB",
+            status.state_cache_gib, status.state_cache_limit_gib
+        )))
+}
+
+/// Returns the States of the model of `status`: the tree of its sessions with
+/// its axis, or a note while it has no sessions. `session` is the chosen
+/// session's number.
 fn render_states<V: 'static>(
     status: &ModelStatus,
     session: Option<u64>,
     choice_of: fn(&mut V) -> &mut ModelsChoice,
     cx: &mut Context<V>,
-) -> impl IntoElement {
-    let summary = div()
-        .text_size(theme::SMALL_TEXT_SIZE)
-        .text_color(rgb(theme::INK_SECONDARY))
-        .child(SharedString::from(describe_states(status)));
-    let body = if status.sessions.is_empty() {
+) -> AnyElement {
+    if status.sessions.is_empty() {
         render_message("No sessions yet".into())
     } else {
         render_tree(status, session, choice_of, cx).into_any_element()
-    };
-    div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .gap(theme::GAP)
-        .child(summary)
-        .child(body)
-}
-
-/// Returns the line of a model's states' figures: its sessions, the GiB that
-/// the state cache counts for them, the share of the prompt tokens that came
-/// from the state cache, and how many requests started with each plan.
-fn describe_states(status: &ModelStatus) -> String {
-    let sessions = match status.sessions.len() {
-        1 => "1 session".to_string(),
-        count => format!("{count} sessions"),
-    };
-    let totals = &status.totals;
-    let reused = match totals.prompt_tokens {
-        0 => "—".to_string(),
-        prompt => format_percent(totals.reused_tokens as f64 / prompt as f64),
-    };
-    let plans: Vec<String> = PLAN_WORDS
-        .iter()
-        .map(|word| format!("{word} {}", status.plans.get(*word).copied().unwrap_or(0)))
-        .collect();
-    format!(
-        "{sessions} · {:.2} GiB of states · {reused} of prompt tokens reused · {}",
-        status.state_cache_gib,
-        plans.join(" · ")
-    )
+    }
 }
 
 /// A run of the tree as the canvas paints it.
@@ -343,6 +334,10 @@ struct Run {
     thickness: f32,
     /// Its color.
     color: u32,
+    /// The sessions that share it.
+    sessions: usize,
+    /// The index of the session whose own run it is, or None for a shared run.
+    session: Option<usize>,
 }
 
 /// The tree of a model's sessions, as the Models tab draws it: in token
@@ -357,9 +352,6 @@ struct TreeLook {
     /// The ticks of the sessions' prompt-end snapshots: each a position and
     /// a row.
     ticks: Vec<(u64, usize)>,
-    /// The notes of the shared runs: each a position, a row and the count of
-    /// the sessions that share the run.
-    notes: Vec<(u64, usize, usize)>,
     /// The sessions' labels: each the position where the session ends, its
     /// row and the session's index.
     labels: Vec<(u64, usize, usize)>,
@@ -370,19 +362,16 @@ struct TreeLook {
 }
 
 /// Lays out the tree of the sessions of `status`: each run's look, the
-/// forks, the snapshots' ticks, the shared runs' notes, the sessions' labels
-/// and the axis's end.
+/// forks, the snapshots' ticks, the sessions' labels and the axis's end.
 fn lay_out_tree(status: &ModelStatus) -> TreeLook {
     let sessions = &status.sessions;
     let (nodes, rows) = build_session_tree(sessions);
     let span = nodes.iter().map(|node| node.end).max().unwrap_or(0).max(1);
     let mut own = Vec::new();
     let mut shared = Vec::new();
-    let mut notes = Vec::new();
     for node in &nodes {
         let count = node.sessions.len();
         let (thickness, color) = if count > 1 {
-            notes.push((node.start, node.row, count));
             (find_thickness(count), theme::INK_SECONDARY)
         } else if sessions[node.sessions.start].busy {
             (BASE_THICKNESS, theme::ACCENT)
@@ -396,6 +385,8 @@ fn lay_out_tree(status: &ModelStatus) -> TreeLook {
             parent_row: node.parent.map(|parent| nodes[parent].row),
             thickness,
             color,
+            sessions: count,
+            session: (count == 1).then_some(node.sessions.start),
         };
         if count > 1 { &mut shared } else { &mut own }.push(run);
     }
@@ -426,7 +417,6 @@ fn lay_out_tree(status: &ModelStatus) -> TreeLook {
         runs: own,
         forks,
         ticks,
-        notes,
         labels,
         span,
         rows,
@@ -531,9 +521,20 @@ fn find_chosen_session(sessions: &[Session], chosen: Option<u64>) -> Option<usiz
         })
 }
 
-/// Returns the label of the session at `index` of `status`: its number, what
-/// the request in it does or how long it has been idle, and its GiB.
+/// Returns the label of the session at `index` of `status`: its number and
+/// its GiB.
 fn describe_session(status: &ModelStatus, index: usize) -> String {
+    let session = &status.sessions[index];
+    format!(
+        "session {} · {:.2} GiB",
+        session.number,
+        session.bytes as f64 / GIB
+    )
+}
+
+/// Returns the tooltip of the session at `index` of `status`: what the request
+/// in it does or how long it has been idle, and its tokens.
+fn describe_session_tip(status: &ModelStatus, index: usize) -> String {
     let session = &status.sessions[index];
     let running = status
         .requests
@@ -544,22 +545,37 @@ fn describe_session(status: &ModelStatus, index: usize) -> String {
             let what = match request.status {
                 Activity::Prefill => "prefill",
                 Activity::Generating => "generating",
-                Activity::Decoding | Activity::Waiting => "decoding",
+                Activity::Decoding => "decoding",
+                Activity::Waiting => "waiting",
             };
             format!("{what} #{}", request.id)
         }
         None => format!("idle {}", format_duration(session.idle_seconds as u64)),
     };
     format!(
-        "session {} · {doing} · {:.2} GiB",
+        "Session {}: {doing}, {} tokens",
         session.number,
-        session.bytes as f64 / GIB
+        format_count(session.tokens as f64)
     )
 }
 
-/// Returns the tree of the sessions of `status` with its axis and its key.
-/// The tree scrolls when its rows are more than the room holds. A session's
-/// label chooses it; `chosen` is the chosen session's number.
+/// Returns the tooltip of `run` of the tree of `status`: who holds it and its
+/// token positions.
+fn describe_run(status: &ModelStatus, run: &Run) -> String {
+    let span = format!(
+        "tokens {} to {}",
+        format_count(run.start as f64),
+        format_count(run.end as f64)
+    );
+    match run.session {
+        Some(index) => format!("Session {}: {span}", status.sessions[index].number),
+        None => format!("Shared by {} sessions: {span}", run.sessions),
+    }
+}
+
+/// Returns the tree of the sessions of `status` with its axis. The tree
+/// scrolls when its rows are more than the room holds. A session's label
+/// chooses it; `chosen` is the chosen session's number.
 fn render_tree<V: 'static>(
     status: &ModelStatus,
     chosen: Option<u64>,
@@ -570,24 +586,39 @@ fn render_tree<V: 'static>(
     let chosen = find_chosen_session(&status.sessions, chosen);
     let span = look.span as f32;
     let row_middle = |row: usize| TREE_PAD + (row as f32 + 0.5) * TREE_ROW_HEIGHT;
-    let notes = look.notes.iter().map(|&(start, row, count)| {
-        div()
-            .absolute()
-            .left(relative(start as f32 / span))
-            .top(px(row_middle(row) - NOTE_GAP - NOTE_HEIGHT))
-            .h(px(NOTE_HEIGHT))
-            .ml(px(LABEL_GAP))
-            .px_2()
-            .rounded_full()
-            .bg(rgb(theme::GROUND))
-            .border_1()
-            .border_color(rgba(theme::HAIRLINE))
-            .flex()
-            .items_center()
-            .text_size(theme::LABEL_SIZE)
-            .text_color(rgb(theme::INK_SECONDARY))
-            .child(SharedString::from(format!("shared by {count}")))
-    });
+    let run_targets: Vec<Stateful<Div>> = look
+        .runs
+        .iter()
+        .enumerate()
+        .map(|(index, run)| {
+            div()
+                .id(("run", index))
+                .absolute()
+                .left(relative(run.start as f32 / span))
+                .w(relative((run.end - run.start) as f32 / span))
+                .top(px(row_middle(run.row) - HOVER_BAND / 2.0))
+                .h(px(HOVER_BAND))
+                .tooltip(show_tooltip(describe_run(status, run)))
+        })
+        .collect();
+    let tick_targets = look
+        .ticks
+        .iter()
+        .enumerate()
+        .map(|(index, &(position, row))| {
+            div()
+                .id(("tick", index))
+                .absolute()
+                .left(relative(position as f32 / span))
+                .ml(px(-TICK_HOVER_WIDTH / 2.0))
+                .top(px(row_middle(row) - TICK_SIZE.1 / 2.0))
+                .w(px(TICK_HOVER_WIDTH))
+                .h(px(TICK_SIZE.1))
+                .tooltip(show_tooltip(format!(
+                    "Prompt-end snapshot at token {}",
+                    format_count(position as f64)
+                )))
+        });
     let labels: Vec<Stateful<Div>> = look
         .labels
         .iter()
@@ -622,6 +653,7 @@ fn render_tree<V: 'static>(
                         .text_color(rgb(theme::INK_SECONDARY))
                 })
                 .child(SharedString::from(describe_session(status, index)))
+                .tooltip(show_tooltip(describe_session_tip(status, index)))
                 .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                     choice_of(view).session = Some(number);
                     cx.notify();
@@ -645,7 +677,8 @@ fn render_tree<V: 'static>(
             .absolute()
             .size_full(),
         )
-        .children(notes)
+        .children(run_targets)
+        .children(tick_targets)
         .children(labels);
     div()
         .flex_1()
@@ -662,7 +695,6 @@ fn render_tree<V: 'static>(
                 .child(div().relative().w_full().h(px(height)).child(positions)),
         )
         .child(render_axis(marks, look.span))
-        .child(render_key())
 }
 
 /// Paints the tree of `look` in `bounds`, the room of its positions: the
@@ -769,68 +801,6 @@ fn paint_axis(
     }
 }
 
-/// Returns the key under the axis: the colors of a decoding and an idle
-/// session, a shared run, a snapshot and a fork.
-fn render_key() -> impl IntoElement {
-    let line = |color: u32, height: f32, name: &'static str| {
-        div()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .child(
-                div()
-                    .w(px(SWATCH_SIZE.0))
-                    .h(px(height))
-                    .rounded_full()
-                    .bg(rgb(color)),
-            )
-            .child(name)
-    };
-    div()
-        .flex_none()
-        .h(px(AXIS_HEIGHT))
-        .flex()
-        .items_center()
-        .gap_4()
-        .text_size(theme::LABEL_SIZE)
-        .text_color(rgb(theme::INK_SECONDARY))
-        .child(line(theme::ACCENT, SWATCH_SIZE.1, "a request runs in it"))
-        .child(line(IDLE_RUN, SWATCH_SIZE.1, "idle"))
-        .child(line(
-            theme::INK_SECONDARY,
-            find_thickness(2),
-            "shared: thicker for more sessions",
-        ))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .w(px(TICK_SIZE.0))
-                        .h(px(TICK_SIZE.1 * 0.7))
-                        .rounded_full()
-                        .bg(rgb(theme::INK)),
-                )
-                .child("prompt-end snapshot"),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .size(px(FORK_RADIUS * 2.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(rgb(theme::INK_SECONDARY)),
-                )
-                .child("fork"),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,24 +871,39 @@ mod tests {
         assert!(look.ticks.contains(&(23, 0)));
         // every session has a label at its end
         assert_eq!(look.labels.len(), 5);
-        assert_eq!(look.notes, [(0, 0, 5), (2, 1, 4)]);
+        // a shared run tells how many share it; an own run, whose it is
+        let status = status();
+        assert_eq!(
+            describe_run(&status, &look.runs[5]),
+            "Shared by 5 sessions: tokens 0 to 2"
+        );
+        assert_eq!(
+            describe_run(&status, &look.runs[0]),
+            "Session 5: tokens 2 to 604"
+        );
     }
 
     #[test]
-    fn the_figures_and_labels_read_as_the_terminal_ui_reads_them() {
+    fn a_sessions_label_and_tooltip_read_as_the_terminal_ui_reads_them() {
         let status = status();
+        assert_eq!(describe_session(&status, 0), "session 5 · 0.05 GiB");
         assert_eq!(
-            describe_states(&status),
-            "5 sessions · 0.33 GiB of states · 1% of prompt tokens reused · \
-             cold 1 · continued 0 · repeated 0 · forked 4 · loaded 0"
+            describe_session_tip(&status, 0),
+            "Session 5: decoding #5, 604 tokens"
         );
         assert_eq!(
-            describe_session(&status, 0),
-            "session 5 · decoding #5 · 0.05 GiB"
+            describe_session_tip(&status, 4),
+            "Session 1: idle 44 s, 673 tokens"
         );
+        // a request that waits in its session waits, as the terminal UI says
+        let waiting: ModelStatus = serde_json::from_value(serde_json::json!({
+            "requests": [{"request": 7, "status": "waiting", "session": 3}],
+            "sessions": [{"session": 3, "tokens": 48, "busy": true}]
+        }))
+        .unwrap();
         assert_eq!(
-            describe_session(&status, 4),
-            "session 1 · idle 44 s · 0.05 GiB"
+            describe_session_tip(&waiting, 0),
+            "Session 3: waiting #7, 48 tokens"
         );
         // without a choice, the session used last
         assert_eq!(find_chosen_session(&status.sessions, None), Some(0));
