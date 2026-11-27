@@ -8,6 +8,7 @@ mod history;
 mod jobs;
 mod memory;
 mod models;
+mod motion;
 mod overview;
 mod session_panel;
 mod settings;

@@ -56,7 +56,7 @@ const WHITE: u32 = 0xFFFFFF;
 const BLACK: u32 = 0x000000;
 
 /// Returns `share` of `color` and the rest of `other`, channel by channel.
-fn mix_colors(color: u32, other: u32, share: f32) -> u32 {
+pub fn mix_colors(color: u32, other: u32, share: f32) -> u32 {
     /// The bits of one channel.
     const CHANNEL_BITS: u32 = 8;
     /// The channels of a color: red, green and blue.
@@ -149,6 +149,9 @@ pub const TRACK: u32 = 0x0000000D;
 /// The time that a tooltip takes to fade out once the pointer moves: short,
 /// so that the next one can show soon.
 pub const TOOLTIP_FADE: Duration = Duration::from_millis(150);
+/// The time that a view, a session's text, a tooltip or a chosen item's look
+/// takes to fade in: short, so that a change shows at once, without a jump.
+pub const FADE_IN: Duration = Duration::from_millis(150);
 
 /// The height of the window's header, which holds the window's buttons, the
 /// name and the tabs.

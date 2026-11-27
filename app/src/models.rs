@@ -24,6 +24,7 @@ use gpui::{
 
 use crate::feed::{ServedModel, ServerStatus};
 use crate::jobs::render_jobs;
+use crate::motion::{ChoiceLook, lay_over, show_choice};
 use crate::session_panel::{TextMode, render_session_panel};
 use crate::text::{format_count, format_duration, render_message};
 use crate::theme;
@@ -72,6 +73,9 @@ const GRID_WIDTH: f32 = 1.0;
 const LABEL_HEIGHT: f32 = 22.0;
 /// The space between a session's end and its label.
 const LABEL_GAP: f32 = 8.0;
+/// The space between a label above or under a row's line and where a label
+/// on the line would be, so that the two never touch.
+const LABEL_TIER_GAP: f32 = 2.0;
 /// The height of the band around a run's line that shows the run's tooltip.
 const HOVER_BAND: f32 = 16.0;
 /// The width around a snapshot's tick that shows the tick's tooltip.
@@ -181,18 +185,20 @@ fn render_chips<V: 'static>(
 ) -> impl IntoElement {
     let count = status.models.len();
     let first = choice.first_chip.min(count.saturating_sub(1));
-    let chips: Vec<Stateful<Div>> = status
+    let looks = list_chip_looks();
+    let chips: Vec<AnyElement> = status
         .models
         .iter()
         .enumerate()
         .skip(first)
         .map(|(index, model)| {
-            render_chip(index, model, index == choice.model).on_click(cx.listener(
+            let chip = render_chip(index, model).on_click(cx.listener(
                 move |view, _: &ClickEvent, _, cx| {
                     choice_of(view).choose_model(index);
                     cx.notify();
                 },
-            ))
+            ));
+            show_choice(chip, ("chosen-chip", index), index == choice.model, looks)
         })
         .collect();
     let slide =
@@ -242,21 +248,34 @@ fn render_chips<V: 'static>(
         .child(later)
 }
 
-/// Returns the chip of `model`, the model at `index`: its dot in its color, a
-/// ring while it is not loaded; its name; and what it does. A chosen chip is
-/// in the accent.
-fn render_chip(index: usize, model: &ServedModel, chosen: bool) -> Stateful<Div> {
+/// Returns the colors of a model's chip, plain and chosen: gray on the
+/// window's ground, or in the accent.
+fn list_chip_looks() -> (ChoiceLook, ChoiceLook) {
+    let picked_ground = lay_over(theme::ACCENT_TINT, theme::GROUND);
+    (
+        ChoiceLook {
+            ground: theme::PANEL,
+            outline: lay_over(theme::HAIRLINE, theme::PANEL),
+            ink: theme::INK,
+        },
+        ChoiceLook {
+            ground: picked_ground,
+            outline: lay_over(theme::ACCENT_OUTLINE, picked_ground),
+            ink: theme::ACCENT,
+        },
+    )
+}
+
+/// Returns the chip of `model`, the model at `index`, without its colors: its
+/// dot in its color, a ring while it is not loaded; its name; and what it
+/// does.
+fn render_chip(index: usize, model: &ServedModel) -> Stateful<Div> {
     let color = theme::model_color(index);
     let dot = div().flex_none().size(px(CHIP_DOT_SIZE)).rounded_full();
     let dot = if model.status.loaded {
         dot.bg(rgb(color))
     } else {
         dot.border_1().border_color(rgb(color))
-    };
-    let (name_ink, word_ink) = if chosen {
-        (theme::ACCENT, theme::INK_SECONDARY)
-    } else {
-        (theme::INK, theme::INK_TERTIARY)
     };
     div()
         .id(("model-chip", index))
@@ -269,28 +288,15 @@ fn render_chip(index: usize, model: &ServedModel, chosen: bool) -> Stateful<Div>
         .gap_1p5()
         .text_size(theme::SMALL_TEXT_SIZE)
         .border_1()
-        .when(chosen, |chip| {
-            chip.bg(rgba(theme::ACCENT_TINT))
-                .border_color(rgba(theme::ACCENT_OUTLINE))
-        })
-        .when(!chosen, |chip| {
-            chip.bg(rgb(theme::PANEL))
-                .border_color(rgba(theme::HAIRLINE))
-        })
         .child(dot)
         .child(
             div()
-                .font_weight(if chosen {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(rgb(name_ink))
+                .font_weight(FontWeight::MEDIUM)
                 .child(SharedString::from(model.id.clone())),
         )
         .child(
             div()
-                .text_color(rgb(word_ink))
+                .text_color(rgb(theme::INK_TERTIARY))
                 .child(describe_model(&model.status)),
         )
 }
@@ -385,6 +391,18 @@ struct Run {
     session: Option<usize>,
 }
 
+/// Where a session's label sits against its row's line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LabelPlace {
+    /// On the line, after the row's last run.
+    OnLine,
+    /// Above the line, where the row goes on past the session's end.
+    Above,
+    /// Under the line, where the row goes on past the session's end and a
+    /// label sits above the line before it.
+    Under,
+}
+
 /// The tree of a model's sessions, as the Models tab draws it: in token
 /// positions and rows.
 #[derive(Clone, Debug, PartialEq)]
@@ -398,8 +416,9 @@ struct TreeLook {
     /// a row.
     ticks: Vec<(u64, usize)>,
     /// The sessions' labels: each the position where the session ends, its
-    /// row and the session's index.
-    labels: Vec<(u64, usize, usize)>,
+    /// row, where the label sits against the row's line, and the session's
+    /// index.
+    labels: Vec<(u64, usize, LabelPlace, usize)>,
     /// The highest position: the axis's end.
     span: u64,
     /// The tree's rows.
@@ -440,10 +459,27 @@ fn lay_out_tree(status: &ModelStatus) -> TreeLook {
         .filter(|node| node.children.len() > 1)
         .map(|node| (node.end, node.row))
         .collect();
-    let labels = nodes
-        .iter()
-        .flat_map(|node| node.ending.iter().map(|&i| (node.end, node.row, i)))
-        .collect();
+    // A session's label sits on its row's line where the row ends. Where the
+    // row goes on, the labels sit above and under the line by turns, so that
+    // none covers the next one.
+    let mut turns = vec![false; rows];
+    let mut labels = Vec::new();
+    for node in &nodes {
+        for (k, &session) in node.ending.iter().enumerate() {
+            let place = if node.children.is_empty() && k == 0 {
+                LabelPlace::OnLine
+            } else {
+                let under = turns[node.row];
+                turns[node.row] = !under;
+                if under {
+                    LabelPlace::Under
+                } else {
+                    LabelPlace::Above
+                }
+            };
+            labels.push((node.end, node.row, place, session));
+        }
+    }
     // A session's tick sits on the run of its path that holds its prompt's
     // end.
     let ticks = sessions
@@ -666,17 +702,35 @@ fn render_tree<V: 'static>(
                     format_count(position as f64)
                 )))
         });
-    let labels: Vec<Stateful<Div>> = look
+    let picked_ground = lay_over(theme::ACCENT_TINT, theme::GROUND);
+    let label_looks = (
+        ChoiceLook {
+            ground: theme::GROUND,
+            outline: lay_over(theme::HAIRLINE, theme::GROUND),
+            ink: theme::INK_SECONDARY,
+        },
+        ChoiceLook {
+            ground: picked_ground,
+            outline: lay_over(theme::ACCENT_OUTLINE, picked_ground),
+            ink: theme::ACCENT,
+        },
+    );
+    let labels: Vec<AnyElement> = look
         .labels
         .iter()
-        .map(|&(end, row, index)| {
+        .map(|&(end, row, place, index)| {
             let number = status.sessions[index].number;
-            let is_chosen = chosen == Some(index);
-            div()
+            let on_line = row_middle(row) - LABEL_HEIGHT / 2.0;
+            let top = match place {
+                LabelPlace::OnLine => on_line,
+                LabelPlace::Above => on_line - LABEL_HEIGHT - LABEL_TIER_GAP,
+                LabelPlace::Under => on_line + LABEL_HEIGHT + LABEL_TIER_GAP,
+            };
+            let label = div()
                 .id(("session-label", index))
                 .absolute()
                 .left(relative(end as f32 / span))
-                .top(px(row_middle(row) - LABEL_HEIGHT / 2.0))
+                .top(px(top))
                 .h(px(LABEL_HEIGHT))
                 .ml(px(LABEL_GAP))
                 .px_2()
@@ -686,19 +740,6 @@ fn render_tree<V: 'static>(
                 .items_center()
                 .whitespace_nowrap()
                 .text_size(theme::SMALL_TEXT_SIZE)
-                .when(is_chosen, |label| {
-                    label
-                        .bg(rgba(theme::ACCENT_TINT))
-                        .border_color(rgba(theme::ACCENT_OUTLINE))
-                        .text_color(rgb(theme::ACCENT))
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(!is_chosen, |label| {
-                    label
-                        .bg(rgb(theme::GROUND))
-                        .border_color(rgba(theme::HAIRLINE))
-                        .text_color(rgb(theme::INK_SECONDARY))
-                })
                 .child(SharedString::from(describe_session(status, index)))
                 .block_mouse_except_scroll()
                 .on_hover(show_on_hover(describe_session_tip(status, index)))
@@ -708,7 +749,13 @@ fn render_tree<V: 'static>(
                     choice.panel_closed = false;
                     choice.delete_armed = None;
                     cx.notify();
-                }))
+                }));
+            show_choice(
+                label,
+                ("chosen-session", number),
+                chosen == Some(index),
+                label_looks,
+            )
         })
         .collect();
     let height = 2.0 * TREE_PAD + look.rows as f32 * TREE_ROW_HEIGHT;
@@ -948,6 +995,34 @@ mod tests {
         assert_eq!(
             describe_run(&status, &look.runs[0]),
             "Session 5: tokens 2 to 604"
+        );
+    }
+
+    #[test]
+    fn a_label_where_its_row_goes_on_sits_off_the_line() {
+        // Session 7 ends at 8 tokens where session 8 goes on in its row, to
+        // 11; session 9 parts from them at 2.
+        let status: ModelStatus = serde_json::from_str(
+            r#"{"sessions": [
+                {"session": 7, "tokens": 8, "shared_with_next": 8},
+                {"session": 8, "tokens": 11, "shared_with_next": 2},
+                {"session": 9, "tokens": 11, "shared_with_next": 0}]}"#,
+        )
+        .expect("the worker's form");
+        let look = lay_out_tree(&status);
+        let mut places: Vec<(usize, u64, LabelPlace)> = look
+            .labels
+            .iter()
+            .map(|&(end, _, place, index)| (index, end, place))
+            .collect();
+        places.sort_by_key(|&(index, _, _)| index);
+        assert_eq!(
+            places,
+            [
+                (0, 8, LabelPlace::Above),
+                (1, 11, LabelPlace::OnLine),
+                (2, 11, LabelPlace::OnLine)
+            ]
         );
     }
 
