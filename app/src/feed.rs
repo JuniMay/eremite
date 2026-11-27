@@ -6,6 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eremite_status_view::samples::CHART_COLUMNS;
+use eremite_status_view::session::SessionText;
 use eremite_status_view::status::{Activity, ModelStatus};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde::Deserialize;
@@ -131,16 +132,59 @@ fn read_statuses(settings: ServerSettings, sender: UnboundedSender<Reading>) {
 
 /// Returns the server's status, or why it gave none.
 fn ask_status(agent: &ureq::Agent, settings: &ServerSettings) -> Result<ServerStatus, String> {
-    let mut request = agent.get(format!("{}/v1/status", settings.base_url));
+    let body = send(
+        agent.get(format!("{}/v1/status", settings.base_url)),
+        settings,
+    )?;
+    serde_json::from_str(&body).map_err(|error| format!("cannot read the status: {error}"))
+}
+
+/// Returns a new agent for one request to the server of `settings`, which
+/// ends within the request's time.
+fn make_agent(settings: &ServerSettings) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(settings.request_timeout))
+        .build()
+        .into()
+}
+
+/// Sends `request` to the server of `settings`, with its key, and returns the
+/// answer's body.
+fn send(
+    mut request: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    settings: &ServerSettings,
+) -> Result<String, String> {
     if let Some(key) = &settings.key {
         request = request.header("Authorization", format!("Bearer {key}"));
     }
     let mut response = request.call().map_err(|error| error.to_string())?;
-    let body = response
+    response
         .body_mut()
         .read_to_string()
-        .map_err(|error| error.to_string())?;
-    serde_json::from_str(&body).map_err(|error| format!("cannot read the status: {error}"))
+        .map_err(|error| error.to_string())
+}
+
+/// Asks the server of `settings` for the text of session `session` of the
+/// model `model`: GET /v1/models/{model}/sessions/{session}.
+pub fn ask_session_text(
+    settings: &ServerSettings,
+    model: &str,
+    session: u64,
+) -> Result<SessionText, String> {
+    let url = format!("{}/v1/models/{model}/sessions/{session}", settings.base_url);
+    let body = send(make_agent(settings).get(url), settings)?;
+    serde_json::from_str(&body).map_err(|error| format!("cannot read the session: {error}"))
+}
+
+/// Asks the server of `settings` to delete the state of session `session` of
+/// the model `model`: DELETE /v1/models/{model}/sessions/{session}.
+pub fn ask_to_delete_session(
+    settings: &ServerSettings,
+    model: &str,
+    session: u64,
+) -> Result<(), String> {
+    let url = format!("{}/v1/models/{model}/sessions/{session}", settings.base_url);
+    send(make_agent(settings).delete(url), settings).map(|_| ())
 }
 
 #[cfg(test)]
