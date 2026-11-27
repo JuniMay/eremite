@@ -5,6 +5,7 @@
 //! system keeps, the free file cache (the rest of the file cache, which counts
 //! as free), the reserve and the free memory.
 
+use eremite_status_view::memory::{MemoryTile, TileKind, list_memory_tiles};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -12,7 +13,7 @@ use ratatui::text::{Line, Span};
 
 use super::draw::{colored, fit_line, label, plain, strong};
 use super::frame::{Choices, Screen};
-use super::theme::mix;
+use super::theme::{Rgb, Theme, mix};
 use super::tiles::{TILE_TINT, Tile, draw_tile, lay_out_tiles};
 
 /// The bytes of one GiB.
@@ -78,66 +79,11 @@ pub fn draw_memory(buf: &mut Buffer, area: Rect, screen: &Screen, choices: &Choi
     if area.width < LEAST_MAP_AREA.0 || area.height < LEAST_MAP_AREA.1 {
         return;
     }
-    // Every part has its own color, so that parts side by side stay apart.
-    let kinds = [
-        ("weights", theme.sources[2]),
-        ("experts", theme.sources[0]),
-        ("workspace", theme.sources[3]),
-        ("states", theme.prefill),
-    ];
-    let mut tiles = Vec::new();
-    let mut tracked = 0u64;
-    for (i, model) in first.model_memory.iter().enumerate() {
-        let bytes = [model.weights, model.experts, model.workspace, model.states];
-        let held: u64 = bytes.iter().sum();
-        if held == 0 {
-            continue;
-        }
-        tracked += held;
-        let parts = kinds
-            .iter()
-            .zip(bytes)
-            .filter(|&(_, part_bytes)| part_bytes > 0)
-            .map(|(&(name, tone), part_bytes)| Tile::part(name, part_bytes, tone))
-            .collect();
-        tiles.push(Tile {
-            name: model.model.clone(),
-            bytes: held,
-            tone: theme.ink,
-            parts,
-            title_bytes: held - model.states,
-            chosen: i == choices.model,
-        });
-    }
-    // In use without the file cache: this server, other programs and the
-    // system. Of the free memory, the reserve's share shows apart.
-    let in_use = memory
-        .total
-        .saturating_sub(memory.free.saturating_add(memory.file));
-    let others = in_use.saturating_sub(memory.footprint.max(tracked));
-    let reserve = memory.free.min((first.reserve_gib * GIB) as u64);
-    let kept_file_cache = memory.file_kept.min(memory.file);
-    let other_server = memory
-        .footprint
-        .saturating_sub(tracked.saturating_add(memory.occupied));
-    let mut rest = vec![
-        ("other server memory", other_server, theme.brown),
-        ("other programs", others, theme.label),
-        ("file cache", kept_file_cache, theme.rule),
-        (
-            "free file cache",
-            memory.file - kept_file_cache,
-            mix(theme.rule, theme.faint, FREE_FILE_CACHE_TONE_SHARE),
-        ),
-        ("reserve", reserve, theme.green),
-        ("free", memory.free - reserve, theme.faint),
-    ];
-    if memory.occupied > 0 {
-        rest.insert(1, ("guard pool", memory.occupied, theme.sources[1]));
-    }
-    for &(name, bytes, tone) in &rest {
-        tiles.push(Tile::part(name, bytes, tone));
-    }
+    let memory_tiles = list_memory_tiles(first);
+    let tiles: Vec<Tile> = memory_tiles
+        .iter()
+        .map(|tile| make_tile(theme, tile, choices.model))
+        .collect();
     let map = Rect {
         y: area.y + ROWS_ABOVE_MAP,
         height: area.height - ROWS_ABOVE_MAP - ROWS_UNDER_MAP,
@@ -153,16 +99,21 @@ pub fn draw_memory(buf: &mut Buffer, area: Rect, screen: &Screen, choices: &Choi
     // What each color is. Free memory, nearly the background, is a hollow
     // square.
     let mut key = vec![plain(" ")];
-    let names = kinds
-        .into_iter()
-        .chain(rest.iter().map(|&(name, _, tone)| (name, tone)));
-    for (name, tone) in names {
-        key.push(if name == "free" {
+    let rest = memory_tiles
+        .iter()
+        .filter(|tile| tile.kind != TileKind::Model)
+        .map(|tile| tile.kind);
+    for kind in TileKind::PARTS.into_iter().chain(rest) {
+        key.push(if kind == TileKind::Free {
             label(theme, "□ ")
         } else {
-            colored(theme, mix(theme.ground, tone, TILE_TINT), "■ ")
+            colored(
+                theme,
+                mix(theme.ground, find_tone(theme, kind), TILE_TINT),
+                "■ ",
+            )
         });
-        key.push(label(theme, format!("{name}   ")));
+        key.push(label(theme, format!("{}   ", kind.name())));
     }
     let key_row = area.bottom() - ROWS_UNDER_MAP;
     buf.set_line(
@@ -197,6 +148,40 @@ pub fn draw_memory(buf: &mut Buffer, area: Rect, screen: &Screen, choices: &Choi
             &fit_line(theme, Line::from(note), width),
             area.width,
         );
+    }
+}
+
+/// Returns the color of a tile of `kind`. Every part has its own color, so
+/// that parts side by side stay apart.
+fn find_tone(theme: &Theme, kind: TileKind) -> Rgb {
+    match kind {
+        TileKind::Model => theme.ink,
+        TileKind::Weights => theme.sources[2],
+        TileKind::Experts => theme.sources[0],
+        TileKind::Workspace => theme.sources[3],
+        TileKind::States => theme.prefill,
+        TileKind::OtherServer => theme.brown,
+        TileKind::GuardPool => theme.sources[1],
+        TileKind::OtherPrograms => theme.label,
+        TileKind::FileCache => theme.rule,
+        TileKind::FreeFileCache => mix(theme.rule, theme.faint, FREE_FILE_CACHE_TONE_SHARE),
+        TileKind::Reserve => theme.green,
+        TileKind::Free => theme.faint,
+    }
+}
+
+/// Makes the tile that draws `tile` and its parts. The model at `chosen`, an
+/// index in the status's model memory, has its name on the accent.
+fn make_tile(theme: &Theme, tile: &MemoryTile, chosen: usize) -> Tile {
+    Tile {
+        parts: tile
+            .parts
+            .iter()
+            .map(|part| make_tile(theme, part, chosen))
+            .collect(),
+        title_bytes: tile.title_bytes,
+        chosen: tile.model == Some(chosen),
+        ..Tile::part(&tile.name, tile.bytes, find_tone(theme, tile.kind))
     }
 }
 
