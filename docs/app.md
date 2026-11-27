@@ -130,5 +130,22 @@ cache counts for them, the share of the prompt tokens that came from the
 state cache, and how many requests started with each plan: cold, continued,
 repeated, forked or loaded.
 
+Under the line is the tree of the model's sessions along the token positions,
+the terminal UI's tree (`status-view/`):
+
+- A run that several sessions share is dark, and thicker for more sessions,
+  up to a ceiling; a note above it says how many share it. A session's own run
+  is in the accent while a request runs in it, and gray while it is idle.
+- A run that parts from its parent's row leaves it on a curve, and a ring
+  marks where runs part. A tick marks each session's latest prompt-end
+  snapshot, where a prompt can resume.
+- A label at each session's end gives its number, what its request does or
+  how long it has been idle, and its GiB. A click on a label chooses the
+  session; without a choice, the session used last is chosen.
+- The positions' axis takes the smallest step of 1, 2 or 5 times a power of
+  ten that leaves at most five steps and room for each mark's number before
+  the next mark, as the app measures the numbers' text. The tree scrolls when
+  its rows are more than the room holds, and a key names its colors.
+
 The other tabs' views and the footer's buttons are not built yet: each view
 says so, or why the server gives no status.
