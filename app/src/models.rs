@@ -23,7 +23,7 @@ use gpui::{
 use crate::feed::{ServedModel, ServerStatus};
 use crate::text::{format_count, format_duration, render_message};
 use crate::theme;
-use crate::tooltip::show_tooltip;
+use crate::tooltip::show_on_hover;
 
 /// The bytes of a GiB.
 const GIB: f64 = (1u64 << 30) as f64;
@@ -297,7 +297,8 @@ fn render_states_memory(status: &ModelStatus) -> impl IntoElement {
             "{:.2} GiB",
             status.state_cache_gib
         )))
-        .tooltip(show_tooltip(format!(
+        .block_mouse_except_scroll()
+        .on_hover(show_on_hover(format!(
             "States in memory: {:.2} of {:.2} GiB",
             status.state_cache_gib, status.state_cache_limit_gib
         )))
@@ -598,7 +599,8 @@ fn render_tree<V: 'static>(
                 .w(relative((run.end - run.start) as f32 / span))
                 .top(px(row_middle(run.row) - HOVER_BAND / 2.0))
                 .h(px(HOVER_BAND))
-                .tooltip(show_tooltip(describe_run(status, run)))
+                .block_mouse_except_scroll()
+                .on_hover(show_on_hover(describe_run(status, run)))
         })
         .collect();
     let tick_targets = look
@@ -614,7 +616,8 @@ fn render_tree<V: 'static>(
                 .top(px(row_middle(row) - TICK_SIZE.1 / 2.0))
                 .w(px(TICK_HOVER_WIDTH))
                 .h(px(TICK_SIZE.1))
-                .tooltip(show_tooltip(format!(
+                .block_mouse_except_scroll()
+                .on_hover(show_on_hover(format!(
                     "Prompt-end snapshot at token {}",
                     format_count(position as f64)
                 )))
@@ -653,7 +656,8 @@ fn render_tree<V: 'static>(
                         .text_color(rgb(theme::INK_SECONDARY))
                 })
                 .child(SharedString::from(describe_session(status, index)))
-                .tooltip(show_tooltip(describe_session_tip(status, index)))
+                .block_mouse_except_scroll()
+                .on_hover(show_on_hover(describe_session_tip(status, index)))
                 .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                     choice_of(view).session = Some(number);
                     cx.notify();

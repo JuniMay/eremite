@@ -22,7 +22,7 @@ use crate::bar::{BarPart, render_bar};
 use crate::feed::ServerStatus;
 use crate::text::{format_gib, render_message};
 use crate::theme;
-use crate::tooltip::show_tooltip;
+use crate::tooltip::show_on_hover;
 
 /// The bytes of a GiB.
 const GIB: f64 = (1u64 << 30) as f64;
@@ -366,7 +366,8 @@ fn render_tile((index, tile): (usize, PlacedTile)) -> Stateful<gpui::Div> {
         .text_size(theme::SMALL_TEXT_SIZE)
         .text_color(rgb(tile.ink))
         .when(bold, |tile| tile.font_weight(FontWeight::SEMIBOLD))
-        .tooltip(show_tooltip(tile.tip));
+        .block_mouse_except_scroll()
+        .on_hover(show_on_hover(tile.tip));
     let base = match tile.look {
         TileLook::Group(outline) => base
             .rounded(px(GROUP_RADIUS))

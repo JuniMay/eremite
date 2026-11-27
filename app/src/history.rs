@@ -21,7 +21,7 @@ use crate::chart::find_column_edge;
 use crate::feed::ServerStatus;
 use crate::text::{format_count, format_percent, section_label};
 use crate::theme;
-use crate::tooltip::show_tooltip;
+use crate::tooltip::show_on_hover;
 
 /// The width of a figure's column in the tables. In the system font at the
 /// small size, the widest column name, "recent", measures 35 points, and a
@@ -533,7 +533,8 @@ fn render_requests(
                 .bottom_0()
                 .left(relative(*column as f32 / CHART_COLUMNS as f32))
                 .w(relative(1.0 / CHART_COLUMNS as f32))
-                .tooltip(show_tooltip(describe_arrival(ids)))
+                .block_mouse_except_scroll()
+                .on_hover(show_on_hover(describe_arrival(ids)))
         })
         .collect::<Vec<_>>();
     let columns: Vec<usize> = arrivals.into_iter().map(|(column, _)| column).collect();
@@ -655,7 +656,8 @@ fn render_request_row(row: RequestRow, sample_seconds: f64) -> impl IntoElement 
                         .w(relative(
                             (run.after - run.first) as f32 / CHART_COLUMNS as f32,
                         ))
-                        .tooltip(show_tooltip(describe_run(run, sample_seconds)))
+                        .block_mouse_except_scroll()
+                        .on_hover(show_on_hover(describe_run(run, sample_seconds)))
                 }))
                 .child(
                     canvas(
