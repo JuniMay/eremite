@@ -9,7 +9,7 @@
 
 use eremite_status_view::samples::{
     CHART_COLUMNS, ModelSample, Sample, Samples, find_chart_top, find_decoding_since_start,
-    find_prefill_since_start, list_requests,
+    find_prefill_since_start, find_steps_since_start, list_requests,
 };
 use eremite_status_view::status::{Activity, ModelStatus};
 use gpui::{
@@ -18,7 +18,7 @@ use gpui::{
 };
 
 use crate::chart::find_column_edge;
-use crate::feed::ServerStatus;
+use crate::feed::{Kind, ServerStatus};
 use crate::text::{format_count, format_percent, section_label};
 use crate::theme;
 use crate::tooltip::show_on_hover;
@@ -125,6 +125,19 @@ pub fn render_history(status: &ServerStatus, samples: &Samples) -> AnyElement {
         .iter()
         .map(|model| model.id.as_str())
         .collect();
+    let makes_jobs: Vec<bool> = status
+        .models
+        .iter()
+        .map(|model| model.kind.makes_jobs())
+        .collect();
+    let counted = list_counted_models(status);
+    let jobs = counted.contains(&true).then(|| {
+        div()
+            .flex()
+            .gap(px(TABLE_GAP))
+            .child(render_jobs_table(&names, &counted, &statuses, samples))
+            .children((0..SPEEDS.len()).map(|_| div().flex_1()))
+    });
     div()
         .flex_1()
         .overflow_hidden()
@@ -141,13 +154,12 @@ pub fn render_history(status: &ServerStatus, samples: &Samples) -> AnyElement {
                 .flex()
                 .flex_wrap()
                 .gap(px(TABLE_GAP))
-                .children(
-                    SPEEDS
-                        .iter()
-                        .map(|speed| render_speed_table(speed, &names, &statuses, samples)),
-                )
+                .children(SPEEDS.iter().map(|speed| {
+                    render_speed_table(speed, (&names, &makes_jobs), &statuses, samples)
+                }))
                 .child(render_served_table(&statuses)),
         )
+        .children(jobs)
         .child(render_chart(make_gpu_chart(samples)))
         .children(
             SPEEDS
@@ -723,11 +735,12 @@ fn render_time_axis(history: f64) -> impl IntoElement {
 }
 
 /// Lists the rows of `speed`'s table: its mean now, recently and since the
-/// start, of all models and, with several, of each one. `names` and
-/// `statuses` are the models', in the settings file's order.
+/// start, of all models and, with several, of each one that does not make
+/// jobs. `names`, `makes_jobs` and `statuses` are the models', in the settings
+/// file's order.
 fn list_speed_rows(
     speed: &Speed,
-    names: &[&str],
+    (names, makes_jobs): (&[&str], &[bool]),
     statuses: &[&ModelStatus],
     samples: &Samples,
 ) -> Vec<TableRow<3>> {
@@ -743,8 +756,13 @@ fn list_speed_rows(
         name: "all models".into(),
         figures: all.map(|value| value.map(speed.show)),
     }];
-    if names.len() > 1 {
-        for (i, name) in names.iter().enumerate() {
+    let speaking = makes_jobs.iter().filter(|&&jobs| !jobs).count();
+    if speaking > 1 {
+        let shown = names
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !makes_jobs.get(i).copied().unwrap_or(false));
+        for (i, name) in shown {
             let of_model = |sample: &Sample| sample.models.get(i).and_then(speed.of);
             let since_start = statuses
                 .get(i)
@@ -767,16 +785,98 @@ fn list_speed_rows(
 /// Returns the table of `speed`, with the rows that list_speed_rows lists.
 fn render_speed_table(
     speed: &Speed,
-    names: &[&str],
+    models: (&[&str], &[bool]),
     statuses: &[&ModelStatus],
     samples: &Samples,
 ) -> AnyElement {
-    let rows = list_speed_rows(speed, names, statuses, samples);
+    let rows = list_speed_rows(speed, models, statuses, samples);
     div()
         .flex_1()
         .flex()
         .flex_col()
         .child(render_table_head(speed.name, &["now", "recent", "start"]))
+        .children(rows.into_iter().map(render_table_row))
+        .into_any_element()
+}
+
+/// Returns, for each model of `status`, whether the Jobs table counts what it
+/// made: whether it makes images or videos, which the engine counts.
+fn list_counted_models(status: &ServerStatus) -> Vec<bool> {
+    let counted = |kind| matches!(kind, Kind::Image | Kind::Video);
+    status
+        .models
+        .iter()
+        .map(|model| counted(model.kind))
+        .collect()
+}
+
+/// Lists the rows of the Jobs table: for each model that it counts, the
+/// images and videos that it made now, recently and since the start, then its
+/// seconds per denoising step. `names`, `counted` and `statuses` are the
+/// models', in the settings file's order.
+fn list_job_rows(
+    (names, counted): (&[&str], &[bool]),
+    statuses: &[&ModelStatus],
+    samples: &Samples,
+) -> Vec<TableRow<3>> {
+    let windows = samples.windows;
+    let mut rows = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        if !counted.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        // The images and videos that the model finished in the latest
+        // `seconds`.
+        let made_in = |seconds: f64| -> u64 {
+            samples
+                .samples
+                .iter()
+                .rev()
+                .take(windows.count_samples(seconds))
+                .filter_map(|sample| sample.models.get(i))
+                .map(|model| model.made)
+                .sum()
+        };
+        let counters = &statuses[i].engine_counters;
+        let made = counters.generated_images + counters.generated_videos;
+        rows.push(TableRow {
+            look: RowLook::Model(theme::model_color(i)),
+            name: name.to_string(),
+            figures: [made_in(windows.now), made_in(windows.recent), made]
+                .map(|count| Some(format_count(count as f64))),
+        });
+        let steps_of = |sample: &Sample| sample.models.get(i).and_then(|model| model.steps);
+        let per_step = |steps: Option<f64>| {
+            steps
+                .filter(|&steps| steps > 0.0)
+                .map(|steps| format!("{:.1}", 1.0 / steps))
+        };
+        rows.push(TableRow {
+            look: RowLook::Plain,
+            name: "seconds per step".into(),
+            figures: [
+                per_step(samples.find_mean(windows.now, steps_of)),
+                per_step(samples.find_mean(windows.recent, steps_of)),
+                per_step(find_steps_since_start(statuses[i])),
+            ],
+        });
+    }
+    rows
+}
+
+/// Returns the Jobs table, with the rows that list_job_rows lists.
+fn render_jobs_table(
+    names: &[&str],
+    counted: &[bool],
+    statuses: &[&ModelStatus],
+    samples: &Samples,
+) -> AnyElement {
+    let rows = list_job_rows((names, counted), statuses, samples);
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .child(render_table_head("Jobs", &["now", "recent", "start"]))
         .children(rows.into_iter().map(render_table_row))
         .into_any_element()
 }
@@ -928,7 +1028,8 @@ mod tests {
         samples.add_sample(1.0, &[status(30, 1.0, 0, 0), status(10, 1.0, 0, 0)]);
         let (first, second) = (status(30, 1.0, 0, 0), status(10, 1.0, 0, 0));
         let statuses = [&first, &second];
-        let rows = list_speed_rows(&SPEEDS[0], &["deepseek", "qwen"], &statuses, &samples);
+        let names = ["deepseek", "qwen"];
+        let rows = list_speed_rows(&SPEEDS[0], (&names, &[false, false]), &statuses, &samples);
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, ["all models", "deepseek", "qwen"]);
         assert_eq!(rows[0].look, RowLook::Total);
@@ -938,7 +1039,15 @@ mod tests {
         assert_eq!(rows[1].figures[1].as_deref(), Some("30.0"));
         assert_eq!(rows[2].figures[0].as_deref(), Some("10.0"));
         // one model's table has only the row of all models
-        let one = list_speed_rows(&SPEEDS[0], &["deepseek"], &statuses[..1], &samples);
+        let one = list_speed_rows(
+            &SPEEDS[0],
+            (&names[..1], &[false]),
+            &statuses[..1],
+            &samples,
+        );
+        // a model that makes jobs has no row of its own
+        let jobs = list_speed_rows(&SPEEDS[0], (&names, &[false, true]), &statuses, &samples);
+        assert_eq!(jobs.len(), 1);
         assert_eq!(one.len(), 1);
     }
 
@@ -1052,6 +1161,44 @@ mod tests {
         assert_eq!(format_scale(7.5), "7.5");
         assert_eq!(format_scale(0.15 / 2.0), "0.075");
         assert_eq!(format_scale(0.0), "0");
+    }
+
+    #[test]
+    fn the_jobs_table_counts_what_a_model_made_and_its_seconds_per_step() {
+        let job = |made: u64, steps: u64| -> ModelStatus {
+            let json = format!(
+                r#"{{"requests": [{{"request": 9, "status": "generating"}}],
+                "engine_counters": {{"generated_images": {made}, "image_steps": {steps},
+                    "image_seconds": {}}}}}"#,
+                steps * 2
+            );
+            serde_json::from_str(&json).expect("the worker's form")
+        };
+        let mut samples = Samples::new(WINDOWS);
+        samples.add_sample(0.0, &[status(0, 0.0, 0, 0), job(1, 8)]);
+        samples.add_sample(1.0, &[status(0, 0.0, 0, 0), job(2, 12)]);
+        let (chat, image) = (status(0, 0.0, 0, 0), job(2, 12));
+        let rows = list_job_rows(
+            (&["chat", "image"], &[false, true]),
+            &[&chat, &image],
+            &samples,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "image");
+        // one image in the newest second, two since the start
+        assert_eq!(rows[0].figures[0].as_deref(), Some("1"));
+        assert_eq!(rows[0].figures[2].as_deref(), Some("2"));
+        // four steps in a second; twelve steps in 24 seconds since the start
+        assert_eq!(rows[1].figures[0].as_deref(), Some("0.2"));
+        assert_eq!(rows[1].figures[2].as_deref(), Some("2.0"));
+        // the table counts images and videos, which the engine counts: a
+        // transcription model has jobs, but no row
+        let status: ServerStatus = serde_json::from_value(serde_json::json!({
+            "models": [{"id": "chat", "kind": "chat"}, {"id": "image", "kind": "image"},
+                {"id": "voice", "kind": "transcription"}]
+        }))
+        .expect("the server's form");
+        assert_eq!(list_counted_models(&status), [false, true, false]);
     }
 
     #[test]
