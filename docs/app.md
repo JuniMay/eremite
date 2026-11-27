@@ -64,25 +64,30 @@ that run or wait, with the terminal UI's figures:
 
 ## Memory
 
-Memory shows the Mac's installed memory as a map of tiles, each as large as
-its bytes. The tiles, their bytes and their layout are the terminal UI's
+Memory shows the Mac's installed memory. A bar at the top holds each model's
+memory, in its color, then the room left under the models' limit, on a track
+of the memory installed. Under it is a map of tiles, each as large as its
+bytes. The tiles, their bytes and their layout are the terminal UI's
 (`status-view/`).
 
-- Each model is its name bar, in a dark shade of its color, with its parts
-  below in light tints of that color: its weights, experts, workspace and
-  states. The name bar names the model's memory without its states, as the
-  terminal UI's title does.
+- Each model is a group outlined in its color, with its name above its parts:
+  its weights, experts, workspace and states, in light tints of its color. The
+  title names the model's memory without its states, as the terminal UI's
+  title does.
 - The rest of the memory is gray, lighter for memory that is free to take: the
   server's other memory, the guard pool while it holds memory, other programs,
   the file cache that the system keeps, the free file cache, the reserve and
   the free memory.
 - Tiles have 2-pixel gaps between them. A label shrinks to fit its tile: the
-  name and the size, else the name above the size, else the size alone. A
-  model's parts too small for a label follow on its name bar while they fit;
-  a line under the map names the other tiles too small for one.
-- The line above the map gives the memory installed, all models' memory
-  against their limit (with the setting, when there is one), their states, the
-  wired memory and the swap in use.
+  name and the size, else the name above the size, else the size alone, else
+  none.
+- Resting the pointer on a tile, a group or a part of the bar shows what it is
+  and its size: a group adds its states, the limit's part adds the `memory`
+  setting when the limit now is less than it, and the bar's track gives the
+  memory installed, wired and swapped.
+
+The map lays out at its size in the frame before; when the size changes, it
+asks for one more frame.
 
 ## History
 

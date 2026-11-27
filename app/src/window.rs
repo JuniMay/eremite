@@ -2,14 +2,16 @@
 //! server's state, the chosen tab's view, and the footer with the server's
 //! address and the buttons that act on the server.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eremite_status_view::samples::{Samples, Windows as SampleWindows};
 use eremite_status_view::status::Activity;
 use futures::StreamExt;
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Render, SharedString,
-    Styled, Task, Window, div, prelude::*, rgb, rgba,
+    AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Pixels, Render,
+    SharedString, Size, Styled, Task, Window, div, prelude::*, rgb, rgba,
 };
 
 use crate::feed::{Reading, ServerStatus, start_feed};
@@ -74,6 +76,9 @@ pub struct MainWindow {
     samples: Option<Samples>,
     /// What the Models tab chose.
     models: ModelsChoice,
+    /// The memory map's size in the last frame, at which the Memory tab lays
+    /// out its tiles.
+    memory_map_size: Rc<Cell<Size<Pixels>>>,
     /// The task that takes the feed's readings. The feed stops with it.
     _feed: Option<Task<()>>,
 }
@@ -90,6 +95,7 @@ impl MainWindow {
             trouble: None,
             samples: None,
             models: ModelsChoice::default(),
+            memory_map_size: Rc::new(Cell::new(Size::default())),
             _feed: None,
         };
         match settings {
@@ -244,11 +250,15 @@ impl MainWindow {
     }
 
     /// Returns the chosen tab's view, or why the server gives no status.
-    fn render_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// `window` measures the views' labels.
+    fn render_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if let (None, Some(status), Some(samples)) = (&self.trouble, &self.status, &self.samples) {
             match self.tab {
                 Tab::Overview => return overview::render_overview(status, samples),
-                Tab::Memory => return memory::render_memory(status),
+                Tab::Memory => {
+                    let view = cx.entity_id();
+                    return memory::render_memory(status, &self.memory_map_size, view, window);
+                }
                 Tab::History => return history::render_history(status, samples),
                 Tab::Models => {
                     return models::render_models(status, self.models, find_models_choice, cx);
@@ -330,7 +340,7 @@ fn footer_button(
 }
 
 impl Render for MainWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
@@ -348,7 +358,7 @@ impl Render for MainWindow {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .child(self.render_view(cx)),
+                    .child(self.render_view(window, cx)),
             )
             .child(self.render_footer())
     }

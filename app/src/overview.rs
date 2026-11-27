@@ -234,6 +234,7 @@ fn render_request_row(
                     color: theme::PREFILL,
                     tip: None,
                 }],
+                None,
                 theme::BAR_HEIGHT,
             )))
             .child(
@@ -429,6 +430,7 @@ fn render_memory_tile(status: &ServerStatus) -> impl IntoElement {
             part(weights, theme::PREFILL, "Weights"),
             part(other, theme::INK_TERTIARY, "Other"),
         ],
+        None,
         theme::BAR_HEIGHT,
     );
     tile(
@@ -472,6 +474,6 @@ fn render_states_tile(status: &ServerStatus) -> impl IntoElement {
         "States",
         disk,
         format!("{total:.1} GiB"),
-        render_bar("states", parts, theme::BAR_HEIGHT).into_any_element(),
+        render_bar("states", parts, None, theme::BAR_HEIGHT).into_any_element(),
     )
 }
