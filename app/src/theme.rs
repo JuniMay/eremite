@@ -2,6 +2,8 @@
 //! 0xRRGGBBAA where a color lets the ground show through. The accent is a
 //! deep blue.
 
+use std::time::Duration;
+
 use gpui::{Pixels, px};
 
 /// The window's ground.
@@ -91,6 +93,10 @@ pub const DECODING_TINT: u32 = ACCENT_TINT;
 pub const SSD: u32 = 0xEE5A52;
 /// The track behind a bar or a column: black at 5%.
 pub const TRACK: u32 = 0x0000000D;
+
+/// The time that a tooltip takes to fade out once the pointer moves: short,
+/// so that the next one can show soon.
+pub const TOOLTIP_FADE: Duration = Duration::from_millis(150);
 
 /// The height of the window's header, which holds the window's buttons, the
 /// name and the tabs.

@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::theme;
-use crate::tooltip::show_tooltip;
+use crate::tooltip::show_on_hover;
 
 /// A part of a bar.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,7 +68,7 @@ pub fn render_bar(
                 .overflow_hidden()
                 .child(capsule);
             match part.tip {
-                Some(tip) => run.tooltip(show_tooltip(tip)),
+                Some(tip) => run.block_mouse_except_scroll().on_hover(show_on_hover(tip)),
                 None => run,
             }
         });
@@ -80,7 +80,7 @@ pub fn render_bar(
         .rounded_full()
         .bg(rgba(theme::TRACK));
     match track_tip {
-        Some(tip) => track.tooltip(show_tooltip(tip)),
+        Some(tip) => track.on_hover(show_on_hover(tip)),
         None => track,
     }
     .children(runs)

@@ -9,8 +9,9 @@ use eremite_status_view::samples::{Samples, Windows as SampleWindows};
 use eremite_status_view::status::Activity;
 use futures::StreamExt;
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Pixels, Render,
-    SharedString, Size, Styled, Task, Window, div, prelude::*, rgb, rgba,
+    AnyElement, ClickEvent, Context, DispatchPhase, FontWeight, IntoElement, MouseExitEvent,
+    MouseMoveEvent, ParentElement, Pixels, Render, SharedString, Size, Styled, Task, Window,
+    canvas, div, prelude::*, rgb, rgba,
 };
 
 use crate::feed::{Reading, ServerStatus, start_feed};
@@ -21,6 +22,7 @@ use crate::overview;
 use crate::settings::ServerSettings;
 use crate::text::render_message;
 use crate::theme;
+use crate::tooltip::{hide_tooltip, note_pointer_move, render_tooltips};
 
 /// A view of the window's tab row.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -209,6 +211,7 @@ impl MainWindow {
                     .child(tab.name())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.tab = tab;
+                        hide_tooltip(cx);
                         cx.notify();
                     }))
             }))
@@ -298,6 +301,30 @@ impl MainWindow {
     }
 }
 
+/// Returns an element that hears every move of the pointer in the window,
+/// and the pointer leaving it, for the tooltips. It listens to the window
+/// itself, so the elements that block the pointer cannot hide a move from it.
+fn render_pointer_watch() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |_, _, window, _| {
+            window.on_mouse_event(|_: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble {
+                    note_pointer_move(window, cx);
+                }
+            });
+            window.on_mouse_event(|_: &MouseExitEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble {
+                    hide_tooltip(cx);
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
 /// Returns what the Models tab chose, in `window`.
 fn find_models_choice(window: &mut MainWindow) -> &mut ModelsChoice {
     &mut window.models
@@ -328,6 +355,9 @@ fn footer_button(
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The space above a view's first row: with the room under the tabs in
+        // the header, it keeps the first row a gap below the tabs.
+        let view_top = theme::GAP - (theme::HEADER_HEIGHT - theme::CONTROL_HEIGHT) / 2.0;
         div()
             .size_full()
             .flex()
@@ -336,6 +366,7 @@ impl Render for MainWindow {
             .text_color(rgb(theme::INK))
             .text_size(theme::TEXT_SIZE)
             .child(self.render_header(cx))
+            .child(div().flex_none().h(view_top))
             // A view taller than its room is cut at the footer, rather than
             // drawn under it.
             .child(
@@ -348,5 +379,7 @@ impl Render for MainWindow {
                     .child(self.render_view(window, cx)),
             )
             .child(self.render_footer())
+            .child(render_pointer_watch())
+            .children(render_tooltips(cx))
     }
 }

@@ -37,8 +37,13 @@ address, or why the server gives no status, and holds Settings and Stop
 server. The accent, for the chosen tab and for what is on, is a deep blue.
 
 The views show rather than explain: they have no keys and no notes about
-themselves. Resting the pointer on a tile, a part of a bar, a run or a mark
-tells what it is.
+themselves. When the pointer stops on a tile, a part of a bar, a run or a
+mark, a tooltip by the pointer tells what it is; it fades out when the
+pointer moves again. The pointer has stopped once it stays still for longer
+than the longest gap between its moves since it last stopped, or, until two
+moves tell a gap, for a tooltip's fade: a slow hand's moves come further
+apart than the frames, so a frame without a move does not end a move. Each
+view's first row sits a gap below the tabs.
 
 Bars end round, and the parts of a bar meet in round joints; resting the
 pointer on a part shows what it is and its size. A chart's columns touch,
