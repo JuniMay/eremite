@@ -2,6 +2,7 @@
 //! same views as the server's terminal UI.
 
 mod feed;
+mod memory;
 mod overview;
 mod settings;
 mod text;

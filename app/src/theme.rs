@@ -11,6 +11,8 @@ pub const GROUND: u32 = 0xFFFFFF;
 pub const PANEL: u32 = 0xF5F5F7;
 /// Text.
 pub const INK: u32 = 0x1D1D1F;
+/// Quieter text, such as figures beside a label.
+pub const INK_SECONDARY: u32 = 0x3A3A3C;
 /// Labels and figures that matter least: 4.9 to 1 against the window's
 /// ground, above the 4.5 to 1 that small text needs.
 pub const INK_TERTIARY: u32 = 0x6E6E73;
@@ -32,6 +34,36 @@ pub const MODEL_COLORS: [u32; 5] = [0x2F6FED, 0xE8833A, 0x1E9E8F, 0xA57EF2, 0xD9
 /// Returns the color of the model at `index` in the settings file.
 pub fn model_color(index: usize) -> u32 {
     MODEL_COLORS[index % MODEL_COLORS.len()]
+}
+
+/// Returns `color` mixed with white: `share` of the color, the rest white.
+pub fn tint(color: u32, share: f32) -> u32 {
+    mix_colors(color, WHITE, share)
+}
+
+/// Returns `color` mixed with black: `share` of the color, the rest black.
+pub fn shade(color: u32, share: f32) -> u32 {
+    mix_colors(color, BLACK, share)
+}
+
+/// White, which tints mix in.
+const WHITE: u32 = 0xFFFFFF;
+/// Black, which shades mix in.
+const BLACK: u32 = 0x000000;
+
+/// Returns `share` of `color` and the rest of `other`, channel by channel.
+fn mix_colors(color: u32, other: u32, share: f32) -> u32 {
+    /// The bits of one channel.
+    const CHANNEL_BITS: u32 = 8;
+    /// The channels of a color: red, green and blue.
+    const CHANNELS: u32 = 3;
+    let most = (1 << CHANNEL_BITS) - 1;
+    (0..CHANNELS).fold(0, |mixed, channel| {
+        let shift = channel * CHANNEL_BITS;
+        let (a, b) = ((color >> shift) & most, (other >> shift) & most);
+        let value = (a as f32 * share + b as f32 * (1.0 - share)).round() as u32;
+        mixed | (value.min(most) << shift)
+    })
 }
 
 /// The bars of a prefill, and the models' weights in the memory's bar.
@@ -106,3 +138,18 @@ pub const ROW_HEIGHT: Pixels = px(30.0);
 pub const STATUS_WIDTH: Pixels = px(84.0);
 /// The width of a request's progress bar.
 pub const PROGRESS_WIDTH: Pixels = px(120.0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tints mix in white and shades mix in black, by their share.
+    #[test]
+    fn tints_and_shades_mix_by_their_share() {
+        assert_eq!(tint(0x000000, 0.5), 0x808080);
+        assert_eq!(shade(0xFFFFFF, 0.5), 0x808080);
+        assert_eq!(tint(0x2F6FED, 1.0), 0x2F6FED);
+        assert_eq!(tint(0x2F6FED, 0.0), WHITE);
+        assert_eq!(shade(0x2F6FED, 0.0), BLACK);
+    }
+}
