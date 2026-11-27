@@ -18,7 +18,7 @@
 //! names only that file.
 
 use eremite_server::{
-    audio, chat, codex, config, control, decision, engine, http, image, ui, video, worker,
+    audio, chat, codex, config, control, decision, engine, http, image, status, ui, video, worker,
 };
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -124,6 +124,9 @@ struct Shared {
     /// The time between the comment lines of a streamed response that waits for
     /// its first event.
     keepalive: Duration,
+    /// The seconds that the desktop app's figures and charts span, from the
+    /// terminal UI's settings.
+    windows: ui::samples::Windows,
 }
 
 /// Returns whether `model` generates text: whether it answers the chat
@@ -429,6 +432,42 @@ async fn answer_search(
         Err(error) => return refuse_request(&peer, error),
     };
     build_json_response(serde_json::to_string(&answer).expect("serialize the search answer"))
+}
+
+/// Returns what `format`'s model does, as GET /v1/status names it.
+fn find_model_kind(format: &Format) -> status::ModelKind {
+    match format {
+        Format::DeepSeek(_) | Format::Inkling2(_) => status::ModelKind::Chat,
+        Format::D1(_) => status::ModelKind::Decision,
+        Format::MinimaxH3Image(_) => status::ModelKind::Image,
+        Format::MinimaxH3Video(_) => status::ModelKind::Video,
+        Format::NemotronTranscribe { .. } => status::ModelKind::Transcription,
+    }
+}
+
+/// Answers GET /v1/status with every served model's object, its kind and its
+/// live status, the control's status, and the windows that the desktop app's
+/// figures and charts span.
+async fn report_server_status(State(shared): App) -> Response {
+    worker::refresh_status().await;
+    let models = shared
+        .models
+        .iter()
+        .enumerate()
+        .map(|(index, model)| {
+            let mut object = build_model_object(&shared, model);
+            object["kind"] = find_model_kind(&model.format).name().into();
+            object["status"] = worker::build_model_status_json(index);
+            object
+        })
+        .collect();
+    let answer = status::build_server_status(
+        shared.started,
+        &shared.windows,
+        worker::build_control_status_json(),
+        models,
+    );
+    build_json_response(answer.to_string())
 }
 
 /// Answers GET /v1/models/{id} with the model's object and its live status
@@ -1825,11 +1864,24 @@ fn main() {
             ..http::DEFAULT_LIMITS
         },
         keepalive: Duration::from_secs_f64(configuration.server.keepalive_s),
+        windows: ui::samples::Windows {
+            now: settings.tui_now_window_s,
+            recent: settings.tui_recent_window_s,
+            history: settings.tui_history_window_s,
+        },
     });
     let (stopper, limits) = (shared.clone(), shared.limits);
     let app = Router::new()
         .route("/health", get(report_health))
         .route("/v1/health", get(report_health))
+        .route(
+            "/v1/status",
+            get(report_server_status).fallback(refuse_other_than_get),
+        )
+        .route(
+            "/status",
+            get(report_server_status).fallback(refuse_other_than_get),
+        )
         .route(
             "/v1/control",
             get(report_control_status).fallback(refuse_other_than_get),

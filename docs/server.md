@@ -101,6 +101,25 @@ snapshots (including its sliding-window KV rings, short-convolution rings and
 draft-head state), and shares full 256-token global KV pages copy-on-write
 across forked branches in memory.
 
+## Status
+
+`GET /v1/status` answers with what the desktop app shows. It needs the API key,
+as every route but `/health` does. Each answer first asks the worker for a
+fresh status, as the terminal UI does once a sample. It holds:
+
+- `started`: when the server started, in seconds since the Unix epoch.
+- `windows`: the seconds that the "now" and "recent" figures average and that
+  the history charts span, from `tui_now_window`, `tui_recent_window` and
+  `tui_history_window`.
+- `sample_seconds`: the seconds between two samples of the history charts: the
+  history window over the charts' 120 columns.
+- `control`: the status of the yield and resume control, as `GET /v1/control`
+  answers it.
+- `models`: every served model in its configured order: its object, as
+  `GET /v1/models` lists it; its `kind`, which is `chat`, `decision`, `image`,
+  `video` or `transcription`; and its live `status`, as `GET /v1/models/{id}`
+  answers it.
+
 ## Memory
 
 A model's states take an adaptive part of its memory: all that its weights and
