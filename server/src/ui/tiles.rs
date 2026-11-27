@@ -2,6 +2,7 @@
 //! each rectangle's edges rounded to the cells' edges. The module also draws
 //! the tiles. A model's tile holds its parts under its title.
 
+use eremite_status_view::memory::format_tile_gib;
 use eremite_status_view::treemap::lay_out_squarified;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -14,8 +15,6 @@ use super::theme::{Rgb, Theme, mix};
 /// A cell is about twice as tall as it is wide. The layout counts a cell's
 /// height as this many widths, so that a square looks square.
 const CELL_HEIGHT_IN_WIDTHS: f64 = 2.0;
-/// The bytes of one GiB.
-const GIB: f64 = (1u64 << 30) as f64;
 /// A tile's color blends halfway to the background, so that its text stays
 /// readable.
 pub const TILE_TINT: f64 = 0.5;
@@ -79,16 +78,6 @@ impl Tile {
             title_bytes: bytes,
             chosen: false,
         }
-    }
-}
-
-/// Formats `bytes` in GiB: with two decimals under 1 GiB, else with one.
-fn format_tile_gib(bytes: u64) -> String {
-    let gib = bytes as f64 / GIB;
-    if gib < 1.0 {
-        format!("{gib:.2} GiB")
-    } else {
-        format!("{gib:.1} GiB")
     }
 }
 
@@ -291,7 +280,7 @@ mod tests {
     #[test]
     fn a_models_tile_holds_its_parts_under_its_title() {
         let theme = &crate::ui::theme::DARK;
-        let gib = |value: f64| (value * GIB) as u64;
+        let gib = |value: f64| (value * (1u64 << 30) as f64) as u64;
         let model = Tile {
             name: "deepseek-v4.1-flash".into(),
             bytes: gib(51.35),
@@ -326,7 +315,5 @@ mod tests {
         // the states have no room for their size: the title takes them
         assert!(unlabeled.is_empty());
         assert!(row(0).contains("states 0.05 GiB"), "{}", row(0));
-        assert_eq!(format_tile_gib(gib(0.33)), "0.33 GiB");
-        assert_eq!(format_tile_gib(gib(15.2)), "15.2 GiB");
     }
 }
