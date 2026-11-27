@@ -72,7 +72,10 @@ its bytes. The tiles, their bytes and their layout are the terminal UI's
   server's other memory, the guard pool while it holds memory, other programs,
   the file cache that the system keeps, the free file cache, the reserve and
   the free memory.
-- Tiles have 2-pixel gaps between them. The tiles have no labels yet.
+- Tiles have 2-pixel gaps between them. A label shrinks to fit its tile: the
+  name and the size, else the name above the size, else the size alone. A
+  model's parts too small for a label follow on its name bar while they fit;
+  a line under the map names the other tiles too small for one.
 - The line above the map gives the memory installed, all models' memory
   against their limit (with the setting, when there is one), their states, the
   wired memory and the swap in use.
