@@ -48,5 +48,7 @@ pub const CONTROL_HEIGHT: Pixels = px(26.0);
 pub const BUTTON_HEIGHT: Pixels = px(28.0);
 /// The size of most text.
 pub const TEXT_SIZE: Pixels = px(12.0);
+/// The size of the footer's line and of small labels and figures.
+pub const SMALL_TEXT_SIZE: Pixels = px(11.5);
 /// The size of the app's name in the header.
 pub const NAME_SIZE: Pixels = px(14.0);

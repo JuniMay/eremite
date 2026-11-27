@@ -6,6 +6,9 @@ description = "eremite's desktop app: a window with the server's status, and a m
 publish = false
 
 [dependencies]
+# The server's settings file.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # The window, its views and their drawing: Zed's GPU-accelerated UI framework.
 # runtime_shaders: its Metal shaders compile when the app starts, as the
 # engine's kernels do, so a build needs no Metal toolchain.
