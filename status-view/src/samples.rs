@@ -58,6 +58,11 @@ pub struct ModelSample {
     pub requests: Vec<(u64, Activity)>,
     /// The model's requests that began to run since the sample before.
     pub arrivals: Vec<u64>,
+    /// The images and videos that the model finished since the sample before.
+    pub made: u64,
+    /// The denoising steps per second that it ran, of images and videos.
+    /// None while it ran none.
+    pub steps: Option<f64>,
 }
 
 /// One sample of every model.
@@ -144,6 +149,10 @@ struct Counters {
     expert_read_bytes: u64,
     /// Whether a request of the model prefilled or decoded.
     worked: bool,
+    /// The images and videos that the model finished.
+    made: u64,
+    /// The denoising steps that it ran, of images and videos.
+    denoise_steps: u64,
 }
 
 impl Counters {
@@ -162,6 +171,8 @@ impl Counters {
                 .requests
                 .iter()
                 .any(|request| request.status != Activity::Waiting),
+            made: status.engine_counters.generated_images + status.engine_counters.generated_videos,
+            denoise_steps: status.engine_counters.image_steps + status.engine_counters.video_steps,
         }
     }
 }
@@ -242,6 +253,10 @@ impl Samples {
                     (now.read_wait_seconds - then.read_wait_seconds).max(0.0) / rows as f64
                         * MILLISECONDS_PER_SECOND
                 });
+                sample.made = now.made.saturating_sub(then.made);
+                let steps = now.denoise_steps.saturating_sub(then.denoise_steps);
+                sample.steps = (steps > 0 || has_activity(status, Activity::Generating))
+                    .then(|| steps as f64 / seconds);
             }
             models.push(sample);
         }
@@ -371,6 +386,16 @@ pub fn find_prefill_since_start(statuses: &[&ModelStatus]) -> Option<f64> {
     (seconds > 0.0).then(|| tokens as f64 / seconds)
 }
 
+/// Returns the denoising steps per second that the model of `status` ran
+/// since the start, of images and videos: its steps over its seconds of
+/// making them.
+pub fn find_steps_since_start(status: &ModelStatus) -> Option<f64> {
+    let counters = &status.engine_counters;
+    let steps = counters.image_steps + counters.video_steps;
+    let seconds = counters.image_seconds + counters.video_seconds;
+    (steps > 0 && seconds > 0.0).then(|| steps as f64 / seconds)
+}
+
 /// Returns the share of all models' decoding time since the start in which
 /// the GPU was busy.
 pub fn find_gpu_busy_since_start(statuses: &[ModelStatus]) -> Option<f64> {
@@ -421,6 +446,28 @@ mod tests {
         recent: 60.0,
         history: 60.0,
     };
+
+    #[test]
+    fn a_sample_counts_what_a_model_made_and_its_steps() {
+        let status = |made: u64, steps: u64| -> ModelStatus {
+            let json = format!(
+                r#"{{"requests": [{{"request": 9, "status": "generating"}}],
+                "engine_counters": {{"generated_images": {made}, "image_steps": {steps},
+                    "image_seconds": {}}}}}"#,
+                steps * 2
+            );
+            serde_json::from_str(&json).expect("the worker's form")
+        };
+        let mut samples = Samples::new(WINDOWS);
+        samples.add_sample(0.0, &[status(1, 8)]);
+        samples.add_sample(2.0, &[status(2, 12)]);
+        let newest = &samples.samples[1].models[0];
+        assert_eq!(newest.made, 1);
+        assert_eq!(newest.steps, Some(2.0));
+        // since the start: 12 steps in 24 seconds
+        assert_eq!(find_steps_since_start(&status(2, 12)), Some(0.5));
+        assert_eq!(find_steps_since_start(&status(0, 0)), None);
+    }
 
     #[test]
     fn a_charts_top_is_the_lowest_step_that_holds_its_highest_column() {
