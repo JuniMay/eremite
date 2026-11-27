@@ -36,6 +36,22 @@ pub fn model_color(index: usize) -> u32 {
 
 /// The bars of a prefill, and the models' weights in the memory's bar.
 pub const PREFILL: u32 = 0x8CC2FF;
+/// The text of a prefill: 6 to 1 against the prefill's tint.
+pub const PREFILL_INK: u32 = 0x1F5FA8;
+/// The ground of a prefill's status: the prefill's color at 30%.
+pub const PREFILL_TINT: u32 = 0x8CC2FF4D;
+/// The text of a waiting request: an amber dark enough for small text.
+pub const WAITING_INK: u32 = 0x8A5300;
+/// The ground of a waiting request's status: amber at 18%.
+pub const WAITING_TINT: u32 = 0xF2A93B2E;
+/// The text of an image or a video that generates.
+pub const GENERATING_INK: u32 = 0x137A6F;
+/// The ground of a generating request's status: its green at 14%.
+pub const GENERATING_TINT: u32 = 0x1E9E8F24;
+/// The text of a decoding request: the accent.
+pub const DECODING_INK: u32 = ACCENT;
+/// The ground of a decoding request's status: the accent's tint.
+pub const DECODING_TINT: u32 = ACCENT_TINT;
 /// The reads from the SSD, in the charts: the color of an expert read from
 /// the SSD in the terminal UI.
 pub const SSD: u32 = 0xEE5A52;
@@ -83,3 +99,10 @@ pub const TILE_RADIUS: Pixels = px(14.0);
 pub const SPARK_HEIGHT: Pixels = px(30.0);
 /// The height of a bar of parts, such as the memory's.
 pub const BAR_HEIGHT: Pixels = px(10.0);
+/// The height of a row of the requests.
+pub const ROW_HEIGHT: Pixels = px(30.0);
+/// The width of a request's status, the same for every status, so that the
+/// progress after it starts at one place.
+pub const STATUS_WIDTH: Pixels = px(84.0);
+/// The width of a request's progress bar.
+pub const PROGRESS_WIDTH: Pixels = px(120.0);

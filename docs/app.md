@@ -39,8 +39,8 @@ chosen tab and for what is on, is a deep blue.
 
 ## Overview
 
-Overview shows the work and the memory of the whole system, with the terminal
-UI's figures:
+Overview shows the work and the memory of the whole system, and the requests
+that run or wait, with the terminal UI's figures:
 
 - GPU busy: the share of the models' decoding time in which the GPU was busy;
   and SSD read: the GB per second that the server read from the SSD. Each tile
@@ -51,6 +51,12 @@ UI's figures:
   memory.
 - States: every model's states in memory, each in its model's color, and the
   saved states on the SSD.
+- Requests: every request that runs or waits, of every model: its number, its
+  model, its session, what it does, how far its prefill or its image is (the
+  layer or the step of all), its speed and its amount. Every status has the
+  same width, so the progress bars line up. The progress takes the room that
+  the other columns leave, so that every column shows in the narrowest window.
+  The list scrolls.
 
 The other tabs' views and the footer's buttons are not built yet: each view
 says so, or why the server gives no status.
