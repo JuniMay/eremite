@@ -1,10 +1,10 @@
 //! The tooltip of what the pointer rests on: a short line, or a few, on a dark
-//! ground, by the pointer. It shows where the pointer stops on an element that has a
-//! tooltip, and fades out when the pointer moves again. The pointer has
-//! stopped once it stays still for longer than the gaps between its moves, as
-//! its own pace measures them. An element with a tooltip blocks the pointer
-//! from the elements behind it, so that only the frontmost one tells what it
-//! is.
+//! ground, by the pointer. It fades in where the pointer stops on an element
+//! that has a tooltip, and fades out when the pointer moves again. The pointer
+//! has stopped once it stays still for longer than the gaps between its moves,
+//! as its own pace measures them. An element with a tooltip blocks the
+//! pointer from the elements behind it, so that only the frontmost one tells
+//! what it is.
 
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,7 @@ use gpui::{
     SharedString, Styled, Window, anchored, deferred, div, point, px, rgb,
 };
 
+use crate::motion::fade_in;
 use crate::theme;
 
 /// The space between the pointer and its tooltip, to the right and down.
@@ -181,7 +182,8 @@ pub fn render_tooltips(cx: &App) -> Vec<AnyElement> {
         drawn.push(place_tip(fading.at, tip.into_any_element()));
     }
     if let Some(shown) = &tooltips.shown {
-        drawn.push(place_tip(shown.at, render_tip(shown).into_any_element()));
+        let tip = fade_in(render_tip(shown), ("tooltip-show", shown.number));
+        drawn.push(place_tip(shown.at, tip));
     }
     drawn
 }

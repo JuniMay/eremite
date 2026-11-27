@@ -38,12 +38,17 @@ server. The accent, for the chosen tab and for what is on, is a deep blue.
 
 The views show rather than explain: they have no keys and no notes about
 themselves. When the pointer stops on a tile, a part of a bar, a run or a
-mark, a tooltip by the pointer tells what it is; it fades out when the
-pointer moves again. The pointer has stopped once it stays still for longer
-than the longest gap between its moves since it last stopped, or, until two
-moves tell a gap, for a tooltip's fade: a slow hand's moves come further
-apart than the frames, so a frame without a move does not end a move. Each
-view's first row sits a gap below the tabs.
+mark, a tooltip by the pointer tells what it is; it fades in, and fades out
+when the pointer moves again. The pointer has stopped once it stays still
+for longer than the longest gap between its moves since it last stopped, or,
+until two moves tell a gap, for a tooltip's fade: a slow hand's moves come
+further apart than the frames, so a frame without a move does not end a move.
+Each view's first row sits a gap below the tabs.
+
+Changes fade rather than jump, over 150 ms: a view fades in when its tab is
+chosen, and a session's text when it arrives. A tab, a chip, a session's
+label or a mode that becomes chosen fades from its plain colors to the
+accent's, and keeps its size: only its colors change.
 
 Bars end round, and the parts of a bar meet in round joints; resting the
 pointer on a part shows what it is and its size. A chart's columns touch,
@@ -182,9 +187,11 @@ the terminal UI's tree (`status-view/`):
 - A run that parts from its parent's row leaves it on a curve, and a ring
   marks where runs part. A tick marks each session's latest prompt-end
   snapshot, where a prompt can resume.
-- A label at each session's end gives its number and its GiB. A click on a
-  label chooses the session; without a choice, the session used last is
-  chosen.
+- A label at each session's end gives its number and its GiB. It sits on the
+  line where the row ends. Where the row goes on past the session's end, it
+  sits above the line, or under it after a label above, so that no label
+  covers the next. A click on a label chooses the session; without a choice,
+  the session used last is chosen.
 - Resting the pointer on a run tells how many sessions share it, or whose it
   is, and its token positions; on a tick, the snapshot's position; on a label,
   what the session's request does or how long it has been idle, and its
@@ -207,9 +214,10 @@ for it again when the session's tokens change:
   row. Raw, the text reads as the session's tokens do, with every special
   token in place, the roles' tokens too;
 - Copy, which copies the text as the panel shows it, and does nothing before
-  the text arrived; and Delete state, which deletes the session's state from
-  memory after a second click, and does nothing for a session that a request
-  runs in. Choosing another session or model forgets the first click.
+  the text arrived; and Delete state, which turns red at a first click and
+  deletes the session's state from memory at a second, and does nothing for
+  a session that a request runs in. Choosing another session or model
+  forgets the first click.
 
 The panel closes with its × button; a click on a session's label opens it
 again.

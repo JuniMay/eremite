@@ -16,6 +16,7 @@ use gpui::{
 
 use crate::bar::{BarPart, render_bar};
 use crate::models::ModelsChoice;
+use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
 use crate::text::format_count;
 use crate::theme;
 use crate::tooltip::show_on_hover;
@@ -58,6 +59,15 @@ impl TextMode {
         match self {
             TextMode::Formatted => "Formatted",
             TextMode::Raw => "Raw",
+        }
+    }
+
+    /// Returns the name of the session's text in the mode, which keys the
+    /// text's fade.
+    fn text_name(self) -> &'static str {
+        match self {
+            TextMode::Formatted => "formatted-text",
+            TextMode::Raw => "raw-text",
         }
     }
 }
@@ -159,6 +169,11 @@ pub fn render_session_panel<V: 'static>(
         .flex_col()
         .gap_2()
         .children(body);
+    // The text fades in when it arrives, and again in the other mode.
+    let messages = match text {
+        Some(_) => fade_in(messages, (choice.text_mode.text_name(), number)),
+        None => messages.into_any_element(),
+    };
     // Copy waits for the text, so that the clipboard keeps what it holds.
     let copy = render_button("copy-session", "Copy", theme::INK, theme::HAIRLINE);
     let copy = match text {
@@ -179,19 +194,16 @@ pub fn render_session_panel<V: 'static>(
         .block_mouse_except_scroll()
         .on_hover(show_on_hover("A request runs in this session"))
     } else if armed {
-        render_button(
-            "delete-state",
-            "Delete state?",
-            theme::GROUND,
-            theme::DANGER,
-        )
-        .bg(rgb(theme::DANGER))
-        .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-            let choice = choice_of(view);
-            choice.delete_armed = None;
-            choice.delete_asked = Some(number);
-            cx.notify();
-        }))
+        render_button("delete-state", "Delete state", theme::GROUND, theme::DANGER)
+            .bg(rgb(theme::DANGER))
+            .block_mouse_except_scroll()
+            .on_hover(show_on_hover("Click again to delete"))
+            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                let choice = choice_of(view);
+                choice.delete_armed = None;
+                choice.delete_asked = Some(number);
+                cx.notify();
+            }))
     } else {
         render_button(
             "delete-state",
@@ -225,13 +237,25 @@ pub fn render_session_panel<V: 'static>(
 
 /// Returns the switch of the text's modes, with `mode` chosen. A click on a
 /// mode changes the choice that `choice_of` finds in the window's view `V`,
-/// and `scroll` shows the newest text again.
+/// and `scroll` shows the newest text again. A mode keeps its size when it is
+/// chosen.
 fn render_switch<V: 'static>(
     mode: TextMode,
     choice_of: fn(&mut V) -> &mut ModelsChoice,
     scroll: &ScrollHandle,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
+    let plain = ChoiceLook {
+        ground: theme::GROUND,
+        outline: theme::GROUND,
+        ink: theme::INK,
+    };
+    let picked_ground = lay_over(theme::ACCENT_TINT, theme::GROUND);
+    let picked = ChoiceLook {
+        ground: picked_ground,
+        outline: picked_ground,
+        ink: theme::ACCENT,
+    };
     div()
         .flex_none()
         .flex()
@@ -242,9 +266,8 @@ fn render_switch<V: 'static>(
         .border_1()
         .border_color(rgba(theme::HAIRLINE))
         .children(TextMode::ALL.map(|choice| {
-            let chosen = choice == mode;
             let scroll = scroll.clone();
-            div()
+            let button = div()
                 .id(choice.name())
                 .h(px(SWITCH_HEIGHT))
                 .px_2p5()
@@ -252,19 +275,19 @@ fn render_switch<V: 'static>(
                 .items_center()
                 .rounded_full()
                 .text_size(theme::SMALL_TEXT_SIZE)
-                .when(chosen, |button| {
-                    button
-                        .bg(rgba(theme::ACCENT_TINT))
-                        .text_color(rgb(theme::ACCENT))
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(!chosen, |button| button.font_weight(FontWeight::MEDIUM))
+                .font_weight(FontWeight::MEDIUM)
                 .child(choice.name())
                 .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                     choice_of(view).text_mode = choice;
                     scroll.scroll_to_bottom();
                     cx.notify();
-                }))
+                }));
+            show_choice(
+                button,
+                ("chosen-text-mode", choice as usize),
+                choice == mode,
+                (plain, picked),
+            )
         }))
 }
 

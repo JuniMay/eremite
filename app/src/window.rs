@@ -18,6 +18,7 @@ use crate::feed::{Reading, ServerStatus, ask_session_text, ask_to_delete_session
 use crate::history;
 use crate::memory;
 use crate::models::{self, ModelsChoice, find_chosen_session};
+use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
 use crate::overview;
 use crate::settings::ServerSettings;
 use crate::text::render_message;
@@ -266,7 +267,19 @@ impl MainWindow {
     }
 
     /// Returns the tab row: one button per tab, the chosen one in the accent.
+    /// A tab keeps its size when it is chosen.
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let plain = ChoiceLook {
+            ground: theme::PANEL,
+            outline: theme::PANEL,
+            ink: theme::INK,
+        };
+        let picked_ground = lay_over(theme::ACCENT_TINT, theme::PANEL);
+        let picked = ChoiceLook {
+            ground: picked_ground,
+            outline: picked_ground,
+            ink: theme::ACCENT,
+        };
         div()
             .flex()
             .gap_0p5()
@@ -276,8 +289,7 @@ impl MainWindow {
             .border_1()
             .border_color(rgba(theme::HAIRLINE))
             .children(Tab::ALL.map(|tab| {
-                let chosen = tab == self.tab;
-                div()
+                let button = div()
                     .id(tab.name())
                     .h(theme::CONTROL_HEIGHT)
                     .px_3()
@@ -285,19 +297,19 @@ impl MainWindow {
                     .items_center()
                     .rounded_full()
                     .text_size(theme::TEXT_SIZE)
-                    .when(chosen, |button| {
-                        button
-                            .bg(rgba(theme::ACCENT_TINT))
-                            .text_color(rgb(theme::ACCENT))
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!chosen, |button| button.font_weight(FontWeight::MEDIUM))
+                    .font_weight(FontWeight::MEDIUM)
                     .child(tab.name())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.tab = tab;
                         hide_tooltip(cx);
                         cx.notify();
-                    }))
+                    }));
+                show_choice(
+                    button,
+                    ("chosen-tab", tab as usize),
+                    tab == self.tab,
+                    (plain, picked),
+                )
             }))
     }
 
@@ -466,7 +478,7 @@ impl Render for MainWindow {
             .child(div().flex_none().h(view_top))
             // A view taller than its room is cut at the footer, rather than
             // drawn under it.
-            .child(
+            .child(fade_in(
                 div()
                     .flex_1()
                     .min_h_0()
@@ -474,7 +486,8 @@ impl Render for MainWindow {
                     .flex()
                     .flex_col()
                     .child(self.render_view(window, cx)),
-            )
+                ("view", self.tab as usize),
+            ))
             .child(self.render_footer())
             .child(render_pointer_watch())
             .children(render_tooltips(cx))
