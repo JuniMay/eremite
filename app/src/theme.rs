@@ -70,6 +70,56 @@ fn mix_colors(color: u32, other: u32, share: f32) -> u32 {
     })
 }
 
+/// Returns the text color that reads best on `ground`: white or the text's
+/// near-black, whichever has more contrast with it.
+pub fn choose_ink(ground: u32) -> u32 {
+    if measure_contrast(GROUND, ground) >= measure_contrast(INK, ground) {
+        GROUND
+    } else {
+        INK
+    }
+}
+
+/// Returns the contrast of the colors `a` and `b`, from 1 to 21, as WCAG 2
+/// counts it.
+fn measure_contrast(a: u32, b: u32) -> f32 {
+    /// The light that a screen reflects, which WCAG 2 adds to both colors.
+    const FLARE: f32 = 0.05;
+    let (one, other) = (measure_luminance(a), measure_luminance(b));
+    (one.max(other) + FLARE) / (one.min(other) + FLARE)
+}
+
+/// Returns the relative luminance of `color`, from 0 to 1, as WCAG 2 counts
+/// it: each channel through the sRGB curve, weighed by how bright it looks.
+fn measure_luminance(color: u32) -> f32 {
+    /// The bits of one channel.
+    const CHANNEL_BITS: u32 = 8;
+    /// The largest value of a channel.
+    const CHANNEL_MOST: u32 = (1 << CHANNEL_BITS) - 1;
+    /// The value under which the sRGB curve is a line.
+    const LINEAR_UNDER: f32 = 0.04045;
+    /// The slope of the sRGB curve's line.
+    const LINEAR_SLOPE: f32 = 12.92;
+    /// The offset of the sRGB curve's power part.
+    const OFFSET: f32 = 0.055;
+    /// The scale of the sRGB curve's power part.
+    const SCALE: f32 = 1.055;
+    /// The power of the sRGB curve's power part.
+    const POWER: f32 = 2.4;
+    /// How bright red, green and blue look, as WCAG 2 weighs them.
+    const WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];
+    let linear = |channel: u32| {
+        let value = ((color >> channel) & CHANNEL_MOST) as f32 / CHANNEL_MOST as f32;
+        if value <= LINEAR_UNDER {
+            value / LINEAR_SLOPE
+        } else {
+            ((value + OFFSET) / SCALE).powf(POWER)
+        }
+    };
+    let (red, green, blue) = (linear(2 * CHANNEL_BITS), linear(CHANNEL_BITS), linear(0));
+    WEIGHTS[0] * red + WEIGHTS[1] * green + WEIGHTS[2] * blue
+}
+
 /// The bars of a prefill, and the models' weights in the memory's bar.
 pub const PREFILL: u32 = 0x8CC2FF;
 /// The text of a prefill: 6 to 1 against the prefill's tint.
@@ -161,5 +211,16 @@ mod tests {
         assert_eq!(tint(0x2F6FED, 1.0), 0x2F6FED);
         assert_eq!(tint(0x2F6FED, 0.0), WHITE);
         assert_eq!(shade(0x2F6FED, 0.0), BLACK);
+    }
+
+    /// White reads best on a dark or saturated ground, and the near-black
+    /// text on a light one; black and white differ by the most contrast.
+    #[test]
+    fn the_ink_on_a_ground_is_the_one_with_more_contrast() {
+        assert_eq!(choose_ink(ACCENT), GROUND);
+        assert_eq!(choose_ink(0x2F6FED), GROUND);
+        assert_eq!(choose_ink(0xE8833A), INK);
+        assert_eq!(choose_ink(PREFILL), INK);
+        assert!((measure_contrast(BLACK, WHITE) - 21.0).abs() < 0.01);
     }
 }

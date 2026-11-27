@@ -11,7 +11,7 @@ use gpui::{
     canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 
-use crate::bar::{BarPart, render_bar};
+use crate::bar::{BarPart, PartLabel, render_bar, render_labeled_bar};
 use crate::chart::find_column_edge;
 use crate::feed::ServerStatus;
 use crate::text::{format_count, format_gib, format_percent, section_label};
@@ -68,11 +68,6 @@ pub fn render_overview(status: &ServerStatus, samples: &Samples) -> AnyElement {
 const COLUMN_WIDTHS: [f32; 7] = [56.0, 150.0, 88.0, 96.0, 234.0, 90.0, 106.0];
 /// The column of the progress, which takes the room that the others leave.
 const PROGRESS_COLUMN: usize = 4;
-/// The height of a model's bar in the States tile: thin, so that the bars of
-/// several models fit the tile.
-const STATES_BAR_HEIGHT: f32 = 4.0;
-/// The space between two models' bars in the States tile.
-const STATES_BAR_GAP: f32 = 3.0;
 /// The height of the requests' header row.
 const HEAD_HEIGHT: f32 = 22.0;
 /// The height of a request's status.
@@ -393,10 +388,32 @@ fn render_columns(values: Vec<Option<f64>>, color: u32) -> impl IntoElement {
     .h(theme::SPARK_HEIGHT)
 }
 
+/// Returns a part of a tile's tall bar and its label: `share` of the bar in
+/// `color`, with `size` in GiB inside it and `name` after the size where both
+/// fit, else the size in GiB, else the size alone; resting the pointer on it
+/// shows `tip`.
+fn make_named_part(
+    (share, color): (f64, u32),
+    (name, size): (&str, String),
+    tip: String,
+) -> (BarPart, PartLabel) {
+    let part = BarPart {
+        share,
+        color,
+        tip: Some(tip),
+    };
+    let label = PartLabel {
+        texts: vec![format!("{size} GiB · {name}"), format!("{size} GiB"), size],
+        ink: theme::choose_ink(color),
+    };
+    (part, label)
+}
+
 /// Returns the tile of the GPU's memory: in use by all programs against its
-/// limit, with all models' experts, their weights and the rest as its parts,
-/// as the terminal UI's GPU row has them; the note is the server's own
-/// memory.
+/// limit as its figure, the server's own memory as its note, and a bar as tall
+/// as the other tiles' charts: all models' experts, their weights and the rest,
+/// as the terminal UI's GPU row has them, against the limit, each named where
+/// its name fits. Resting the pointer on the track tells the memory free.
 fn render_memory_tile(status: &ServerStatus) -> impl IntoElement {
     let Some(first) = status.models.first() else {
         return tile(
@@ -414,7 +431,7 @@ fn render_memory_tile(status: &ServerStatus) -> impl IntoElement {
         .sum();
     let weights: u64 = first.status.model_memory.iter().map(|m| m.weights).sum();
     let other = memory.gpu_in_use.saturating_sub(experts + weights);
-    let limit = memory.gpu_limit.unwrap_or(memory.total).max(1) as f64;
+    let limit = memory.gpu_limit.unwrap_or(memory.total).max(1);
     let figure = match memory.gpu_limit {
         Some(limit) => format!(
             "{} of {} GiB",
@@ -423,53 +440,64 @@ fn render_memory_tile(status: &ServerStatus) -> impl IntoElement {
         ),
         None => format!("{} GiB", format_gib(memory.gpu_in_use)),
     };
-    let part = |bytes: u64, color: u32, name: &str| BarPart {
-        share: bytes as f64 / limit,
-        color,
-        tip: Some(format!("{name}: {} GiB", format_gib(bytes))),
-    };
-    let bar = render_bar(
-        "gpu-memory",
-        vec![
-            part(experts, theme::model_color(0), "Experts"),
-            part(weights, theme::PREFILL, "Weights"),
-            part(other, theme::INK_TERTIARY, "Other"),
-        ],
-        None,
-        theme::BAR_HEIGHT,
+    let (parts, labels): (Vec<BarPart>, Vec<PartLabel>) = [
+        (experts, theme::model_color(0), "Experts", "experts"),
+        (weights, theme::PREFILL, "Weights", "weights"),
+        (other, theme::INK_TERTIARY, "Other", "other"),
+    ]
+    .into_iter()
+    .map(|(bytes, color, title, name)| {
+        make_named_part(
+            (bytes as f64 / limit as f64, color),
+            (name, format_gib(bytes)),
+            format!("{title}: {} GiB", format_gib(bytes)),
+        )
+    })
+    .unzip();
+    let free = format!(
+        "Free: {} GiB",
+        format_gib(limit.saturating_sub(memory.gpu_in_use))
     );
     tile(
         "GPU memory",
         format!("eremite {} GiB", format_gib(memory.footprint)),
         figure,
-        bar.into_any_element(),
+        render_labeled_bar("gpu-memory", parts, labels, Some(free), theme::SPARK_HEIGHT)
+            .into_any_element(),
     )
 }
 
 /// Returns the tile of the states: all models' states in memory as its
-/// figure, the saved states on the SSD as its note, and a bar for each model:
-/// its states against its own state room, in its color. The rooms overlap, as
-/// the models' memory limit holds them all, so the bars do not add up.
+/// figure, the saved states on the SSD as its note, and a bar as tall as the
+/// other tiles' charts: each model's states in its color, each named where its
+/// name fits. The bar's whole is the largest state room of a model: the most
+/// that one model's states may take. A model without states has no part.
 fn render_states_tile(status: &ServerStatus) -> impl IntoElement {
     let total: f64 = status.models.iter().map(|m| m.status.state_cache_gib).sum();
-    let bars = status.models.iter().enumerate().map(|(i, model)| {
-        let (states, room) = (
-            model.status.state_cache_gib,
-            model.status.state_cache_limit_gib,
-        );
-        let tip = format!("{}: {states:.2} of {room:.2} GiB", model.id);
-        let part = BarPart {
-            share: states / room.max(f64::MIN_POSITIVE),
-            color: theme::model_color(i),
-            tip: Some(tip.clone()),
-        };
-        render_bar(
-            ("model-states", i),
-            vec![part],
-            Some(tip),
-            px(STATES_BAR_HEIGHT),
-        )
-    });
+    let room = status
+        .models
+        .iter()
+        .map(|model| model.status.state_cache_limit_gib)
+        .fold(total, f64::max)
+        .max(f64::MIN_POSITIVE);
+    let (parts, labels): (Vec<BarPart>, Vec<PartLabel>) = status
+        .models
+        .iter()
+        .enumerate()
+        .filter(|(_, model)| model.status.state_cache_gib > 0.0)
+        .map(|(i, model)| {
+            let (states, own_room) = (
+                model.status.state_cache_gib,
+                model.status.state_cache_limit_gib,
+            );
+            make_named_part(
+                (states / room, theme::model_color(i)),
+                (&model.id, format!("{states:.1}")),
+                format!("{}: {states:.2} of {own_room:.2} GiB", model.id),
+            )
+        })
+        .unzip();
+    let left = format!("Room left: {:.1} GiB", (room - total).max(0.0));
     let disk = status
         .models
         .first()
@@ -481,11 +509,7 @@ fn render_states_tile(status: &ServerStatus) -> impl IntoElement {
         "States",
         disk,
         format!("{total:.1} GiB"),
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(STATES_BAR_GAP))
-            .children(bars)
+        render_labeled_bar("states", parts, labels, Some(left), theme::SPARK_HEIGHT)
             .into_any_element(),
     )
 }

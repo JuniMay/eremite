@@ -1,5 +1,5 @@
-//! The tooltip of what the pointer rests on: one short line on a dark ground,
-//! by the pointer. It shows where the pointer stops on an element that has a
+//! The tooltip of what the pointer rests on: a short line, or a few, on a dark
+//! ground, by the pointer. It shows where the pointer stops on an element that has a
 //! tooltip, and fades out when the pointer moves again. The pointer has
 //! stopped once it stays still for longer than the gaps between its moves, as
 //! its own pace measures them. An element with a tooltip blocks the pointer

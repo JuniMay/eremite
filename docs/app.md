@@ -58,19 +58,28 @@ that run or wait, with the terminal UI's figures:
   and SSD read: the GB per second that the server read from the SSD. Each tile
   shows the mean over the "now" window, the recent mean and the mean since the
   start, and the history window as columns.
-- GPU memory: what all programs use against the GPU's limit, in its parts:
-  the models' experts, their weights and the rest, with the server's own
-  memory.
-- States: all models' states in memory, the saved states on the SSD, and a
-  bar for each model, in its color: its states against its own state room.
-  The rooms overlap, as the models' memory limit holds them all, so the bars
-  do not add up.
+- GPU memory: what all programs use against the GPU's limit, and the
+  server's own memory, over a bar of all models' experts, their weights and
+  the rest, against the GPU's limit, or the memory installed when the GPU has
+  no limit.
+- States: all models' states in memory and the saved states on the SSD, over
+  a bar of each model's states in its color. The bar's whole is the largest
+  state room of a model (`docs/server.md`, Memory): the most that one model's
+  states may take. A model without states has no part.
 - Requests: every request that runs or waits, of every model: its number, its
   model, its session, what it does, how far its prefill or its image is (the
   layer or the step of all), its speed and its amount. Every status has the
   same width, so the progress bars line up. The progress takes the room that
   the other columns leave, so that every column shows in the narrowest window.
   The list scrolls.
+
+GPU busy and SSD read show the history window under their figures, as
+columns, one a sample, the newest at the right. The bars of GPU memory and
+States are as tall as those columns. A bar gives each part's size in GiB
+inside it, with the part's name after the size where both fit, else the size
+in GiB, else the size alone, in white or near-black, whichever reads better
+on the part. Resting the pointer on a part tells what
+it is and its size; on the track, the memory free or the room left.
 
 ## Memory
 
