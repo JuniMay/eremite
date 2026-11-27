@@ -1,12 +1,13 @@
 //! The terminal UI's keys and mouse: what each one chooses or scrolls.
 
+use eremite_status_view::tree::build_session_tree;
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 
 use super::frame::{Choices, Keys, Screen, SubView, Target, VIEWS, View};
 use super::llm::experts::find_decoding_requests;
-use super::llm::states::{build_session_tree, find_chosen_session};
+use super::llm::states::find_chosen_session;
 
 /// The lines that one step of the mouse wheel scrolls.
 const WHEEL_LINES: isize = 3;
