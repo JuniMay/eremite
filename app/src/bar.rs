@@ -13,6 +13,7 @@ use crate::theme;
 use crate::tooltip::show_tooltip;
 
 /// A part of a bar.
+#[derive(Clone, Debug, PartialEq)]
 pub struct BarPart {
     /// Its share of the bar's whole, from 0 to 1.
     pub share: f64,
@@ -23,10 +24,11 @@ pub struct BarPart {
 }
 
 /// Returns the bar `id` of `height`, with `parts` stacked from the left on
-/// its track.
+/// its track. Resting the pointer on the track shows `track_tip`, if any.
 pub fn render_bar(
     id: impl Into<ElementId>,
     parts: Vec<BarPart>,
+    track_tip: Option<String>,
     height: Pixels,
 ) -> impl IntoElement {
     let mut end = 0.0;
@@ -70,12 +72,16 @@ pub fn render_bar(
                 None => run,
             }
         });
-    div()
+    let track = div()
         .id(id)
         .relative()
         .w_full()
         .h(height)
         .rounded_full()
-        .bg(rgba(theme::TRACK))
-        .children(runs)
+        .bg(rgba(theme::TRACK));
+    match track_tip {
+        Some(tip) => track.tooltip(show_tooltip(tip)),
+        None => track,
+    }
+    .children(runs)
 }
