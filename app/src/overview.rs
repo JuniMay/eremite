@@ -68,6 +68,11 @@ pub fn render_overview(status: &ServerStatus, samples: &Samples) -> AnyElement {
 const COLUMN_WIDTHS: [f32; 7] = [56.0, 150.0, 88.0, 96.0, 234.0, 90.0, 106.0];
 /// The column of the progress, which takes the room that the others leave.
 const PROGRESS_COLUMN: usize = 4;
+/// The height of a model's bar in the States tile: thin, so that the bars of
+/// several models fit the tile.
+const STATES_BAR_HEIGHT: f32 = 4.0;
+/// The space between two models' bars in the States tile.
+const STATES_BAR_GAP: f32 = 3.0;
 /// The height of the requests' header row.
 const HEAD_HEIGHT: f32 = 22.0;
 /// The height of a request's status.
@@ -441,28 +446,30 @@ fn render_memory_tile(status: &ServerStatus) -> impl IntoElement {
     )
 }
 
-/// Returns the tile of the states: every model's states in memory against
-/// their budget, each model in its color, and the saved states on the SSD.
+/// Returns the tile of the states: all models' states in memory as its
+/// figure, the saved states on the SSD as its note, and a bar for each model:
+/// its states against its own state room, in its color. The rooms overlap, as
+/// the models' memory limit holds them all, so the bars do not add up.
 fn render_states_tile(status: &ServerStatus) -> impl IntoElement {
     let total: f64 = status.models.iter().map(|m| m.status.state_cache_gib).sum();
-    let budget = status
-        .models
-        .first()
-        .map_or(0.0, |model| model.status.state_cache_limit_gib)
-        .max(f64::MIN_POSITIVE);
-    let parts = status
-        .models
-        .iter()
-        .enumerate()
-        .map(|(i, model)| BarPart {
-            share: model.status.state_cache_gib / budget,
+    let bars = status.models.iter().enumerate().map(|(i, model)| {
+        let (states, room) = (
+            model.status.state_cache_gib,
+            model.status.state_cache_limit_gib,
+        );
+        let tip = format!("{}: {states:.2} of {room:.2} GiB", model.id);
+        let part = BarPart {
+            share: states / room.max(f64::MIN_POSITIVE),
             color: theme::model_color(i),
-            tip: Some(format!(
-                "{}: {:.2} GiB",
-                model.id, model.status.state_cache_gib
-            )),
-        })
-        .collect();
+            tip: Some(tip.clone()),
+        };
+        render_bar(
+            ("model-states", i),
+            vec![part],
+            Some(tip),
+            px(STATES_BAR_HEIGHT),
+        )
+    });
     let disk = status
         .models
         .first()
@@ -474,6 +481,11 @@ fn render_states_tile(status: &ServerStatus) -> impl IntoElement {
         "States",
         disk,
         format!("{total:.1} GiB"),
-        render_bar("states", parts, None, theme::BAR_HEIGHT).into_any_element(),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(STATES_BAR_GAP))
+            .children(bars)
+            .into_any_element(),
     )
 }
