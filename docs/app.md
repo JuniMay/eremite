@@ -37,5 +37,20 @@ address, how long it has been up and how many of its models are loaded, or why
 it gives no status, and holds Settings… and Stop server. The accent, for the
 chosen tab and for what is on, is a deep blue.
 
-The tabs' views and the footer's buttons are not built yet: each view says so,
-or why the server gives no status.
+## Overview
+
+Overview shows the work and the memory of the whole system, with the terminal
+UI's figures:
+
+- GPU busy: the share of the models' decoding time in which the GPU was busy;
+  and SSD read: the GB per second that the server read from the SSD. Each tile
+  shows the mean over the "now" window, the recent mean and the mean since the
+  start, and the history window as columns.
+- GPU memory: what all programs use against the GPU's limit, in its parts:
+  the models' experts, their weights and the rest, with the server's own
+  memory.
+- States: every model's states in memory, each in its model's color, and the
+  saved states on the SSD.
+
+The other tabs' views and the footer's buttons are not built yet: each view
+says so, or why the server gives no status.

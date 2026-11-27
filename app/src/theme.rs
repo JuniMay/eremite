@@ -25,6 +25,23 @@ pub const DANGER: u32 = 0xC2362F;
 /// The outline of a button that stops or deletes: the red at 50%.
 pub const DANGER_OUTLINE: u32 = 0xC2362F80;
 
+/// The colors of the models, in the order of the settings file. A model past
+/// the last color takes the colors again from the first.
+pub const MODEL_COLORS: [u32; 5] = [0x2F6FED, 0xE8833A, 0x1E9E8F, 0xA57EF2, 0xD9488F];
+
+/// Returns the color of the model at `index` in the settings file.
+pub fn model_color(index: usize) -> u32 {
+    MODEL_COLORS[index % MODEL_COLORS.len()]
+}
+
+/// The bars of a prefill, and the models' weights in the memory's bar.
+pub const PREFILL: u32 = 0x8CC2FF;
+/// The reads from the SSD, in the charts: the color of an expert read from
+/// the SSD in the terminal UI.
+pub const SSD: u32 = 0xEE5A52;
+/// The track behind a bar or a column: black at 5%.
+pub const TRACK: u32 = 0x0000000D;
+
 /// The height of the window's header, which holds the window's buttons, the
 /// name and the tabs.
 pub const HEADER_HEIGHT: Pixels = px(44.0);
@@ -54,3 +71,15 @@ pub const SMALL_TEXT_SIZE: Pixels = px(11.5);
 pub const DOT_SIZE: Pixels = px(7.0);
 /// The size of the app's name in the header.
 pub const NAME_SIZE: Pixels = px(14.0);
+/// The size of a tile's main figure.
+pub const FIGURE_SIZE: Pixels = px(20.0);
+/// The size of a section's label.
+pub const LABEL_SIZE: Pixels = px(10.0);
+/// The space between the tiles, and between the sections.
+pub const GAP: Pixels = px(12.0);
+/// The corner of a tile.
+pub const TILE_RADIUS: Pixels = px(14.0);
+/// The height of a tile's chart of the history window.
+pub const SPARK_HEIGHT: Pixels = px(30.0);
+/// The height of a bar of parts, such as the memory's.
+pub const BAR_HEIGHT: Pixels = px(10.0);
