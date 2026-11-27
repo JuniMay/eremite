@@ -81,6 +81,46 @@ impl Sample {
         let known: Vec<f64> = self.models.iter().filter_map(figure).collect();
         (!known.is_empty()).then(|| known.iter().sum())
     }
+
+    /// Returns what request `id` of the model at `model` did in the sample, or
+    /// None when it did not run.
+    pub fn find_activity(&self, model: usize, id: u64) -> Option<Activity> {
+        self.models
+            .get(model)
+            .and_then(|sample| sample.requests.iter().find(|&&(other, _)| other == id))
+            .map(|&(_, activity)| activity)
+    }
+}
+
+/// Lists the requests that ran in `samples`, in the order that they first
+/// ran, each with its model's index.
+pub fn list_requests<'a>(samples: impl IntoIterator<Item = &'a Sample>) -> Vec<(u64, usize)> {
+    let mut requests: Vec<(u64, usize)> = Vec::new();
+    for sample in samples {
+        for (i, model) in sample.models.iter().enumerate() {
+            for &(id, _) in &model.requests {
+                if !requests.iter().any(|&(other, _)| other == id) {
+                    requests.push((id, i));
+                }
+            }
+        }
+    }
+    requests
+}
+
+/// A history chart's top is the lowest of these times a power of ten that
+/// holds its highest column.
+const SCALE_STEPS: [f64; 10] = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
+
+/// Returns the top of a history chart whose highest column is `value`: the
+/// lowest step of SCALE_STEPS times a power of ten that holds it.
+pub fn find_chart_top(value: f64) -> f64 {
+    let power = 10f64.powf(value.max(f64::MIN_POSITIVE).log10().floor());
+    SCALE_STEPS
+        .into_iter()
+        .map(|step| step * power)
+        .find(|&top| top >= value)
+        .unwrap_or(SCALE_STEPS[SCALE_STEPS.len() - 1] * power)
 }
 
 /// A model's counters at a sample. The next sample takes the differences.
@@ -381,6 +421,43 @@ mod tests {
         recent: 60.0,
         history: 60.0,
     };
+
+    #[test]
+    fn a_charts_top_is_the_lowest_step_that_holds_its_highest_column() {
+        assert_eq!(find_chart_top(28.1), 30.0);
+        assert_eq!(find_chart_top(452.0), 500.0);
+        assert_eq!(find_chart_top(0.5), 0.5);
+        assert_eq!(find_chart_top(1.0), 1.0);
+    }
+
+    #[test]
+    fn the_requests_are_listed_in_the_order_that_they_first_ran() {
+        let sample = |models: Vec<Vec<(u64, Activity)>>| Sample {
+            models: models
+                .into_iter()
+                .map(|requests| ModelSample {
+                    requests,
+                    ..ModelSample::default()
+                })
+                .collect(),
+            ..Sample::default()
+        };
+        let samples = [
+            sample(vec![vec![(4, Activity::Prefill)], vec![]]),
+            sample(vec![
+                vec![(4, Activity::Decoding)],
+                vec![(7, Activity::Prefill)],
+            ]),
+            sample(vec![
+                vec![(9, Activity::Prefill)],
+                vec![(7, Activity::Decoding)],
+            ]),
+        ];
+        assert_eq!(list_requests(&samples), [(4, 0), (7, 1), (9, 0)]);
+        assert_eq!(samples[1].find_activity(0, 4), Some(Activity::Decoding));
+        assert_eq!(samples[1].find_activity(1, 4), None);
+        assert_eq!(samples[2].find_activity(3, 7), None);
+    }
 
     /// A model's status with `requests`, `generated` tokens of ended
     /// requests, and counters that grow with `step`.

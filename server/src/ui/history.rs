@@ -14,7 +14,8 @@ use super::draw::{
 };
 use super::frame::Screen;
 use super::samples::{
-    CHART_COLUMNS, ModelSample, Sample, find_decoding_since_start, find_prefill_since_start,
+    CHART_COLUMNS, ModelSample, Sample, find_chart_top, find_decoding_since_start,
+    find_prefill_since_start, list_requests,
 };
 use super::status::{Activity, ModelStatus};
 use super::theme::Rgb;
@@ -33,9 +34,6 @@ const REQUEST_NUMBER_COLUMN: u16 = 11;
 const LEAST_CHART_ROWS: usize = 3;
 /// The time axis names the history window's start and three more quarters.
 const AXIS_MARKS: usize = 4;
-/// A chart's top is the lowest of these times a power of ten that holds its
-/// highest column.
-const SCALE_STEPS: [f64; 10] = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
 
 /// A figure of the table: a speed of all models and of each model.
 struct Speed {
@@ -165,17 +163,6 @@ fn build_table_lines(screen: &Screen) -> Vec<Line<'static>> {
     lines
 }
 
-/// Returns the lowest step of SCALE_STEPS times a power of ten that holds
-/// `value`.
-fn find_chart_top(value: f64) -> f64 {
-    let power = 10f64.powf(value.max(f64::MIN_POSITIVE).log10().floor());
-    SCALE_STEPS
-        .into_iter()
-        .map(|step| step * power)
-        .find(|&top| top >= value)
-        .unwrap_or(SCALE_STEPS[SCALE_STEPS.len() - 1] * power)
-}
-
 /// Draws the charts in `area`: decoding and prefill in tokens per second,
 /// each model's speed stacked in its color. Under them, where each request
 /// arrived, a row for each request in the window, and the time axis. The
@@ -194,16 +181,7 @@ fn draw_charts(buf: &mut Buffer, area: Rect, screen: &Screen) {
     };
     // The requests in the columns shown, in the order they first ran, with
     // their models.
-    let mut requests: Vec<(u64, usize)> = Vec::new();
-    for sample in (0..width as usize).filter_map(sample_at) {
-        for (i, model) in sample.models.iter().enumerate() {
-            for &(id, _) in &model.requests {
-                if !requests.iter().any(|&(other, _)| other == id) {
-                    requests.push((id, i));
-                }
-            }
-        }
-    }
+    let requests = list_requests((0..width as usize).filter_map(sample_at));
     // Each chart takes its name and its base line beside its rows. The
     // arrivals and the time axis take a row each.
     let fixed = 2 * 2 + 2;
@@ -301,13 +279,7 @@ fn draw_charts(buf: &mut Buffer, area: Rect, screen: &Screen) {
             format!("#{id}"),
             style,
         );
-        let activity_at = |sample: &Sample| {
-            sample
-                .models
-                .get(i)
-                .and_then(|model| model.requests.iter().find(|&&(other, _)| other == id))
-                .map(|&(_, activity)| activity)
-        };
+        let activity_at = |sample: &Sample| sample.find_activity(i, id);
         for column in 0..width as usize {
             let color = match sample_at(column).and_then(activity_at) {
                 Some(Activity::Prefill) => theme.prefill,
@@ -581,9 +553,5 @@ mod tests {
         let buf = draw(100, 14);
         assert!(read_row(&buf, 11).starts_with(" the charts need more rows and columns"));
         draw(1, 1);
-        assert_eq!(find_chart_top(28.1), 30.0);
-        assert_eq!(find_chart_top(452.0), 500.0);
-        assert_eq!(find_chart_top(0.5), 0.5);
-        assert_eq!(find_chart_top(1.0), 1.0);
     }
 }
