@@ -8,11 +8,12 @@ use eremite_status_view::samples::{Samples, Windows as SampleWindows};
 use eremite_status_view::status::Activity;
 use futures::StreamExt;
 use gpui::{
-    ClickEvent, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled,
-    Task, Window, div, prelude::*, rgb, rgba,
+    AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Render, SharedString,
+    Styled, Task, Window, div, prelude::*, rgb, rgba,
 };
 
 use crate::feed::{Reading, ServerStatus, start_feed};
+use crate::overview;
 use crate::settings::ServerSettings;
 use crate::theme;
 
@@ -236,10 +237,16 @@ impl MainWindow {
     }
 
     /// Returns the chosen tab's view, or why the server gives no status.
-    fn render_view(&self) -> impl IntoElement {
-        let text = match &self.trouble {
-            Some(trouble) => format!("The server gives no status: {trouble}"),
-            None => format!("{} is not built yet", self.tab.name()),
+    fn render_view(&self) -> AnyElement {
+        if let (None, Some(status), Some(samples)) = (&self.trouble, &self.status, &self.samples)
+            && self.tab == Tab::Overview
+        {
+            return overview::render_overview(status, samples);
+        }
+        let text = match (&self.trouble, &self.status) {
+            (Some(trouble), _) => format!("The server gives no status: {trouble}"),
+            (None, None) => "Waiting for the server's first answer".to_string(),
+            (None, Some(_)) => format!("{} is not built yet", self.tab.name()),
         };
         div()
             .flex_1()
@@ -248,6 +255,7 @@ impl MainWindow {
             .justify_center()
             .text_color(rgb(theme::INK_TERTIARY))
             .child(SharedString::from(text))
+            .into_any_element()
     }
 
     /// Returns the footer: the server's address and state at the left, and the
