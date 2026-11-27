@@ -4,7 +4,6 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use eremite_status_view::samples::{Samples, Windows as SampleWindows};
 use eremite_status_view::status::Activity;
@@ -20,7 +19,7 @@ use crate::memory;
 use crate::models::{self, ModelsChoice};
 use crate::overview;
 use crate::settings::ServerSettings;
-use crate::text::{format_duration, render_message};
+use crate::text::render_message;
 use crate::theme;
 
 /// A view of the window's tab row.
@@ -170,25 +169,13 @@ impl MainWindow {
             .child(div().text_color(rgb(theme::INK_TERTIARY)).child(detail))
     }
 
-    /// Returns what the footer's left side says: the server's address, how
-    /// long it has been up and how many models are loaded, or why it gives no
-    /// status.
+    /// Returns what the footer's left side says: the server's address, and
+    /// why the server gives no status, if it gives none.
     fn describe_server(&self) -> String {
         let address = self.address.as_deref().unwrap_or("no server");
-        match (&self.status, &self.trouble) {
-            (_, Some(trouble)) => format!("{address} · {trouble}"),
-            (Some(status), None) => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |since| since.as_secs());
-                let loaded = status.models.iter().filter(|m| m.status.loaded).count();
-                format!(
-                    "{address} · up {} · {loaded} of {} models loaded",
-                    format_duration(now.saturating_sub(status.started)),
-                    status.models.len()
-                )
-            }
-            (None, None) => format!("{address} · connecting"),
+        match &self.trouble {
+            Some(trouble) => format!("{address} · {trouble}"),
+            None => address.to_string(),
         }
     }
 
@@ -298,7 +285,7 @@ impl MainWindow {
             )
             .child(footer_button(
                 "settings",
-                "Settings…",
+                "Settings",
                 theme::INK,
                 theme::HAIRLINE,
             ))
