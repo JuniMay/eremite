@@ -61,8 +61,10 @@ that run or wait, with the terminal UI's figures:
 - GPU memory: what all programs use against the GPU's limit, in its parts:
   the models' experts, their weights and the rest, with the server's own
   memory.
-- States: every model's states in memory, each in its model's color, and the
-  saved states on the SSD.
+- States: all models' states in memory, the saved states on the SSD, and a
+  bar for each model, in its color: its states against its own state room.
+  The rooms overlap, as the models' memory limit holds them all, so the bars
+  do not add up.
 - Requests: every request that runs or waits, of every model: its number, its
   model, its session, what it does, how far its prefill or its image is (the
   layer or the step of all), its speed and its amount. Every status has the
