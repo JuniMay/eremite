@@ -1,6 +1,8 @@
 //! eremite's desktop app: a window that shows what the server does, with the
 //! same views as the server's terminal UI.
 
+mod bar;
+mod chart;
 mod feed;
 mod history;
 mod memory;
@@ -9,6 +11,7 @@ mod overview;
 mod settings;
 mod text;
 mod theme;
+mod tooltip;
 mod window;
 
 use gpui::{
