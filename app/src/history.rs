@@ -1,17 +1,19 @@
 //! The History tab: the decoding and prefill speeds of all models and of each
 //! model, now, recently and since the start, and what the ended requests
 //! served. Under them are charts over the history window: the GPU's busy
-//! share, and each speed with each model stacked in its color. Its figures
-//! are the terminal UI's History's, from the same samples.
+//! share, and each speed with each model stacked in its color. Then a row for
+//! each request in the window: where it arrived, where it prefilled and
+//! decoded, and what it does now. Its figures are the terminal UI's
+//! History's, from the same samples.
 
 use eremite_status_view::samples::{
     CHART_COLUMNS, ModelSample, Sample, Samples, find_chart_top, find_decoding_since_start,
-    find_prefill_since_start,
+    find_prefill_since_start, list_requests,
 };
-use eremite_status_view::status::ModelStatus;
+use eremite_status_view::status::{Activity, ModelStatus};
 use gpui::{
-    AnyElement, Bounds, FontWeight, IntoElement, ParentElement, Pixels, SharedString, Styled,
-    Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    AnyElement, Bounds, FontWeight, IntoElement, ParentElement, PathBuilder, Pixels, SharedString,
+    Styled, Window, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 use crate::feed::ServerStatus;
@@ -55,6 +57,30 @@ const SCALE_SHARES: [f64; 3] = [1.0, 0.5, 0.0];
 /// The lowest top of a speed's chart, in tokens per second, as the terminal
 /// UI's charts have it, so that a quiet chart does not blow up its noise.
 const LEAST_SPEED_TOP: f64 = 1.0;
+/// The height of a request's row.
+const REQUEST_ROW_HEIGHT: f32 = 26.0;
+/// The height of a request's bar in its row.
+const REQUEST_BAR_HEIGHT: f32 = 10.0;
+/// The radius of a request's bar's corners.
+const REQUEST_BAR_RADIUS: f32 = 3.0;
+/// The gap after a run of a request's bar, so that runs side by side stay
+/// apart.
+const RUN_GAP: f32 = 1.0;
+/// The least width of a run, so that a run of one narrow column still shows.
+const LEAST_RUN_WIDTH: f32 = 2.0;
+/// The height of the row of the arrivals' marks above the requests' rows.
+const ARRIVALS_HEIGHT: f32 = 8.0;
+/// The width of an arrival's mark: a triangle that points down at its column.
+const ARRIVAL_MARK_WIDTH: f32 = 8.0;
+/// The height of the time axis's row and of the key's row.
+const AXIS_HEIGHT: f32 = 16.0;
+/// The width and height of a swatch in the key.
+const SWATCH_SIZE: f32 = 10.0;
+/// The time axis names the history window's start and three more quarters,
+/// as the terminal UI's does.
+const AXIS_MARKS: usize = 4;
+/// The text of an arrival's mark in the key.
+const ARRIVAL_MARK: &str = "▼";
 
 /// How a row of a table looks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,6 +135,7 @@ pub fn render_history(status: &ServerStatus, samples: &Samples) -> AnyElement {
         .collect();
     div()
         .flex_1()
+        .overflow_hidden()
         .min_h_0()
         .flex()
         .flex_col()
@@ -135,7 +162,24 @@ pub fn render_history(status: &ServerStatus, samples: &Samples) -> AnyElement {
                 .iter()
                 .map(|speed| render_chart(make_speed_chart(speed, samples))),
         )
+        .child(render_requests(
+            list_request_rows(samples, &names),
+            list_arrival_columns(samples),
+        ))
+        .child(render_time_axis(samples.windows.history))
+        .child(render_key())
         .into_any_element()
+}
+
+/// Returns the samples of the charts' columns: the newest CHART_COLUMNS
+/// samples, the newest at the right, and None for each column before the
+/// first sample.
+fn list_shown_samples(samples: &Samples) -> Vec<Option<&Sample>> {
+    let newest = samples.samples.len().saturating_sub(CHART_COLUMNS);
+    let shown = samples.samples.len() - newest;
+    let mut columns = vec![None; CHART_COLUMNS - shown];
+    columns.extend(samples.samples.iter().skip(newest).map(Some));
+    columns
 }
 
 /// A chart of the history window, as History draws it.
@@ -161,11 +205,10 @@ fn list_columns(
     samples: &Samples,
     parts: impl Fn(&Sample) -> Vec<(f64, u32)>,
 ) -> Vec<Vec<(f64, u32)>> {
-    let newest = samples.samples.len().saturating_sub(CHART_COLUMNS);
-    let shown = samples.samples.len() - newest;
-    let mut columns = vec![Vec::new(); CHART_COLUMNS - shown];
-    columns.extend(samples.samples.iter().skip(newest).map(parts));
-    columns
+    list_shown_samples(samples)
+        .into_iter()
+        .map(|sample| sample.map_or_else(Vec::new, &parts))
+        .collect()
 }
 
 /// Makes the chart of the share of all models' decoding time in which the
@@ -239,6 +282,7 @@ fn render_chart(chart: Chart) -> impl IntoElement {
     } = chart;
     div()
         .flex()
+        .flex_none()
         .flex_col()
         .gap_1()
         .child(section_label(name))
@@ -246,6 +290,7 @@ fn render_chart(chart: Chart) -> impl IntoElement {
             div()
                 .flex()
                 .h(px(CHART_HEIGHT))
+                .flex_none()
                 .child(render_scale(scale))
                 .child(
                     canvas(
@@ -335,6 +380,304 @@ struct TableRow<const FIGURES: usize> {
     name: String,
     /// Its figures.
     figures: [Option<String>; FIGURES],
+}
+
+/// A request's row: its number, its model, where it ran in the window, and
+/// what it does now.
+#[derive(Debug, PartialEq)]
+struct RequestRow {
+    /// The request's number.
+    id: u64,
+    /// Its model's name.
+    model: String,
+    /// The runs of the charts' columns in which it prefilled, decoded or
+    /// generated: each its first column, the column after its last, and its
+    /// color.
+    runs: Vec<(usize, usize, u32)>,
+    /// What it does now; None once it is done.
+    now: Option<Activity>,
+}
+
+/// Lists the rows of the requests that ran in the charts' columns, in the
+/// order that they first ran. A request's runs are in the prefill's color
+/// while it prefilled, and in its model's color while it decoded or
+/// generated. `names` are the models' names.
+fn list_request_rows(samples: &Samples, names: &[&str]) -> Vec<RequestRow> {
+    let shown = list_shown_samples(samples);
+    let latest = samples.samples.back();
+    list_requests(shown.iter().flatten().copied())
+        .into_iter()
+        .map(|(id, model)| {
+            let color_at = |column: usize| match shown[column]
+                .and_then(|sample| sample.find_activity(model, id))
+            {
+                Some(Activity::Prefill) => Some(theme::PREFILL),
+                Some(Activity::Decoding | Activity::Generating) => Some(theme::model_color(model)),
+                Some(Activity::Waiting) | None => None,
+            };
+            let mut runs = Vec::new();
+            let mut column = 0;
+            while column < CHART_COLUMNS {
+                let Some(color) = color_at(column) else {
+                    column += 1;
+                    continue;
+                };
+                let first = column;
+                while column < CHART_COLUMNS && color_at(column) == Some(color) {
+                    column += 1;
+                }
+                runs.push((first, column, color));
+            }
+            RequestRow {
+                id,
+                model: names.get(model).copied().unwrap_or_default().to_string(),
+                runs,
+                now: latest.and_then(|sample| sample.find_activity(model, id)),
+            }
+        })
+        .collect()
+}
+
+/// Returns what a request does now, as the terminal UI writes it: done once
+/// it no longer runs.
+fn describe_now(now: Option<Activity>) -> &'static str {
+    match now {
+        Some(Activity::Prefill) => "prefill",
+        Some(Activity::Decoding) => "decoding",
+        Some(Activity::Generating) => "generating",
+        Some(Activity::Waiting) | None => "done",
+    }
+}
+
+/// Lists the charts' columns in which a request of any model began to run.
+fn list_arrival_columns(samples: &Samples) -> Vec<usize> {
+    list_shown_samples(samples)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, sample)| {
+            sample
+                .is_some_and(|sample| sample.models.iter().any(|model| !model.arrivals.is_empty()))
+        })
+        .map(|(column, _)| column)
+        .collect()
+}
+
+/// Lists the time axis's marks: for the history window's start and three
+/// more quarters, its column and the seconds before now, as the terminal UI
+/// writes them. `history` is the window's seconds.
+fn list_axis_marks(history: f64) -> Vec<(usize, String)> {
+    (0..AXIS_MARKS)
+        .map(|mark| {
+            let column = mark * CHART_COLUMNS / AXIS_MARKS;
+            let before = history * (AXIS_MARKS - mark) as f64 / AXIS_MARKS as f64;
+            let name = if before.fract() == 0.0 {
+                format!("−{before:.0} s")
+            } else {
+                format!("−{before:.1} s")
+            };
+            (column, name)
+        })
+        .collect()
+}
+
+/// Returns the requests' part: its label, the marks of the arrivals at
+/// `arrivals`, and `rows`, which scroll when they are more than the room
+/// holds.
+fn render_requests(rows: Vec<RequestRow>, arrivals: Vec<usize>) -> impl IntoElement {
+    let marks = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| paint_arrivals(&arrivals, bounds, window),
+    )
+    .flex_1()
+    .h(px(ARRIVALS_HEIGHT));
+    let list = div()
+        .id("history-requests")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .children(rows.into_iter().map(render_request_row));
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(section_label("Requests"))
+        .child(
+            div()
+                .flex()
+                .child(div().w(px(LEFT_GUTTER)).flex_none())
+                .child(marks)
+                .child(div().w(px(RIGHT_GUTTER)).flex_none()),
+        )
+        .child(list)
+}
+
+/// Paints a triangle that points down at each column of `arrivals` in
+/// `bounds`.
+fn paint_arrivals(arrivals: &[usize], bounds: Bounds<Pixels>, window: &mut Window) {
+    let width = bounds.size.width / CHART_COLUMNS as f32;
+    let half = px(ARRIVAL_MARK_WIDTH / 2.0);
+    for &column in arrivals {
+        let middle = bounds.origin.x + width * (column as f32 + theme::COLUMN_FILL / 2.0);
+        let mut path = PathBuilder::fill();
+        path.move_to(point(middle - half, bounds.origin.y));
+        path.line_to(point(middle + half, bounds.origin.y));
+        path.line_to(point(middle, bounds.origin.y + bounds.size.height));
+        path.close();
+        // A mark that fails to build stays blank.
+        if let Ok(path) = path.build() {
+            window.paint_path(path, rgb(theme::INK_TERTIARY));
+        }
+    }
+}
+
+/// Returns `row`: the request's number and model at the left, its bar of
+/// runs over the charts' columns, and what it does now at the right.
+fn render_request_row(row: RequestRow) -> impl IntoElement {
+    let RequestRow {
+        id,
+        model,
+        runs,
+        now,
+    } = row;
+    let now_color = match now {
+        Some(_) => theme::INK,
+        None => theme::INK_TERTIARY,
+    };
+    div()
+        .h(px(REQUEST_ROW_HEIGHT))
+        .flex_none()
+        .flex()
+        .items_center()
+        .text_size(theme::SMALL_TEXT_SIZE)
+        .child(
+            div()
+                .w(px(LEFT_GUTTER))
+                .flex_none()
+                .pr_2()
+                .flex()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(SharedString::from(format!("#{id}"))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(theme::INK_SECONDARY))
+                        .child(SharedString::from(model)),
+                ),
+        )
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| paint_runs(&runs, bounds, window),
+            )
+            .flex_1()
+            .h(px(REQUEST_BAR_HEIGHT)),
+        )
+        .child(
+            div()
+                .w(px(RIGHT_GUTTER))
+                .flex_none()
+                .pl_3()
+                .text_color(rgb(now_color))
+                .child(describe_now(now)),
+        )
+}
+
+/// Paints a request's bar in `bounds`: the track, and over it each of
+/// `runs` in its color.
+fn paint_runs(runs: &[(usize, usize, u32)], bounds: Bounds<Pixels>, window: &mut Window) {
+    let radius = px(REQUEST_BAR_RADIUS);
+    window.paint_quad(fill(bounds, rgba(theme::TRACK)).corner_radii(radius));
+    let width = bounds.size.width / CHART_COLUMNS as f32;
+    for &(first, after, color) in runs {
+        let x = bounds.origin.x + width * first as f32;
+        let run_width = (width * (after - first) as f32 - px(RUN_GAP)).max(px(LEAST_RUN_WIDTH));
+        let run = Bounds::new(
+            point(x, bounds.origin.y),
+            size(run_width, bounds.size.height),
+        );
+        window.paint_quad(fill(run, rgb(color)).corner_radii(radius));
+    }
+}
+
+/// Returns the time axis under the requests: the marks of the history
+/// window's quarters, and "now" at its right end.
+fn render_time_axis(history: f64) -> impl IntoElement {
+    let marks = list_axis_marks(history);
+    div()
+        .flex()
+        .h(px(AXIS_HEIGHT))
+        .flex_none()
+        .text_size(theme::SMALL_TEXT_SIZE)
+        .text_color(rgb(theme::INK_TERTIARY))
+        .child(div().w(px(LEFT_GUTTER)).flex_none())
+        .child(
+            div()
+                .flex_1()
+                .relative()
+                .children(marks.into_iter().map(|(column, name)| {
+                    div()
+                        .absolute()
+                        .left(relative(column as f32 / CHART_COLUMNS as f32))
+                        .child(SharedString::from(name))
+                }))
+                .child(div().absolute().right_0().child("now")),
+        )
+        .child(div().w(px(RIGHT_GUTTER)).flex_none())
+}
+
+/// Returns the key under the time axis: the prefill's color, a model's
+/// color for decoding, and the mark of an arrival.
+fn render_key() -> impl IntoElement {
+    let swatch = |color: u32, name: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(div().size(px(SWATCH_SIZE)).rounded_sm().bg(rgb(color)))
+            .child(name)
+    };
+    div()
+        .flex()
+        .h(px(AXIS_HEIGHT))
+        .flex_none()
+        .items_center()
+        .text_size(theme::SMALL_TEXT_SIZE)
+        .text_color(rgb(theme::INK_SECONDARY))
+        .child(div().w(px(LEFT_GUTTER)).flex_none())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .child(swatch(theme::PREFILL, "prefill"))
+                .child(swatch(
+                    theme::model_color(0),
+                    "decoding or generating, in the model's color",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_color(rgb(theme::INK_TERTIARY))
+                                .child(ARRIVAL_MARK),
+                        )
+                        .child("a request arrived"),
+                ),
+        )
 }
 
 /// Lists the rows of `speed`'s table: its mean now, recently and since the
@@ -580,6 +923,66 @@ mod tests {
         assert_eq!(gpu.scale, ["100%", "50%", "0%"].map(String::from));
         // a second of decoding with no GPU time
         assert_eq!(gpu.figure, "0% busy");
+    }
+
+    /// A model's status with `requests` that run: each a number and what it
+    /// does.
+    fn running(requests: &[(u64, &str)]) -> ModelStatus {
+        let requests: Vec<String> = requests
+            .iter()
+            .map(|(id, what)| format!(r#"{{"request": {id}, "status": "{what}"}}"#))
+            .collect();
+        let json = format!(r#"{{"requests": [{}]}}"#, requests.join(","));
+        serde_json::from_str(&json).expect("the worker's form")
+    }
+
+    #[test]
+    fn each_request_has_its_runs_in_the_window_and_what_it_does_now() {
+        let mut samples = Samples::new(WINDOWS);
+        let steps: [&[(u64, &str)]; 4] = [
+            &[(3, "prefill")],
+            &[(3, "prefill")],
+            &[(3, "decoding")],
+            &[(5, "prefill")],
+        ];
+        for (at, requests) in steps.iter().enumerate() {
+            samples.add_sample(at as f64, &[running(&[]), running(requests)]);
+        }
+        let rows = list_request_rows(&samples, &["deepseek", "qwen"]);
+        let first = CHART_COLUMNS - steps.len();
+        assert_eq!(
+            rows,
+            [
+                RequestRow {
+                    id: 3,
+                    model: "qwen".into(),
+                    runs: vec![
+                        (first, first + 2, theme::PREFILL),
+                        (first + 2, first + 3, theme::model_color(1)),
+                    ],
+                    now: None,
+                },
+                RequestRow {
+                    id: 5,
+                    model: "qwen".into(),
+                    runs: vec![(first + 3, first + 4, theme::PREFILL)],
+                    now: Some(Activity::Prefill),
+                },
+            ]
+        );
+        // request 5 arrived in the newest column; request 3 ran in the first
+        // sample, which had no sample before it to arrive after
+        assert_eq!(list_arrival_columns(&samples), [CHART_COLUMNS - 1]);
+        let marks: Vec<String> = list_axis_marks(60.0)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        assert_eq!(marks, ["−60 s", "−45 s", "−30 s", "−15 s"]);
+        assert_eq!(
+            list_axis_marks(10.0)[1],
+            (CHART_COLUMNS / 4, "−7.5 s".into())
+        );
+        assert_eq!(describe_now(None), "done");
     }
 
     #[test]

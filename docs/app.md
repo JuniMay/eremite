@@ -105,7 +105,16 @@ sample, the newest at the right:
   second.
 
 Each chart names its top, middle and base at its left, and its mean over the
-"now" window at its right. History has no rows of requests yet.
+"now" window at its right.
+
+Under the charts, each request that ran in the window has a row, in the order
+that the requests first ran: its number and model, a bar over the charts'
+columns in the prefill's color while it prefilled and in its model's color
+while it decoded or generated, and what it does now (prefill, decoding,
+generating or done). A triangle above the rows marks each column in which a
+request began to run. The rows scroll when there are more than the room
+holds. Under them are the time axis, at the window's quarters and "now", and
+a key of the colors.
 
 The other tabs' views and the footer's buttons are not built yet: each view
 says so, or why the server gives no status.
