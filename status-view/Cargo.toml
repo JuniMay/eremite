@@ -2,7 +2,7 @@
 name = "eremite-status-view"
 version = "0.1.0"
 edition = "2024"
-description = "What the terminal UI and the desktop app read of the server's status, and the samples of their history charts"
+description = "What the terminal UI and the desktop app read of the server's status, the samples of their history charts and their memory maps"
 publish = false
 
 [dependencies]

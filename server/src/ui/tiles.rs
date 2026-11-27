@@ -1,10 +1,8 @@
-//! The layout of the memory map: rectangles that tile an area, each with cells
-//! in proportion to its size. It is the squarified layout of Bruls, Huizing
-//! and van Wijk. Each row of rectangles goes along the shorter side of the
-//! room left. A rectangle joins the row while it makes the row's worst aspect
-//! ratio no worse. The module also draws the tiles. A model's tile holds its
-//! parts under its title.
+//! The layout of the memory map in cells: the shared squarified layout, with
+//! each rectangle's edges rounded to the cells' edges. The module also draws
+//! the tiles. A model's tile holds its parts under its title.
 
+use eremite_status_view::treemap::lay_out_squarified;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -28,63 +26,15 @@ pub const TITLE_TINT: f64 = 0.18;
 /// tile `area`. Each rectangle's cells follow its size. A size of 0, and one
 /// too small for a cell, gets an empty rectangle.
 pub fn lay_out_tiles(sizes: &[u64], area: Rect) -> Vec<Rect> {
-    let mut out = vec![Rect::new(area.x, area.y, 0, 0); sizes.len()];
-    let total: f64 = sizes.iter().map(|&size| size as f64).sum();
-    if total <= 0.0 || area.width == 0 || area.height == 0 {
-        return out;
-    }
-    let mut order: Vec<usize> = (0..sizes.len()).filter(|&i| sizes[i] > 0).collect();
-    order.sort_by(|&a, &b| sizes[b].cmp(&sizes[a]));
-    // The room left, in units where a cell is 1 wide.
-    let (mut x, mut y) = (0.0f64, 0.0f64);
-    let (mut width, mut height) = (
+    // The area in units where a cell is 1 wide.
+    let (width, height) = (
         area.width as f64,
         CELL_HEIGHT_IN_WIDTHS * area.height as f64,
     );
-    let scale = width * height / total;
-    // A row's worst ratio of length to thickness, along a side of the room.
-    let worst = |row: &[usize], sum: f64, side: f64| {
-        let thickness = sum / side;
-        row.iter()
-            .map(|&i| {
-                let length = sizes[i] as f64 * scale / thickness;
-                (thickness / length).max(length / thickness)
-            })
-            .fold(0.0, f64::max)
-    };
-    let mut i = 0;
-    while i < order.len() {
-        let side = width.min(height);
-        let (mut j, mut sum, mut best) = (i, 0.0, f64::INFINITY);
-        while j < order.len() {
-            let more = sum + sizes[order[j]] as f64 * scale;
-            let ratio = worst(&order[i..=j], more, side);
-            if ratio > best {
-                break;
-            }
-            (best, sum, j) = (ratio, more, j + 1);
-        }
-        let thickness = sum / side;
-        let mut along = 0.0;
-        for &k in &order[i..j] {
-            let length = sizes[k] as f64 * scale / thickness;
-            out[k] = if width >= height {
-                round_to_cells(area, (x, y + along), (thickness, length))
-            } else {
-                round_to_cells(area, (x + along, y), (length, thickness))
-            };
-            along += length;
-        }
-        if width >= height {
-            x += thickness;
-            width -= thickness;
-        } else {
-            y += thickness;
-            height -= thickness;
-        }
-        i = j;
-    }
-    out
+    lay_out_squarified(sizes, width, height)
+        .into_iter()
+        .map(|rect| round_to_cells(area, (rect.x, rect.y), (rect.width, rect.height)))
+        .collect()
 }
 
 /// Returns the cells of `area` that a rectangle covers. The rectangle starts
