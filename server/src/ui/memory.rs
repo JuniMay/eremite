@@ -1,9 +1,9 @@
 //! The view 2 Memory: the Mac's installed memory as a map of tiles. Each
 //! tile's area follows its bytes. Each model is a tile under its name, with
 //! its weights, experts, workspace and states inside it. Beside the models
-//! are the server's other memory, other programs, the file cache that the
-//! system keeps, the free file cache (the rest of the file cache, which counts
-//! as free), the reserve and the free memory.
+//! are the server's other memory, other programs, the file cache from before
+//! the server started, which it leaves to the system, the reclaimable file
+//! cache above it, which counts as available, the reserve and the free memory.
 
 use eremite_status_view::memory::{MemoryTile, TileKind, list_memory_tiles};
 use ratatui::buffer::Buffer;
@@ -24,9 +24,10 @@ const ROWS_ABOVE_MAP: u16 = 2;
 const ROWS_UNDER_MAP: u16 = 2;
 /// The fewest columns and rows in which the view draws the map.
 const LEAST_MAP_AREA: (u16, u16) = (20, 8);
-/// The share of the free memory's color in the free file cache's color:
-/// halfway, as the free file cache is both.
-const FREE_FILE_CACHE_TONE_SHARE: f64 = 0.5;
+/// The share of the free memory's color in the reclaimable file cache's
+/// color: halfway, as the reclaimable file cache is file cache that counts as
+/// available.
+const RECLAIMABLE_FILE_CACHE_TONE_SHARE: f64 = 0.5;
 
 /// Draws 2 Memory in `area`: the line of the figures that the map does not
 /// show, the map, the colors, and the tiles too small for a label. The model
@@ -164,7 +165,9 @@ fn find_tone(theme: &Theme, kind: TileKind) -> Rgb {
         TileKind::GuardPool => theme.sources[1],
         TileKind::OtherPrograms => theme.label,
         TileKind::FileCache => theme.rule,
-        TileKind::FreeFileCache => mix(theme.rule, theme.faint, FREE_FILE_CACHE_TONE_SHARE),
+        TileKind::ReclaimableFileCache => {
+            mix(theme.rule, theme.faint, RECLAIMABLE_FILE_CACHE_TONE_SHARE)
+        }
         TileKind::Reserve => theme.green,
         TileKind::Free => theme.faint,
     }
@@ -277,11 +280,13 @@ mod tests {
             "weights 15.2 GiB",
             "other programs 17.7 GiB",
             "file cache 15.0 GiB",
-            "free file cache 15.0 GiB",
             "reserve 10.0 GiB",
         ] {
             assert!(screen.contains(name), "{name}:\n{screen}");
         }
+        // a name too long for its tile's width has its size under it
+        let (x, y) = find_tile(&buf, "reclaimable file cache");
+        assert_eq!(find_in_row(&buf, y + 1, "15.0 GiB"), Some(x), "{screen}");
         // the chosen model's title on the accent, the other's on a gray
         let (x, y) = find_tile(&buf, "qwen3.8-27b");
         assert_eq!(buf[(x, y)].bg, DARK.color(DARK.accent));
@@ -300,7 +305,7 @@ mod tests {
         assert!(
             key.starts_with(
                 " ■ weights   ■ experts   ■ workspace   ■ states   ■ other server memory   \
-                 ■ other programs   ■ file cache   ■ free file cache   ■ reserve   □ free"
+                 ■ other programs   ■ file cache   ■ reclaimable file cache   ■ reserve   □ free"
             ),
             "{key}"
         );

@@ -167,8 +167,8 @@ incompressible anonymous pages so OS file cache cannot grow into it. The guard
 pool yields synchronously whenever eremite allocates memory, and sheds chunks
 immediately when another program pushes available memory below `reserve`, when
 macOS signals memory pressure, or when eremite's own pages compress. The memory
-view shows the pre-existing floor as file cache, the rest as free file cache,
-and active guard memory as guard pool.
+view shows the pre-existing floor as file cache, the rest as reclaimable file
+cache, and active guard memory as guard pool.
 
 DeepSeek V4.1 Flash always enables lossless packed state rows (exact FP4 +
 scales in about 28% of BF16's bytes) and dependency-pruned prefills whenever
