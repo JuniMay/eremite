@@ -1,6 +1,7 @@
 //! eremite's desktop app: a window that shows what the server does, with the
 //! same views as the server's terminal UI.
 
+mod feed;
 mod settings;
 mod theme;
 mod window;
@@ -21,7 +22,7 @@ const WINDOW_MIN_WIDTH: f32 = 860.0;
 /// The smallest height at which the views still show their charts.
 const WINDOW_MIN_HEIGHT: f32 = 560.0;
 
-/// Opens the app's window, centered on the main screen. The window is for the
+/// Opens the app's window, centered on the main screen. The window reads the
 /// server of the settings file that the command line names after --config,
 /// else the server's default settings file.
 fn open_main_window(cx: &mut App) {
@@ -43,7 +44,7 @@ fn open_main_window(cx: &mut App) {
         }),
         ..Default::default()
     };
-    cx.open_window(options, |_, cx| cx.new(|_| MainWindow::new(settings)))
+    cx.open_window(options, |_, cx| cx.new(|cx| MainWindow::new(settings, cx)))
         .expect("the window opens");
     cx.activate(true);
 }

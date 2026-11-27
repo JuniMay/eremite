@@ -6,9 +6,17 @@ description = "eremite's desktop app: a window with the server's status, and a m
 publish = false
 
 [dependencies]
-# The server's settings file.
+# What the window reads of each model's status, and the samples of its history
+# charts, shared with the server's terminal UI.
+eremite-status-view = { path = "../status-view" }
+# The channel that carries the feed's readings to the window.
+futures = "0.3"
+# The server's settings file and its status.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The requests to the server: plain HTTP to the server's own address, so no
+# TLS.
+ureq = { version = "3", default-features = false }
 # The window, its views and their drawing: Zed's GPU-accelerated UI framework.
 # runtime_shaders: its Metal shaders compile when the app starts, as the
 # engine's kernels do, so a build needs no Metal toolchain.
