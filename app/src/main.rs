@@ -5,6 +5,7 @@ mod bar;
 mod chart;
 mod feed;
 mod history;
+mod jobs;
 mod memory;
 mod models;
 mod overview;

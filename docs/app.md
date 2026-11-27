@@ -142,9 +142,22 @@ Models shows one model at a time. A row of chips names each model, in its
 color, with what it does now: loading, not loaded, failed to load, idle,
 prefill, decoding, generating or held. A model that is not loaded has a ring
 for a dot. Arrows slide the row by one chip when it holds more chips than fit.
-A click on a chip chooses its model. At the row's right stands the memory of
-the chosen model's states; resting the pointer on it adds the model's state
-room.
+A click on a chip chooses its model. The view follows the model's `kind` in
+the status.
+
+A model that makes images, videos or transcripts shows its jobs:
+
+- for a model that makes images or videos, its figures since the start, which
+  the engine counts: what it made, and its mean seconds for each image or
+  video and for each step, which resting the pointer on them names;
+- the job that runs: its number, how many of its images or videos are done,
+  and its stages: the prompt, then each denoising step, done in the model's
+  color, running in a tint of it, and to come on the track. Resting the
+  pointer on a stage names it;
+- the jobs that wait, each with what it asks for.
+
+Another model shows the memory of its states at the row's right; resting the
+pointer on it adds the model's state room.
 
 Under the chips is the tree of the model's sessions along the token positions,
 the terminal UI's tree (`status-view/`):

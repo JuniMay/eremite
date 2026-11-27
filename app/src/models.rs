@@ -1,14 +1,14 @@
 //! The Models tab: one model at a time. A row of chips names each model, in
 //! its color, with what it does; arrows slide the row when it holds more
-//! chips than fit, and the chosen model's states' memory stands at its right.
-//! Under it is the tree of the model's sessions along the token positions,
-//! the terminal UI's tree. A run that several sessions share is dark, and
-//! thicker for more sessions, up to a ceiling. A session's own run is in the
-//! accent while a request runs in it, and gray while it is idle. A ring marks
-//! where runs part, and a tick each session's latest prompt-end snapshot. A
-//! label at each session's end chooses the session, and opens its panel
-//! beside the tree. Resting the pointer on a run, a tick or a label tells its
-//! details.
+//! chips than fit. A model that makes images, videos or transcripts shows its
+//! jobs (jobs.rs). Another shows its states' memory at the row's right, and
+//! under it the tree of its sessions along the token positions, the terminal
+//! UI's tree. A run that several sessions share is dark, and thicker for more
+//! sessions, up to a ceiling. A session's own run is in the accent while a
+//! request runs in it, and gray while it is idle. A ring marks where runs
+//! part, and a tick each session's latest prompt-end snapshot. A label at each
+//! session's end chooses the session, and opens its panel beside the tree.
+//! Resting the pointer on a run, a tick or a label tells its details.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -23,6 +23,7 @@ use gpui::{
 };
 
 use crate::feed::{ServedModel, ServerStatus};
+use crate::jobs::render_jobs;
 use crate::session_panel::{TextMode, render_session_panel};
 use crate::text::{format_count, format_duration, render_message};
 use crate::theme;
@@ -153,14 +154,20 @@ pub fn render_models<V: 'static>(
                         .min_w_0()
                         .child(render_chips(status, choice, choice_of, cx)),
                 )
-                .child(render_states_memory(&status.models[model].status)),
+                .when(!status.models[model].kind.makes_jobs(), |row| {
+                    row.child(render_states_memory(&status.models[model].status))
+                }),
         )
-        .child(render_states(
-            &status.models[model].status,
-            (choice, choice_of),
-            (text, scroll),
-            cx,
-        ))
+        .child(if status.models[model].kind.makes_jobs() {
+            render_jobs(&status.models[model], model)
+        } else {
+            render_states(
+                &status.models[model].status,
+                (choice, choice_of),
+                (text, scroll),
+                cx,
+            )
+        })
         .into_any_element()
 }
 

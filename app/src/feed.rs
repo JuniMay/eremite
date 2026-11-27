@@ -13,14 +13,42 @@ use serde::Deserialize;
 
 use crate::settings::ServerSettings;
 
+/// What a served model does, as the server's status names it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// It answers the chat endpoints with text.
+    #[default]
+    Chat,
+    /// It answers questions with decisions, and generates no text.
+    Decision,
+    /// It generates and edits images.
+    Image,
+    /// It generates videos with sound.
+    Video,
+    /// It transcribes and translates audio.
+    Transcription,
+    /// A kind that this app does not know.
+    #[serde(other)]
+    Other,
+}
+
+impl Kind {
+    /// Returns whether a model of this kind works in jobs, which the Models
+    /// tab shows, rather than in sessions.
+    pub fn makes_jobs(self) -> bool {
+        matches!(self, Kind::Image | Kind::Video | Kind::Transcription)
+    }
+}
+
 /// A served model, as the server's status gives it.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ServedModel {
     /// The name that requests give in `model`.
     pub id: String,
-    /// What the model does: chat, decision, image, video or transcription.
-    pub kind: String,
+    /// What the model does.
+    pub kind: Kind,
     /// What the model does now.
     pub status: ModelStatus,
 }
@@ -212,7 +240,8 @@ mod tests {
         assert_eq!(status.windows.history, 60.0);
         assert_eq!(status.control.state, "running");
         assert_eq!(status.models.len(), 2);
-        assert_eq!(status.models[1].kind, "image");
+        assert_eq!(status.models[1].kind, Kind::Image);
+        assert!(Kind::Image.makes_jobs() && !Kind::Chat.makes_jobs());
         assert!(status.models[0].status.loaded);
         assert_eq!(status.count_requests(Activity::Waiting, false), 1);
         assert_eq!(status.count_requests(Activity::Waiting, true), 1);
