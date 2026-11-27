@@ -7,6 +7,8 @@
 #   make server         build/eremite-server, the HTTP server in server/
 #   make server-test    run the server's tests; those that need model files
 #                       run when EREMITE_CHECKPOINT names a checkpoint
+#   make app            build/eremite-app, the desktop app in app/
+#   make app-test       run the desktop app's tests
 #   make format         format the sources in place with clang-format and
 #                       rustfmt
 #   make format-check   fail if clang-format or rustfmt would change a source
@@ -95,7 +97,7 @@ TEST_CFLAGS =
 
 FORMAT_SRC = $(shell find src tests -name '*.c' -o -name '*.m' -o -name '*.h' 2>/dev/null)
 
-.PHONY: all test gpu-test server server-test format format-check clean
+.PHONY: all test gpu-test server server-test app app-test format format-check clean
 all: $(LIB) $(CLI) $(TESTS) $(TIME_LIMIT) compile_commands.json
 
 # Each compiled file writes its entry of the compilation database beside its
@@ -163,15 +165,32 @@ server-test: $(LIB) $(TIME_LIMIT) $(BUILD)/eremite-server
 	$(TIME_LIMIT) $(TEST_SECONDS) $(CARGO) test --release --locked --manifest-path status-view/Cargo.toml --target-dir $(BUILD)/cargo
 	$(TIME_LIMIT) $(TEST_SECONDS) $(CARGO) test --release --locked --manifest-path server/Cargo.toml --target-dir $(BUILD)/cargo
 
+# The desktop app, in Rust with GPUI. It reads the server over HTTP and links
+# no engine code, so it needs neither build/liberemite.a nor the server. It
+# shares build/cargo with the server.
+APP := $(wildcard app/Cargo.toml)
+APP_INPUTS := $(if $(APP),app/Cargo.toml app/Cargo.lock $(shell find app/src -name '*.rs')) $(STATUS_VIEW_INPUTS)
+
+$(BUILD)/eremite-app: $(APP_INPUTS)
+	$(CARGO) build --release --locked --manifest-path app/Cargo.toml --target-dir $(BUILD)/cargo
+	cp $(BUILD)/cargo/release/eremite-app $@.new && mv -f $@.new $@
+
+app: $(BUILD)/eremite-app
+
+app-test:
+	$(CARGO) test --release --locked --manifest-path app/Cargo.toml --target-dir $(BUILD)/cargo
+
 format:
 	$(if $(FORMAT_SRC),clang-format -i $(FORMAT_SRC))
 	$(if $(SERVER),$(CARGO) fmt --manifest-path server/Cargo.toml)
 	$(if $(STATUS_VIEW),$(CARGO) fmt --manifest-path status-view/Cargo.toml)
+	$(if $(APP),$(CARGO) fmt --manifest-path app/Cargo.toml)
 
 format-check:
 	$(if $(FORMAT_SRC),clang-format --dry-run --Werror $(FORMAT_SRC))
 	$(if $(SERVER),$(CARGO) fmt --check --manifest-path server/Cargo.toml)
 	$(if $(STATUS_VIEW),$(CARGO) fmt --check --manifest-path status-view/Cargo.toml)
+	$(if $(APP),$(CARGO) fmt --check --manifest-path app/Cargo.toml)
 
 clean:
 	rm -rf $(BUILD) compile_commands.json

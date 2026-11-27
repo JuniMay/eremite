@@ -151,6 +151,11 @@ and web search. `skills/README.md` describes eremite's agent skills.
 `~/.local/share/eremite/searxng`, the server's default `searxng_dir`. It needs
 git and Python 3.10 or later, and downloads about 100 MB.
 
+## App
+
+`make app` builds `build/eremite-app`, eremite's desktop app: a window with
+the views of the server's terminal UI. `docs/app.md` describes it.
+
 ## Credits
 
 eremite was inspired by [ds4](https://github.com/antirez/ds4), antirez's

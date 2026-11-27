@@ -1,0 +1,12 @@
+[package]
+name = "eremite-app"
+version = "0.1.0"
+edition = "2024"
+description = "eremite's desktop app: a window with the server's status, and a menu bar item"
+publish = false
+
+[dependencies]
+# The window, its views and their drawing: Zed's GPU-accelerated UI framework.
+# runtime_shaders: its Metal shaders compile when the app starts, as the
+# engine's kernels do, so a build needs no Metal toolchain.
+gpui = { version = "=0.2.2", features = ["runtime_shaders"] }

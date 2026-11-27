@@ -1,0 +1,47 @@
+//! eremite's desktop app: a window that shows what the server does, with the
+//! same views as the server's terminal UI.
+
+mod theme;
+mod window;
+
+use gpui::{
+    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px,
+    size,
+};
+
+use window::MainWindow;
+
+/// The window's first size: room for the memory map and the history charts.
+const WINDOW_WIDTH: f32 = 1040.0;
+/// The window's first height.
+const WINDOW_HEIGHT: f32 = 700.0;
+/// The smallest width at which the tab row and the footer still fit.
+const WINDOW_MIN_WIDTH: f32 = 860.0;
+/// The smallest height at which the views still show their charts.
+const WINDOW_MIN_HEIGHT: f32 = 560.0;
+
+/// Opens the app's window, centered on the main screen.
+fn open_main_window(cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("eremite".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(
+                theme::TRAFFIC_LIGHT_LEFT,
+                theme::TRAFFIC_LIGHT_TOP,
+            )),
+        }),
+        ..Default::default()
+    };
+    cx.open_window(options, |_, cx| cx.new(|_| MainWindow::new()))
+        .expect("the window opens");
+    cx.activate(true);
+}
+
+/// Starts the app and opens its window. The app runs until it quits.
+fn main() {
+    Application::new().run(open_main_window);
+}
