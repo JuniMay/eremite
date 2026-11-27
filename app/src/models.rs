@@ -6,21 +6,24 @@
 //! thicker for more sessions, up to a ceiling. A session's own run is in the
 //! accent while a request runs in it, and gray while it is idle. A ring marks
 //! where runs part, and a tick each session's latest prompt-end snapshot. A
-//! label at each session's end chooses the session. Resting the pointer on a
-//! run, a tick or a label tells its details.
+//! label at each session's end chooses the session, and opens its panel
+//! beside the tree. Resting the pointer on a run, a tick or a label tells its
+//! details.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use eremite_status_view::session::SessionText;
 use eremite_status_view::status::{Activity, ModelStatus, Phase, Session};
 use eremite_status_view::tree::build_session_tree;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, FontWeight, IntoElement, ParentElement,
-    PathBuilder, Pixels, ShapedLine, SharedString, Stateful, Styled, TextStyle, Window, canvas,
-    div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    PathBuilder, Pixels, ScrollHandle, ShapedLine, SharedString, Stateful, Styled, TextStyle,
+    Window, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 use crate::feed::{ServedModel, ServerStatus};
+use crate::session_panel::{TextMode, render_session_panel};
 use crate::text::{format_count, format_duration, render_message};
 use crate::theme;
 use crate::tooltip::show_on_hover;
@@ -33,9 +36,6 @@ const CHIP_HEIGHT: f32 = 26.0;
 const CHIP_DOT_SIZE: f32 = 8.0;
 /// The width of an arrow button beside the chips.
 const ARROW_WIDTH: f32 = 24.0;
-/// The share of an arrow button's look that shows while it cannot slide the
-/// chips further.
-const DISABLED_OPACITY: f32 = 0.3;
 /// The height of a row of the tree: a session's label, and a shared run's
 /// note above its line.
 const TREE_ROW_HEIGHT: f32 = 48.0;
@@ -98,14 +98,36 @@ pub struct ModelsChoice {
     pub first_chip: usize,
     /// The number of the chosen session. None chooses the session used last.
     pub session: Option<u64>,
+    /// Whether the session panel is closed.
+    pub panel_closed: bool,
+    /// How the session panel shows the session's text.
+    pub text_mode: TextMode,
+    /// The session whose state the next click on its delete button deletes.
+    pub delete_armed: Option<u64>,
+    /// The session whose state the window asks the server to delete.
+    pub delete_asked: Option<u64>,
 }
 
-/// Returns the Models tab of `status`, with what `choice` chose. A click
-/// changes the choice that `choice_of` finds in the window's view `V`.
+impl ModelsChoice {
+    /// Chooses the model at `index`: another model shows the session that it
+    /// used last, and forgets a delete that a first click armed.
+    pub fn choose_model(&mut self, index: usize) {
+        if self.model != index {
+            self.model = index;
+            self.session = None;
+            self.delete_armed = None;
+        }
+    }
+}
+
+/// Returns the Models tab of `status`, with what `choice` chose. `text` is the
+/// chosen model's session text, once the server answered, and `scroll` keeps
+/// its messages' scroll. A click changes the choice that `choice_of` finds in
+/// the window's view `V`.
 pub fn render_models<V: 'static>(
     status: &ServerStatus,
-    choice: ModelsChoice,
-    choice_of: fn(&mut V) -> &mut ModelsChoice,
+    (choice, choice_of): (ModelsChoice, fn(&mut V) -> &mut ModelsChoice),
+    (text, scroll): (Option<&SessionText>, &ScrollHandle),
     cx: &mut Context<V>,
 ) -> AnyElement {
     let Some(last) = status.models.len().checked_sub(1) else {
@@ -135,8 +157,8 @@ pub fn render_models<V: 'static>(
         )
         .child(render_states(
             &status.models[model].status,
-            choice.session,
-            choice_of,
+            (choice, choice_of),
+            (text, scroll),
             cx,
         ))
         .into_any_element()
@@ -160,11 +182,7 @@ fn render_chips<V: 'static>(
         .map(|(index, model)| {
             render_chip(index, model, index == choice.model).on_click(cx.listener(
                 move |view, _: &ClickEvent, _, cx| {
-                    let choice = choice_of(view);
-                    if choice.model != index {
-                        choice.model = index;
-                        choice.session = None;
-                    }
+                    choice_of(view).choose_model(index);
                     cx.notify();
                 },
             ))
@@ -190,7 +208,7 @@ fn render_chips<V: 'static>(
                         cx.notify();
                     },
                 )),
-                None => arrow.opacity(DISABLED_OPACITY),
+                None => arrow.opacity(theme::DISABLED_OPACITY),
             }
         };
     let earlier = slide("earlier-models", "‹", first.checked_sub(1), cx);
@@ -305,19 +323,38 @@ fn render_states_memory(status: &ModelStatus) -> impl IntoElement {
 }
 
 /// Returns the States of the model of `status`: the tree of its sessions with
-/// its axis, or a note while it has no sessions. `session` is the chosen
-/// session's number.
+/// its axis, and the chosen session's panel beside it unless it is closed; or
+/// a note while the model has no sessions.
 fn render_states<V: 'static>(
     status: &ModelStatus,
-    session: Option<u64>,
-    choice_of: fn(&mut V) -> &mut ModelsChoice,
+    (choice, choice_of): (ModelsChoice, fn(&mut V) -> &mut ModelsChoice),
+    (text, scroll): (Option<&SessionText>, &ScrollHandle),
     cx: &mut Context<V>,
 ) -> AnyElement {
     if status.sessions.is_empty() {
-        render_message("No sessions yet".into())
-    } else {
-        render_tree(status, session, choice_of, cx).into_any_element()
+        return render_message("No sessions yet".into());
     }
+    let tree = render_tree(status, choice.session, choice_of, cx);
+    let chosen = find_chosen_session(&status.sessions, choice.session);
+    let panel = match chosen.filter(|_| !choice.panel_closed) {
+        Some(index) => Some(render_session_panel(
+            status,
+            index,
+            text,
+            scroll,
+            (choice, choice_of),
+            cx,
+        )),
+        None => None,
+    };
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .gap(theme::GAP)
+        .child(div().flex_1().min_w_0().flex().flex_col().child(tree))
+        .children(panel)
+        .into_any_element()
 }
 
 /// A run of the tree as the canvas paints it.
@@ -510,7 +547,7 @@ fn shape_axis_name(name: &str, style: &TextStyle, window: &Window) -> ShapedLine
 /// Returns the index of the session with the number `chosen` in `sessions`.
 /// Without a choice, or once that session is gone, it is the session used
 /// last.
-fn find_chosen_session(sessions: &[Session], chosen: Option<u64>) -> Option<usize> {
+pub fn find_chosen_session(sessions: &[Session], chosen: Option<u64>) -> Option<usize> {
     chosen
         .and_then(|number| sessions.iter().position(|session| session.number == number))
         .or_else(|| {
@@ -582,7 +619,7 @@ fn render_tree<V: 'static>(
     chosen: Option<u64>,
     choice_of: fn(&mut V) -> &mut ModelsChoice,
     cx: &mut Context<V>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<V> {
     let look = lay_out_tree(status);
     let chosen = find_chosen_session(&status.sessions, chosen);
     let span = look.span as f32;
@@ -659,7 +696,10 @@ fn render_tree<V: 'static>(
                 .block_mouse_except_scroll()
                 .on_hover(show_on_hover(describe_session_tip(status, index)))
                 .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                    choice_of(view).session = Some(number);
+                    let choice = choice_of(view);
+                    choice.session = Some(number);
+                    choice.panel_closed = false;
+                    choice.delete_armed = None;
                     cx.notify();
                 }))
         })
@@ -834,6 +874,23 @@ mod tests {
     /// Returns the test's status.
     fn status() -> ModelStatus {
         serde_json::from_str(STATUS).expect("the worker's form")
+    }
+
+    /// Another model shows the session that it used last, and forgets a
+    /// delete that a first click armed, as another session does: back on the
+    /// first model, its session asks for two clicks again.
+    #[test]
+    fn choosing_another_model_forgets_an_armed_delete() {
+        let mut choice = ModelsChoice {
+            session: Some(3),
+            delete_armed: Some(3),
+            ..ModelsChoice::default()
+        };
+        choice.choose_model(0);
+        assert_eq!(choice.delete_armed, Some(3), "the same model keeps it");
+        choice.choose_model(1);
+        assert_eq!((choice.model, choice.session), (1, None));
+        assert_eq!(choice.delete_armed, None);
     }
 
     #[test]

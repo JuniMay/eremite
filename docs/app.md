@@ -167,5 +167,25 @@ the terminal UI's tree (`status-view/`):
   the next mark, as the app measures the numbers' text. The tree scrolls when
   its rows are more than the room holds.
 
+Beside the tree, a panel shows the chosen session, as its state holds it
+(`GET /v1/models/{id}/sessions/{session}`, in `docs/server.md`). The app asks
+for it again when the session's tokens change:
+
+- its number and GiB, a switch between Formatted and Raw, and a bar of how
+  much of the model's context window its tokens fill;
+- its text in a monospaced font, the newest first and earlier text above.
+  Formatted, each message has its role and its token positions, its runs of
+  text as they read, and every other special token as a pill, such as the
+  start of thinking or a tool's result; the tags between two runs share a
+  row. Raw, the text reads as the session's tokens do, with every special
+  token in place, the roles' tokens too;
+- Copy, which copies the text as the panel shows it, and does nothing before
+  the text arrived; and Delete state, which deletes the session's state from
+  memory after a second click, and does nothing for a session that a request
+  runs in. Choosing another session or model forgets the first click.
+
+The panel closes with its × button; a click on a session's label opens it
+again.
+
 The other tabs' views and the footer's buttons are not built yet: each view
 says so, or why the server gives no status.

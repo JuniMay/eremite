@@ -91,6 +91,8 @@ pub const DECODING_TINT: u32 = ACCENT_TINT;
 /// The reads from the SSD, in the charts: the color of an expert read from
 /// the SSD in the terminal UI.
 pub const SSD: u32 = 0xEE5A52;
+/// The share of a control's look that shows while it does nothing.
+pub const DISABLED_OPACITY: f32 = 0.3;
 /// The track behind a bar or a column: black at 5%.
 pub const TRACK: u32 = 0x0000000D;
 

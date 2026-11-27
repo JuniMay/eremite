@@ -10,19 +10,20 @@ use eremite_status_view::status::Activity;
 use futures::StreamExt;
 use gpui::{
     AnyElement, ClickEvent, Context, DispatchPhase, FontWeight, IntoElement, MouseExitEvent,
-    MouseMoveEvent, ParentElement, Pixels, Render, SharedString, Size, Styled, Task, Window,
-    canvas, div, prelude::*, rgb, rgba,
+    MouseMoveEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString, Size, Styled, Task,
+    Window, canvas, div, prelude::*, rgb, rgba,
 };
 
-use crate::feed::{Reading, ServerStatus, start_feed};
+use crate::feed::{Reading, ServerStatus, ask_session_text, ask_to_delete_session, start_feed};
 use crate::history;
 use crate::memory;
-use crate::models::{self, ModelsChoice};
+use crate::models::{self, ModelsChoice, find_chosen_session};
 use crate::overview;
 use crate::settings::ServerSettings;
 use crate::text::render_message;
 use crate::theme;
 use crate::tooltip::{hide_tooltip, note_pointer_move, render_tooltips};
+use eremite_status_view::session::SessionText;
 
 /// A view of the window's tab row.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,6 +78,18 @@ pub struct MainWindow {
     samples: Option<Samples>,
     /// What the Models tab chose.
     models: ModelsChoice,
+    /// The server's settings, for the requests that the views ask for.
+    settings: Option<ServerSettings>,
+    /// The text of the session that the Models tab shows, with its model's
+    /// name, once the server answered.
+    session_text: Option<(String, SessionText)>,
+    /// The model, the session and the session's tokens whose text the window
+    /// asked for last.
+    text_asked: Option<(String, u64, u64)>,
+    /// The task that asks for a session's text.
+    _text_task: Option<Task<()>>,
+    /// The scroll of the session panel's messages.
+    session_scroll: ScrollHandle,
     /// The memory map's size in the last frame, at which the Memory tab lays
     /// out its tiles.
     memory_map_size: Rc<Cell<Size<Pixels>>>,
@@ -96,12 +109,18 @@ impl MainWindow {
             trouble: None,
             samples: None,
             models: ModelsChoice::default(),
+            settings: None,
+            session_text: None,
+            text_asked: None,
+            _text_task: None,
+            session_scroll: ScrollHandle::new(),
             memory_map_size: Rc::new(Cell::new(Size::default())),
             _feed: None,
         };
         match settings {
             Ok(settings) => {
                 view.address = Some(settings.address.clone());
+                view.settings = Some(settings.clone());
                 let mut readings = start_feed(settings);
                 view._feed = Some(cx.spawn(async move |window, cx| {
                     while let Some(reading) = readings.next().await {
@@ -142,6 +161,71 @@ impl MainWindow {
             }
             Reading::Unreachable(reason) => self.trouble = Some(reason),
         }
+    }
+
+    /// Asks the server for the text of the session that the Models tab shows,
+    /// when its model, the session or its tokens changed since the last ask.
+    /// The newest messages of a new session show first.
+    fn ask_shown_session_text(&mut self, cx: &mut Context<Self>) {
+        let (Some(status), Some(settings)) = (&self.status, &self.settings) else {
+            return;
+        };
+        if self.tab != Tab::Models || self.models.panel_closed {
+            return;
+        }
+        let Some(model) = status.models.get(self.models.model) else {
+            return;
+        };
+        let sessions = &model.status.sessions;
+        let Some(index) = find_chosen_session(sessions, self.models.session) else {
+            return;
+        };
+        let session = &sessions[index];
+        let asked = (model.id.clone(), session.number, session.tokens);
+        if self.text_asked.as_ref() == Some(&asked) {
+            return;
+        }
+        let new_session = self
+            .text_asked
+            .as_ref()
+            .is_none_or(|(id, number, _)| (id, *number) != (&asked.0, asked.1));
+        self.text_asked = Some(asked);
+        let (settings, id, number) = (settings.clone(), model.id.clone(), session.number);
+        self._text_task = Some(cx.spawn(async move |window, cx| {
+            let fetch_id = id.clone();
+            let text = cx
+                .background_spawn(async move { ask_session_text(&settings, &fetch_id, number) })
+                .await;
+            let _ = window.update(cx, |window, cx| {
+                if let Ok(text) = text {
+                    window.session_text = Some((id, text));
+                    if new_session {
+                        window.session_scroll.scroll_to_bottom();
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Asks the server to delete the state that the session panel asked to
+    /// delete, if it asked.
+    fn send_asked_deletion(&mut self, cx: &mut Context<Self>) {
+        let Some(number) = self.models.delete_asked.take() else {
+            return;
+        };
+        let (Some(status), Some(settings)) = (&self.status, &self.settings) else {
+            return;
+        };
+        let Some(model) = status.models.get(self.models.model) else {
+            return;
+        };
+        let (settings, id) = (settings.clone(), model.id.clone());
+        cx.background_spawn(async move {
+            // A failed deletion leaves the session in the tree, which shows it.
+            let _ = ask_to_delete_session(&settings, &id, number);
+        })
+        .detach();
     }
 
     /// Returns what the header's right side says of the server: whether it
@@ -251,7 +335,18 @@ impl MainWindow {
                 }
                 Tab::History => return history::render_history(status, samples),
                 Tab::Models => {
-                    return models::render_models(status, self.models, find_models_choice, cx);
+                    let model = status.models.get(self.models.model).map(|model| &model.id);
+                    let text = self
+                        .session_text
+                        .as_ref()
+                        .filter(|(id, _)| Some(id) == model)
+                        .map(|(_, text)| text);
+                    return models::render_models(
+                        status,
+                        (self.models, find_models_choice),
+                        (text, &self.session_scroll),
+                        cx,
+                    );
                 }
                 Tab::Library => {}
             }
@@ -358,6 +453,8 @@ impl Render for MainWindow {
         // The space above a view's first row: with the room under the tabs in
         // the header, it keeps the first row a gap below the tabs.
         let view_top = theme::GAP - (theme::HEADER_HEIGHT - theme::CONTROL_HEIGHT) / 2.0;
+        self.ask_shown_session_text(cx);
+        self.send_asked_deletion(cx);
         div()
             .size_full()
             .flex()
