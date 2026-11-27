@@ -1,0 +1,12 @@
+[package]
+name = "eremite-status-view"
+version = "0.1.0"
+edition = "2024"
+description = "What the terminal UI and the desktop app read of the server's status, and the samples of their history charts"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
