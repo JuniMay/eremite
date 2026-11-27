@@ -1,5 +1,5 @@
 //! The text that the views share: a section's label, a view's message, and
-//! figures written as the terminal UI writes them.
+//! figures and durations written as the terminal UI writes them.
 
 use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, rgb};
 
@@ -39,6 +39,23 @@ pub fn format_gib(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / GIB)
 }
 
+/// Returns `seconds` in words of the largest units: "45 s", "3 min",
+/// "1 h 02 min" or "2 d 03 h".
+pub fn format_duration(seconds: u64) -> String {
+    /// The seconds of a minute.
+    const MINUTE: u64 = 60;
+    /// The seconds of an hour.
+    const HOUR: u64 = 60 * MINUTE;
+    /// The seconds of a day.
+    const DAY: u64 = 24 * HOUR;
+    match seconds {
+        s if s < MINUTE => format!("{s} s"),
+        s if s < HOUR => format!("{} min", s / MINUTE),
+        s if s < DAY => format!("{} h {:02} min", s / HOUR, s % HOUR / MINUTE),
+        s => format!("{} d {:02} h", s / DAY, s % DAY / HOUR),
+    }
+}
+
 /// Returns `count`, rounded, with commas between its thousands.
 pub fn format_count(count: f64) -> String {
     /// The digits between two commas: a thousand's.
@@ -71,5 +88,14 @@ mod tests {
     fn figures_read_as_the_terminal_ui_writes_them() {
         assert_eq!(format_percent(0.874), "87%");
         assert_eq!(format_gib(3 << 29), "1.5");
+    }
+
+    /// A duration reads in its two largest units.
+    #[test]
+    fn a_duration_reads_in_its_largest_units() {
+        assert_eq!(format_duration(45), "45 s");
+        assert_eq!(format_duration(3 * 60 + 20), "3 min");
+        assert_eq!(format_duration(3600 + 2 * 60), "1 h 02 min");
+        assert_eq!(format_duration(2 * 86400 + 3 * 3600), "2 d 03 h");
     }
 }

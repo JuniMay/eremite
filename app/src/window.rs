@@ -15,9 +15,10 @@ use gpui::{
 use crate::feed::{Reading, ServerStatus, start_feed};
 use crate::history;
 use crate::memory;
+use crate::models::{self, ModelsChoice};
 use crate::overview;
 use crate::settings::ServerSettings;
-use crate::text::render_message;
+use crate::text::{format_duration, render_message};
 use crate::theme;
 
 /// A view of the window's tab row.
@@ -71,6 +72,8 @@ pub struct MainWindow {
     trouble: Option<String>,
     /// The samples of the history window, from the server's answers.
     samples: Option<Samples>,
+    /// What the Models tab chose.
+    models: ModelsChoice,
     /// The task that takes the feed's readings. The feed stops with it.
     _feed: Option<Task<()>>,
 }
@@ -86,6 +89,7 @@ impl MainWindow {
             status: None,
             trouble: None,
             samples: None,
+            models: ModelsChoice::default(),
             _feed: None,
         };
         match settings {
@@ -240,13 +244,16 @@ impl MainWindow {
     }
 
     /// Returns the chosen tab's view, or why the server gives no status.
-    fn render_view(&self) -> AnyElement {
+    fn render_view(&self, cx: &mut Context<Self>) -> AnyElement {
         if let (None, Some(status), Some(samples)) = (&self.trouble, &self.status, &self.samples) {
             match self.tab {
                 Tab::Overview => return overview::render_overview(status, samples),
                 Tab::Memory => return memory::render_memory(status),
                 Tab::History => return history::render_history(status, samples),
-                Tab::Models | Tab::Library => {}
+                Tab::Models => {
+                    return models::render_models(status, self.models, find_models_choice, cx);
+                }
+                Tab::Library => {}
             }
         }
         let text = match (&self.trouble, &self.status) {
@@ -294,21 +301,9 @@ impl MainWindow {
     }
 }
 
-/// Returns `seconds` in words of the largest units: "45 s", "3 min",
-/// "1 h 02 min" or "2 d 03 h".
-fn format_duration(seconds: u64) -> String {
-    /// The seconds of a minute.
-    const MINUTE: u64 = 60;
-    /// The seconds of an hour.
-    const HOUR: u64 = 60 * MINUTE;
-    /// The seconds of a day.
-    const DAY: u64 = 24 * HOUR;
-    match seconds {
-        s if s < MINUTE => format!("{s} s"),
-        s if s < HOUR => format!("{} min", s / MINUTE),
-        s if s < DAY => format!("{} h {:02} min", s / HOUR, s % HOUR / MINUTE),
-        s => format!("{} d {:02} h", s / DAY, s % DAY / HOUR),
-    }
+/// Returns what the Models tab chose, in `window`.
+fn find_models_choice(window: &mut MainWindow) -> &mut ModelsChoice {
+    &mut window.models
 }
 
 /// Returns a footer button named `id`, with `label` in `ink` inside an
@@ -353,22 +348,8 @@ impl Render for MainWindow {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .child(self.render_view()),
+                    .child(self.render_view(cx)),
             )
             .child(self.render_footer())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A duration reads in its two largest units.
-    #[test]
-    fn a_duration_reads_in_its_largest_units() {
-        assert_eq!(format_duration(45), "45 s");
-        assert_eq!(format_duration(3 * 60 + 20), "3 min");
-        assert_eq!(format_duration(3600 + 2 * 60), "1 h 02 min");
-        assert_eq!(format_duration(2 * 86400 + 3 * 3600), "2 d 03 h");
     }
 }

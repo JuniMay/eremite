@@ -4,6 +4,7 @@
 mod feed;
 mod history;
 mod memory;
+mod models;
 mod overview;
 mod settings;
 mod text;
