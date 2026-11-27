@@ -1,7 +1,7 @@
 //! The History tab: the decoding and prefill speeds of all models and of each
-//! model, now, recently and since the start, and what the ended requests
-//! served. Under them are charts over the history window: the GPU's busy
-//! share, and each speed with each model stacked in its color. Then a row for
+//! model, now, recently and since the start. Under them are charts over the
+//! history window: the GPU's busy share, and each speed with each model
+//! stacked in its color. Then a row for
 //! each request in the window: where it arrived, where it prefilled and
 //! decoded, and what it does now; resting the pointer on a run or a mark
 //! tells what it is. Its figures are the terminal UI's History's, from the
@@ -136,7 +136,7 @@ pub fn render_history(status: &ServerStatus, samples: &Samples) -> AnyElement {
             .flex()
             .gap(px(TABLE_GAP))
             .child(render_jobs_table(&names, &counted, &statuses, samples))
-            .children((0..SPEEDS.len()).map(|_| div().flex_1()))
+            .children((1..SPEEDS.len()).map(|_| div().flex_1()))
     });
     div()
         .flex_1()
@@ -150,14 +150,11 @@ pub fn render_history(status: &ServerStatus, samples: &Samples) -> AnyElement {
         .child(
             // A table that has no room beside the others goes on the next
             // line, rather than cutting its names.
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(TABLE_GAP))
-                .children(SPEEDS.iter().map(|speed| {
+            div().flex().flex_wrap().gap(px(TABLE_GAP)).children(
+                SPEEDS.iter().map(|speed| {
                     render_speed_table(speed, (&names, &makes_jobs), &statuses, samples)
-                }))
-                .child(render_served_table(&statuses)),
+                }),
+            ),
         )
         .children(jobs)
         .child(render_chart(make_gpu_chart(samples)))
@@ -881,45 +878,6 @@ fn render_jobs_table(
         .into_any_element()
 }
 
-/// Lists the rows of the table of what the ended requests of all models
-/// served: the requests, their prompts' tokens, the share of those that came
-/// from the state cache, and the tokens that they generated.
-fn list_served_rows(statuses: &[&ModelStatus]) -> Vec<TableRow<1>> {
-    let (mut requests, mut prompt, mut reused, mut generated) = (0, 0, 0, 0);
-    for status in statuses {
-        requests += status.totals.requests;
-        prompt += status.totals.prompt_tokens;
-        reused += status.totals.reused_tokens;
-        generated += status.totals.generated_tokens;
-    }
-    let reused_share = (prompt > 0).then(|| format_percent(reused as f64 / prompt as f64));
-    [
-        ("requests", Some(format_count(requests as f64))),
-        ("prompt tokens", Some(format_count(prompt as f64))),
-        ("reused from states", reused_share),
-        ("generated tokens", Some(format_count(generated as f64))),
-    ]
-    .into_iter()
-    .map(|(name, figure)| TableRow {
-        look: RowLook::Plain,
-        name: name.into(),
-        figures: [figure],
-    })
-    .collect()
-}
-
-/// Returns the table of what the ended requests served, with the rows that
-/// list_served_rows lists.
-fn render_served_table(statuses: &[&ModelStatus]) -> AnyElement {
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .child(render_table_head("Served since start", &[]))
-        .children(list_served_rows(statuses).into_iter().map(render_table_row))
-        .into_any_element()
-}
-
 /// Returns a table's head: its name in small capitals, on one line and never
 /// narrower than it, then the names of its figures' columns.
 fn render_table_head(name: &'static str, columns: &[&'static str]) -> impl IntoElement {
@@ -1199,17 +1157,5 @@ mod tests {
         }))
         .expect("the server's form");
         assert_eq!(list_counted_models(&status), [false, true, false]);
-    }
-
-    #[test]
-    fn the_served_table_sums_every_model() {
-        let (first, second) = (status(100, 1.0, 1000, 300), status(20, 1.0, 1000, 0));
-        let rows = list_served_rows(&[&first, &second]);
-        let figures: Vec<Option<&str>> = rows.iter().map(|row| row.figures[0].as_deref()).collect();
-        assert_eq!(
-            figures,
-            [Some("4"), Some("2,000"), Some("15%"), Some("120")]
-        );
-        assert_eq!(list_served_rows(&[])[2].figures[0], None);
     }
 }
