@@ -145,7 +145,11 @@ gpu-test: $(TIME_LIMIT) $(call group_tests,gpu)
 # that a running server keeps its own file.
 CARGO ?= cargo
 SERVER := $(wildcard server/Cargo.toml)
-SERVER_INPUTS := $(if $(SERVER),server/Cargo.toml server/Cargo.lock server/build.rs $(shell find server/src -name '*.rs'))
+# What the terminal UI reads of the server's status, in status-view/, which the
+# server and the desktop app share.
+STATUS_VIEW := $(wildcard status-view/Cargo.toml)
+STATUS_VIEW_INPUTS := $(if $(STATUS_VIEW),status-view/Cargo.toml $(shell find status-view/src -name '*.rs'))
+SERVER_INPUTS := $(if $(SERVER),server/Cargo.toml server/Cargo.lock server/build.rs $(shell find server/src -name '*.rs')) $(STATUS_VIEW_INPUTS)
 
 $(BUILD)/eremite-server: $(LIB) $(SERVER_INPUTS)
 	$(CARGO) build --release --locked --manifest-path server/Cargo.toml --target-dir $(BUILD)/cargo
@@ -156,15 +160,18 @@ server: $(BUILD)/eremite-server
 # The tests that start a server run build/eremite-server, so it is built
 # first.
 server-test: $(LIB) $(TIME_LIMIT) $(BUILD)/eremite-server
+	$(TIME_LIMIT) $(TEST_SECONDS) $(CARGO) test --release --locked --manifest-path status-view/Cargo.toml --target-dir $(BUILD)/cargo
 	$(TIME_LIMIT) $(TEST_SECONDS) $(CARGO) test --release --locked --manifest-path server/Cargo.toml --target-dir $(BUILD)/cargo
 
 format:
 	$(if $(FORMAT_SRC),clang-format -i $(FORMAT_SRC))
 	$(if $(SERVER),$(CARGO) fmt --manifest-path server/Cargo.toml)
+	$(if $(STATUS_VIEW),$(CARGO) fmt --manifest-path status-view/Cargo.toml)
 
 format-check:
 	$(if $(FORMAT_SRC),clang-format --dry-run --Werror $(FORMAT_SRC))
 	$(if $(SERVER),$(CARGO) fmt --check --manifest-path server/Cargo.toml)
+	$(if $(STATUS_VIEW),$(CARGO) fmt --check --manifest-path status-view/Cargo.toml)
 
 clean:
 	rm -rf $(BUILD) compile_commands.json

@@ -12,6 +12,9 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
 data-url = "0.3"
 deepseek-recipe = "=0.2.0"
+# What the terminal UI reads of a model's status, and its history samples,
+# shared with the desktop app.
+eremite-status-view = { path = "../status-view" }
 deepseek-recipe-core = "=0.2.0"
 deepseek-recipe-encoding = "=0.2.0"
 # The connections and their limits (http.rs): hyper's HTTP/1 server under axum.

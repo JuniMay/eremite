@@ -706,6 +706,7 @@ dependencies = [
  "deepseek-recipe",
  "deepseek-recipe-core",
  "deepseek-recipe-encoding",
+ "eremite-status-view",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -719,6 +720,13 @@ dependencies = [
  "tokio-stream",
  "unicode-width",
  "url",
+]
+
+[[package]]
+name = "eremite-status-view"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
