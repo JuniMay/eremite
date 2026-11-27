@@ -3,14 +3,15 @@
 //! is its name bar, in a shade of its color, with its parts below in tints of
 //! that color. The rest of the memory is gray, lighter for memory that is free
 //! to take. The line above the map gives the figures that the tiles do not
-//! show, and a key under the map names the parts' tints.
+//! show. Under the map, a line names the tiles too small for a label, and a
+//! key names the parts' tints.
 
-use eremite_status_view::memory::{MemoryTile, TileKind, list_memory_tiles};
+use eremite_status_view::memory::{MemoryTile, TileKind, format_tile_gib, list_memory_tiles};
 use eremite_status_view::status::ModelStatus;
 use eremite_status_view::treemap::{Rectangle, lay_out_squarified};
 use gpui::{
-    AnyElement, Bounds, IntoElement, ParentElement, Pixels, SharedString, Styled, Window, canvas,
-    div, fill, point, px, rgb, rgba, size,
+    AnyElement, App, Bounds, ContentMask, Font, FontWeight, IntoElement, ParentElement, Pixels,
+    SharedString, Styled, TextRun, Window, canvas, div, fill, point, px, rgb, rgba, size,
 };
 
 use crate::feed::ServerStatus;
@@ -26,6 +27,17 @@ const TILE_RADIUS: f32 = 2.0;
 /// The height of a model's name bar: one line of its label, with room above
 /// and below it.
 const NAME_BAR_HEIGHT: f64 = 22.0;
+/// The space between a tile's left edge and its label, and between its label
+/// and its right edge.
+const LABEL_INDENT: f64 = 8.0;
+/// The most space between a tile's top edge and its label. A low tile puts
+/// its one line in its middle instead.
+const LABEL_TOP: f64 = 6.0;
+/// The height of a line of a tile's label.
+const LABEL_LINE_HEIGHT: f64 = 15.0;
+/// The height under the map of the line that names the tiles too small for
+/// a label.
+const NOTE_HEIGHT: f64 = 20.0;
 /// The text of a name bar: white, on the bar's dark shade.
 const NAME_BAR_INK: u32 = 0xFFFFFF;
 /// The share of a model's color in its name bar, the rest black: dark enough
@@ -125,37 +137,72 @@ fn describe_memory(status: &ModelStatus, tiles: &[MemoryTile]) -> String {
     )
 }
 
-/// Returns the map of `tiles`, which takes the room left.
+/// Returns the map of `tiles`, which takes the room left, with the line under
+/// it that names the tiles too small for a label.
 fn render_map(tiles: Vec<MemoryTile>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| paint_map(&tiles, bounds, window),
+        move |bounds, _, window, cx| paint_map(&tiles, bounds, window, cx),
     )
     .flex_1()
     .min_h_0()
     .w_full()
 }
 
-/// Paints the map of `tiles` in `bounds`.
-fn paint_map(tiles: &[MemoryTile], bounds: Bounds<Pixels>, window: &mut Window) {
+/// Paints the map of `tiles` in `bounds`, and the line under it that names the
+/// tiles too small for a label.
+fn paint_map(tiles: &[MemoryTile], bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let font = window.text_style().font();
+    let bold = Font {
+        weight: FontWeight::SEMIBOLD,
+        ..font.clone()
+    };
+    let text_system = window.text_system().clone();
+    let shape = |text: &str, bold_text: bool, color: u32| {
+        let run = TextRun {
+            len: text.len(),
+            font: if bold_text { &bold } else { &font }.clone(),
+            color: rgb(color).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let text = SharedString::from(text.to_string());
+        text_system.shape_line(text, theme::SMALL_TEXT_SIZE, &[run], None)
+    };
+    let measure = |text: &str, bold_text: bool| f64::from(shape(text, bold_text, theme::INK).width);
     let area = Rectangle {
         x: 0.0,
         y: 0.0,
         width: f64::from(bounds.size.width).floor(),
-        height: f64::from(bounds.size.height).floor(),
+        height: (f64::from(bounds.size.height) - NOTE_HEIGHT).floor(),
     };
+    let (placed, unlabeled) = place_tiles(tiles, area, &measure);
     let at = |x: f64, y: f64| {
         point(
             bounds.origin.x + px(x as f32),
             bounds.origin.y + px(y as f32),
         )
     };
-    for tile in place_tiles(tiles, area) {
-        let rect = tile.rect;
-        let tile_size = size(px(rect.width as f32), px(rect.height as f32));
-        let quad = fill(Bounds::new(at(rect.x, rect.y), tile_size), rgb(tile.fill));
-        window.paint_quad(quad.corner_radii(px(TILE_RADIUS)));
-    }
+    let line_height = px(LABEL_LINE_HEIGHT as f32);
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        for tile in &placed {
+            let rect = tile.rect;
+            let tile_size = size(px(rect.width as f32), px(rect.height as f32));
+            let quad = fill(Bounds::new(at(rect.x, rect.y), tile_size), rgb(tile.fill));
+            window.paint_quad(quad.corner_radii(px(TILE_RADIUS)));
+            let top = rect.y + find_label_top(rect.height);
+            for (i, line) in tile.lines.iter().enumerate() {
+                let origin = at(rect.x + LABEL_INDENT, top + i as f64 * LABEL_LINE_HEIGHT);
+                // A line that fails to paint stays blank.
+                let _ = shape(line, tile.bold, tile.ink).paint(origin, line_height, window, cx);
+            }
+        }
+        if let Some(note) = describe_unlabeled(&unlabeled) {
+            let origin = at(0.0, area.height + (NOTE_HEIGHT - LABEL_LINE_HEIGHT) / 2.0);
+            let _ = shape(&note, false, theme::INK_TERTIARY).paint(origin, line_height, window, cx);
+        }
+    });
 }
 
 /// A tile as the map paints it.
@@ -165,54 +212,139 @@ struct PlacedTile {
     rect: Rectangle,
     /// Its color.
     fill: u32,
+    /// The lines of its label, from the top; none when no label fits.
+    lines: Vec<String>,
+    /// The color of its label.
+    ink: u32,
+    /// Whether its label is bold, as a name bar's is.
+    bold: bool,
 }
 
-/// Places `tiles` in `area`, each in its color. Returns the tiles to paint:
-/// those with room in the map.
-fn place_tiles(tiles: &[MemoryTile], area: Rectangle) -> Vec<PlacedTile> {
+/// A tile too small for a label.
+#[derive(Clone, Debug, PartialEq)]
+struct Unlabeled {
+    /// The model that it belongs to, for a model's part.
+    owner: Option<String>,
+    /// Its name and size.
+    what: String,
+}
+
+/// Places `tiles` in `area`, each with its colors and the label that fits it.
+/// `measure` gives a text's width, bold or not. Returns the tiles to paint and
+/// the tiles too small for a label.
+fn place_tiles(
+    tiles: &[MemoryTile],
+    area: Rectangle,
+    measure: &dyn Fn(&str, bool) -> f64,
+) -> (Vec<PlacedTile>, Vec<Unlabeled>) {
     let mut placed = Vec::new();
+    let mut unlabeled = Vec::new();
     let sizes: Vec<u64> = tiles.iter().map(|tile| tile.bytes).collect();
     for (tile, rect) in tiles.iter().zip(lay_out_with_gaps(&sizes, area)) {
-        if tile.kind == TileKind::Model {
-            placed.extend(place_model(tile, rect));
-        } else if rect.width > 0.0 && rect.height > 0.0 {
-            let (fill, _) = find_colors(tile.kind, 0);
-            placed.push(PlacedTile { rect, fill });
+        if tile.bytes == 0 {
+            continue;
         }
+        if tile.kind == TileKind::Model {
+            let (model_tiles, model_unlabeled) = place_model(tile, rect, measure);
+            placed.extend(model_tiles);
+            unlabeled.extend(model_unlabeled);
+            continue;
+        }
+        let (part, left_out) = place_part(tile, rect, find_colors(tile.kind, 0), measure);
+        if rect.width > 0.0 && rect.height > 0.0 {
+            placed.push(part);
+        }
+        unlabeled.extend(left_out.map(|what| Unlabeled { owner: None, what }));
     }
-    placed
+    (placed, unlabeled)
 }
 
 /// Places a model's tile in `rect`: its name bar on top, in a shade of its
-/// color, and its parts below, in tints of it. Returns the tiles to paint.
-fn place_model(tile: &MemoryTile, rect: Rectangle) -> Vec<PlacedTile> {
+/// color, and its parts below, in tints of it. The parts too small for a
+/// label follow on the name bar while they fit there. Returns the tiles to
+/// paint and the tiles too small for a label.
+fn place_model(
+    tile: &MemoryTile,
+    rect: Rectangle,
+    measure: &dyn Fn(&str, bool) -> f64,
+) -> (Vec<PlacedTile>, Vec<Unlabeled>) {
     let color = theme::model_color(tile.model.unwrap_or_default());
-    let bar = PlacedTile {
-        rect: Rectangle {
-            height: rect.height.min(NAME_BAR_HEIGHT),
-            ..rect
-        },
-        fill: find_colors(TileKind::Model, color).0,
-    };
     let below = Rectangle {
         y: rect.y + NAME_BAR_HEIGHT + TILE_GAP,
         height: (rect.height - NAME_BAR_HEIGHT - TILE_GAP).max(0.0),
         ..rect
     };
     let sizes: Vec<u64> = tile.parts.iter().map(|part| part.bytes).collect();
-    let parts = tile
-        .parts
-        .iter()
-        .zip(lay_out_with_gaps(&sizes, below))
-        .map(|(part, part_rect)| PlacedTile {
-            rect: part_rect,
-            fill: find_colors(part.kind, color).0,
-        });
-    [bar]
+    let mut parts = Vec::new();
+    let mut small = Vec::new();
+    for (part, part_rect) in tile.parts.iter().zip(lay_out_with_gaps(&sizes, below)) {
+        let colors = find_colors(part.kind, color);
+        let (placed, left_out) = place_part(part, part_rect, colors, measure);
+        if part_rect.width > 0.0 && part_rect.height > 0.0 {
+            parts.push(placed);
+        }
+        small.extend(left_out);
+    }
+    let (fill, ink) = find_colors(TileKind::Model, color);
+    let size = format_tile_gib(tile.title_bytes);
+    let bar_measure = |text: &str| measure(text, true);
+    let (label, left_out) = choose_bar_label(&tile.name, &size, small, rect.width, &bar_measure);
+    let mut unlabeled: Vec<Unlabeled> = left_out
         .into_iter()
-        .chain(parts)
-        .filter(|placed| placed.rect.width > 0.0 && placed.rect.height > 0.0)
-        .collect()
+        .map(|what| Unlabeled {
+            owner: Some(tile.name.clone()),
+            what,
+        })
+        .collect();
+    if label.is_empty() {
+        unlabeled.insert(
+            0,
+            Unlabeled {
+                owner: None,
+                what: format!("{} {size}", tile.name),
+            },
+        );
+    }
+    let bar = PlacedTile {
+        rect: Rectangle {
+            height: rect.height.min(NAME_BAR_HEIGHT),
+            ..rect
+        },
+        fill,
+        lines: [label]
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect(),
+        ink,
+        bold: true,
+    };
+    let mut placed = Vec::new();
+    if bar.rect.width > 0.0 && bar.rect.height > 0.0 {
+        placed.push(bar);
+    }
+    placed.extend(parts);
+    (placed, unlabeled)
+}
+
+/// Places a tile without parts in `rect`, with its fill and its label's color
+/// in `colors`. Returns the tile and, when no label fits, its name and size.
+fn place_part(
+    tile: &MemoryTile,
+    rect: Rectangle,
+    (fill, ink): (u32, u32),
+    measure: &dyn Fn(&str, bool) -> f64,
+) -> (PlacedTile, Option<String>) {
+    let size = format_tile_gib(tile.bytes);
+    let lines = choose_label(&tile.name, &size, rect, &|text| measure(text, false));
+    let left_out = lines.is_empty().then(|| format!("{} {size}", tile.name));
+    let placed = PlacedTile {
+        rect,
+        fill,
+        lines,
+        ink,
+        bold: false,
+    };
+    (placed, left_out)
 }
 
 /// Lays out `sizes` in `area` with a gap between neighbours and none at the
@@ -262,6 +394,109 @@ fn find_colors(kind: TileKind, color: u32) -> (u32, u32) {
     }
 }
 
+/// Chooses the lines of a tile's label in `rect`: its name and size on one
+/// line when they fit, else its name above its size, else its size alone.
+/// Returns no lines when not even its size fits. `measure` gives a text's
+/// width.
+fn choose_label(
+    name: &str,
+    size: &str,
+    rect: Rectangle,
+    measure: &dyn Fn(&str) -> f64,
+) -> Vec<String> {
+    let room = rect.width - 2.0 * LABEL_INDENT;
+    let rows = ((rect.height - 2.0 * find_label_top(rect.height)) / LABEL_LINE_HEIGHT).floor();
+    let whole = format!("{name} · {size}");
+    if rows >= 1.0 && measure(&whole) <= room {
+        vec![whole]
+    } else if rows >= 2.0 && measure(name) <= room && measure(size) <= room {
+        vec![name.to_string(), size.to_string()]
+    } else if rows >= 1.0 && measure(size) <= room {
+        vec![size.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Chooses the label of a model's name bar of `width`: its name and size, the
+/// name cut short when it must be, else its size alone. The parts in `small`
+/// follow while they fit. `measure` gives a text's width. Returns the label,
+/// empty when not even the size fits, and the parts that did not fit.
+fn choose_bar_label(
+    name: &str,
+    size: &str,
+    small: Vec<String>,
+    width: f64,
+    measure: &dyn Fn(&str) -> f64,
+) -> (String, Vec<String>) {
+    let room = width - 2.0 * LABEL_INDENT;
+    let mut label = fit_name(name, size, room, measure);
+    let mut left_out = Vec::new();
+    let mut added = 0;
+    for what in small {
+        let gap = if added == 0 { "   " } else { " · " };
+        let longer = format!("{label}{gap}{what}");
+        if !label.is_empty() && measure(&longer) <= room {
+            label = longer;
+            added += 1;
+        } else {
+            left_out.push(what);
+        }
+    }
+    (label, left_out)
+}
+
+/// Returns "name · size" when it fits in `room`, else the longest start of the
+/// name that fits, cut with an ellipsis, before the size, else the size
+/// alone, else nothing. `measure` gives a text's width.
+fn fit_name(name: &str, size: &str, room: f64, measure: &dyn Fn(&str) -> f64) -> String {
+    let whole = format!("{name} · {size}");
+    if measure(&whole) <= room {
+        return whole;
+    }
+    let cuts = name.char_indices().map(|(at, _)| at).filter(|&at| at > 0);
+    for at in cuts.rev() {
+        let cut = format!("{}… · {size}", &name[..at]);
+        if measure(&cut) <= room {
+            return cut;
+        }
+    }
+    if measure(size) <= room {
+        size.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Returns the space above the label of a tile of `height`: LABEL_TOP, or
+/// less in a low tile, so that its one line sits in its middle.
+fn find_label_top(height: f64) -> f64 {
+    LABEL_TOP.min((height - LABEL_LINE_HEIGHT) / 2.0).max(0.0)
+}
+
+/// Returns the line that names the tiles too small for a label, each part
+/// after the model that it belongs to, or None when every tile has a label.
+fn describe_unlabeled(unlabeled: &[Unlabeled]) -> Option<String> {
+    if unlabeled.is_empty() {
+        return None;
+    }
+    let mut groups: Vec<(Option<&str>, Vec<&str>)> = Vec::new();
+    for tile in unlabeled {
+        match groups.last_mut() {
+            Some((owner, list)) if *owner == tile.owner.as_deref() => list.push(&tile.what),
+            _ => groups.push((tile.owner.as_deref(), vec![&tile.what])),
+        }
+    }
+    let named: Vec<String> = groups
+        .into_iter()
+        .map(|(owner, list)| match owner {
+            Some(owner) => format!("{owner}: {}", list.join(", ")),
+            None => list.join(", "),
+        })
+        .collect();
+    Some(format!("too small to label: {}", named.join("; ")))
+}
+
 /// Returns the key under the map: the tints of the first model's parts, and
 /// what the colors say.
 fn render_key() -> impl IntoElement {
@@ -301,6 +536,15 @@ fn render_key() -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The width of a character in the tests' text: about the width of an
+    /// average character of the labels' size.
+    const CHARACTER_WIDTH: f64 = 6.0;
+
+    /// Measures `text` at CHARACTER_WIDTH for each character.
+    fn measure(text: &str, _bold: bool) -> f64 {
+        text.chars().count() as f64 * CHARACTER_WIDTH
+    }
 
     /// The bytes of `gib` GiB.
     fn bytes(gib: f64) -> u64 {
@@ -375,7 +619,7 @@ mod tests {
 
     #[test]
     fn the_tiles_fill_the_area_with_gaps_between_them() {
-        let placed = place_tiles(&tiles(), AREA);
+        let (placed, _) = place_tiles(&tiles(), AREA, &measure);
         for tile in &placed {
             let rect = tile.rect;
             assert!(rect.x >= 0.0 && rect.y >= 0.0, "{rect:?}");
@@ -406,21 +650,111 @@ mod tests {
 
     #[test]
     fn a_model_is_its_name_bar_with_its_parts_below() {
-        let placed = place_tiles(&tiles(), AREA);
+        let (placed, unlabeled) = place_tiles(&tiles(), AREA, &measure);
         let color = theme::model_color(0);
         let bar = &placed[0];
         assert_eq!(bar.rect.height, NAME_BAR_HEIGHT);
         assert_eq!(bar.fill, theme::shade(color, NAME_BAR_SHARE));
-        let experts_fill = theme::tint(color, EXPERTS_SHARE);
+        assert!(bar.bold);
+        // the bar names the memory without the states, then the workspace,
+        // too small for its own label
+        assert_eq!(
+            bar.lines,
+            ["deepseek-v4.1-flash · 51.4 GiB   workspace 0.06 GiB"]
+        );
         let experts = placed
             .iter()
-            .find(|tile| tile.fill == experts_fill)
+            .find(|tile| tile.lines.first().is_some_and(|l| l.starts_with("experts")))
             .expect("the experts' tile");
+        assert_eq!(experts.lines, ["experts · 44.1 GiB"]);
+        assert_eq!(experts.fill, theme::tint(color, EXPERTS_SHARE));
         assert!(experts.rect.y >= bar.rect.y + NAME_BAR_HEIGHT + TILE_GAP);
+        // the states have room for their size alone
+        let states_fill = theme::tint(color, STATES_SHARE);
+        let states = placed.iter().find(|tile| tile.fill == states_fill);
+        assert_eq!(
+            states.map(|tile| tile.lines.clone()),
+            Some(vec!["0.33 GiB".into()])
+        );
         // the third model's parts take the third model color's tints
         let d1_weights = theme::tint(theme::model_color(2), WEIGHTS_SHARE);
         assert!(placed.iter().any(|tile| tile.fill == d1_weights));
         // the empty free memory has no tile
         assert!(!placed.iter().any(|tile| tile.fill == FREE_GRAY));
+        // the small model's states have no room on its name bar either, and
+        // the server's other memory is too narrow: both are named under the map
+        let named = |owner: Option<&str>, what: &str| Unlabeled {
+            owner: owner.map(String::from),
+            what: what.into(),
+        };
+        assert_eq!(
+            unlabeled,
+            [
+                named(Some("d1-2b"), "states 0.20 GiB"),
+                named(None, "other server memory 0.90 GiB")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_label_shrinks_to_fit_its_tile() {
+        let rect = |width, height| Rectangle {
+            width,
+            height,
+            ..Rectangle::default()
+        };
+        let label = |width, height| {
+            choose_label("experts", "44.1 GiB", rect(width, height), &|t| {
+                measure(t, false)
+            })
+        };
+        assert_eq!(label(200.0, 30.0), ["experts · 44.1 GiB"]);
+        assert_eq!(label(80.0, 60.0), ["experts", "44.1 GiB"]);
+        assert_eq!(label(80.0, 30.0), ["44.1 GiB"]);
+        assert_eq!(label(40.0, 60.0), Vec::<String>::new());
+        assert_eq!(label(200.0, 10.0), Vec::<String>::new());
+        let bar = |width| {
+            fit_name("deepseek-v4.1-flash", "51.4 GiB", width, &|t| {
+                measure(t, true)
+            })
+        };
+        assert_eq!(bar(200.0), "deepseek-v4.1-flash · 51.4 GiB");
+        assert_eq!(bar(120.0), "deepseek… · 51.4 GiB");
+        assert_eq!(bar(60.0), "51.4 GiB");
+        assert_eq!(bar(40.0), "");
+    }
+
+    #[test]
+    fn the_tiles_too_small_for_a_label_are_named_under_the_map() {
+        let small = Rectangle {
+            width: 300.0,
+            height: 40.0,
+            ..AREA
+        };
+        let (_, unlabeled) = place_tiles(&tiles(), small, &measure);
+        let note = describe_unlabeled(&unlabeled).expect("some tiles are too small");
+        assert!(note.starts_with("too small to label: "), "{note}");
+        assert!(note.contains("d1-2b"), "{note}");
+        assert_eq!(describe_unlabeled(&[]), None);
+        let grouped = describe_unlabeled(&[
+            Unlabeled {
+                owner: Some("d1-2b".into()),
+                what: "states 0.20 GiB".into(),
+            },
+            Unlabeled {
+                owner: Some("d1-2b".into()),
+                what: "weights 3.6 GiB".into(),
+            },
+            Unlabeled {
+                owner: None,
+                what: "guard pool 0.01 GiB".into(),
+            },
+        ]);
+        assert_eq!(
+            grouped.as_deref(),
+            Some(
+                "too small to label: d1-2b: states 0.20 GiB, weights 3.6 GiB; guard pool 0.01 GiB"
+            )
+        );
     }
 }
