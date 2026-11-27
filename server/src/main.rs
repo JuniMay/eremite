@@ -34,13 +34,14 @@ use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use clap::Parser;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use eremite_server::chat::{Api, Family, deepseek, inkling2};
 use eremite_server::decision::d1;
+use eremite_status_view::session::{SessionText, split_session_text};
 
 /// The fewest characters that the API key has.
 /// The reason for this value is unknown.
@@ -489,6 +490,91 @@ async fn report_model_status(State(shared): App, Path(id): Path<String>) -> Resp
     worker::refresh_status().await;
     object["status"] = worker::build_model_status_json(index);
     build_json_response(object.to_string())
+}
+
+/// Returns the index of the served model named `id`, if one is.
+fn find_served_model(shared: &Shared, id: &str) -> Option<usize> {
+    shared
+        .models
+        .iter()
+        .position(|model| id.eq_ignore_ascii_case(&model.id))
+}
+
+/// Builds the response that says that no model named `id` is here.
+fn refuse_unknown_model(id: &str) -> Response {
+    chat::build_error_response(
+        StatusCode::NOT_FOUND,
+        "invalid_request_error",
+        &format!("no model {id:?} here"),
+    )
+}
+
+/// Returns the role whose message a special token of `format`'s chat starts.
+/// A model without chat turns has no roles.
+fn find_role_lookup(format: &Format) -> fn(&str) -> Option<&'static str> {
+    match format {
+        Format::DeepSeek(_) => deepseek::find_role_of_token,
+        Format::Inkling2(_) => inkling2::find_role_of_token,
+        Format::D1(_)
+        | Format::MinimaxH3Image(_)
+        | Format::MinimaxH3Video(_)
+        | Format::NemotronTranscribe { .. } => |_| None,
+    }
+}
+
+/// Answers GET /v1/models/{id}/sessions/{session} with the session's text, as
+/// its state holds it: its messages, each from the special token that starts
+/// its role, with the token positions that it spans, its text, and every other
+/// special token as a tag. Answers 404 for an unknown model, and for a session
+/// that the state cache no longer keeps.
+async fn report_session_text(
+    State(shared): App,
+    Path((id, session)): Path<(String, u64)>,
+) -> Response {
+    let Some(index) = find_served_model(&shared, &id) else {
+        return refuse_unknown_model(&id);
+    };
+    worker::ask_session_tokens(index, session);
+    worker::refresh_status().await;
+    let Some(tokens) = worker::read_session_tokens(index, session) else {
+        return chat::build_error_response(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            &format!("no session {session} of {id:?} here"),
+        );
+    };
+    let model = &shared.models[index];
+    let tokenizer = model.tokenizer;
+    let token_text = |token| (tokenizer.token_bytes(token), tokenizer.is_added(token));
+    let text = SessionText {
+        session,
+        tokens: tokens.len() as u64,
+        context_length: model.ctx as u64,
+        messages: split_session_text(&tokens, token_text, find_role_lookup(&model.format)),
+    };
+    build_json_response(serde_json::to_string(&text).expect("serialize the session's text"))
+}
+
+/// Answers DELETE /v1/models/{id}/sessions/{session}: asks the worker to
+/// delete the session's state from memory, without saving it to the SSD, and
+/// answers 202. The worker deletes no state that a request runs in, and logs
+/// what it did.
+async fn delete_session_state(
+    State(shared): App,
+    Path((id, session)): Path<(String, u64)>,
+) -> Response {
+    let Some(index) = find_served_model(&shared, &id) else {
+        return refuse_unknown_model(&id);
+    };
+    worker::ask_to_delete_session_state(index, session);
+    let answer = json!({"object": "session.deletion", "model": shared.models[index].id,
+        "session": session});
+    (
+        StatusCode::ACCEPTED,
+        [(header::CONTENT_TYPE, "application/json")],
+        answer.to_string(),
+    )
+        .into_response()
 }
 
 /// Logs `error` from `peer`, which ends a request before its response starts,
@@ -1925,6 +2011,12 @@ fn main() {
         .route(
             "/models/{id}",
             get(report_model_status).fallback(refuse_other_than_get),
+        )
+        .route(
+            "/v1/models/{id}/sessions/{session}",
+            get(report_session_text)
+                .merge(delete(delete_session_state))
+                .fallback(refuse_other_than_get_or_delete),
         )
         .route(
             "/v1/chat/completions",

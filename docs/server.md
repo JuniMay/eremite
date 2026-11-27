@@ -120,6 +120,23 @@ fresh status, as the terminal UI does once a sample. It holds:
   `video` or `transcription`; and its live `status`, as `GET /v1/models/{id}`
   answers it.
 
+`GET /v1/models/{id}/sessions/{session}` answers with a session's text, as its
+state holds it, for the desktop app's session panel: `session`, the `tokens`
+that its state holds, the model's `context_length`, and its `messages`. A
+message starts at the special token that starts its role (`role`: `system`,
+`user`, `assistant` or, for Inkling-2-Mini, `tool`; `role_token`: that token
+as it reads; both empty for the tokens before the first role), spans the token
+positions from `start` to before `end`, and holds its `parts` in order:
+`{"text": ...}` for a run of text, and `{"tag": ...}` for every other special
+token, such as the start of thinking or of a tool's result. Each message's
+`role_token` and parts, in order, read as the session's tokens do. Each answer
+first asks the worker for the session's tokens.
+It answers 404 for a session that the state cache no longer keeps.
+
+`DELETE /v1/models/{id}/sessions/{session}` asks the worker to delete the
+session's state from memory, without saving it on the SSD, and answers 202.
+The worker deletes no state that a request runs in, and logs what it did.
+
 ## Memory
 
 A model's states take an adaptive part of its memory: all that its weights and
