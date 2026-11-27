@@ -3,14 +3,92 @@
 //! parts before it, so that every part ends round and the parts meet in round
 //! joints. A part shorter than the bar is tall is the bar's round start, cut
 //! at the part's end, so that it keeps the bar's shape however small it is.
-//! Resting the pointer on a part shows its tooltip.
+//! Resting the pointer on a part shows its tooltip. A tall bar can name its
+//! parts inside them, where the names fit.
 
 use gpui::{
-    ElementId, IntoElement, ParentElement, Pixels, Styled, div, prelude::*, relative, rgb, rgba,
+    ElementId, IntoElement, ParentElement, Pixels, SharedString, Styled, TextRun, canvas, div,
+    point, prelude::*, px, relative, rgb, rgba,
 };
 
 use crate::theme;
 use crate::tooltip::show_on_hover;
+
+/// The room between a part's label and the part's ends, where the round ends
+/// curve in.
+const LABEL_PAD: f32 = 8.0;
+
+/// The label inside a part of a bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartLabel {
+    /// The texts that the label may show, the longest first: the first that
+    /// fits the part shows, and none when none fits.
+    pub texts: Vec<String>,
+    /// The color of its text.
+    pub ink: u32,
+}
+
+/// Returns the bar `id` of `height`, as render_bar draws it, with the label
+/// of each of `parts` from `labels` inside the part, where it fits.
+pub fn render_labeled_bar(
+    id: impl Into<ElementId>,
+    parts: Vec<BarPart>,
+    labels: Vec<PartLabel>,
+    track_tip: Option<String>,
+    height: Pixels,
+) -> impl IntoElement {
+    let mut end = 0.0;
+    let spans: Vec<(f32, f32)> = parts
+        .iter()
+        .map(|part| {
+            let start = end;
+            end = (end + part.share.max(0.0)).min(1.0);
+            (start as f32, end as f32)
+        })
+        .collect();
+    // The labels paint over the parts and take no pointer, so that the parts
+    // under them keep their tooltips.
+    let names = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            let font = window.text_style().font();
+            for (&(start, end), label) in spans.iter().zip(&labels) {
+                let left = bounds.origin.x + bounds.size.width * start;
+                let room = bounds.size.width * (end - start) - px(2.0 * LABEL_PAD);
+                let shaped = label.texts.iter().find_map(|text| {
+                    let run = TextRun {
+                        len: text.len(),
+                        font: font.clone(),
+                        color: rgb(label.ink).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(
+                        SharedString::from(text.clone()),
+                        theme::SMALL_TEXT_SIZE,
+                        &[run],
+                        None,
+                    );
+                    (line.width <= room).then_some(line)
+                });
+                if let Some(line) = shaped {
+                    let origin = point(left + px(LABEL_PAD), bounds.origin.y);
+                    let _ = line.paint(origin, bounds.size.height, window, cx);
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+    div()
+        .relative()
+        .w_full()
+        .child(render_bar(id, parts, track_tip, height))
+        .child(names)
+}
 
 /// A part of a bar.
 #[derive(Clone, Debug, PartialEq)]
