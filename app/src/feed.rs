@@ -5,16 +5,12 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use eremite_status_view::samples::CHART_COLUMNS;
 use eremite_status_view::status::{Activity, ModelStatus};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde::Deserialize;
 
 use crate::settings::ServerSettings;
-
-/// The columns of the history charts, as the terminal UI draws them. Until
-/// the server answers with its own sample time, the history window over them
-/// is the time between two readings.
-const CHART_COLUMNS: f64 = 120.0;
 
 /// A served model, as the server's status gives it.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -108,7 +104,9 @@ fn read_statuses(settings: ServerSettings, sender: UnboundedSender<Reading>) {
         .build()
         .into();
     let started = Instant::now();
-    let mut sample = Duration::from_secs_f64(settings.history_window / CHART_COLUMNS);
+    // Until the server answers with its own sample time, a sample is the
+    // history window over the charts' columns.
+    let mut sample = Duration::from_secs_f64(settings.history_window / CHART_COLUMNS as f64);
     let mut next = Instant::now();
     loop {
         let reading = match ask_status(&agent, &settings) {

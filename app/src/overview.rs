@@ -3,7 +3,7 @@
 //! from the same samples.
 
 use eremite_status_view::samples::{
-    Sample, Samples, find_gpu_busy_since_start, find_ssd_read_since_start,
+    CHART_COLUMNS, Sample, Samples, find_gpu_busy_since_start, find_ssd_read_since_start,
 };
 use eremite_status_view::status::{Activity, ModelStatus, Request};
 use gpui::{
@@ -14,13 +14,6 @@ use gpui::{
 use crate::feed::ServerStatus;
 use crate::text::{format_count, format_gib, format_percent, section_label};
 use crate::theme;
-
-/// The columns of a tile's chart: the history window's samples, as the
-/// terminal UI's history charts hold them.
-const CHART_COLUMNS: usize = 120;
-/// The share of a chart column's width that its bar fills; the rest is the
-/// gap to the next column.
-const COLUMN_FILL: f32 = 0.8;
 
 /// Returns the Overview of `status`, with the figures of `samples`.
 pub fn render_overview(status: &ServerStatus, samples: &Samples) -> AnyElement {
@@ -378,7 +371,7 @@ fn render_columns(values: Vec<Option<f64>>, color: u32) -> impl IntoElement {
                 let height = bounds.size.height * (value / largest) as f32;
                 let x = bounds.origin.x + width * (blank + i) as f32;
                 let y = bounds.origin.y + bounds.size.height - height;
-                let column = Bounds::new(point(x, y), size(width * COLUMN_FILL, height));
+                let column = Bounds::new(point(x, y), size(width * theme::COLUMN_FILL, height));
                 window.paint_quad(fill(column, rgb(color)));
             }
         },

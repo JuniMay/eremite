@@ -89,6 +89,9 @@ pub const DECODING_TINT: u32 = ACCENT_TINT;
 pub const SSD: u32 = 0xEE5A52;
 /// The track behind a bar or a column: black at 5%.
 pub const TRACK: u32 = 0x0000000D;
+/// The share of a chart column's width that its bar fills; the rest is the
+/// gap to the next column.
+pub const COLUMN_FILL: f32 = 0.8;
 
 /// The height of the window's header, which holds the window's buttons, the
 /// name and the tabs.

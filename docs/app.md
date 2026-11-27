@@ -94,7 +94,18 @@ History shows the speeds of the terminal UI's History, from the same samples:
 Every name in the tables shows whole, on one line. A table that has no room
 beside the others goes on the next line.
 
-History has no charts yet.
+Under the tables are three charts over the history window, one column a
+sample, the newest at the right:
+
+- GPU busy: the share of all models' decoding time in which the GPU was busy,
+  in the accent, from 0% to 100%.
+- Decoding and Prefill: each model's speed, stacked in its color. A chart's
+  top is the terminal UI's: the lowest of 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8 and 10
+  times a power of ten that holds the highest column, and at least 1 token per
+  second.
+
+Each chart names its top, middle and base at its left, and its mean over the
+"now" window at its right. History has no rows of requests yet.
 
 The other tabs' views and the footer's buttons are not built yet: each view
 says so, or why the server gives no status.
