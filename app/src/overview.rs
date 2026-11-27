@@ -8,9 +8,11 @@ use eremite_status_view::samples::{
 use eremite_status_view::status::{Activity, ModelStatus, Request};
 use gpui::{
     AnyElement, Bounds, FontWeight, IntoElement, ParentElement, Pixels, SharedString, Styled,
-    canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 
+use crate::bar::{BarPart, render_bar};
+use crate::chart::find_column_edge;
 use crate::feed::ServerStatus;
 use crate::text::{format_count, format_gib, format_percent, section_label};
 use crate::theme;
@@ -225,10 +227,15 @@ fn render_request_row(
             .flex()
             .items_center()
             .gap_2p5()
-            .child(div().w(theme::PROGRESS_WIDTH).child(render_bar(vec![(
-                done as f64 / total as f64,
-                theme::PREFILL,
-            )])))
+            .child(div().w(theme::PROGRESS_WIDTH).child(render_bar(
+                ("progress", request.id),
+                vec![BarPart {
+                    share: done as f64 / total as f64,
+                    color: theme::PREFILL,
+                    tip: None,
+                }],
+                theme::BAR_HEIGHT,
+            )))
             .child(
                 div()
                     .text_color(rgb(theme::INK_TERTIARY))
@@ -364,37 +371,20 @@ fn render_columns(values: Vec<Option<f64>>, color: u32) -> impl IntoElement {
             if largest <= 0.0 {
                 return;
             }
-            let width = bounds.size.width / CHART_COLUMNS as f32;
             let blank = CHART_COLUMNS - values.len();
+            let base = bounds.origin.y + bounds.size.height;
             for (i, value) in values.iter().enumerate() {
                 let Some(value) = value else { continue };
-                let height = bounds.size.height * (value / largest) as f32;
-                let x = bounds.origin.x + width * (blank + i) as f32;
-                let y = bounds.origin.y + bounds.size.height - height;
-                let column = Bounds::new(point(x, y), size(width * theme::COLUMN_FILL, height));
+                let left = find_column_edge(bounds, blank + i);
+                let right = find_column_edge(bounds, blank + i + 1);
+                let top = (base - bounds.size.height * (value / largest) as f32).round();
+                let column = Bounds::new(point(left, top), size(right - left, base - top));
                 window.paint_quad(fill(column, rgb(color)));
             }
         },
     )
     .w_full()
     .h(theme::SPARK_HEIGHT)
-}
-
-/// Returns a bar of `parts`, each a share of the whole in its color, on the
-/// track.
-fn render_bar(parts: Vec<(f64, u32)>) -> impl IntoElement {
-    div()
-        .flex()
-        .h(theme::BAR_HEIGHT)
-        .rounded_full()
-        .overflow_hidden()
-        .bg(rgba(theme::TRACK))
-        .children(parts.into_iter().map(|(share, color)| {
-            div()
-                .h_full()
-                .w(relative(share.clamp(0.0, 1.0) as f32))
-                .bg(rgb(color))
-        }))
 }
 
 /// Returns the tile of the GPU's memory: in use by all programs against its
@@ -427,11 +417,20 @@ fn render_memory_tile(status: &ServerStatus) -> impl IntoElement {
         ),
         None => format!("{} GiB", format_gib(memory.gpu_in_use)),
     };
-    let bar = render_bar(vec![
-        (experts as f64 / limit, theme::model_color(0)),
-        (weights as f64 / limit, theme::PREFILL),
-        (other as f64 / limit, theme::INK_TERTIARY),
-    ]);
+    let part = |bytes: u64, color: u32, name: &str| BarPart {
+        share: bytes as f64 / limit,
+        color,
+        tip: Some(format!("{name}: {} GiB", format_gib(bytes))),
+    };
+    let bar = render_bar(
+        "gpu-memory",
+        vec![
+            part(experts, theme::model_color(0), "Experts"),
+            part(weights, theme::PREFILL, "Weights"),
+            part(other, theme::INK_TERTIARY, "Other"),
+        ],
+        theme::BAR_HEIGHT,
+    );
     tile(
         "GPU memory",
         format!("eremite {} GiB", format_gib(memory.footprint)),
@@ -453,7 +452,14 @@ fn render_states_tile(status: &ServerStatus) -> impl IntoElement {
         .models
         .iter()
         .enumerate()
-        .map(|(i, model)| (model.status.state_cache_gib / budget, theme::model_color(i)))
+        .map(|(i, model)| BarPart {
+            share: model.status.state_cache_gib / budget,
+            color: theme::model_color(i),
+            tip: Some(format!(
+                "{}: {:.2} GiB",
+                model.id, model.status.state_cache_gib
+            )),
+        })
         .collect();
     let disk = status
         .models
@@ -466,6 +472,6 @@ fn render_states_tile(status: &ServerStatus) -> impl IntoElement {
         "States",
         disk,
         format!("{total:.1} GiB"),
-        render_bar(parts).into_any_element(),
+        render_bar("states", parts, theme::BAR_HEIGHT).into_any_element(),
     )
 }

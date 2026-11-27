@@ -37,6 +37,10 @@ address, how long it has been up and how many of its models are loaded, or why
 it gives no status, and holds Settings… and Stop server. The accent, for the
 chosen tab and for what is on, is a deep blue.
 
+Bars end round, and the parts of a bar meet in round joints; resting the
+pointer on a part shows what it is and its size. A chart's columns touch,
+with their edges on whole points, so that no seam shows between them.
+
 ## Overview
 
 Overview shows the work and the memory of the whole system, and the requests

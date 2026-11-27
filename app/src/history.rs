@@ -16,6 +16,7 @@ use gpui::{
     Styled, Window, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 
+use crate::chart::find_column_edge;
 use crate::feed::ServerStatus;
 use crate::text::{format_count, format_percent, section_label};
 use crate::theme;
@@ -61,13 +62,6 @@ const LEAST_SPEED_TOP: f64 = 1.0;
 const REQUEST_ROW_HEIGHT: f32 = 26.0;
 /// The height of a request's bar in its row.
 const REQUEST_BAR_HEIGHT: f32 = 10.0;
-/// The radius of a request's bar's corners.
-const REQUEST_BAR_RADIUS: f32 = 3.0;
-/// The gap after a run of a request's bar, so that runs side by side stay
-/// apart.
-const RUN_GAP: f32 = 1.0;
-/// The least width of a run, so that a run of one narrow column still shows.
-const LEAST_RUN_WIDTH: f32 = 2.0;
 /// The height of the row of the arrivals' marks above the requests' rows.
 const ARRIVALS_HEIGHT: f32 = 8.0;
 /// The width of an arrival's mark: a triangle that points down at its column.
@@ -353,18 +347,16 @@ fn paint_columns(
         );
         window.paint_quad(fill(rule, rgba(theme::HAIRLINE)));
     }
-    let width = bounds.size.width / CHART_COLUMNS as f32;
     let base = bounds.origin.y + bounds.size.height;
+    // The height of a share of the top, on a whole point.
+    let level = |share: f64| (base - bounds.size.height * share.clamp(0.0, 1.0) as f32).round();
     for (i, parts) in columns.iter().enumerate() {
-        let x = bounds.origin.x + width * i as f32;
+        let (left, right) = (find_column_edge(bounds, i), find_column_edge(bounds, i + 1));
         let mut below = 0.0;
         for &(value, color) in parts {
-            let from = (below / top).clamp(0.0, 1.0) as f32;
-            let to = ((below + value) / top).clamp(0.0, 1.0) as f32;
+            let (bottom, top_edge) = (level(below / top), level((below + value) / top));
             below += value;
-            let height = bounds.size.height * (to - from);
-            let y = base - bounds.size.height * to;
-            let part = Bounds::new(point(x, y), size(width * theme::COLUMN_FILL, height));
+            let part = Bounds::new(point(left, top_edge), size(right - left, bottom - top_edge));
             window.paint_quad(fill(part, rgb(color)));
         }
     }
@@ -518,10 +510,10 @@ fn render_requests(rows: Vec<RequestRow>, arrivals: Vec<usize>) -> impl IntoElem
 /// Paints a triangle that points down at each column of `arrivals` in
 /// `bounds`.
 fn paint_arrivals(arrivals: &[usize], bounds: Bounds<Pixels>, window: &mut Window) {
-    let width = bounds.size.width / CHART_COLUMNS as f32;
     let half = px(ARRIVAL_MARK_WIDTH / 2.0);
     for &column in arrivals {
-        let middle = bounds.origin.x + width * (column as f32 + theme::COLUMN_FILL / 2.0);
+        let middle =
+            (find_column_edge(bounds, column) + find_column_edge(bounds, column + 1)) / 2.0;
         let mut path = PathBuilder::fill();
         path.move_to(point(middle - half, bounds.origin.y));
         path.line_to(point(middle + half, bounds.origin.y));
@@ -596,15 +588,16 @@ fn render_request_row(row: RequestRow) -> impl IntoElement {
 /// Paints a request's bar in `bounds`: the track, and over it each of
 /// `runs` in its color.
 fn paint_runs(runs: &[(usize, usize, u32)], bounds: Bounds<Pixels>, window: &mut Window) {
-    let radius = px(REQUEST_BAR_RADIUS);
+    let radius = bounds.size.height / 2.0;
     window.paint_quad(fill(bounds, rgba(theme::TRACK)).corner_radii(radius));
-    let width = bounds.size.width / CHART_COLUMNS as f32;
     for &(first, after, color) in runs {
-        let x = bounds.origin.x + width * first as f32;
-        let run_width = (width * (after - first) as f32 - px(RUN_GAP)).max(px(LEAST_RUN_WIDTH));
+        let (left, right) = (
+            find_column_edge(bounds, first),
+            find_column_edge(bounds, after),
+        );
         let run = Bounds::new(
-            point(x, bounds.origin.y),
-            size(run_width, bounds.size.height),
+            point(left, bounds.origin.y),
+            size(right - left, bounds.size.height),
         );
         window.paint_quad(fill(run, rgb(color)).corner_radii(radius));
     }
