@@ -12,15 +12,30 @@ toolchain. The app links no engine code: it reads the server over HTTP.
 
 The app reads the server's own settings file: the one that
 `build/eremite-app --config FILE` names, else `~/.config/eremite/server.json`,
-the server's default. From it the app takes the server's `host` and `port`. A
-server on `0.0.0.0` is reached on `127.0.0.1`.
+the server's default. From it the app takes:
+
+- the server's `host` and `port`; a server on `0.0.0.0` is reached on
+  `127.0.0.1`;
+- the API key, from `api_key_file`, else from `EREMITE_API_KEY`; the app never
+  shows it;
+- `http_timeout`, the time that one request may take;
+- `tui_history_window`, the seconds that the history charts span.
+
+Once a sample of the history charts, as the terminal UI does, the app asks
+`GET /v1/status` (`docs/server.md`, Status) for every model's status, and adds
+the answer to the samples that the views draw. It reads a model's status, and
+computes its figures, with the terminal UI's own code (`status-view/`). Until
+the server answers, a sample is `tui_history_window` over the charts' 120
+columns; after, the app takes the server's `sample_seconds`.
 
 ## The window
 
 The window's header holds the app's name and a row of five tabs: Overview,
-Memory, History, Models and Library. The footer says the server's address, or
-why its settings cannot be read, and holds Settings… and Stop server. The
-accent, for the chosen tab and for what is on, is a deep blue.
+Memory, History, Models and Library. At its right, it says whether the server
+serves, and how many requests run and wait. The footer says the server's
+address, how long it has been up and how many of its models are loaded, or why
+it gives no status, and holds Settings… and Stop server. The accent, for the
+chosen tab and for what is on, is a deep blue.
 
-The tabs' views and the footer's buttons are not built yet: each view says
-so, or why the server's settings cannot be read.
+The tabs' views and the footer's buttons are not built yet: each view says so,
+or why the server gives no status.
