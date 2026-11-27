@@ -32,10 +32,13 @@ columns; after, the app takes the server's `sample_seconds`.
 
 The window's header holds the app's name and a row of five tabs: Overview,
 Memory, History, Models and Library. At its right, it says whether the server
-serves, and how many requests run and wait. The footer says the server's
-address, how long it has been up and how many of its models are loaded, or why
-it gives no status, and holds Settings… and Stop server. The accent, for the
-chosen tab and for what is on, is a deep blue.
+serves, and how many requests run and wait. The footer gives the server's
+address, or why the server gives no status, and holds Settings and Stop
+server. The accent, for the chosen tab and for what is on, is a deep blue.
+
+The views show rather than explain: they have no keys and no notes about
+themselves. Resting the pointer on a tile, a part of a bar, a run or a mark
+tells what it is.
 
 Bars end round, and the parts of a bar meet in round joints; resting the
 pointer on a part shows what it is and its size. A chart's columns touch,
@@ -122,8 +125,9 @@ columns in the prefill's color while it prefilled and in its model's color
 while it decoded or generated, and what it does now (prefill, decoding,
 generating or done). A triangle above the rows marks each column in which a
 request began to run. The rows scroll when there are more than the room
-holds. Under them are the time axis, at the window's quarters and "now", and
-a key of the colors.
+holds. Under them is the time axis, at the window's quarters and "now".
+Resting the pointer on a run tells what the request did and for how long; on
+a triangle, which requests began to run.
 
 ## Models
 
