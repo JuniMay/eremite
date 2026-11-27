@@ -4,6 +4,7 @@
 mod feed;
 mod overview;
 mod settings;
+mod text;
 mod theme;
 mod window;
 
