@@ -498,21 +498,21 @@ impl Default for Server {
     }
 }
 
-/// Returns $HOME/.cache/eremite/states: the folder of the saved states unless
+/// Returns $HOME/.eremite/states: the folder of the saved states unless
 /// state_dir sets another one. Returns None when HOME is unset.
 pub fn default_state_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".cache/eremite/states"))
+        .map(|home| PathBuf::from(home).join(".eremite/states"))
 }
 
-/// Returns $HOME/.local/share/eremite/searxng: the folder of eremite's own
+/// Returns $HOME/.eremite/searxng: the folder of eremite's own
 /// SearXNG unless searxng_dir sets another one. scripts/setup-searxng.sh sets
 /// it up there by default. Returns None when HOME is unset.
 pub fn default_searxng_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".local/share/eremite/searxng"))
+        .map(|home| PathBuf::from(home).join(".eremite/searxng"))
 }
 
 impl Server {
@@ -520,16 +520,16 @@ impl Server {
     pub fn search_folder(&self, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
         self.search_dir.as_ref().map(PathBuf::from).or_else(|| {
             let home = home.filter(|home| !home.is_empty())?;
-            Some(PathBuf::from(home).join(".local/share/eremite/web-search"))
+            Some(PathBuf::from(home).join(".eremite/web-search"))
         })
     }
 
     /// Returns the configured generated-videos folder or its default under
-    /// HOME (`~/.local/share/eremite/videos`).
+    /// HOME (`~/.eremite/videos`).
     pub fn video_folder(&self, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
         self.video_dir.as_ref().map(PathBuf::from).or_else(|| {
             let home = home.filter(|home| !home.is_empty())?;
-            Some(PathBuf::from(home).join(".local/share/eremite/videos"))
+            Some(PathBuf::from(home).join(".eremite/videos"))
         })
     }
 
@@ -782,12 +782,12 @@ pub struct Config {
     pub models: Vec<ModelConfig>,
 }
 
-/// Returns $HOME/.config/eremite/server.json: the settings file that the
+/// Returns $HOME/.eremite/server.json: the settings file that the
 /// server reads without --config. Returns an error when HOME is unset.
 pub fn default_path() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".config/eremite/server.json"))
+        .map(|home| PathBuf::from(home).join(".eremite/server.json"))
         .ok_or("HOME is unset; give the settings file with --config FILE".into())
 }
 
@@ -963,17 +963,11 @@ mod tests {
             return;
         };
         let home = PathBuf::from(home);
-        assert_eq!(
-            default_state_dir(),
-            Some(home.join(".cache/eremite/states"))
-        );
-        assert_eq!(
-            default_searxng_dir(),
-            Some(home.join(".local/share/eremite/searxng"))
-        );
+        assert_eq!(default_state_dir(), Some(home.join(".eremite/states")));
+        assert_eq!(default_searxng_dir(), Some(home.join(".eremite/searxng")));
         assert_eq!(
             settings.search_folder(Some(home.clone().into())),
-            Some(home.join(".local/share/eremite/web-search"))
+            Some(home.join(".eremite/web-search"))
         );
     }
 
@@ -1676,7 +1670,7 @@ mod tests {
         assert_eq!(cfg.server.video_dir.as_deref(), Some("/tmp/videos"));
         assert_eq!(
             Server::default().video_folder(Some("/home/user".into())),
-            Some(PathBuf::from("/home/user/.local/share/eremite/videos"))
+            Some(PathBuf::from("/home/user/.eremite/videos"))
         );
     }
 

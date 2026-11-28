@@ -6,7 +6,7 @@
 # brings the folder to the same commit and keeps its settings.
 #
 # usage: scripts/setup-searxng.sh [FOLDER]
-#   FOLDER is where SearXNG goes, by default ~/.local/share/eremite/searxng:
+#   FOLDER is where SearXNG goes, by default ~/.eremite/searxng:
 #   the server's default searxng_dir. For another FOLDER, set the server's
 #   searxng_dir to it.
 #
@@ -18,7 +18,7 @@ set -eu
 COMMIT=ac11e14c5edf995d4d2f066bfb885a614f52a978
 REPOSITORY=https://github.com/searxng/searxng.git
 
-dir=${1:-$HOME/.local/share/eremite/searxng}
+dir=${1:-$HOME/.eremite/searxng}
 python=${PYTHON:-python3}
 
 fail() {

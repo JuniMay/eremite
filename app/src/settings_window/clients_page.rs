@@ -1484,8 +1484,8 @@ trust_level = "trusted"
     #[test]
     fn the_launch_function_reads_the_key_from_its_file() {
         assert_eq!(
-            write_launch_function("~/My Home", Some("~/.config/eremite/api-key")),
-            "codex-eremite() {\n  EREMITE_API_KEY=\"$(cat ~/.config/eremite/api-key)\" \\\n  \
+            write_launch_function("~/My Home", Some("~/.eremite/api-key")),
+            "codex-eremite() {\n  EREMITE_API_KEY=\"$(cat ~/.eremite/api-key)\" \\\n  \
              CODEX_HOME=~/'My Home' \\\n  codex \"$@\"\n}"
         );
         let model = |id: &str, kind| ServedModel {

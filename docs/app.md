@@ -11,8 +11,8 @@ toolchain. The app links no engine code: it reads the server over HTTP.
 ## The server it reads
 
 The app reads the server's own settings file: the one that
-`build/eremite-app --config FILE` names, else `~/.config/eremite/server.json`,
-the server's default, and the models file beside it, `models.json`, which lists
+`build/eremite-app --config FILE` names, else `~/.eremite/server.json`, the
+server's default, and the models file beside it, `models.json`, which lists
 the models that the server serves (`docs/server.md`, Settings). From the
 settings file the app takes:
 
@@ -441,7 +441,7 @@ The app starts the server's program, `eremite-server` next to its own, with
 the settings file that it reads, as a process of its own that goes on after
 the app quits. The server's output goes to the log file that
 `build/eremite-app --log FILE` names, else to
-`~/.local/state/eremite/server.log`, which each start begins anew. Each start reads the
+`~/.eremite/server.log`, which each start begins anew. Each start reads the
 settings file again, as the server does at its start, and the window then
 reads the status at the address and with the key that the file gives. Stop
 server asks the server to stop (`POST /v1/control/stop`, `docs/server.md`);
@@ -479,7 +479,7 @@ whether or not the server runs.
 
 The models folder is the one that `build/eremite-app --models FOLDER` names,
 else the folder under which an entry of the models file keeps a part of
-the catalog, else `~/.local/share/eremite/models`, eremite's own. A line over
+the catalog, else `~/.eremite/models`, in eremite's own folder. A line over
 the cards gives the folder and the bytes of the parts that lie in it.
 
 Each family has a card: a toggle, the family's name and what its models do,

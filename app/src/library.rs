@@ -27,9 +27,9 @@ use crate::tooltip::show_on_hover;
 
 /// The catalog, built into the app from the repository's scripts folder.
 const CATALOG: &str = include_str!("../../scripts/models.json");
-/// The models folder under the home folder when nothing else names one:
-/// eremite's own.
-const DEFAULT_MODELS_FOLDER: &str = ".local/share/eremite/models";
+/// The models folder under the home folder when nothing else names one: in
+/// eremite's own folder.
+const DEFAULT_MODELS_FOLDER: &str = ".eremite/models";
 /// The argument before the models folder.
 pub const MODELS_ARGUMENT: &str = "--models";
 /// The keys of a model's entry in the models file that name a part's

@@ -534,7 +534,7 @@ mod tests {
             "loaded": true, "phase": "decode", "phase_seconds": 10.0,
             "requests": [{{"request": 5, "status": "decoding", "session": 5,
                            "prompt_tokens": 23, "reused_tokens": 2, "generated_tokens": 516}}],
-            "state_disk": {{"dir": "/home/me/.cache/eremite/states", "gib": 0.0, "limit_gib": 32.0}},
+            "state_disk": {{"dir": "/home/me/.eremite/states", "gib": 0.0, "limit_gib": 32.0}},
             "model_memory": [{{"model": "deepseek-v4.1-flash", "weights": 7730941132,
                                "experts": 47352328192, "workspace": 64424509, "states": 354334801}}],
             "model_decode": {{"computed_rows": 708, "seconds": {decode_seconds},
@@ -614,7 +614,7 @@ mod tests {
         assert!(read_row(&buf, 5).contains("eremite 52.1 GiB  ■ experts 44.1   ■ rest 8.0"));
         let ssd = read_row(&buf, 6);
         assert!(
-            ssd.contains("0.00 / 32.0 GiB   saved states in ~/.cache/eremite/states"),
+            ssd.contains("0.00 / 32.0 GiB   saved states in ~/.eremite/states"),
             "{ssd}"
         );
         let mac = read_row(&buf, 7);

@@ -26,7 +26,7 @@ impl Home {
         let dir = std::env::temp_dir().join(format!("eremite-home-{test}-{}", std::process::id()));
         let settings = json!({"port": 8008, "host": "127.0.0.1", "api_key_file": "/dev/null",
                               "reserve": 10});
-        write_config(&dir.join(".config/eremite"), (settings, unused_model()));
+        write_config(&dir.join(".eremite"), (settings, unused_model()));
         Home(dir)
     }
 }

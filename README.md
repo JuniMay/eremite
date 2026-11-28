@@ -105,7 +105,7 @@ Codex's model catalog at `/v1/codex/models`, and standalone web search at
 `POST /v1/alpha/search`.
 
 Its settings are in a JSON file: `build/eremite-server --config FILE`, or
-`~/.config/eremite/server.json` without `--config`. For example:
+`~/.eremite/server.json` without `--config`. For example:
 
 ```json
 {
@@ -158,15 +158,20 @@ The API key file holds the key that clients send, 16 to 256 characters.
 Without `api_key_file`, the server takes the key from the environment variable
 `EREMITE_API_KEY`.
 
+`~/.eremite` is eremite's own folder. By default it holds the settings file
+and the models file, the saved states, SearXNG, the web search's turn
+counters and the videos that the server makes, and the app's log and models
+folder.
+
 `docs/server.md` lists every setting, and explains how the server handles
 requests, memory, decision models, image models, video models and audio
 transcription models. `docs/codex.md` explains
 how to use eremite with Codex: its configuration, model catalog, image tool
 and web search. `skills/README.md` describes eremite's agent skills.
 
-`scripts/setup-searxng.sh` installs SearXNG in
-`~/.local/share/eremite/searxng`, the server's default `searxng_dir`. It needs
-git and Python 3.10 or later, and downloads about 100 MB.
+`scripts/setup-searxng.sh` installs SearXNG in `~/.eremite/searxng`, the
+server's default `searxng_dir`. It needs git and Python 3.10 or later, and
+downloads about 100 MB.
 
 ## App
 

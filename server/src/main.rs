@@ -55,7 +55,7 @@ const MAX_KEY_CHARS: usize = 256;
 #[derive(Parser)]
 struct Arguments {
     /// The settings file in JSON, with the models that the server serves in
-    /// models.json beside it [default: ~/.config/eremite/server.json]
+    /// models.json beside it [default: ~/.eremite/server.json]
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
 }
@@ -1940,7 +1940,7 @@ fn main() {
                 .map(PathBuf::from)
                 .or_else(config::default_searxng_dir);
             // Without HOME, the folder is relative to the current one.
-            let dir = dir.unwrap_or_else(|| PathBuf::from(".local/share/eremite/searxng"));
+            let dir = dir.unwrap_or_else(|| PathBuf::from(".eremite/searxng"));
             let socket = configuration
                 .server
                 .searxng_socket
@@ -1969,7 +1969,7 @@ fn main() {
         videos: {
             let dir = settings
                 .video_folder(std::env::var_os("HOME"))
-                .unwrap_or_else(|| PathBuf::from(".local/share/eremite/videos"));
+                .unwrap_or_else(|| PathBuf::from(".eremite/videos"));
             video::VideoStore::new(dir)
         },
         limits: http::Limits {
