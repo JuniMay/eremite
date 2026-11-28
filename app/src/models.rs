@@ -14,11 +14,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eremite_status_view::session::SessionText;
-use eremite_status_view::status::{Activity, ModelStatus, Phase, Session, SnapshotKind};
+use eremite_status_view::status::{Activity, ModelStatus, Phase, Place, Session, SnapshotKind};
 use eremite_status_view::tree::build_session_tree;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, DragMoveEvent, EmptyView, FontWeight,
-    IntoElement, ParentElement, PathBuilder, Pixels, ScrollHandle, ShapedLine, SharedString,
+    IntoElement, ParentElement, PathBuilder, Pixels, Point, ScrollHandle, ShapedLine, SharedString,
     Stateful, Styled, TextStyle, Window, canvas, div, fill, point, prelude::*, px, relative, rgb,
     rgba, size,
 };
@@ -62,6 +62,15 @@ const PANEL_LEAST_WIDTH: f32 = 320.0;
 const EDGE_LINE_WIDTH: f32 = 2.0;
 /// The thickness of a session's own run.
 const BASE_THICKNESS: f32 = 2.0;
+/// The width of a dot of a run on the SSD only: a point more than a session's
+/// own run is thick, so that the dots read as clearly as its line.
+const SSD_DOT_SIZE: f32 = BASE_THICKNESS + 1.0;
+/// The distance between the middles of two dots of a run on the SSD only:
+/// twice a dot, so that each gap is as wide as a dot.
+const SSD_DOT_SPACING: f32 = 2.0 * SSD_DOT_SIZE;
+/// The points along a run's curve that its dots follow: enough that every
+/// dot lies on the curve to within a fraction of a point.
+const CURVE_SAMPLES: usize = 24;
 /// The ceiling that a shared run's thickness approaches and never passes.
 const THICKNESS_CEILING: f32 = 12.0;
 /// The sessions over which a shared run's thickness goes most of the way to
@@ -420,6 +429,9 @@ struct Run {
     sessions: usize,
     /// The index of the session whose own run it is, or None for a shared run.
     session: Option<usize>,
+    /// Whether the run is on the SSD only: no session that holds it is in
+    /// memory. Such a run is dotted.
+    is_on_ssd_only: bool,
 }
 
 /// Where a session's label sits against its row's line.
@@ -482,6 +494,9 @@ fn lay_out_tree(status: &ModelStatus) -> TreeLook {
             color,
             sessions: count,
             session: (count == 1).then_some(node.sessions.start),
+            is_on_ssd_only: sessions[node.sessions.clone()]
+                .iter()
+                .all(|session| session.place == Place::Ssd),
         };
         if count > 1 { &mut shared } else { &mut own }.push(run);
     }
@@ -639,19 +654,20 @@ pub fn find_chosen_session(sessions: &[Session], chosen: Option<u64>) -> Option<
         })
 }
 
-/// Returns the label of the session at `index` of `status`: its number and
-/// its GiB.
+/// Returns the label of the session at `index` of `status`: its number, "on
+/// the SSD" for a session on the SSD only, and its GiB.
 fn describe_session(status: &ModelStatus, index: usize) -> String {
     let session = &status.sessions[index];
-    format!(
-        "session {} · {:.2} GiB",
-        session.number,
-        session.bytes as f64 / GIB
-    )
+    let gib = session.bytes as f64 / GIB;
+    match session.place {
+        Place::Ssd => format!("session {} · on the SSD · {gib:.2} GiB", session.number),
+        Place::Memory | Place::Other => format!("session {} · {gib:.2} GiB", session.number),
+    }
 }
 
 /// Returns the tooltip of the session at `index` of `status`: what the request
-/// in it does or how long it has been idle, and its tokens.
+/// in it does or how long it has been idle, whether it is on the SSD only, and
+/// its tokens.
 fn describe_session_tip(status: &ModelStatus, index: usize) -> String {
     let session = &status.sessions[index];
     let running = status
@@ -668,7 +684,13 @@ fn describe_session_tip(status: &ModelStatus, index: usize) -> String {
             };
             format!("{what} #{}", request.id)
         }
-        None => format!("idle {}", format_duration(session.idle_seconds as u64)),
+        None => {
+            let idle = format_duration(session.idle_seconds as u64);
+            match session.place {
+                Place::Ssd => format!("on the SSD, idle {idle}"),
+                Place::Memory | Place::Other => format!("idle {idle}"),
+            }
+        }
     };
     format!(
         "Session {}: {doing}, {} tokens",
@@ -845,25 +867,48 @@ fn paint_tree(look: &TreeLook, marks: &AxisMarks, bounds: Bounds<Pixels>, window
     }
     for run in &look.runs {
         let (start, end, row_y) = (x(run.start), x(run.end), y(run.row));
-        let thickness = px(run.thickness);
-        let mut flat_start = start;
-        if let Some(parent_row) = run.parent_row.filter(|&row| row != run.row) {
-            // The run leaves its parent's row on a curve.
-            let parent_y = y(parent_row);
+        // The run leaves its parent's row on a curve: its start, its two
+        // control points, and where it meets the run's row.
+        let curve = run.parent_row.filter(|&row| row != run.row).map(|row| {
             let length = px(CURVE_LENGTH.min(f32::from(end - start) * CURVE_SHARE));
-            let mut curve = PathBuilder::stroke(thickness);
-            curve.move_to(point(start, parent_y));
-            curve.cubic_bezier_to(
-                point(start + length, row_y),
+            let parent_y = y(row);
+            [
+                point(start, parent_y),
                 point(start + length / 2.0, parent_y),
                 point(start + length / 2.0, row_y),
+                point(start + length, row_y),
+            ]
+        });
+        if run.is_on_ssd_only {
+            // Dots of one size along the curve and the flat part, so that the
+            // run reads as a light line round the bend too, however many
+            // sessions share it.
+            let mut path = curve.map_or_else(
+                || vec![point(start, row_y)],
+                |curve| sample_curve(curve, CURVE_SAMPLES),
             );
-            // A curve that fails to build stays blank.
-            if let Ok(path) = curve.build() {
-                window.paint_path(path, rgb(run.color));
+            path.push(point(end, row_y));
+            let dot = px(SSD_DOT_SIZE);
+            for at in place_dots(&path, SSD_DOT_SPACING) {
+                let bounds = Bounds::new(point(at.x - dot / 2.0, at.y - dot / 2.0), size(dot, dot));
+                window.paint_quad(fill(bounds, rgb(run.color)).corner_radii(dot / 2.0));
             }
-            flat_start = start + length;
+            continue;
         }
+        let thickness = px(run.thickness);
+        let flat_start = match curve {
+            Some([from, first, second, to]) => {
+                let mut stroke = PathBuilder::stroke(thickness);
+                stroke.move_to(from);
+                stroke.cubic_bezier_to(to, first, second);
+                // A curve that fails to build stays blank.
+                if let Ok(path) = stroke.build() {
+                    window.paint_path(path, rgb(run.color));
+                }
+                to.x
+            }
+            None => start,
+        };
         let half = thickness / 2.0;
         let flat = Bounds::new(
             point(flat_start - half, row_y - half),
@@ -895,6 +940,64 @@ fn paint_tree(look: &TreeLook, marks: &AxisMarks, bounds: Bounds<Pixels>, window
         let tick = Bounds::new(corner, size(width, height));
         window.paint_quad(fill(tick, rgb(theme::INK)).corner_radii(width / 2.0));
     }
+}
+
+/// Samples `count` + 1 points along the curve from `curve[0]` to `curve[3]`
+/// that `curve[1]` and `curve[2]` bend, the first and the last at its ends.
+fn sample_curve(curve: [Point<Pixels>; 4], count: usize) -> Vec<Point<Pixels>> {
+    let [from, first, second, to] = curve;
+    (0..=count)
+        .map(|k| {
+            let t = k as f32 / count as f32;
+            let u = 1.0 - t;
+            // How much each of the four points pulls the curve at t.
+            let pulls = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            point(
+                from.x * pulls[0] + first.x * pulls[1] + second.x * pulls[2] + to.x * pulls[3],
+                from.y * pulls[0] + first.y * pulls[1] + second.y * pulls[2] + to.y * pulls[3],
+            )
+        })
+        .collect()
+}
+
+/// Places dots along `path`, the line through its points, about `spacing`
+/// apart: the first at its start, the last at its end and the rest evenly
+/// between. Returns the dots' middles.
+fn place_dots(path: &[Point<Pixels>], spacing: f32) -> Vec<Point<Pixels>> {
+    let Some(&start) = path.first() else {
+        return Vec::new();
+    };
+    let steps: Vec<f32> = path
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).magnitude() as f32)
+        .collect();
+    let length: f32 = steps.iter().sum();
+    if length <= 0.0 {
+        return vec![start];
+    }
+    let gaps = (length / spacing).round().max(1.0) as usize;
+    let mut dots = Vec::with_capacity(gaps + 1);
+    // The step of the path that the next dot lies on, and the path's length
+    // before that step.
+    let (mut step, mut walked) = (0, 0.0);
+    for gap in 0..=gaps {
+        let along = length * gap as f32 / gaps as f32;
+        while step + 1 < steps.len() && walked + steps[step] < along {
+            walked += steps[step];
+            step += 1;
+        }
+        let share = if steps[step] > 0.0 {
+            ((along - walked) / steps[step]).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (from, to) = (path[step], path[step + 1]);
+        dots.push(point(
+            from.x + (to.x - from.x) * share,
+            from.y + (to.y - from.y) * share,
+        ));
+    }
+    dots
 }
 
 /// Returns the positions' axis under the tree, for positions up to `span`:
@@ -1045,6 +1148,127 @@ mod tests {
         assert_eq!(
             describe_run(&status, &look.runs[0]),
             "Session 5: tokens 2 to 604"
+        );
+    }
+
+    /// The height of the tests' tree: room for a few rows and the axis.
+    const TREE_HEIGHT: f32 = 300.0;
+
+    /// A view of a model's session tree, TREE_LEAST_WIDTH wide.
+    struct Tree(ModelStatus, ModelsChoice);
+
+    impl gpui::Render for Tree {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let choice_of: fn(&mut Tree) -> &mut ModelsChoice = |view| &mut view.1;
+            div()
+                .w(px(TREE_LEAST_WIDTH))
+                .h(px(TREE_HEIGHT))
+                .flex()
+                .flex_col()
+                .child(render_tree(&self.0, None, choice_of, cx))
+        }
+    }
+
+    /// At the tree's least width, the tree draws a session on the SSD only as
+    /// dots, beside a session in memory, and the axis under them: the drawing
+    /// runs to its end.
+    #[gpui::test]
+    fn the_tree_draws_a_session_on_the_ssd_only(cx: &mut gpui::TestAppContext) {
+        let status: ModelStatus = serde_json::from_str(
+            r#"{"sessions": [
+                {"session": 7, "place": "memory", "tokens": 20000, "shared_with_next": 8000,
+                 "idle_seconds": 5, "bytes": 1073741824},
+                {"session": 9, "place": "ssd", "tokens": 416183, "shared_with_next": 0,
+                 "idle_seconds": 120, "bytes": 536870912}]}"#,
+        )
+        .expect("the worker's form");
+        let (_, cx) = cx.add_window_view(|_, _| Tree(status, ModelsChoice::default()));
+        cx.run_until_parked();
+    }
+
+    /// A session on the SSD only draws its own run dotted, and the run that it
+    /// shares with a session in memory stays solid. Its label and its tooltip
+    /// say that it is on the SSD.
+    #[test]
+    fn a_session_on_the_ssd_only_runs_dotted() {
+        let status: ModelStatus = serde_json::from_str(
+            r#"{"sessions": [
+                {"session": 7, "place": "memory", "tokens": 20, "shared_with_next": 8,
+                 "idle_seconds": 5, "bytes": 1073741824},
+                {"session": 9, "place": "ssd", "tokens": 30, "shared_with_next": 0,
+                 "idle_seconds": 120, "bytes": 536870912}]}"#,
+        )
+        .expect("the worker's form");
+        let look = lay_out_tree(&status);
+        let mut runs: Vec<(u64, u64, bool)> = look
+            .runs
+            .iter()
+            .map(|run| (run.start, run.end, run.is_on_ssd_only))
+            .collect();
+        runs.sort_by_key(|&(start, end, _)| (start, end));
+        assert_eq!(runs, [(0, 8, false), (8, 20, false), (8, 30, true)]);
+        assert_eq!(
+            describe_session(&status, 1),
+            "session 9 · on the SSD · 0.50 GiB"
+        );
+        assert_eq!(
+            describe_session_tip(&status, 1),
+            "Session 9: on the SSD, idle 2 min, 30 tokens"
+        );
+        assert_eq!(describe_session(&status, 0), "session 7 · 1.00 GiB");
+    }
+
+    /// The dots of a path start at its start, end at its end and lie evenly
+    /// along it, round its bends too.
+    #[test]
+    fn the_dots_lie_evenly_along_a_path() {
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        let places = |dots: Vec<Point<Pixels>>| -> Vec<(f32, f32)> {
+            dots.iter()
+                .map(|dot| (f32::from(dot.x), f32::from(dot.y)))
+                .collect()
+        };
+        // 20 points at about 5 apart: 4 gaps, a dot at each bend's corner.
+        let bent = [at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0)];
+        assert_eq!(
+            places(place_dots(&bent, 5.0)),
+            [
+                (0.0, 0.0),
+                (5.0, 0.0),
+                (10.0, 0.0),
+                (10.0, 5.0),
+                (10.0, 10.0)
+            ]
+        );
+        // 20 points at about 6 apart: 3 gaps of 6⅔ rather than a short last one.
+        let straight = place_dots(&[at(0.0, 0.0), at(20.0, 0.0)], 6.0);
+        let xs: Vec<f32> = straight.iter().map(|dot| f32::from(dot.x)).collect();
+        assert_eq!(xs.len(), 4);
+        for (x, wanted) in xs.iter().zip([0.0, 20.0 / 3.0, 40.0 / 3.0, 20.0]) {
+            assert!((x - wanted).abs() < 1e-4, "{xs:?}");
+        }
+        // A path of no length is one dot.
+        assert_eq!(
+            places(place_dots(&[at(3.0, 4.0), at(3.0, 4.0)], 6.0)),
+            [(3.0, 4.0)]
+        );
+        assert!(place_dots(&[], 6.0).is_empty());
+    }
+
+    /// A run's curve starts at its parent's row, ends on its own row, and
+    /// stays between the two.
+    #[test]
+    fn a_sampled_curve_runs_between_its_rows() {
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        let curve = [at(0.0, 0.0), at(30.0, 0.0), at(30.0, 40.0), at(60.0, 40.0)];
+        let points = sample_curve(curve, CURVE_SAMPLES);
+        assert_eq!(points.len(), CURVE_SAMPLES + 1);
+        assert_eq!(points.first(), Some(&curve[0]));
+        assert_eq!(points.last(), Some(&curve[3]));
+        assert!(
+            points
+                .windows(2)
+                .all(|pair| pair[0].x <= pair[1].x && pair[0].y <= pair[1].y)
         );
     }
 
