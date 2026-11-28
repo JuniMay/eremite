@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use eremite_status_view::session::{Message, Part, SessionText};
-use eremite_status_view::status::{ModelStatus, Session, Snapshot};
+use eremite_status_view::status::{ModelStatus, Place, Session, Snapshot};
 use gpui::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, FontWeight, HighlightStyle,
     IntoElement, ParentElement, ScrollHandle, SharedString, Styled, StyledText, Window, canvas,
@@ -133,10 +133,12 @@ pub fn render_session_panel<V: 'static>(
                 .truncate()
                 .text_size(theme::SMALL_TEXT_SIZE)
                 .text_color(rgb(theme::INK_TERTIARY))
-                .child(SharedString::from(format!(
-                    "{:.2} GiB",
-                    session.bytes as f64 / GIB
-                ))),
+                .child(SharedString::from(match session.place {
+                    Place::Ssd => format!("on the SSD · {:.2} GiB", session.bytes as f64 / GIB),
+                    Place::Memory | Place::Other => {
+                        format!("{:.2} GiB", session.bytes as f64 / GIB)
+                    }
+                })),
         )
         .child(render_switch(
             choice.text_mode,
@@ -183,13 +185,20 @@ pub fn render_session_panel<V: 'static>(
         }),
         None => copy.opacity(theme::DISABLED_OPACITY),
     };
-    let unload_refusal = if session.busy {
+    // Why the buttons that change the state do nothing, when they do nothing.
+    let state_refusal = if session.busy {
         Some("A request runs in this session")
-    } else if status.state_disk.is_none() {
-        Some("The server saves no states on the SSD")
+    } else if session.place != Place::Memory {
+        Some("The state is on the SSD only")
     } else {
         None
     };
+    let unload_refusal = state_refusal.or_else(|| {
+        status
+            .state_disk
+            .is_none()
+            .then_some("The server saves no states on the SSD")
+    });
     let unload = render_button("unload-state", "Unload", theme::INK, theme::HAIRLINE)
         .block_mouse_except_scroll();
     let unload = match unload_refusal {
@@ -208,7 +217,7 @@ pub fn render_session_panel<V: 'static>(
             })),
     };
     let armed = choice.delete_armed == Some(number);
-    let delete = if session.busy {
+    let delete = if let Some(reason) = state_refusal {
         render_button(
             "delete-state",
             "Delete state",
@@ -217,7 +226,7 @@ pub fn render_session_panel<V: 'static>(
         )
         .opacity(theme::DISABLED_OPACITY)
         .block_mouse_except_scroll()
-        .on_hover(show_on_hover("A request runs in this session"))
+        .on_hover(show_on_hover(reason))
     } else if armed {
         render_button("delete-state", "Delete state", theme::GROUND, theme::DANGER)
             .bg(rgb(theme::DANGER))
@@ -658,17 +667,18 @@ mod tests {
     }
 
     /// A click on Unload asks the window to unload the session's state. The
-    /// button does nothing for a session that a request runs in, nor when the
-    /// server saves no states on the SSD.
+    /// button does nothing for a session that a request runs in, for a session
+    /// on the SSD only, nor when the server saves no states on the SSD.
     #[gpui::test]
     fn unload_asks_to_unload_an_idle_sessions_state(cx: &mut TestAppContext) {
-        for (busy, saves_states, asked) in [
-            (false, true, Some((3, StateChange::Unload))),
-            (true, true, None),
-            (false, false, None),
+        for (busy, place, saves_states, asked) in [
+            (false, "memory", true, Some((3, StateChange::Unload))),
+            (true, "memory", true, None),
+            (false, "ssd", true, None),
+            (false, "memory", false, None),
         ] {
             let mut status: ModelStatus = serde_json::from_value(serde_json::json!({
-                "sessions": [{"session": 3, "tokens": 48, "busy": busy}]
+                "sessions": [{"session": 3, "tokens": 48, "busy": busy, "place": place}]
             }))
             .unwrap();
             if saves_states {
@@ -686,7 +696,7 @@ mod tests {
             let choice = panel.read_with(cx, |panel, _| panel.1);
             assert_eq!(
                 choice.change_asked, asked,
-                "busy {busy}, saves states {saves_states}"
+                "busy {busy}, {place}, saves states {saves_states}"
             );
         }
     }

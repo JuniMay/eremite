@@ -247,12 +247,16 @@ the terminal UI's tree (`status-view/`):
 
 - A run that several sessions share is dark, and thicker for more sessions,
   up to a ceiling. A session's own run is in the accent while a request runs
-  in it, and gray while it is idle.
+  in it, and gray while it is idle. A run that only sessions on the SSD hold
+  is a line of small dots, of one size however many sessions share it: their
+  states were unloaded or evicted from memory, and a prompt that goes on from
+  one loads it from the SSD.
 - A run that parts from its parent's row leaves it on a curve, and a ring
   marks where runs part. A tick marks each snapshot of a session's state,
   where a prompt can resume: at each prompt's end, at each generation's end,
   and at each branch point, on the run that holds its position.
-- A label at each session's end gives its number and its GiB. It sits on the
+- A label at each session's end gives its number, "on the SSD" for a session
+  on the SSD only, and its GiB, in memory or on the SSD. It sits on the
   line where the row ends. Where the row goes on past the session's end, it
   sits above the line, or under it after a label above, so that no label
   covers the next. A click on a label chooses the session; without a choice,
@@ -270,7 +274,8 @@ Beside the tree, a panel shows the chosen session, as its state holds it
 (`GET /v1/models/{id}/sessions/{session}`, in `docs/server.md`). The app asks
 for it again when the session's tokens change:
 
-- its number and GiB, a segmented control of Formatted and Raw, and a bar
+- its number, "on the SSD" for a session on the SSD only, and its GiB, a
+  segmented control of Formatted and Raw, and a bar
   of how much of the model's context window its tokens fill, with a mark at
   each of its snapshots, as the tree's ticks, which tells the snapshot's
   kind and position under the pointer;
@@ -287,9 +292,9 @@ for it again when the session's tokens change:
   turns red at a first click and deletes the session's state from memory at
   a second. Choosing another session or model forgets the first click.
   Unload and Delete state do nothing for a session that a request
-  runs in, and Unload does nothing when the server saves no states on the
-  SSD. The server keeps a state in memory when it cannot save it, and its log
-  says why.
+  runs in or that is on the SSD only, and Unload does nothing when the server
+  saves no states on the SSD. The server keeps a state in memory when it
+  cannot save it, and its log says why.
 
 The panel closes with its × button; a click on a session's label opens it
 again. Dragging the edge between the tree and the panel widens or narrows the
