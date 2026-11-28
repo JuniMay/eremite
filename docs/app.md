@@ -394,3 +394,17 @@ every file that the catalog names for it is there, and every shard that a
 checkpoint's index among them names; with only some of them, the row gives
 the bytes found. The Library reads the disk when the app starts and each
 time its tab is chosen.
+
+The catalog also gives, for each model that the server can serve from a
+family's parts, the parts that it needs and its entry in the settings file;
+a server test reads each entry as a model's entry. The model's Serve switch
+sits on the family's row, or on the row of the part that the catalog names
+for it. It is on, in the accent, while an entry of the settings file's
+models list names the model's checkpoint folder. Turning it on adds the
+catalog's entry to the list, its paths under the models folder; the switch
+is dimmed while a part that the model needs is not on disk. Turning it off
+removes the entry: an entry that holds settings that the catalog's does not,
+such as those that the Models page of Settings sets, turns the switch red at
+a first click and goes at a second. The knob slides over 150 ms. After a
+change, Restart server shows at the folder line's right, since the server
+reads the file when it starts.

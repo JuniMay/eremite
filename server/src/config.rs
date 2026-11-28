@@ -1341,6 +1341,30 @@ mod tests {
         assert_eq!(lookup(json!({"model": "/m", "lookup": 4})), 4);
     }
 
+    /// Each entry that the desktop app's Library adds to the settings file,
+    /// from the catalog in scripts/models.json, reads as a model's entry.
+    #[test]
+    fn the_library_adds_entries_that_read() {
+        let catalog: Value =
+            serde_json::from_str(include_str!("../../scripts/models.json")).unwrap();
+        let mut count = 0;
+        for family in catalog["families"].as_array().unwrap() {
+            for model in family["models"].as_array().unwrap() {
+                let mut entry = model["entry"].clone();
+                // A path lies under a models folder, a * stands for a name.
+                for value in entry.as_object_mut().unwrap().values_mut() {
+                    if let Some(path) = value.as_str().filter(|path| path.contains('/')) {
+                        *value = Value::from(format!("/m/{}", path.replace('*', "x")));
+                    }
+                }
+                let parsed = parse(&json!({"port": 8000, "models": [entry]}));
+                assert!(parsed.is_ok(), "{}: {parsed:?}", family["name"]);
+                count += 1;
+            }
+        }
+        assert!(count > 0, "the catalog names no model");
+    }
+
     /// A family's list of keys holds the keys that its entry takes and no
     /// other: each listed key fits the family, and each other key of a
     /// model's entry is refused.

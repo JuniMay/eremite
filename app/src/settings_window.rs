@@ -409,6 +409,13 @@ fn save_setting(
             object.shift_remove(key);
         }
     }
+    write_settings_file(path, settings)
+}
+
+/// Writes `settings` as the settings file at `path`, with its keys in their
+/// order. A new file takes the place of the old one at once, so that a
+/// reader never sees half of it.
+pub fn write_settings_file(path: &Path, settings: Map<String, Value>) -> Result<(), String> {
     let mut text = serde_json::to_string_pretty(&Value::Object(settings))
         .map_err(|error| format!("cannot write the settings: {error}"))?;
     text.push('\n');

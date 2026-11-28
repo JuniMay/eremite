@@ -35,6 +35,18 @@
           ],
           "bytes": 140000000000
         }
+      ],
+      "models": [
+        {
+          "needs": [
+            "checkpoint",
+            "experts-ud-iq2-xxs"
+          ],
+          "entry": {
+            "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "experts": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/*-00001-of-*.gguf"
+          }
+        }
       ]
     },
     {
@@ -90,6 +102,38 @@
           ],
           "bytes": 46000000
         }
+      ],
+      "models": [
+        {
+          "part": "image",
+          "needs": [
+            "text-encoder",
+            "image",
+            "metadata"
+          ],
+          "entry": {
+            "model": "MiniMaxAI/MiniMax-H3-Image",
+            "text_encoder": "Comfy-Org/MiniMax-H3/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+            "dit": "Comfy-Org/MiniMax-H3-Image/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+            "vae": "Comfy-Org/MiniMax-H3-Image/vae/minimax_h3_image_vae_fp16.safetensors"
+          }
+        },
+        {
+          "part": "video",
+          "needs": [
+            "text-encoder",
+            "video",
+            "metadata"
+          ],
+          "entry": {
+            "model": "MiniMaxAI/MiniMax-H3",
+            "text_encoder": "Comfy-Org/MiniMax-H3/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+            "dit": "Comfy-Org/MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+            "vae": "Comfy-Org/MiniMax-H3/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+            "audio_vae": "Comfy-Org/MiniMax-H3/vae/minimax_h3_audio_vae_fp32.safetensors",
+            "variant": "fl2va"
+          }
+        }
       ]
     },
     {
@@ -107,6 +151,16 @@
           ],
           "bytes": 20200000000
         }
+      ],
+      "models": [
+        {
+          "needs": [
+            "checkpoint"
+          ],
+          "entry": {
+            "model": "thinkingmachines/Inkling-2-Mini"
+          }
+        }
       ]
     },
     {
@@ -123,6 +177,16 @@
             "LiquidAI/d1-2B/model.safetensors"
           ],
           "bytes": 3900000000
+        }
+      ],
+      "models": [
+        {
+          "needs": [
+            "checkpoint"
+          ],
+          "entry": {
+            "model": "LiquidAI/d1-2B"
+          }
         }
       ]
     }
