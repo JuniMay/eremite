@@ -281,10 +281,15 @@ for it again when the session's tokens change:
   ground. Raw, the text reads as the session's tokens do, with every
   special token in place, the roles' tokens too;
 - Copy, which copies the text as the panel shows it, and does nothing before
-  the text arrived; and Delete state, which turns red at a first click and
-  deletes the session's state from memory at a second, and does nothing for
-  a session that a request runs in. Choosing another session or model
-  forgets the first click.
+  the text arrived; Unload, which asks the server to save the session's state
+  on the SSD and free its memory
+  (`POST /v1/models/{id}/sessions/{session}/unload`); and Delete state, which
+  turns red at a first click and deletes the session's state from memory at
+  a second. Choosing another session or model forgets the first click.
+  Unload and Delete state do nothing for a session that a request
+  runs in, and Unload does nothing when the server saves no states on the
+  SSD. The server keeps a state in memory when it cannot save it, and its log
+  says why.
 
 The panel closes with its × button; a click on a session's label opens it
 again. Dragging the edge between the tree and the panel widens or narrows the
