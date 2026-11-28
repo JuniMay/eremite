@@ -2,18 +2,20 @@
 //! how full its context window is, its text as its state holds it, and the
 //! buttons that copy its text and delete its state. A switch shows the text
 //! formatted or raw, in a monospaced font. Formatted, each message shows its
-//! role and its token positions, its runs of text as they read, and every
-//! other special token as a pill. Raw, the text reads as the session's tokens
-//! do, with every special token in place. The newest text shows first;
-//! earlier text scrolls above.
+//! role and its token positions, then its text as it reads, with every other
+//! special token in line, in the accent on a tinted ground. Raw, the text
+//! reads as the session's tokens do, with every special token in place. The
+//! newest text shows first; earlier text scrolls above.
 
+use std::ops::Range;
 use std::rc::Rc;
 
 use eremite_status_view::session::{Message, Part, SessionText};
 use eremite_status_view::status::ModelStatus;
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, FontWeight, IntoElement, ParentElement,
-    ScrollHandle, SharedString, Styled, Window, div, prelude::*, px, rgb, rgba, transparent_black,
+    AnyElement, Bounds, ClickEvent, ClipboardItem, Context, FontWeight, HighlightStyle,
+    IntoElement, ParentElement, ScrollHandle, SharedString, Styled, StyledText, Window, canvas,
+    div, fill, point, prelude::*, px, rgb, rgba, size, transparent_black,
 };
 
 use crate::bar::{BarPart, render_bar};
@@ -38,12 +40,20 @@ const CLOSE_SIZE: f32 = 22.0;
 /// The size of the session's text: a step under the app's text, as Menlo's
 /// letters are wider than those of the app's font.
 const TEXT_SIZE: f32 = 11.0;
+/// The reach of a tag's ground above and below its letters, in points: room
+/// so that the letters keep off its edges, short of the next line's ground.
+const TAG_GROUND_HEIGHT_PAD: f32 = 2.0;
+/// The reach of a tag's ground past its first and last letters, in points,
+/// so that its round corners do not cut them.
+const TAG_GROUND_SIDE_PAD: f32 = 1.0;
+/// The radius of a tag's ground: round, as the app's pills, at a line's size.
+const TAG_GROUND_RADIUS: f32 = 3.0;
 
 /// How the panel shows a session's text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextMode {
-    /// Each message with its role and token positions, its runs of text as
-    /// they read, and every other special token as a pill.
+    /// Each message with its role and token positions, then its text as it
+    /// reads, with every other special token in line on a tinted ground.
     #[default]
     Formatted,
     /// The text as the session's tokens read, with every special token in
@@ -355,53 +365,79 @@ fn render_message(index: usize, message: &Message) -> impl IntoElement {
                         .on_hover(show_on_hover(span_tip)),
                 ),
         )
-        .children(render_parts(&message.parts))
+        .child(render_parts(&message.parts))
 }
 
-/// Returns the elements of a message's `parts`, formatted: each run of text
-/// as it reads, without the line breaks at its ends, and the tags between two
-/// runs as one row of pills. A run of only spaces and line breaks shows
-/// nothing.
-fn render_parts(parts: &[Part]) -> Vec<AnyElement> {
-    let mut elements = Vec::new();
-    let mut tags: Vec<&str> = Vec::new();
+/// Returns a message's `parts` as one text: its runs of text as they read,
+/// and its tags in their places, each with its byte range in the text. The
+/// line breaks at the text's ends go.
+fn join_parts(parts: &[Part]) -> (String, Vec<Range<usize>>) {
+    let mut joined = String::new();
+    let mut tags = Vec::new();
     for part in parts {
         match part {
-            Part::Tag(tag) => tags.push(tag),
-            Part::Text(text) => {
-                let text = text.trim_matches(['\n', '\r']);
-                if text.trim().is_empty() {
-                    continue;
-                }
-                if !tags.is_empty() {
-                    elements.push(render_pills(std::mem::take(&mut tags)));
-                }
-                elements.push(render_text(text.to_string()));
+            Part::Text(run) => joined.push_str(run),
+            Part::Tag(tag) => {
+                let start = joined.len();
+                joined.push_str(tag);
+                tags.push(start..joined.len());
             }
         }
     }
-    if !tags.is_empty() {
-        elements.push(render_pills(tags));
-    }
-    elements
+    let breaks = ['\n', '\r'];
+    let start = joined.len() - joined.trim_start_matches(breaks).len();
+    let end = joined.trim_end_matches(breaks).len().max(start);
+    let tags = tags
+        .into_iter()
+        .map(|tag| tag.start.max(start) - start..tag.end.min(end).max(start) - start)
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    (joined[start..end].to_string(), tags)
 }
 
-/// Returns `tags` as a row of pills, which wraps where the card ends.
-fn render_pills(tags: Vec<&str>) -> AnyElement {
+/// Returns a message's `parts`, formatted: one text in the monospaced font,
+/// as it reads, with its tags in line, in the accent on a tinted ground. A
+/// tag that a line break cuts keeps the accent but no ground.
+fn render_parts(parts: &[Part]) -> AnyElement {
+    let (joined, tags) = join_parts(parts);
+    let ink = HighlightStyle {
+        color: Some(rgb(theme::ACCENT).into()),
+        ..Default::default()
+    };
+    let styled = StyledText::new(joined).with_highlights(tags.iter().map(|tag| (tag.clone(), ink)));
+    let layout = styled.layout().clone();
+    // The grounds go behind the text, once the text has its lines.
+    let grounds = canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let line_height = layout.line_height();
+            let height = px(TEXT_SIZE + 2.0 * TAG_GROUND_HEIGHT_PAD);
+            for tag in &tags {
+                let start = layout.position_for_index(tag.start);
+                let end = layout.position_for_index(tag.end);
+                let (Some(start), Some(end)) = (start, end) else {
+                    continue;
+                };
+                if start.y != end.y {
+                    continue;
+                }
+                let side = px(TAG_GROUND_SIDE_PAD);
+                let origin = point(start.x - side, start.y + (line_height - height) / 2.0);
+                let ground = Bounds::new(origin, size(end.x - start.x + side * 2.0, height));
+                window.paint_quad(
+                    fill(ground, rgba(theme::ACCENT_TINT)).corner_radii(px(TAG_GROUND_RADIUS)),
+                );
+            }
+        },
+    )
+    .absolute()
+    .size_full();
     div()
-        .flex()
-        .flex_wrap()
-        .gap_1()
-        .children(tags.into_iter().map(|tag| {
-            div()
-                .px_1p5()
-                .rounded_md()
-                .bg(rgba(theme::ACCENT_TINT))
-                .text_color(rgb(theme::ACCENT))
-                .font_family(theme::CODE_FONT)
-                .text_size(theme::LABEL_SIZE)
-                .child(SharedString::from(tag.to_string()))
-        }))
+        .relative()
+        .font_family(theme::CODE_FONT)
+        .text_size(px(TEXT_SIZE))
+        .child(grounds)
+        .child(styled)
         .into_any_element()
 }
 
@@ -427,6 +463,70 @@ fn write_plain_text(text: &SessionText) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Pixels, Render, TestAppContext};
+
+    /// The width of the tests' cards: room for a message on one line.
+    const CARD_WIDTH: f32 = 600.0;
+
+    /// A view of one message's card, for the tests.
+    struct MessageCard(Message);
+
+    impl Render for MessageCard {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let card = div()
+                .debug_selector(|| "card".into())
+                .child(render_message(0, &self.0));
+            div().w(px(CARD_WIDTH)).child(card)
+        }
+    }
+
+    /// Returns a message of the assistant made of `parts`.
+    fn write_assistant_message(parts: Vec<Part>) -> Message {
+        Message {
+            role: "assistant".into(),
+            role_token: "<assistant>".into(),
+            start: 0,
+            end: 3,
+            parts,
+        }
+    }
+
+    /// Returns the height of the card of `message`, laid out in a test window.
+    fn measure_card(message: Message, cx: &mut TestAppContext) -> Pixels {
+        let (_, cx) = cx.add_window_view(|_, _| MessageCard(message));
+        let card = cx.debug_bounds("card").expect("the card showed");
+        card.size.height
+    }
+
+    /// A message's parts join into one text, without the line breaks at its
+    /// ends, each tag's range moved with them.
+    #[test]
+    fn a_messages_parts_join_with_their_tags_in_place() {
+        let parts = [
+            Part::Text("\n<".into()),
+            Part::Tag("｜DSML｜".into()),
+            Part::Text(" calls>\n".into()),
+            Part::Tag("</think>".into()),
+            Part::Text("\n".into()),
+        ];
+        let (joined, tags) = join_parts(&parts);
+        assert_eq!(joined, "<｜DSML｜ calls>\n</think>");
+        let read: Vec<&str> = tags.iter().map(|tag| &joined[tag.clone()]).collect();
+        assert_eq!(read, ["｜DSML｜", "</think>"]);
+    }
+
+    /// A message's tags read in line with its text: "<｜DSML｜ calls>" takes
+    /// one line under the role, as a plain line does, not three.
+    #[gpui::test]
+    fn a_messages_tags_read_in_line_with_its_text(cx: &mut TestAppContext) {
+        let tagged = write_assistant_message(vec![
+            Part::Text("<".into()),
+            Part::Tag("｜DSML｜".into()),
+            Part::Text(" calls>".into()),
+        ]);
+        let plain = write_assistant_message(vec![Part::Text("calls".into())]);
+        assert_eq!(measure_card(tagged, cx), measure_card(plain, cx));
+    }
 
     #[test]
     fn the_plain_text_holds_each_message_with_its_tags() {

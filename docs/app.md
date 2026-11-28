@@ -272,11 +272,11 @@ for it again when the session's tokens change:
 - its number and GiB, a segmented control of Formatted and Raw, and a bar
   of how much of the model's context window its tokens fill;
 - its text in a monospaced font, the newest first and earlier text above.
-  Formatted, each message has its role and its token positions, its runs of
-  text as they read, and every other special token as a pill, such as the
-  start of thinking or a tool's result; the tags between two runs share a
-  row. Raw, the text reads as the session's tokens do, with every special
-  token in place, the roles' tokens too;
+  Formatted, each message has its role and its token positions, then its
+  text as it reads, with every other special token in line, such as the
+  start of thinking or a tool call's markup, in the accent on a tinted
+  ground. Raw, the text reads as the session's tokens do, with every
+  special token in place, the roles' tokens too;
 - Copy, which copies the text as the panel shows it, and does nothing before
   the text arrived; and Delete state, which turns red at a first click and
   deletes the session's state from memory at a second, and does nothing for
