@@ -6,24 +6,10 @@
 use serde_json::{Map, Value};
 
 use super::{
-    IconShape, LEAST_CED_TOKENS, MOST_COUNT, MOST_MEMORY_GIB, MOST_PROPOSALS, MOST_SECONDS,
-    MOST_TOKENS, SettingKind, SettingSpec,
+    LEAST_CED_TOKENS, MOST_COUNT, MOST_MEMORY_GIB, MOST_PROPOSALS, MOST_SECONDS, MOST_TOKENS,
+    SettingKind, SettingSpec,
 };
 use crate::feed::ServedModel;
-
-/// The page's icon: a cube.
-pub(super) static MODELS_ICON: [IconShape; 3] = [
-    IconShape::Outline(&[
-        (10.0, 2.8),
-        (16.2, 6.4),
-        (16.2, 13.6),
-        (10.0, 17.2),
-        (3.8, 13.6),
-        (3.8, 6.4),
-    ]),
-    IconShape::Line(&[(3.8, 6.4), (10.0, 10.0), (16.2, 6.4)]),
-    IconShape::Line(&[(10.0, 10.0), (10.0, 17.2)]),
-];
 
 /// The keys that every model's entry takes, besides its folder, which the
 /// page shows while the server does not serve the model.

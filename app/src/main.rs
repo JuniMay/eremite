@@ -2,6 +2,7 @@
 //! same views as the server's terminal UI.
 
 mod app_menu;
+mod assets;
 mod bar;
 mod chart;
 mod chip_row;
@@ -83,5 +84,7 @@ fn open_main_window(cx: &mut App) {
 
 /// Starts the app and opens its window. The app runs until it quits.
 fn main() {
-    Application::new().run(open_main_window);
+    Application::new()
+        .with_assets(assets::Assets)
+        .run(open_main_window);
 }

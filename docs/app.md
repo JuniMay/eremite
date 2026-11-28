@@ -258,7 +258,9 @@ The footer's Settings opens the Settings window, or brings it forward. It
 edits the server's settings in the settings file that the app reads
 (`docs/server.md`, Settings). A toolbar at its top holds a button for each
 page, an icon over its name; a click shows the page, and the title row and
-the window's title name it. The Server page holds four groups:
+the window's title name it. The icons are Lucide's 0.468.0, a free set of
+icons under the ISC license, in `app/icons` with their license; the app
+holds them from its build. The Server page holds four groups:
 
 - Serving: the address, the port and the API key file;
 - Memory: the memory for all models and the reserve for other programs, in

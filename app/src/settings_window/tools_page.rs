@@ -2,13 +2,7 @@
 //! client's agent. Web search is the first: the tool itself, and eremite's
 //! SearXNG, which the server starts when a search comes.
 
-use super::{IconShape, SettingKind, SettingSpec};
-
-/// The page's icon: a magnifier, for its web search.
-pub(super) static TOOLS_ICON: [IconShape; 2] = [
-    IconShape::Ring(8.5, 8.5, 5.0),
-    IconShape::Line(&[(12.2, 12.2), (16.5, 16.5)]),
-];
+use super::{SettingKind, SettingSpec};
 
 /// The page's settings, in their groups' order: each tool's group.
 pub(super) static TOOL_SETTINGS: [SettingSpec; 7] = [

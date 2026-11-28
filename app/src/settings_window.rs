@@ -17,10 +17,9 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
-    Focusable, FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Render,
-    SharedString, Styled, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds,
-    WindowHandle, WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
-    transparent_black,
+    Focusable, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
+    TitlebarOptions, TransformationMatrix, WeakEntity, Window, WindowBounds, WindowHandle,
+    WindowOptions, canvas, div, point, prelude::*, px, rgb, rgba, size,
 };
 use serde_json::{Map, Value};
 
@@ -73,8 +72,6 @@ const PAGE_LABEL_GAP: f32 = 3.0;
 const CHOSEN_PAGE_SHADE: u32 = 0x0000000F;
 /// The size of a page's icon, which its shapes' points measure.
 const ICON_SIZE: f32 = 20.0;
-/// The width of an icon's lines.
-const ICON_STROKE: f32 = 1.4;
 /// The height of a setting's row.
 const ROW_HEIGHT: f32 = 32.0;
 /// The radius of a group's corners.
@@ -225,23 +222,6 @@ enum SettingPlace {
     },
 }
 
-/// A shape of a page's icon, in points of a box ICON_SIZE wide.
-#[derive(Clone, Copy, Debug)]
-enum IconShape {
-    /// The outline of a rounded box: its left, its top, its width, its height
-    /// and its corners' radius, at the middle of its line.
-    Box(f32, f32, f32, f32, f32),
-    /// The outline of a circle: its center's left and top, and its radius, at
-    /// the middle of its line.
-    Ring(f32, f32, f32),
-    /// A filled dot: its center's left and top, and its radius.
-    Dot(f32, f32, f32),
-    /// A line through these points.
-    Line(&'static [(f32, f32)]),
-    /// The outline of the closed shape through these points.
-    Outline(&'static [(f32, f32)]),
-}
-
 /// A page of the Settings window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsPage {
@@ -285,60 +265,13 @@ impl SettingsPage {
         }
     }
 
-    /// Returns the shapes of the page's icon.
-    fn list_icon_shapes(self) -> &'static [IconShape] {
+    /// Returns the path of the page's icon among the app's assets.
+    fn find_icon(self) -> &'static str {
         match self {
-            SettingsPage::Server => &server_page::SERVER_ICON,
-            SettingsPage::Models => &models_page::MODELS_ICON,
-            SettingsPage::Tools => &tools_page::TOOLS_ICON,
-            SettingsPage::Clients => &clients_page::CLIENTS_ICON,
-        }
-    }
-}
-
-/// Paints `shapes`, a page's icon, in `bounds`, a box ICON_SIZE wide, in
-/// `color`, with lines ICON_STROKE wide.
-fn paint_icon(shapes: &[IconShape], bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
-    let at = |left: f32, top: f32| bounds.origin + point(px(left), px(top));
-    // A quad's border lies inside its bounds, so a box reaches half a line
-    // past the middle of its line.
-    let half = ICON_STROKE / 2.0;
-    let paint_box = |window: &mut Window, (left, top, width, height, radius)| {
-        let outer = Bounds::new(
-            at(left - half, top - half),
-            size(px(width + ICON_STROKE), px(height + ICON_STROKE)),
-        );
-        window.paint_quad(
-            fill(outer, transparent_black())
-                .corner_radii(px(radius + half))
-                .border_widths(px(ICON_STROKE))
-                .border_color(color),
-        );
-    };
-    let paint_line = |window: &mut Window, points: &[(f32, f32)], closed: bool| {
-        let points: Vec<_> = points.iter().map(|&(left, top)| at(left, top)).collect();
-        let mut path = PathBuilder::stroke(px(ICON_STROKE));
-        path.add_polygon(&points, closed);
-        if let Ok(path) = path.build() {
-            window.paint_path(path, color);
-        }
-    };
-    for shape in shapes {
-        match *shape {
-            IconShape::Box(left, top, width, height, radius) => {
-                paint_box(window, (left, top, width, height, radius));
-            }
-            IconShape::Ring(left, top, radius) => {
-                let width = radius * 2.0;
-                paint_box(window, (left - radius, top - radius, width, width, radius));
-            }
-            IconShape::Dot(left, top, radius) => {
-                let width = px(radius * 2.0);
-                let dot = Bounds::new(at(left - radius, top - radius), size(width, width));
-                window.paint_quad(fill(dot, color).corner_radii(px(radius)));
-            }
-            IconShape::Line(points) => paint_line(window, points, false),
-            IconShape::Outline(points) => paint_line(window, points, true),
+            SettingsPage::Server => "icons/server.svg",
+            SettingsPage::Models => "icons/box.svg",
+            SettingsPage::Tools => "icons/wrench.svg",
+            SettingsPage::Clients => "icons/square-terminal.svg",
         }
     }
 }
@@ -1352,13 +1285,15 @@ impl SettingsWindow {
             },
         );
         let buttons = PAGES.iter().enumerate().map(|(index, &page)| {
-            let shapes = page.list_icon_shapes();
+            let icon_path = SharedString::from(page.find_icon());
             // The icon takes the button's ink, which fades when it is chosen.
+            // An icon that cannot paint leaves its room empty.
             let icon = canvas(
                 |_, _, _| (),
-                move |bounds, (), window, _| {
+                move |bounds, (), window, cx| {
                     let color = window.text_style().color;
-                    paint_icon(shapes, bounds, color, window);
+                    let unit = TransformationMatrix::unit();
+                    let _ = window.paint_svg(bounds, icon_path, unit, color, cx);
                 },
             )
             .size(px(ICON_SIZE));

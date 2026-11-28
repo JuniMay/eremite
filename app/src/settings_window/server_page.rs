@@ -2,17 +2,9 @@
 //! its models, its saved states and its waits.
 
 use super::{
-    IconShape, LEAST_RESERVE_GIB, MOST_COUNT, MOST_MEMORY_GIB, MOST_SECONDS, MOST_STATE_DISK_GIB,
-    MOST_TOKENS, SettingKind, SettingSpec,
+    LEAST_RESERVE_GIB, MOST_COUNT, MOST_MEMORY_GIB, MOST_SECONDS, MOST_STATE_DISK_GIB, MOST_TOKENS,
+    SettingKind, SettingSpec,
 };
-
-/// The page's icon: two racks of a server, each a box with a light.
-pub(super) static SERVER_ICON: [IconShape; 4] = [
-    IconShape::Box(3.0, 4.0, 14.0, 5.0, 1.5),
-    IconShape::Dot(6.0, 6.5, 0.9),
-    IconShape::Box(3.0, 11.0, 14.0, 5.0, 1.5),
-    IconShape::Dot(6.0, 13.5, 0.9),
-];
 
 /// The page's settings, in their groups' order.
 pub(super) static SERVER_SETTINGS: [SettingSpec; 12] = [
