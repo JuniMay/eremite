@@ -312,8 +312,8 @@ when the server starts.
 The Tools page holds the tools that the server gives a client's agent, each
 in its groups. Web search is the first:
 
-- Web search: what ranks each query's results, a chip for SearXNG's order
-  and one for each decision model that the server serves; the seconds that
+- Web search: what ranks each query's results, from a dropdown of SearXNG's
+  order and each decision model that the server serves; the seconds that
   each fetch, search and check may take; the seconds without a web call
   after which the tool forgets a session's pages; and the folder of its turn
   counters;
@@ -330,9 +330,10 @@ gives it. Codex's own home stays as it is.
   page wrote, as its first line says: a folder that holds other files may be
   a Codex home of its own. While the server serves no chat model, Set up is
   dimmed.
-- What the new home gets: its default model, a chip for each chat model
-  that the server serves; its image tool, on with the image model when the
-  server serves one, else off; and its web search, on or off.
+- What the new home gets: its default model, from a dropdown of the chat
+  models that the server serves; its image tool, from a dropdown of off and
+  the image model when the server serves one; and its web search, from a
+  switch.
 - Start Codex with: the command that starts Codex with the new home, and
   Copy, which copies it. The command reads the API key from the server's
   key file, when the settings file names one; the config.toml names only
@@ -341,15 +342,20 @@ gives it. Codex's own home stays as it is.
 
 Each field saves its setting to the file when its editing ends: at Return,
 or when the focus leaves it, as when another field or the page takes a
-click. A chip saves its choice when clicked. The file keeps its other keys
-in their order. An empty field removes its key, so that the server's default
-holds, and shows "default"; a port cannot be empty. A text that does not
-read as its setting, such as a number past the server's range or an address
-that is not IPv4 or localhost, rings its field in red, says at the
-page's top what it must be, and saves nothing. The server reads the file
-when it starts: Restart server, at the window's foot, stops the server and
-starts it again, or starts it when it does not run, and the window follows the
-address and key that the settings file gives then.
+click. A chip, or a choice in a dropdown, saves its choice when clicked. A
+dropdown is a light gray well, as a field is, with a chevron, which shows
+its choice; a click opens its list under it, at least as wide as the button,
+the choice checked, and a click outside the list closes it, as a Mac's
+pop-up button does. Models are chosen from dropdowns, as more of them may
+come. The file keeps its other keys in their order. An empty field removes
+its key, so that the server's default holds, and shows "default"; a port
+cannot be empty. A text that does not read as its setting, such as a number
+past the server's range or an address that is not IPv4 or localhost, rings
+its field in red, says at the page's top what it must be, and saves nothing.
+The server reads the file when it starts: Restart server, at the window's
+foot, stops the server and starts it again, or starts it when it does not
+run, and the window follows the address and key that the settings file gives
+then.
 
 A text field edits one line. The arrows move the caret, and with Shift they
 select; Command with the arrows, Home and End go to the ends; Command A, C,

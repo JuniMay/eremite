@@ -14,6 +14,7 @@ mod tools_page;
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
@@ -23,6 +24,7 @@ use gpui::{
 };
 use serde_json::{Map, Value};
 
+use crate::dropdown::{DropdownAction, DropdownActions, render_dropdown};
 use crate::feed::{Kind, ServedModel};
 use crate::icon::{render_icon, render_icon_button};
 use crate::library::read_catalog;
@@ -647,6 +649,25 @@ pub struct SettingsWindow {
     /// The checkpoint's folder of the model whose Serve switch moved last:
     /// its knob slides.
     serve_moved: Option<PathBuf>,
+    /// The name of the dropdown whose list is open, if one is.
+    open_dropdown: Option<String>,
+}
+
+/// Returns the action that opens the dropdown named `key`, and closes any
+/// other.
+fn open_dropdown(key: String) -> DropdownAction<SettingsWindow> {
+    Rc::new(move |view, cx| {
+        view.open_dropdown = Some(key.clone());
+        cx.notify();
+    })
+}
+
+/// Returns the action that closes the open dropdown.
+fn close_dropdowns() -> DropdownAction<SettingsWindow> {
+    Rc::new(|view, cx| {
+        view.open_dropdown = None;
+        cx.notify();
+    })
 }
 
 impl SettingsWindow {
@@ -680,6 +701,7 @@ impl SettingsWindow {
             servable: Vec::new(),
             serve_armed: None,
             serve_moved: None,
+            open_dropdown: None,
         };
         // The rows read the main window, which may be opening this one and
         // cannot be read until it is done: build them once it is.
@@ -931,6 +953,7 @@ impl SettingsWindow {
         self.page = page;
         self.serve_armed = None;
         self.serve_moved = None;
+        self.open_dropdown = None;
         window.set_window_title(page.name());
         self.build_rows(window, cx);
         cx.notify();
@@ -1013,14 +1036,15 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// Returns the chips of the row at `index`, whose setting is of `kind`
-    /// and whose value in the file is `chosen`.
+    /// Returns the choices of the row at `index`, whose setting is of `kind`
+    /// and whose value in the file is `chosen`: a dropdown of models, else a
+    /// row of chips.
     fn render_choices(
         &self,
         index: usize,
         (kind, chosen): (SettingKind, &Option<Value>),
         cx: &mut Context<SettingsWindow>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let choices = match kind {
             SettingKind::DecisionModel { none } => {
                 let chosen = chosen.as_ref().and_then(Value::as_str).map(String::from);
@@ -1039,6 +1063,11 @@ impl SettingsWindow {
             SettingKind::Choice { values } => list_value_choices(values, chosen),
             _ => Vec::new(),
         };
+        // Models come from a dropdown, as more of them may come.
+        if let SettingKind::DecisionModel { .. } = kind {
+            let width = kind.find_control_width();
+            return self.render_model_dropdown(index, (choices, chosen), width, cx);
+        }
         let looks = list_toggle_looks();
         let chips = choices
             .into_iter()
@@ -1063,7 +1092,40 @@ impl SettingsWindow {
                 let id = ElementId::Name(format!("chosen-choice-{index}-{place}").into());
                 show_choice(chip, id, picked, looks)
             });
-        div().flex().justify_end().gap_1p5().children(chips)
+        div()
+            .flex()
+            .justify_end()
+            .gap_1p5()
+            .children(chips)
+            .into_any_element()
+    }
+
+    /// Returns the dropdown of the row at `index`, `width` wide, which names
+    /// a served model: `choices`, each with what it says and its value, the
+    /// one that the file gives, `chosen`, showing.
+    fn render_model_dropdown(
+        &self,
+        index: usize,
+        (choices, chosen): (Vec<(SharedString, Option<Value>)>, &Option<Value>),
+        width: f32,
+        cx: &mut Context<SettingsWindow>,
+    ) -> AnyElement {
+        let key = format!("settings-row-{index}");
+        let open = self.open_dropdown.as_deref() == Some(key.as_str());
+        let place = choices
+            .iter()
+            .position(|(_, value)| value == chosen)
+            .unwrap_or_default();
+        let (labels, values): (Vec<SharedString>, Vec<Option<Value>>) = choices.into_iter().unzip();
+        let actions = DropdownActions {
+            open: open_dropdown(key.clone()),
+            close: close_dropdowns(),
+            pick: Rc::new(move |view: &mut SettingsWindow, place, cx| {
+                view.open_dropdown = None;
+                view.save_choice(index, values[place].clone(), cx);
+            }),
+        };
+        render_dropdown(&key, (&labels, place), width, open, actions, cx)
     }
 
     /// Returns the rows of `group`, in a white group of rows.

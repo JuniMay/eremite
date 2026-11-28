@@ -4,22 +4,24 @@
 //! and never over a config.toml that it did not write.
 
 use std::path::Path;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, ElementId, Entity, FontWeight, IntoElement,
-    ParentElement, SharedString, Styled, Subscription, Window, div, prelude::*, px, rgb, rgba,
+    AnyElement, ClickEvent, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement,
+    SharedString, Styled, Subscription, Window, div, prelude::*, px, rgb, rgba,
 };
 
 use super::{
-    CHIP_HEIGHT, SettingsWindow, read_settings_file, render_group_box, render_setting_line,
+    SettingsWindow, close_dropdowns, open_dropdown, read_settings_file, render_group_box,
+    render_setting_line,
 };
+use crate::dropdown::{DropdownActions, render_dropdown};
 use crate::feed::{Kind, ServedModel};
-use crate::motion::show_choice;
 use crate::server_card::render_card_button;
 use crate::settings::{expand_home, read_server_settings};
+use crate::switch::{SwitchLook, render_switch};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme;
-use crate::window::list_toggle_looks;
 
 /// The folder of the new Codex home until another is typed: a home of its
 /// own beside Codex's own.
@@ -31,8 +33,12 @@ const WRITTEN_MARK: &str = "# Written by eremite's desktop app, which writes it 
 const KEY_VARIABLE: &str = "EREMITE_API_KEY";
 /// The width of the field of the new home's folder.
 const HOME_FIELD_WIDTH: f32 = 240.0;
-/// The width of a row of chips.
-const CHIPS_WIDTH: f32 = 240.0;
+/// The width of a choice's dropdown or switch.
+const CHOICE_WIDTH: f32 = 240.0;
+/// The name of the dropdown of the default model.
+const MODEL_DROPDOWN: &str = "codex-model";
+/// The name of the dropdown of the image tool.
+const IMAGE_DROPDOWN: &str = "codex-image";
 /// The height of the row that offers the setup: room for its name over a
 /// line about it.
 const SETUP_ROW_HEIGHT: f32 = 56.0;
@@ -212,6 +218,9 @@ pub(super) struct CodexChoice {
     image_tool: Option<bool>,
     /// Whether Codex's web tool searches through this server.
     web_search: bool,
+    /// Whether the web search's switch moved since the page showed: its
+    /// knob slides.
+    search_moved: bool,
     /// The server's base URL, from the settings file.
     base_url: Option<String>,
     /// The server's API key file, as the settings file names it.
@@ -241,6 +250,7 @@ impl CodexChoice {
             model: None,
             image_tool: None,
             web_search: true,
+            search_moved: false,
             base_url: None,
             key_file: None,
             outcome: None,
@@ -251,6 +261,8 @@ impl CodexChoice {
     /// Reads the server's base URL and API key file from the settings file
     /// at `path`.
     pub(super) fn read_server(&mut self, path: &Path) {
+        // The page shows anew: no switch slides yet.
+        self.search_moved = false;
         self.base_url = read_server_settings(path)
             .ok()
             .map(|settings| settings.base_url);
@@ -278,44 +290,6 @@ impl CodexChoice {
             web_search: self.web_search,
         })
     }
-}
-
-/// Returns a chip named `key` that says `label`, in the accent when
-/// `picked`, which calls `pick` when clicked.
-fn render_chip(
-    key: String,
-    (label, picked): (SharedString, bool),
-    pick: impl Fn(&mut SettingsWindow, &mut Context<SettingsWindow>) + 'static,
-    cx: &mut Context<SettingsWindow>,
-) -> AnyElement {
-    let chosen = ElementId::Name(format!("chosen-{key}").into());
-    let chip = div()
-        .id(ElementId::Name(key.into()))
-        .flex_none()
-        .h(px(CHIP_HEIGHT))
-        .px_2p5()
-        .flex()
-        .items_center()
-        .rounded_full()
-        .border_1()
-        .text_size(theme::SMALL_TEXT_SIZE)
-        .font_weight(FontWeight::MEDIUM)
-        .child(label)
-        .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-            pick(view, cx);
-            cx.notify();
-        }));
-    show_choice(chip, chosen, picked, list_toggle_looks())
-}
-
-/// Returns `chips` in a row as wide as a path's field, at its right end.
-fn render_chip_row(chips: Vec<AnyElement>) -> AnyElement {
-    div()
-        .flex()
-        .justify_end()
-        .gap_1p5()
-        .children(chips)
-        .into_any_element()
 }
 
 /// Returns `text` in the monospaced font, in a white box.
@@ -416,80 +390,92 @@ impl SettingsWindow {
         );
         let chats = list_chat_models(&served);
         let chosen_model = plan.as_ref().map(|plan| plan.model.clone());
-        let model_chips: Vec<AnyElement> = chats
-            .iter()
-            .enumerate()
-            .map(|(index, id)| {
-                let picked = chosen_model.as_ref() == Some(id);
-                let pick = id.clone();
-                render_chip(
-                    format!("codex-model-{index}"),
-                    (SharedString::from(id.clone()), picked),
-                    move |view, _| {
-                        if let Some(codex) = &mut view.codex {
-                            codex.model = Some(pick.clone());
-                            codex.outcome = None;
-                        }
-                    },
-                    cx,
-                )
-            })
-            .collect();
-        let models = render_setting_line(
-            "Default model",
-            (render_chip_row(model_chips), CHIPS_WIDTH),
-            (None, ""),
-        );
-        let image_tool = plan.as_ref().is_some_and(|plan| plan.image_tool);
-        let mut image_chips = Vec::new();
-        if let Some(image) = find_image_model(&served) {
-            image_chips.push(render_chip(
-                "codex-image-on".to_string(),
-                (SharedString::from(image), image_tool),
-                |view, _| {
+        let model_control: AnyElement = if chats.is_empty() {
+            div()
+                .flex()
+                .justify_end()
+                .text_size(theme::SMALL_TEXT_SIZE)
+                .text_color(rgb(theme::INK_TERTIARY))
+                .child("none served")
+                .into_any_element()
+        } else {
+            let labels: Vec<SharedString> = chats.iter().cloned().map(SharedString::from).collect();
+            let place = chats
+                .iter()
+                .position(|id| Some(id) == chosen_model.as_ref())
+                .unwrap_or_default();
+            let ids = chats.clone();
+            let actions = DropdownActions {
+                open: open_dropdown(MODEL_DROPDOWN.into()),
+                close: close_dropdowns(),
+                pick: Rc::new(move |view: &mut SettingsWindow, place, cx| {
+                    view.open_dropdown = None;
                     if let Some(codex) = &mut view.codex {
-                        codex.image_tool = Some(true);
+                        codex.model = ids.get(place).cloned();
                         codex.outcome = None;
                     }
-                },
+                    cx.notify();
+                }),
+            };
+            let open = self.open_dropdown.as_deref() == Some(MODEL_DROPDOWN);
+            render_dropdown(
+                MODEL_DROPDOWN,
+                (&labels, place),
+                CHOICE_WIDTH,
+                open,
+                actions,
                 cx,
-            ));
-        }
-        image_chips.push(render_chip(
-            "codex-image-off".to_string(),
-            ("off".into(), !image_tool),
-            |view, _| {
+            )
+        };
+        let models =
+            render_setting_line("Default model", (model_control, CHOICE_WIDTH), (None, ""));
+        // The image tool is off, or on with the one image model served.
+        let image_tool = plan.as_ref().is_some_and(|plan| plan.image_tool);
+        let mut labels = vec![SharedString::from("off")];
+        labels.extend(find_image_model(&served).map(SharedString::from));
+        let actions = DropdownActions {
+            open: open_dropdown(IMAGE_DROPDOWN.into()),
+            close: close_dropdowns(),
+            pick: Rc::new(|view: &mut SettingsWindow, place, cx| {
+                view.open_dropdown = None;
                 if let Some(codex) = &mut view.codex {
-                    codex.image_tool = Some(false);
+                    codex.image_tool = Some(place > 0);
                     codex.outcome = None;
                 }
-            },
+                cx.notify();
+            }),
+        };
+        let open = self.open_dropdown.as_deref() == Some(IMAGE_DROPDOWN);
+        let image_control = render_dropdown(
+            IMAGE_DROPDOWN,
+            (&labels, usize::from(image_tool)),
+            CHOICE_WIDTH,
+            open,
+            actions,
             cx,
-        ));
-        let images = render_setting_line(
-            "Image tool",
-            (render_chip_row(image_chips), CHIPS_WIDTH),
-            (None, ""),
         );
-        let search_chips = [("on", true), ("off", false)]
-            .into_iter()
-            .map(|(label, on)| {
-                render_chip(
-                    format!("codex-search-{label}"),
-                    (label.into(), codex.web_search == on),
-                    move |view, _| {
-                        if let Some(codex) = &mut view.codex {
-                            codex.web_search = on;
-                            codex.outcome = None;
-                        }
-                    },
-                    cx,
-                )
-            })
-            .collect();
+        let images = render_setting_line("Image tool", (image_control, CHOICE_WIDTH), (None, ""));
+        let look = SwitchLook {
+            on: codex.web_search,
+            armed: false,
+            slides: codex.search_moved,
+        };
+        let switch = render_switch("codex-web-search", look).on_click(cx.listener(
+            |view, _: &ClickEvent, _, cx| {
+                if let Some(codex) = &mut view.codex {
+                    codex.web_search = !codex.web_search;
+                    codex.search_moved = true;
+                    codex.outcome = None;
+                }
+                cx.notify();
+            },
+        ));
         let search = render_setting_line(
             "Web search",
-            (render_chip_row(search_chips), CHIPS_WIDTH),
+            (
+                div().flex().justify_end().child(switch).into_any_element(),
+                CHOICE_WIDTH,
+            ),
             (None, ""),
         );
         let gets = render_group_box(
