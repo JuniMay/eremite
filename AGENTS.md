@@ -20,7 +20,7 @@ Metal engine and a Rust server. README.md covers building, testing and use,
   for d1) and `cli/`.
 - `server/src/`: configuration, engine binding, worker, state cache, HTTP,
   chat formats, Codex and web search, decisions and the terminal UI.
-- `tests/`, `server/tests/`, and `scripts/` for SearXNG and model downloads.
+- `tests/`, `server/tests/`, and `scripts/` for SearXNG and the models' catalog.
 
 ## Requirements
 

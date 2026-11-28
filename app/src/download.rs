@@ -565,7 +565,8 @@ mod tests {
     }
 
     /// A routed experts part fetches its set's shards, but not the last
-    /// shard of a set of two to nine, as the download script does.
+    /// shard of a set of two to nine, whose Engram tables eremite reads from
+    /// the checkpoint.
     #[test]
     fn an_experts_part_leaves_out_its_sets_last_shard() {
         let catalog = read_catalog().unwrap();

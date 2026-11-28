@@ -57,23 +57,30 @@ against the reference tokenizer's ids.
 
 ## Models
 
-`scripts/download-models.sh FOLDER` downloads the models from Hugging Face:
-DeepSeek V4.1 Flash's checkpoint (510 GB) into
-`FOLDER/deepseek-ai/DeepSeek-V4.1-Flash-1017`, the routed experts of its
-UD-IQ2_XXS GGUF quantization (165 GB) into
-`FOLDER/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS`, Thinking Machines
-Lab's Inkling-2-Mini checkpoint (20.2 GB, including `mtp.safetensors`) into
-`FOLDER/thinkingmachines/Inkling-2-Mini`, LiquidAI's
-d1-2B decision model (3.9 GB) into `FOLDER/LiquidAI/d1-2B`, and
-MiniMax-H3's image and video metadata and tokenizers into
-`FOLDER/MiniMaxAI/MiniMax-H3-Image` and `FOLDER/MiniMaxAI/MiniMax-H3` with
-Comfy-Org's quantized checkpoints into `FOLDER/Comfy-Org/MiniMax-H3` (15.7 GB
-text and vision encoder, 21.0 GB FL2VA and REF2VA video DiTs, 2.8 GB Video VAE,
-and 0.6 GB Audio VAE) and
-`FOLDER/Comfy-Org/MiniMax-H3-Image` (21.0 GB image DiT and 1.2 GB image VAE).
-Other quantizations, such as `UD-IQ1_M`, can follow FOLDER. `--dry-run` lists
-the files without downloading them. It needs Python 3.10 or later, and runs
-again from where an interrupted download stopped.
+The desktop app's Library downloads the models from Hugging Face into a
+models folder, a part at a time: a checkpoint, a quantization's routed
+experts, or a model's other files. From the command line,
+`build/eremite-app --download FAMILY PART --models FOLDER` downloads one part,
+such as `--download "DeepSeek V4.1 Flash" checkpoint`; the catalog,
+`scripts/models.json`, names the families and their parts, and `docs/app.md`
+describes both ways. Each part goes into its repository's folder under FOLDER:
+
+- DeepSeek V4.1 Flash's checkpoint (510 GB) into
+  `FOLDER/deepseek-ai/DeepSeek-V4.1-Flash-1017`, and the routed experts of its
+  UD-IQ2_XXS (165 GB) and UD-IQ1_M (140 GB) GGUF quantizations into
+  `FOLDER/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/QUANT`;
+- Thinking Machines Lab's Inkling-2-Mini checkpoint (20.2 GB, including
+  `mtp.safetensors`) into `FOLDER/thinkingmachines/Inkling-2-Mini`;
+- LiquidAI's d1-2B decision model (3.9 GB) into `FOLDER/LiquidAI/d1-2B`;
+- MiniMax-H3's image and video metadata and tokenizers into
+  `FOLDER/MiniMaxAI/MiniMax-H3-Image` and `FOLDER/MiniMaxAI/MiniMax-H3`, and
+  Comfy-Org's quantized checkpoints into `FOLDER/Comfy-Org/MiniMax-H3` (15.7 GB
+  text and vision encoder, 21.0 GB FL2VA and REF2VA video DiTs, 2.8 GB Video
+  VAE, and 0.6 GB Audio VAE) and `FOLDER/Comfy-Org/MiniMax-H3-Image` (21.0 GB
+  image DiT and 1.2 GB image VAE).
+
+A download goes on where a stopped one ended: it keeps the files that are
+whole, and fetches the rest.
 
 ## Run
 
