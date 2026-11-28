@@ -409,17 +409,19 @@ A field whose text is wrong wears a red ring. The ring lies outside the
 field, and its corners round about the same centers as the field's. The
 caret is the accent's, two points wide with round ends.
 
-A path's field has a folder button at its right, which opens the Mac's own
-chooser, for a file or a folder as the setting takes, and saves the path
-chosen; a socket's path, which the server makes, is typed. A model's path
-that the catalog's parts can fill is a dropdown instead: the server's
-default first, then the parts' files that lie in the models folder, by
-their names; the file that the settings file gives, by its name, when it is
-none of them; and last Choose a file…, which opens the chooser. A model
+A path's field has a folder button inside its right end, which opens the
+Mac's own chooser, for a file or a folder as the setting takes, and saves
+the path chosen; a socket's path, which the server makes, is typed. A
+model's path that the catalog's parts can fill is a dropdown instead: the
+server's default first, then the parts' files that lie in the models folder,
+by their names; the file that the settings file gives, by its name, when it
+is none of them; and last Choose a file…, which opens the chooser. A model
 chooses only from the parts that it needs and its optional parts, so a
 family's image model never gets its video model's decoder. A field that
-holds a setting has a reset button after it, which empties the field and
-removes the key, so that the server's default holds; a port has none.
+holds a setting has a clear button inside its right end, before a path's
+folder button, which empties the field and removes the key, so that the
+server's default holds; a port has none. A number's unit follows its text
+inside the field, while it holds one. Every line's control ends at one edge.
 
 ## Running the server
 

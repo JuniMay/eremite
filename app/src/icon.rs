@@ -9,7 +9,7 @@ use gpui::{
 use crate::theme;
 
 /// The size of an icon button.
-const ICON_BUTTON_SIZE: f32 = 22.0;
+pub const ICON_BUTTON_SIZE: f32 = 22.0;
 /// The size of the icon in an icon button.
 const BUTTON_ICON_SIZE: f32 = 14.0;
 /// The radius of an icon button's corners.
