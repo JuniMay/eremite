@@ -239,8 +239,10 @@ A model that makes images, videos or transcripts shows its jobs:
   pointer on a stage names it;
 - the jobs that wait, each with what it asks for.
 
-Another model shows the memory of its states at the row's right; resting the
-pointer on it adds the model's state room.
+Another model shows its States. A model with routed experts also has a
+segmented control of States and Experts at the row's right end. Its States
+show the memory of its states on the row; resting the pointer on it adds the
+model's state room.
 
 Under the chips is the tree of the model's sessions along the token positions,
 the terminal UI's tree (`status-view/`):
@@ -301,6 +303,27 @@ again. Dragging the edge between the tree and the panel widens or narrows the
 panel, and the tree takes the rest: the panel keeps room for its header, and
 the tree for its labels and some of its runs. A line shows on the edge while
 the pointer is on it.
+
+The Experts show where the routed experts were that a decoding request's
+latest tokens chose, from the request's routes in the model's status:
+
+- a line of the model's hit rate, the experts in memory, read ahead or late,
+  and its read wait per decoded token, both over the recent window of the
+  status's samples; the chosen request's tokens per second; and a segmented
+  control of the decoding requests by number, the first chosen at first.
+  Resting the pointer on a figure tells what it measures;
+- a map with a row for each layer with routed experts and a column for each
+  expert, the experts' numbers along the top every 64, and a label for the
+  first layer and every fifth. The latest token's experts are in the color of
+  where each one was: in memory, read ahead, late, substituted or from the
+  SSD. Those of the tokens before it are gray. Resting the pointer on a row
+  tells where the latest token's experts of its layer were;
+- at each row's right, a bar that shares out the layer's experts of all those
+  tokens by where each one was, each part telling its share on hover.
+
+The rows scroll when they are more than the room holds. Without a decoding
+request, the view says so. The status carries no routes of a draft head, so
+the map shows none.
 
 ## Settings
 

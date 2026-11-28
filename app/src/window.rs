@@ -795,7 +795,7 @@ impl MainWindow {
                         .filter(|(id, _)| Some(id) == model)
                         .map(|(_, text)| text);
                     return models::render_models(
-                        status,
+                        (status, samples),
                         (self.models, find_models_choice),
                         (text, &self.session_scroll),
                         &self.chips_scroll,

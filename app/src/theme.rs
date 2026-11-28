@@ -145,6 +145,16 @@ pub const DECODING_TINT: u32 = ACCENT_TINT;
 /// The reads from the SSD, in the charts: the color of an expert read from
 /// the SSD in the terminal UI.
 pub const SSD: u32 = 0xEE5A52;
+/// The colors of where an expert was when a token chose it, in the engine's
+/// order: in memory, read ahead, late, substituted, and from the SSD, as the
+/// design's map of experts draws them.
+pub const EXPERT_SOURCES: [u32; 5] = [0x2F6FED, PREFILL, STARTING, 0xA57EF2, SSD];
+/// The gray of the experts that the tokens before the latest chose.
+pub const EARLIER_EXPERT: u32 = 0xC7C7CC;
+/// The ground of a row of the map of experts: black at 3.5%.
+pub const MAP_ROW: u32 = 0x00000009;
+/// A line of the map of experts' grid: black at 8%.
+pub const MAP_GRID: u32 = 0x00000014;
 /// The share of a control's look that shows while it does nothing.
 pub const DISABLED_OPACITY: f32 = 0.3;
 /// The track behind a bar or a column: black at 5%.
