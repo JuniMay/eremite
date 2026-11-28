@@ -4,6 +4,8 @@
 //! empty leaves the server's own default. The server reads the file when it
 //! starts, which Restart server at the window's foot asks of the main window.
 
+mod server_page;
+
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
@@ -102,118 +104,6 @@ const MOST_TOKENS: f64 = 1048576.0;
 const MOST_COUNT: f64 = 65536.0;
 /// The most seconds that the server takes for a time.
 const MOST_SECONDS: f64 = 1e6;
-
-/// The settings of the Server page, in their groups' order.
-static SERVER_SETTINGS: [SettingSpec; 12] = [
-    SettingSpec {
-        group: "Serving",
-        key: "host",
-        label: "Address",
-        unit: "",
-        kind: SettingKind::Host,
-    },
-    SettingSpec {
-        group: "Serving",
-        key: "port",
-        label: "Port",
-        unit: "",
-        kind: SettingKind::Port,
-    },
-    SettingSpec {
-        group: "Serving",
-        key: "api_key_file",
-        label: "API key file",
-        unit: "",
-        kind: SettingKind::Path,
-    },
-    SettingSpec {
-        group: "Memory",
-        key: "memory",
-        label: "Memory for all models",
-        unit: "GiB",
-        kind: SettingKind::Number {
-            least: 0.0,
-            most: MOST_MEMORY_GIB,
-            whole: false,
-        },
-    },
-    SettingSpec {
-        group: "Memory",
-        key: "reserve",
-        label: "Reserve for other programs",
-        unit: "GiB",
-        kind: SettingKind::Number {
-            least: LEAST_RESERVE_GIB,
-            most: MOST_MEMORY_GIB,
-            whole: false,
-        },
-    },
-    SettingSpec {
-        group: "Saved states",
-        key: "state_disk",
-        label: "SSD space for states",
-        unit: "GiB",
-        kind: SettingKind::Number {
-            least: 0.0,
-            most: MOST_STATE_DISK_GIB,
-            whole: false,
-        },
-    },
-    SettingSpec {
-        group: "Saved states",
-        key: "state_dir",
-        label: "Folder",
-        unit: "",
-        kind: SettingKind::Path,
-    },
-    SettingSpec {
-        group: "Saved states",
-        key: "state_disk_tokens",
-        label: "Save a state from",
-        unit: "tok",
-        kind: SettingKind::Number {
-            least: 1.0,
-            most: MOST_TOKENS,
-            whole: true,
-        },
-    },
-    SettingSpec {
-        group: "Saved states",
-        key: "idle_unload",
-        label: "Unload an idle model after",
-        unit: "s",
-        kind: SettingKind::Number {
-            least: 0.0,
-            most: MOST_SECONDS,
-            whole: false,
-        },
-    },
-    SettingSpec {
-        group: "Waits",
-        key: "gpu_timeout",
-        label: "Longest wait for the GPU",
-        unit: "s",
-        kind: SettingKind::Seconds,
-    },
-    SettingSpec {
-        group: "Waits",
-        key: "http_timeout",
-        label: "Longest step of a request",
-        unit: "s",
-        kind: SettingKind::Seconds,
-    },
-    SettingSpec {
-        group: "Waits",
-        key: "max_waiting_requests",
-        label: "Most requests waiting for a model",
-        unit: "",
-        kind: SettingKind::Number {
-            least: 1.0,
-            most: MOST_COUNT,
-            whole: true,
-        },
-    },
-];
 
 /// Opens the Settings window on the settings file at `path`, centered on the
 /// main screen, and returns it, or None when it cannot open.
@@ -370,7 +260,7 @@ impl SettingsWindow {
         };
         let mut rows = Vec::new();
         let mut subscriptions = Vec::new();
-        for spec in &SERVER_SETTINGS {
+        for spec in &server_page::SERVER_SETTINGS {
             let text = settings.get(spec.key).map(write_setting_text);
             let field = cx.new(|cx| {
                 let field = TextField::new(
@@ -490,7 +380,7 @@ impl SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, _: &mut Window, _: &mut Context<SettingsWindow>) -> impl IntoElement {
         let mut groups: Vec<&'static str> = Vec::new();
-        for spec in &SERVER_SETTINGS {
+        for spec in &server_page::SERVER_SETTINGS {
             if !groups.contains(&spec.group) {
                 groups.push(spec.group);
             }
