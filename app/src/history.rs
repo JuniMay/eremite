@@ -131,13 +131,9 @@ pub fn render_history(status: &ServerStatus, samples: &Samples) -> AnyElement {
         .map(|model| model.kind.makes_jobs())
         .collect();
     let counted = list_counted_models(status);
-    let jobs = counted.contains(&true).then(|| {
-        div()
-            .flex()
-            .gap(px(TABLE_GAP))
-            .child(render_jobs_table(&names, &counted, &statuses, samples))
-            .children((1..SPEEDS.len()).map(|_| div().flex_1()))
-    });
+    let jobs = counted
+        .contains(&true)
+        .then(|| render_jobs_table(&names, &counted, &statuses, samples));
     div()
         .flex_1()
         .overflow_hidden()
@@ -150,13 +146,15 @@ pub fn render_history(status: &ServerStatus, samples: &Samples) -> AnyElement {
         .child(
             // A table that has no room beside the others goes on the next
             // line, rather than cutting its names.
-            div().flex().flex_wrap().gap(px(TABLE_GAP)).children(
-                SPEEDS.iter().map(|speed| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(TABLE_GAP))
+                .children(SPEEDS.iter().map(|speed| {
                     render_speed_table(speed, (&names, &makes_jobs), &statuses, samples)
-                }),
-            ),
+                }))
+                .children(jobs),
         )
-        .children(jobs)
         .child(render_chart(make_gpu_chart(samples)))
         .children(
             SPEEDS
