@@ -10,7 +10,7 @@ pub(super) static SEARCH_ICON: [IconShape; 2] = [
 ];
 
 /// The page's settings, in their groups' order.
-pub(super) static SEARCH_SETTINGS: [SettingSpec; 6] = [
+pub(super) static SEARCH_SETTINGS: [SettingSpec; 7] = [
     SettingSpec {
         group: "SearXNG",
         key: "searxng_dir",
@@ -31,6 +31,15 @@ pub(super) static SEARCH_SETTINGS: [SettingSpec; 6] = [
         label: "Stop it after this long without a search",
         unit: "s",
         kind: SettingKind::Seconds,
+    },
+    SettingSpec {
+        group: "Web tool",
+        key: "search_ranking_model",
+        label: "Rank each query's results with",
+        unit: "",
+        kind: SettingKind::DecisionModel {
+            none: "SearXNG's order",
+        },
     },
     SettingSpec {
         group: "Web tool",
