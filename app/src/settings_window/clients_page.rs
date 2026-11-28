@@ -11,8 +11,7 @@ use gpui::{
 };
 
 use super::{
-    CHIP_HEIGHT, IconShape, SettingsWindow, read_settings_file, render_group_box,
-    render_setting_line,
+    CHIP_HEIGHT, SettingsWindow, read_settings_file, render_group_box, render_setting_line,
 };
 use crate::feed::{Kind, ServedModel};
 use crate::motion::show_choice;
@@ -21,13 +20,6 @@ use crate::settings::{expand_home, read_server_settings};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme;
 use crate::window::list_toggle_looks;
-
-/// The page's icon: a terminal with a prompt.
-pub(super) static CLIENTS_ICON: [IconShape; 3] = [
-    IconShape::Box(2.5, 3.5, 15.0, 13.0, 2.5),
-    IconShape::Line(&[(6.0, 8.0), (8.5, 10.0), (6.0, 12.0)]),
-    IconShape::Line(&[(10.0, 12.5), (14.0, 12.5)]),
-];
 
 /// The folder of the new Codex home until another is typed: a home of its
 /// own beside Codex's own.
