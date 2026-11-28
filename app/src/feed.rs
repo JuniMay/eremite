@@ -50,6 +50,9 @@ pub struct ServedModel {
     pub id: String,
     /// What the model does.
     pub kind: Kind,
+    /// The checkpoint's folder, as the model's entry in the settings file
+    /// gives it.
+    pub folder: String,
     /// What the model does now.
     pub status: ModelStatus,
 }
