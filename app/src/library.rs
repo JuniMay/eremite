@@ -142,6 +142,23 @@ pub struct Fill {
     pub path: String,
 }
 
+/// What a part downloads from one repository on Hugging Face: the files
+/// whose paths match its include patterns, or all of the repository's,
+/// less those that match its exclude patterns, into the repository's
+/// folder under the models folder. A * in a pattern stands for any text.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Fetch {
+    /// The repository: its maker's name and its model's.
+    pub repository: String,
+    /// The paths in the repository of the files that it fetches; none
+    /// fetches every file.
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// The paths in the repository of the files that it leaves out.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
 /// A part of a family: a checkpoint or files that its models need.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Part {
@@ -159,6 +176,10 @@ pub struct Part {
     /// The files that it holds, under the models folder; a * in a name
     /// stands for any text.
     pub files: Vec<String>,
+    /// What it downloads, as the download script fetches it; nothing for a
+    /// part that is not downloaded.
+    #[serde(default)]
+    pub download: Vec<Fetch>,
     /// The settings of a model's entry that its files can fill.
     #[serde(default)]
     pub fills: Vec<Fill>,
@@ -1035,6 +1056,7 @@ mod tests {
             note: "what it is for".into(),
             folder: None,
             files: vec!["maker/one/a.json".into(), "maker/two/b.json".into()],
+            download: Vec::new(),
             fills: Vec::new(),
             bytes: 1,
         };
@@ -1070,6 +1092,7 @@ mod tests {
             note: String::new(),
             folder: folder.map(String::from),
             files: files.iter().map(|file| file.to_string()).collect(),
+            download: Vec::new(),
             fills: Vec::new(),
             bytes: 1,
         };
@@ -1120,6 +1143,40 @@ mod tests {
                 assert!(!again, "{}: {} twice", family.name, part.name);
                 assert!(!part.files.is_empty() && part.bytes > 0, "{}", part.name);
                 assert!(!list_repositories(part).is_empty(), "{}", part.name);
+            }
+        }
+    }
+
+    /// Each part downloads from the repositories of the files that the
+    /// Library checks for it, and fetches each of those files: no exclude
+    /// pattern leaves one out, and an include pattern, if any, takes it.
+    #[test]
+    fn a_part_downloads_the_files_that_the_library_checks() {
+        let catalog = read_catalog().unwrap();
+        for part in catalog.families.iter().flat_map(|family| &family.parts) {
+            let mut fetched: Vec<String> = part
+                .download
+                .iter()
+                .map(|fetch| fetch.repository.clone())
+                .collect();
+            fetched.sort();
+            let mut checked = list_repositories(part);
+            checked.sort();
+            assert_eq!(fetched, checked, "{}", part.name);
+            for file in &part.files {
+                let fetch = part.download.iter().find(|fetch| {
+                    file.strip_prefix(&fetch.repository)
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        .is_some_and(|path| {
+                            let taken = fetch.include.is_empty()
+                                || fetch
+                                    .include
+                                    .iter()
+                                    .any(|pattern| match_name(pattern, path));
+                            taken && !fetch.exclude.iter().any(|pattern| pattern == path)
+                        })
+                });
+                assert!(fetch.is_some(), "{}: nothing fetches {file}", part.name);
             }
         }
     }
@@ -1206,6 +1263,7 @@ mod tests {
                 "maker/model/config.json".into(),
                 "maker/model/model.safetensors.index.json".into(),
             ],
+            download: Vec::new(),
             fills: Vec::new(),
             bytes: 1,
         };

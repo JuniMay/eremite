@@ -13,6 +13,11 @@
             "deepseek-ai/DeepSeek-V4.1-Flash-1017/config.json",
             "deepseek-ai/DeepSeek-V4.1-Flash-1017/model.safetensors.index.json"
           ],
+          "download": [
+            {
+              "repository": "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+            }
+          ],
           "bytes": 510000000000
         },
         {
@@ -22,6 +27,24 @@
           "folder": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS",
           "files": [
             "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/*-00001-of-*.gguf"
+          ],
+          "download": [
+            {
+              "repository": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+              "include": [
+                "UD-IQ2_XXS/*"
+              ],
+              "exclude": [
+                "UD-IQ2_XXS/*-00002-of-00002.gguf",
+                "UD-IQ2_XXS/*-00003-of-00003.gguf",
+                "UD-IQ2_XXS/*-00004-of-00004.gguf",
+                "UD-IQ2_XXS/*-00005-of-00005.gguf",
+                "UD-IQ2_XXS/*-00006-of-00006.gguf",
+                "UD-IQ2_XXS/*-00007-of-00007.gguf",
+                "UD-IQ2_XXS/*-00008-of-00008.gguf",
+                "UD-IQ2_XXS/*-00009-of-00009.gguf"
+              ]
+            }
           ],
           "fills": [
             {
@@ -39,6 +62,24 @@
           "folder": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ1_M",
           "files": [
             "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ1_M/*-00001-of-*.gguf"
+          ],
+          "download": [
+            {
+              "repository": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+              "include": [
+                "UD-IQ1_M/*"
+              ],
+              "exclude": [
+                "UD-IQ1_M/*-00002-of-00002.gguf",
+                "UD-IQ1_M/*-00003-of-00003.gguf",
+                "UD-IQ1_M/*-00004-of-00004.gguf",
+                "UD-IQ1_M/*-00005-of-00005.gguf",
+                "UD-IQ1_M/*-00006-of-00006.gguf",
+                "UD-IQ1_M/*-00007-of-00007.gguf",
+                "UD-IQ1_M/*-00008-of-00008.gguf",
+                "UD-IQ1_M/*-00009-of-00009.gguf"
+              ]
+            }
           ],
           "fills": [
             {
@@ -77,6 +118,14 @@
           "files": [
             "Comfy-Org/MiniMax-H3/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
           ],
+          "download": [
+            {
+              "repository": "Comfy-Org/MiniMax-H3",
+              "include": [
+                "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+              ]
+            }
+          ],
           "fills": [
             {
               "key": "text_encoder",
@@ -93,6 +142,15 @@
           "files": [
             "Comfy-Org/MiniMax-H3-Image/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
             "Comfy-Org/MiniMax-H3-Image/vae/minimax_h3_image_vae_fp16.safetensors"
+          ],
+          "download": [
+            {
+              "repository": "Comfy-Org/MiniMax-H3-Image",
+              "include": [
+                "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+                "vae/minimax_h3_image_vae_fp16.safetensors"
+              ]
+            }
           ],
           "fills": [
             {
@@ -117,6 +175,17 @@
             "Comfy-Org/MiniMax-H3/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
             "Comfy-Org/MiniMax-H3/vae/minimax_h3_video_vae_int8_convrot.safetensors",
             "Comfy-Org/MiniMax-H3/vae/minimax_h3_audio_vae_fp32.safetensors"
+          ],
+          "download": [
+            {
+              "repository": "Comfy-Org/MiniMax-H3",
+              "include": [
+                "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+                "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+                "vae/minimax_h3_audio_vae_fp32.safetensors"
+              ]
+            }
           ],
           "fills": [
             {
@@ -157,6 +226,28 @@
             "MiniMaxAI/MiniMax-H3/FL2VA/model_index.json",
             "MiniMaxAI/MiniMax-H3/Ref2VA/model_index.json",
             "MiniMaxAI/MiniMax-H3/processor/*"
+          ],
+          "download": [
+            {
+              "repository": "MiniMaxAI/MiniMax-H3-Image",
+              "include": [
+                "model_index.json",
+                "pdd_config.json",
+                "tokenizer/*",
+                "processor/*",
+                "transformer/config.json",
+                "vae/config.json"
+              ]
+            },
+            {
+              "repository": "MiniMaxAI/MiniMax-H3",
+              "include": [
+                "model_index.json",
+                "FL2VA/model_index.json",
+                "Ref2VA/model_index.json",
+                "processor/*"
+              ]
+            }
           ],
           "bytes": 46000000
         }
@@ -207,6 +298,11 @@
             "thinkingmachines/Inkling-2-Mini/config.json",
             "thinkingmachines/Inkling-2-Mini/model.safetensors.index.json"
           ],
+          "download": [
+            {
+              "repository": "thinkingmachines/Inkling-2-Mini"
+            }
+          ],
           "bytes": 20200000000
         }
       ],
@@ -234,6 +330,11 @@
           "files": [
             "LiquidAI/d1-2B/config.json",
             "LiquidAI/d1-2B/model.safetensors"
+          ],
+          "download": [
+            {
+              "repository": "LiquidAI/d1-2B"
+            }
           ],
           "bytes": 3900000000
         }

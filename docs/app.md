@@ -465,8 +465,12 @@ Library lists the families of models that `scripts/download-models.sh`
 fetches, from the catalog in `scripts/models.json`, which the app holds from
 its build: the catalog, not the app's code, names the models. It lists what
 the script fetches, with the sizes that the script gives, so a change to the
-script changes the catalog too. Library reads no status, so it shows whether
-or not the server runs.
+script changes the catalog too. For each part, it also gives what the script
+downloads: from each of the part's repositories on Hugging Face, the files
+whose paths its include patterns match, or every file, less those that its
+exclude patterns match, such as the last shard of a GGUF set, whose Engram
+tables eremite reads from the checkpoint. Library reads no status, so it
+shows whether or not the server runs.
 
 The models folder is the one that `build/eremite-app --models FOLDER` names,
 else the folder under which an entry of the settings file keeps a part of
@@ -504,3 +508,39 @@ settings file; a server test reads each entry as a model's entry. Settings
 serves them (The Models page). A part lists the settings that its files can
 fill (its fills): for each, the entry's key, what its choice says, and the
 file. A new family's choices come from its catalog entry alone.
+
+## Downloads
+
+`build/eremite-app --download FAMILY PART --models FOLDER` downloads one part
+of the catalog into the models folder, FOLDER: FAMILY is a family's name and
+PART a part's id, as `scripts/models.json` gives them. It opens no window. It
+runs Hugging Face's own Rust client, hf-hub, in a process of its own, so that
+a stop, which ends the process, ends every transfer at once.
+
+First it lists each of the part's repositories on the Hub, and checks the
+files that the part's download takes against the repository's folder under
+FOLDER, such as `FOLDER/maker/model`:
+
+- a file as long as the Hub's is whole and stays;
+- a shorter file, as a stop leaves one, is deleted and fetched again whole;
+- a longer file, or one that is not a file, stays as it is, and the download
+  names it when it ends;
+- a missing file is fetched;
+- hf-hub's `.incomplete` file beside a file, which a stopped fetch of a batch
+  of Xet files leaves, is deleted.
+
+Nothing else in the folder is touched. hf-hub then fetches the files one at
+a time, by Xet where the Hub stores them so, else over HTTPS, each under its
+own name as it is written: a batch of Xet files would take its names only
+once the whole batch is done, so that a stop would lose every file of it. A
+stop leaves at most one file short, which the next download fetches again.
+For a gated repository, it takes a token from `HF_TOKEN`, or from Hugging
+Face's token file, `~/.cache/huggingface/token`, as Hugging Face's own tools
+do; the download neither shows nor keeps it.
+
+The download tells its news on its output, a line of JSON each: `Started`
+with the bytes of all the part's files on the Hub, and the bytes and the
+files to fetch, `Progress` with the bytes fetched so far, then `Finished`
+with the files kept that differ from the Hub's, or `Failed` with why it
+stopped. It exits with 0 when every file is fetched, 1 when it fails, and 2
+when its output is gone, as when the app that reads it quits.

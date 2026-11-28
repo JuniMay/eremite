@@ -6,6 +6,7 @@ mod assets;
 mod bar;
 mod chart;
 mod chip_row;
+mod download;
 mod dropdown;
 mod feed;
 mod history;
@@ -31,6 +32,8 @@ mod text_field;
 mod theme;
 mod tooltip;
 mod window;
+
+use std::process::ExitCode;
 
 use gpui::{
     App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px,
@@ -86,9 +89,16 @@ fn open_main_window(cx: &mut App) {
     cx.activate(true);
 }
 
-/// Starts the app and opens its window. The app runs until it quits.
-fn main() {
+/// Starts the app and opens its window; the app runs until it quits. With
+/// --download, the program instead downloads a part of the catalog, as the
+/// Library starts it to, and opens no window.
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().collect();
+    if download::find_download_argument(&arguments).is_some() {
+        return download::run_download(&arguments);
+    }
     Application::new()
         .with_assets(assets::Assets)
         .run(open_main_window);
+    ExitCode::SUCCESS
 }
