@@ -24,6 +24,7 @@ mod serving;
 mod session_panel;
 mod settings;
 mod settings_window;
+mod smooth;
 mod switch;
 mod text;
 mod text_field;

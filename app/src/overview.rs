@@ -15,6 +15,7 @@ use crate::bar::{BarPart, PartLabel, render_bar, render_labeled_bar};
 use crate::chart::find_column_edge;
 use crate::feed::ServerStatus;
 use crate::log_view::{LogView, render_log};
+use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::text::{format_count, format_gib, format_percent, section_label};
 use crate::theme;
 
@@ -315,8 +316,11 @@ fn tile(name: &'static str, note: String, figure: String, body: AnyElement) -> i
         .flex_col()
         .gap_1p5()
         .p_3()
-        .rounded(theme::TILE_RADIUS)
-        .bg(rgb(theme::PANEL))
+        .child(render_smooth_ground(SmoothLook {
+            radius: theme::TILE_RADIUS,
+            fill: Some(rgb(theme::PANEL)),
+            border: None,
+        }))
         .child(
             div()
                 .flex()

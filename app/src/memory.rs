@@ -15,11 +15,12 @@ use eremite_status_view::status::ModelStatus;
 use eremite_status_view::treemap::{Rectangle, lay_out_squarified};
 use gpui::{
     AnyElement, EntityId, Font, FontWeight, IntoElement, ParentElement, Pixels, SharedString, Size,
-    Stateful, Styled, TextRun, Window, canvas, div, prelude::*, px, rgb,
+    Stateful, Styled, TextRun, Window, canvas, div, prelude::*, px, rgb, transparent_black,
 };
 
 use crate::bar::{BarPart, render_bar};
 use crate::feed::ServerStatus;
+use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::text::{format_gib, render_message};
 use crate::theme;
 use crate::tooltip::show_on_hover;
@@ -369,14 +370,25 @@ fn render_tile((index, tile): (usize, PlacedTile)) -> Stateful<gpui::Div> {
         .when(bold, |tile| tile.font_weight(FontWeight::SEMIBOLD))
         .block_mouse_except_scroll()
         .on_hover(show_on_hover(tile.tip));
-    let base = match tile.look {
-        TileLook::Group(outline) => base
-            .rounded(px(GROUP_RADIUS))
-            .border_1()
-            .border_color(rgb(outline)),
-        TileLook::Fill(fill) => base.rounded(px(TILE_RADIUS)).bg(rgb(fill)),
+    let (base, ground) = match tile.look {
+        TileLook::Group(outline) => (
+            base.border_1().border_color(transparent_black()),
+            SmoothLook {
+                radius: px(GROUP_RADIUS),
+                fill: None,
+                border: Some((px(1.0), rgb(outline))),
+            },
+        ),
+        TileLook::Fill(fill) => (
+            base,
+            SmoothLook {
+                radius: px(TILE_RADIUS),
+                fill: Some(rgb(fill)),
+                border: None,
+            },
+        ),
     };
-    base.child(label)
+    base.child(render_smooth_ground(ground)).child(label)
 }
 
 /// Lays out `sizes` in `area` with a gap between neighbours and none at the

@@ -10,11 +10,13 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, ListAlignment, ListState,
     ParentElement, ScrollHandle, SharedString, Styled, div, list, prelude::*, px, rgb, rgba,
+    transparent_black,
 };
 
 use crate::chip_row::render_chip_row;
 use crate::feed::{LogLine, ServerStatus};
 use crate::motion::{ChoiceLook, lay_over, show_choice};
+use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::text::section_label;
 use crate::text_field::TextField;
 use crate::theme;
@@ -281,10 +283,13 @@ pub fn render_log<V: 'static>(
                 .flex_col()
                 .px_3()
                 .py_1p5()
-                .rounded(theme::TILE_RADIUS)
-                .bg(rgb(theme::PANEL))
                 .border_1()
-                .border_color(rgba(theme::HAIRLINE))
+                .border_color(transparent_black())
+                .child(render_smooth_ground(SmoothLook {
+                    radius: theme::TILE_RADIUS,
+                    fill: Some(rgb(theme::PANEL)),
+                    border: Some((px(1.0), rgba(theme::HAIRLINE))),
+                }))
                 .child(lines),
         )
 }

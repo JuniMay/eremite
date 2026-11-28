@@ -7,12 +7,13 @@ use std::path::Path;
 
 use gpui::{
     AnyElement, Div, FontWeight, IntoElement, ParentElement, SharedString, Stateful, Styled, div,
-    prelude::*, px, rgb, rgba,
+    prelude::*, px, rgb, rgba, transparent_black,
 };
 use serde_json::Value;
 
 use crate::settings::{KEY_CHARS, KEY_VARIABLE, expand_home, read_server_settings};
 use crate::settings_window::read_settings_file;
+use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::theme;
 
 /// The width of the card.
@@ -21,6 +22,11 @@ pub const CARD_WIDTH: f32 = 520.0;
 const CARD_RADIUS: f32 = 16.0;
 /// The size of a check's mark.
 const MARK_SIZE: f32 = 16.0;
+/// The radius of the corners of a check's row and of the log's box.
+const BOX_RADIUS: f32 = 12.0;
+/// The height of a line of the log: the label size's line in whole points,
+/// so that the box's height holds its lines with no fraction left to scroll.
+const LOG_LINE_HEIGHT: f32 = 16.0;
 /// The tallest that the log's lines may stand before they scroll.
 const LOG_HEIGHT: f32 = 220.0;
 
@@ -163,10 +169,13 @@ pub fn render_check(check: &Check) -> impl IntoElement {
         .gap_2p5()
         .px_3()
         .py_2()
-        .rounded_xl()
-        .bg(rgb(theme::GROUND))
         .border_1()
-        .border_color(rgba(theme::HAIRLINE))
+        .border_color(transparent_black())
+        .child(render_smooth_ground(SmoothLook {
+            radius: px(BOX_RADIUS),
+            fill: Some(rgb(theme::GROUND)),
+            border: Some((px(1.0), rgba(theme::HAIRLINE))),
+        }))
         .child(
             div()
                 .flex_none()
@@ -205,23 +214,33 @@ pub fn render_check(check: &Check) -> impl IntoElement {
 /// Returns `lines`, the log's last lines, in the monospaced font in a box that
 /// scrolls past its tallest.
 pub fn render_log_lines(lines: &[String]) -> impl IntoElement {
+    // The box draws its ground, which stays as the lines scroll inside it.
     div()
-        .id("start-log")
-        .max_h(px(LOG_HEIGHT))
-        .overflow_y_scroll()
-        .px_3()
-        .py_2()
-        .rounded_xl()
-        .bg(rgb(theme::PANEL))
+        .flex()
+        .flex_col()
         .border_1()
-        .border_color(rgba(theme::HAIRLINE))
-        .font_family(theme::CODE_FONT)
-        .text_size(theme::LABEL_SIZE)
-        .text_color(rgb(theme::INK_SECONDARY))
-        .children(
-            lines
-                .iter()
-                .map(|line| div().child(SharedString::from(line.clone()))),
+        .border_color(transparent_black())
+        .child(render_smooth_ground(SmoothLook {
+            radius: px(BOX_RADIUS),
+            fill: Some(rgb(theme::PANEL)),
+            border: Some((px(1.0), rgba(theme::HAIRLINE))),
+        }))
+        .child(
+            div()
+                .id("start-log")
+                .max_h(px(LOG_HEIGHT))
+                .overflow_y_scroll()
+                .px_3()
+                .py_2()
+                .font_family(theme::CODE_FONT)
+                .text_size(theme::LABEL_SIZE)
+                .line_height(px(LOG_LINE_HEIGHT))
+                .text_color(rgb(theme::INK_SECONDARY))
+                .children(
+                    lines
+                        .iter()
+                        .map(|line| div().child(SharedString::from(line.clone()))),
+                ),
         )
 }
 
@@ -241,10 +260,14 @@ pub fn render_card(body: Vec<AnyElement>) -> AnyElement {
                 .gap_3()
                 .p_5()
                 .rounded(px(CARD_RADIUS))
-                .bg(rgb(theme::GROUND))
                 .border_1()
-                .border_color(rgba(theme::HAIRLINE))
+                .border_color(transparent_black())
                 .shadow_md()
+                .child(render_smooth_ground(SmoothLook {
+                    radius: px(CARD_RADIUS),
+                    fill: Some(rgb(theme::GROUND)),
+                    border: Some((px(1.0), rgba(theme::HAIRLINE))),
+                }))
                 .children(body),
         )
         .into_any_element()

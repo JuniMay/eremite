@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use crate::feed::{Kind, ServedModel};
+use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::text::{format_count, render_message, section_label};
 use crate::theme;
 use crate::tooltip::show_on_hover;
@@ -112,8 +113,11 @@ fn render_running(request: &Request, work: Work, color: u32) -> impl IntoElement
         .flex_col()
         .gap_2()
         .p_3()
-        .rounded(theme::TILE_RADIUS)
-        .bg(rgb(theme::PANEL))
+        .child(render_smooth_ground(SmoothLook {
+            radius: theme::TILE_RADIUS,
+            fill: Some(rgb(theme::PANEL)),
+            border: None,
+        }))
         .child(
             div()
                 .flex()

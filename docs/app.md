@@ -43,6 +43,11 @@ answer. The footer gives the server's address, and why the server gives no
 status while it gives none, and holds Settings and the button that starts or
 stops the server (Running the
 server). The accent, for the chosen tab and for what is on, is a deep blue.
+Tiles, cards, groups, lists, the boxes of the logs and the code's box have
+smooth corners:
+each corner eases in from its straight edges, as the app's icon and a Mac's
+windows do, rather than bending at once as a circle's quarter does. Fields,
+segments and pills keep plain round corners, at their small radii.
 
 The app's menu in the menu bar holds Settings (⌘,), which opens the Settings
 window or brings it forward, Services, and Quit eremite (⌘Q). Its Edit menu
