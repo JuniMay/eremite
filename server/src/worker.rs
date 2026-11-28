@@ -47,7 +47,7 @@ use crate::engine::{
     VideoInputs, VideoStage,
 };
 use crate::state_cache::{
-    self, Cache, Entry, Evicted, ModelLimits, Plan, PlanLimits, Snapshot, SnapshotKind,
+    self, Cache, Entry, Evicted, ModelLimits, Plan, PlanLimits, Snapshot, SnapshotKind, UnloadPlan,
 };
 
 /// Returns the positions and kinds of `snapshots`, in position order, as a
@@ -458,9 +458,31 @@ struct Queue {
     last_request_id: u64,
     /// The yield and resume control.
     control: Control,
-    /// The sessions whose states the terminal UI asked to delete from memory,
-    /// each as its model's index and its number, the oldest first.
-    states_to_delete: Vec<(usize, u64)>,
+    /// The changes to sessions' states that the terminal UI or the desktop app
+    /// asked for, each with its session's model index and number, the oldest
+    /// first.
+    state_changes: Vec<(usize, u64, StateChange)>,
+}
+
+/// A change to a session's state that the terminal UI or the desktop app asks
+/// for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateChange {
+    /// Deletes the state from memory without saving it to the SSD.
+    Delete,
+    /// Saves the state to the SSD, then deletes it from memory.
+    Unload,
+}
+
+impl StateChange {
+    /// Returns the word that the log says for the change once it is made:
+    /// deleted or unloaded.
+    fn describe_done(self) -> &'static str {
+        match self {
+            StateChange::Delete => "deleted",
+            StateChange::Unload => "unloaded",
+        }
+    }
 }
 
 /// What a model is doing and has done, for its status.
@@ -873,20 +895,24 @@ pub fn read_session_tokens(model_index: usize, session: u64) -> Option<Vec<i32>>
     }
 }
 
-/// Asks the worker to delete the state of session `session` of the model at
-/// `model_index` from memory, without saving it to the SSD. The worker deletes
-/// it between engine calls and logs what it did. It deletes no state that a
-/// request runs in. Once the server stops, it deletes no more states.
-pub fn ask_to_delete_session_state(model_index: usize, session: u64) {
+/// Asks the worker to make `change` to the state of session `session` of the
+/// model at `model_index`: to delete it from memory without saving it to the
+/// SSD, or to unload it, saving it to the SSD first. The worker makes it
+/// between engine calls and logs what it did. It changes no state that a
+/// request runs in. Once the server stops, it changes no more states.
+pub fn ask_to_change_session_state(model_index: usize, session: u64, change: StateChange) {
     let shared = clone_shared();
     let mut queue = lock(&shared.queue);
     if queue.closed || engine::is_stopping() {
         drop(queue);
-        let line = format!("states: session {session} not deleted: the server stops");
+        let line = format!(
+            "states: session {session} not {}: the server stops",
+            change.describe_done()
+        );
         shared.view.write_model_line(model_index, &line);
         return;
     }
-    queue.states_to_delete.push((model_index, session));
+    queue.state_changes.push((model_index, session, change));
     notify_worker(&shared);
 }
 
@@ -2128,36 +2154,109 @@ impl States {
         }
     }
 
-    /// Deletes the state of session `number` of the model at `model_index` from
-    /// memory, with its snapshots, without saving it to the SSD. It deletes
-    /// nothing when the state cache keeps no such session, or when a request
-    /// runs in it. Returns the line for the log: what it deleted, or why it
-    /// deleted nothing.
-    fn delete_session_state(&mut self, model_index: usize, number: u64) -> String {
-        let found = self
-            .cache
+    /// Finds the state of session `number` of the model at `model_index` in the
+    /// state cache. Returns its id, or None when the cache keeps no such
+    /// session.
+    fn find_session_state(&self, model_index: usize, number: u64) -> Option<state_cache::StateId> {
+        self.cache
             .entries
             .iter()
-            .find(|(_, entry)| entry.model == model_index && entry.number == number);
-        let Some((&state_id, entry)) = found else {
-            return format!("session {number} not deleted: it is no longer in memory");
-        };
-        if entry.busy {
-            return format!("session {number} not deleted: a request runs in it");
-        }
-        let tokens = entry.tokens.len();
+            .find(|(_, entry)| entry.model == model_index && entry.number == number)
+            .map(|(&state_id, _)| state_id)
+    }
+
+    /// Frees state `state_id`, whose record `entry` is out of the state cache,
+    /// with its snapshots. Returns the bytes that the cache counted for them.
+    fn free_state(&mut self, state_id: state_cache::StateId, entry: Entry) -> u64 {
         let bytes = entry.bytes
             + entry
                 .snapshots
                 .iter()
                 .map(|snapshot| snapshot.bytes)
                 .sum::<u64>();
-        let snapshots = self.cache.remove_state(state_id);
-        self.free_snapshots_and_states(Vec::new(), vec![(state_id, snapshots)]);
+        self.free_snapshots_and_states(Vec::new(), vec![(state_id, entry.snapshots)]);
         // Immediately occupy released headroom so OS file cache cannot absorb it.
         engine::maintain_memory(0);
+        bytes
+    }
+
+    /// Deletes the state of session `number` of the model at `model_index` from
+    /// memory, with its snapshots, without saving it to the SSD. It deletes
+    /// nothing when the state cache keeps no such session, or when a request
+    /// runs in it. Returns the line for the log: what it deleted, or why it
+    /// deleted nothing.
+    fn delete_session_state(&mut self, model_index: usize, number: u64) -> String {
+        let Some(state_id) = self.find_session_state(model_index, number) else {
+            return format!("session {number} not deleted: it is no longer in memory");
+        };
+        if self.cache.entries[&state_id].busy {
+            return format!("session {number} not deleted: a request runs in it");
+        }
+        let entry = self
+            .cache
+            .entries
+            .remove(&state_id)
+            .expect("the state found above");
+        let tokens = entry.tokens.len();
+        let bytes = self.free_state(state_id, entry);
         format!(
             "session {number} deleted from memory, not saved to the SSD: {tokens} tokens, {:.2} GiB",
+            bytes as f64 / GIB
+        )
+    }
+
+    /// Finds the state of session `number` of the model at `model_index` to
+    /// unload to the SSD, and what the unload does. Returns why the state
+    /// cannot be unloaded: the state cache keeps no such session, the server
+    /// keeps no saved states, the stop cut the state short, or the state cache
+    /// refuses it.
+    fn find_state_to_unload(
+        &self,
+        model_index: usize,
+        number: u64,
+    ) -> Result<(state_cache::StateId, UnloadPlan), String> {
+        let state_id = self
+            .find_session_state(model_index, number)
+            .ok_or("it is no longer in memory")?;
+        if self.store.is_none() {
+            return Err("the server keeps no saved states".into());
+        }
+        if self.cut_short.contains(&state_id) {
+            return Err("the stop cut it short".into());
+        }
+        let plan = self.cache.decide_unload(&self.cache.entries[&state_id])?;
+        Ok((state_id, plan))
+    }
+
+    /// Unloads the state of session `number` of the model at `model_index` to
+    /// the SSD: it saves the state, unless a saved copy holds it already, then
+    /// frees it with its snapshots. A prompt that goes on from the session then
+    /// loads it from the SSD. When the state cannot be unloaded, or when the
+    /// save fails, the state stays in memory. Returns the line for the log:
+    /// what it did, or why it kept the state.
+    fn unload_session_state(&mut self, shared: &Shared, model_index: usize, number: u64) -> String {
+        let (state_id, plan) = match self.find_state_to_unload(model_index, number) {
+            Ok(found) => found,
+            Err(reason) => return format!("session {number} not unloaded: {reason}"),
+        };
+        // The save takes the state's record out of the cache, as the stop's
+        // saving does. A failed save puts it back.
+        let entry = self
+            .cache
+            .entries
+            .remove(&state_id)
+            .expect("the state found above");
+        if plan == UnloadPlan::SaveThenFree {
+            self.save_state(shared, state_id, &entry, false);
+            if !self.cache.has_saved_copy(model_index, &entry.tokens) {
+                self.cache.entries.insert(state_id, entry);
+                return format!("session {number} not unloaded: the SSD did not save it");
+            }
+        }
+        let tokens = entry.tokens.len();
+        let bytes = self.free_state(state_id, entry);
+        format!(
+            "session {number} unloaded to the SSD: {tokens} tokens, {:.2} GiB freed",
             bytes as f64 / GIB
         )
     }
@@ -2425,12 +2524,18 @@ impl Worker {
         }
     }
 
-    /// Deletes the states of the sessions in `asked` from memory, without
-    /// saving them to the SSD, and logs what it did. Each session comes as its
-    /// model's index and its number.
-    fn delete_session_states(&mut self, asked: Vec<(usize, u64)>) {
-        for (model_index, number) in asked {
-            let line = self.states.delete_session_state(model_index, number);
+    /// Makes the changes in `asked` to sessions' states, in order, and logs
+    /// what it did. Each change comes with its session's model index and
+    /// number.
+    fn change_session_states(&mut self, asked: Vec<(usize, u64, StateChange)>) {
+        for (model_index, number, change) in asked {
+            let line = match change {
+                StateChange::Delete => self.states.delete_session_state(model_index, number),
+                StateChange::Unload => {
+                    self.states
+                        .unload_session_state(&self.shared, model_index, number)
+                }
+            };
             self.shared
                 .view
                 .write_model_line(model_index, &format!("states: {line}"));
@@ -2886,10 +2991,10 @@ impl Worker {
                 self.run_control_action(action);
                 continue;
             }
-            if !queue.states_to_delete.is_empty() {
-                let asked = std::mem::take(&mut queue.states_to_delete);
+            if !queue.state_changes.is_empty() {
+                let asked = std::mem::take(&mut queue.state_changes);
                 drop(queue);
-                self.delete_session_states(asked);
+                self.change_session_states(asked);
                 continue;
             }
             if queue.control.phase != Phase::Running {
@@ -2910,7 +3015,7 @@ impl Worker {
                     && queue.images.iter().all(|jobs| jobs.is_empty())
                     && queue.videos.iter().all(|jobs| jobs.is_empty())
                     && queue.alignments.is_empty()
-                    && queue.states_to_delete.is_empty()
+                    && queue.state_changes.is_empty()
                     && queue.control.phase == Phase::Running
                     && models.iter().all(|worker_model| {
                         !worker_model.runs_requests() && !worker_model.has_admitted_requests()
@@ -2938,8 +3043,8 @@ impl Worker {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 queue = guard;
             }
-            // A deletion runs at the loop's start.
-            if queue.control.phase != Phase::Running || !queue.states_to_delete.is_empty() {
+            // A change to a session's state runs at the loop's start.
+            if queue.control.phase != Phase::Running || !queue.state_changes.is_empty() {
                 continue;
             }
             if !queue.alignments.is_empty() && !engine::is_stopping() {
@@ -3134,9 +3239,17 @@ impl Worker {
             let _ = job.reply.send(Err("the server is stopping".into()));
         }
         // The deletions asked before the stop run before the stop saves the
-        // states. No request runs now, and the closed queue takes no more.
-        let states_to_delete = std::mem::take(&mut lock(&shared.queue).states_to_delete);
-        self.delete_session_states(states_to_delete);
+        // states. No request runs now, and the closed queue takes no more. The
+        // stop's own saving takes the place of the unloads asked before it.
+        let asked = std::mem::take(&mut lock(&shared.queue).state_changes);
+        let (deletions, unloads): (Vec<_>, Vec<_>) = asked
+            .into_iter()
+            .partition(|&(_, _, change)| change == StateChange::Delete);
+        for (model_index, number, _) in unloads {
+            let line = format!("states: session {number} not unloaded: the server stops");
+            self.shared.view.write_model_line(model_index, &line);
+        }
+        self.change_session_states(deletions);
         for (((worker_model, decisions), images), videos) in self
             .models
             .iter_mut()
@@ -6276,5 +6389,55 @@ mod tests {
         assert!(!states.cache.entries.contains_key(&idle));
         assert!(states.cache.entries.contains_key(&busy));
         assert!(states.cache.entries.contains_key(&other_model));
+    }
+
+    /// An unload finds an idle session's state once the server keeps saved
+    /// states. It refuses a session that is gone, a server without saved
+    /// states, a state that the stop cut short, and a state that a request
+    /// runs in.
+    #[test]
+    fn an_unload_finds_an_idle_state_once_the_server_keeps_saved_states() {
+        let limits = ModelLimits {
+            bytes: 1 << 30,
+            states: 8,
+        };
+        // The test takes no snapshots, so any snapshot interval works.
+        let mut states = States::new(vec![limits; 2], 1);
+        // One idle state of 1,000 tokens, without engine handles.
+        let idle = states.cache.add_state(0, 0);
+        states.cache.entries.get_mut(&idle).unwrap().tokens = (0..1000).collect();
+        states.cache.set_idle(idle, 1 << 29);
+        assert_eq!(
+            states.find_state_to_unload(0, idle),
+            Err("the server keeps no saved states".into())
+        );
+        assert_eq!(
+            states.find_state_to_unload(1, idle),
+            Err("it is no longer in memory".into())
+        );
+        // A store in a new folder, which saves states of 100 unshared tokens
+        // or more.
+        let dir =
+            std::env::temp_dir().join(format!("eremite-worker-unload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (store, _) = Store::open(&dir).expect("the store");
+        states.store = Some(store);
+        states.cache.saved_byte_limit = 1 << 30;
+        states.cache.min_unshared_tokens = 100;
+        assert_eq!(
+            states.find_state_to_unload(0, idle),
+            Ok((idle, UnloadPlan::SaveThenFree))
+        );
+        states.cut_short.insert(idle);
+        assert_eq!(
+            states.find_state_to_unload(0, idle),
+            Err("the stop cut it short".into())
+        );
+        let busy = states.cache.add_state(0, 0);
+        assert_eq!(
+            states.find_state_to_unload(0, busy),
+            Err("a request runs in it".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

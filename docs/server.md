@@ -19,7 +19,7 @@ in its object:
 | `api_key_file` | the file that holds the API key | `EREMITE_API_KEY` |
 | `memory` | GiB of memory for all models together, their states included; 0: the memory that other programs leave, less `reserve` | 0 |
 | `reserve` | GiB of memory kept available to other programs, 2 to 1024 | 10 |
-| `state_disk` | GiB on the SSD for states evicted from memory or idle at quit; a prompt that starts like a saved state continues from it; 0: off | 32 |
+| `state_disk` | GiB on the SSD for states evicted from memory, unloaded, or idle at quit; a prompt that starts like a saved state continues from it; 0: off | 32 |
 | `state_dir` | the folder of the saved states | `~/.eremite/states` |
 | `state_disk_tokens` | a state is saved only when it holds at least this many tokens that no other kept state holds | 8192 |
 | `snapshot_interval` | positions between the snapshots of a long prompt, for a model that resumes only from snapshots | 2048 |
@@ -160,6 +160,17 @@ It answers 404 for a session that the state cache no longer keeps.
 `DELETE /v1/models/{id}/sessions/{session}` asks the worker to delete the
 session's state from memory, without saving it on the SSD, and answers 202.
 The worker deletes no state that a request runs in, and logs what it did.
+
+`POST /v1/models/{id}/sessions/{session}/unload` asks the worker to unload the
+session's state to the SSD, and answers 202. The worker saves the state on the
+SSD, then deletes it from memory with its snapshots. A prompt that goes on
+from the session then loads it from the SSD. The worker writes nothing when a
+saved state already holds the session's tokens with a snapshot at their end.
+It keeps the state in memory when a request runs in it, when the server keeps
+no saved states, when the saved states lack fewer than `state_disk_tokens` of
+its tokens, or when the save fails, for example for want of room. It logs what
+it did. The stop saves the states itself, so the worker makes no unload asked
+just before the stop.
 
 ## Memory
 

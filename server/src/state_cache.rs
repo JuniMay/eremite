@@ -312,6 +312,16 @@ pub enum SaveDecision {
     New { replaces: Option<SavedStateId> },
 }
 
+/// What unloading an idle state to the SSD does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnloadPlan {
+    /// A saved state already holds the state's tokens, with a snapshot at
+    /// their end. Unloading frees the state and writes nothing.
+    Free,
+    /// Unloading saves the state to the SSD, then frees it.
+    SaveThenFree,
+}
+
 /// How a prompt resumes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plan {
@@ -1477,6 +1487,64 @@ impl Cache {
             })
             .map(|(&other, _)| other)
             .collect()
+    }
+
+    /// Returns whether a saved state of model `model` holds exactly `tokens`,
+    /// with a snapshot at their end. A prompt that goes on from `tokens` then
+    /// loads that saved state and prefills none of `tokens`.
+    pub fn has_saved_copy(&self, model: usize, tokens: &[i32]) -> bool {
+        self.saved_states.values().any(|saved_state| {
+            saved_state.model == Some(model)
+                && saved_state.tokens == tokens
+                && saved_state
+                    .snapshots
+                    .iter()
+                    .any(|saved_snapshot| saved_snapshot.snapshot.pos == tokens.len())
+        })
+    }
+
+    /// Counts the tokens of the longest prefix of `tokens` that a saved state
+    /// of model `model` holds.
+    pub fn count_saved_prefix(&self, model: usize, tokens: &[i32]) -> usize {
+        self.saved_states
+            .values()
+            .filter(|saved_state| saved_state.model == Some(model))
+            .map(|saved_state| count_shared_prefix(tokens, &saved_state.tokens))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Decides what unloading state `entry` to the SSD does. Unloading frees
+    /// the state once a saved state holds its tokens. Saving then writes the
+    /// state whatever the states in memory hold. Returns why the state cannot
+    /// go: a request runs in it, it holds no tokens, saving is off, or saving
+    /// writes nothing because the saved states lack fewer than
+    /// `min_unshared_tokens` of its tokens.
+    pub fn decide_unload(&self, entry: &Entry) -> Result<UnloadPlan, String> {
+        if entry.busy {
+            return Err("a request runs in it".into());
+        }
+        if entry.tokens.is_empty() {
+            return Err("it holds no tokens".into());
+        }
+        if self.saved_byte_limit == 0 {
+            return Err("state_disk is 0, so the server saves no states".into());
+        }
+        if self.has_saved_copy(entry.model, &entry.tokens) {
+            return Ok(UnloadPlan::Free);
+        }
+        if self.decide_save(entry, false) != SaveDecision::Skip {
+            return Ok(UnloadPlan::SaveThenFree);
+        }
+        let missing = entry.tokens.len() - self.count_saved_prefix(entry.model, &entry.tokens);
+        Err(if missing == 0 {
+            "only a longer saved state holds its tokens, without a snapshot at their end".into()
+        } else {
+            format!(
+                "the SSD lacks only {missing} of its tokens, fewer than state_disk_tokens ({})",
+                self.min_unshared_tokens
+            )
+        })
     }
 
     /// Finds the saved states to delete so that `need` more bytes fit within
@@ -2804,6 +2872,74 @@ mod tests {
         assert_eq!(
             cache.find_cheapest_plan(0, &collect_tokens(0..1200), limits),
             Plan::Cold
+        );
+    }
+
+    /// An unload saves a state that the SSD lacks, frees one that a saved copy
+    /// holds, and refuses the rest. After the unload, a prompt that goes on
+    /// from the state's tokens loads its saved copy.
+    #[test]
+    fn an_unload_saves_a_state_unless_the_ssd_lacks_too_few_of_its_tokens() {
+        let mut cache = make_saving_cache();
+        let tokens = collect_tokens(0..1000);
+        let state = add_idle_state(&mut cache, &tokens, &[1000]);
+        // A state in memory that holds the same tokens does not stop the save.
+        let twin = add_idle_state(&mut cache, &tokens, &[]);
+        assert_eq!(
+            cache.decide_unload(&cache.entries[&state]),
+            Ok(UnloadPlan::SaveThenFree)
+        );
+        // The SSD holds all but 60 of its tokens: too few to save.
+        let end_at = |pos| [make_saved_snapshot(pos, SnapshotKind::GenerationEnd)];
+        add_saved_state_in_one_part(&mut cache, 1, &collect_tokens(0..940), &end_at(940));
+        assert_eq!(
+            cache.decide_unload(&cache.entries[&state]),
+            Err("the SSD lacks only 60 of its tokens, fewer than state_disk_tokens (100)".into())
+        );
+        // A longer saved state holds its tokens, but no snapshot at their end.
+        add_saved_state_in_one_part(&mut cache, 2, &collect_tokens(0..1500), &end_at(1500));
+        assert_eq!(
+            cache.decide_unload(&cache.entries[&state]),
+            Err(
+                "only a longer saved state holds its tokens, without a snapshot at their end"
+                    .into()
+            )
+        );
+        // Its own copy: the unload only frees it.
+        add_saved_state_in_one_part(&mut cache, 3, &tokens, &end_at(1000));
+        assert_eq!(
+            cache.decide_unload(&cache.entries[&state]),
+            Ok(UnloadPlan::Free)
+        );
+        cache.remove_state(state);
+        cache.remove_state(twin);
+        let mut prompt = tokens.clone();
+        prompt.extend(collect_tokens(5000..5200));
+        assert_eq!(
+            cache.find_cheapest_plan(0, &prompt, PLAN_LIMITS),
+            Plan::Load {
+                saved_id: 3,
+                snapshot_pos: Some(1000),
+                from: 1000,
+                branch_point: 1000
+            }
+        );
+        // A state that a request runs in, an empty state, and saving off.
+        let busy = cache.add_state(0, STATE_BYTES);
+        assert_eq!(
+            cache.decide_unload(&cache.entries[&busy]),
+            Err("a request runs in it".into())
+        );
+        let empty = add_idle_state(&mut cache, &[], &[]);
+        assert_eq!(
+            cache.decide_unload(&cache.entries[&empty]),
+            Err("it holds no tokens".into())
+        );
+        let other = add_idle_state(&mut cache, &collect_tokens(7000..8000), &[]);
+        cache.saved_byte_limit = 0;
+        assert_eq!(
+            cache.decide_unload(&cache.entries[&other]),
+            Err("state_disk is 0, so the server saves no states".into())
         );
     }
 

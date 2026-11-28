@@ -1,6 +1,6 @@
 //! States saved on the SSD through HTTP (state_disk, state_dir,
-//! state_disk_tokens). A state evicted from memory, or idle at quit, is
-//! written to the SSD. A later prompt that starts like it continues from
+//! state_disk_tokens). A state evicted from memory, unloaded, or idle at
+//! quit, is written to the SSD. A later prompt that starts like it continues from
 //! it as it would from memory, byte for byte in its greedy replies. A saved
 //! state damaged after the start is refused when it is read: the prompt is
 //! prefilled cold and the saved state goes. Saved states stay within their
@@ -254,6 +254,88 @@ fn an_evicted_state_continues_from_the_ssd_as_from_memory() {
         disk(&after_second).1 >= 1,
         "the first state was not saved when the second evicted it: {:?}",
         disk(&after_second)
+    );
+    assert!(
+        disk(&end).2 >= 1,
+        "the next turn did not read the saved state: {:?}",
+        disk(&end)
+    );
+    assert_eq!(
+        hit(&then_again),
+        hit(&then),
+        "the saved state resumes where the state in memory does"
+    );
+    assert_eq!(
+        content(&then_again),
+        content(&then),
+        "the reply continues as from memory"
+    );
+}
+
+/// An unloaded state is saved and leaves memory. Its conversation's next turn
+/// reads it back and continues as the state kept in memory does.
+#[test]
+fn an_unloaded_state_continues_from_the_ssd_as_from_memory() {
+    let Some(setup) = setup() else {
+        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        return;
+    };
+    let _one = one_model();
+    let first_conversation = conversation(
+        "src/eremite.h",
+        6000,
+        "Which calls run on the engine thread?",
+    );
+    // The reference: the state stays in memory.
+    let (first, next, then) = {
+        let server = start_server(&setup, None);
+        let first = chat(&server, &first_conversation, 24);
+        let next = continued(&first_conversation, &first, "And which run on the CPU?");
+        let then = chat(&server, &next, 24);
+        (first, next, then)
+    };
+    let folder = Folder::new("unload");
+    let server = start_server(&setup, Some(&folder));
+    let first_again = chat(&server, &first_conversation, 24);
+    assert_eq!(
+        content(&first_again),
+        content(&first),
+        "the first turn as on the reference server"
+    );
+    let session = server.settled(1)["sessions"][0]["session"]
+        .as_u64()
+        .expect("a session");
+    let from = server.count_lines();
+    let path = format!("/v1/models/deepseek-v4.1-flash/sessions/{session}/unload");
+    let (code, _) = http(server.port, &server.key, "POST", &path, Some(&json!({})));
+    assert_eq!(code, 202);
+    // The worker logs one line for the unload: done, or why not.
+    let line = server.wait_for_line(from, |line| {
+        line.contains(&format!("session {session} unloaded"))
+            || line.contains(&format!("session {session} not unloaded"))
+    });
+    assert!(line.contains("unloaded to the SSD"), "{line}");
+    let after_unload = server.status();
+    assert!(
+        !after_unload["sessions"]
+            .as_array()
+            .is_some_and(|sessions| sessions.iter().any(|s| s["session"] == session)),
+        "the unloaded session is still in memory"
+    );
+    let then_again = chat(&server, &next, 24);
+    let end = server.settled(2);
+    println!(
+        "{line}; after the unload {:?} (states, saves, loads); the next turn reused {} of {} tokens (in memory: {}); {:?}",
+        disk(&after_unload),
+        hit(&then_again),
+        prompt_tokens(&then_again),
+        hit(&then),
+        disk(&end)
+    );
+    assert!(
+        disk(&after_unload).1 >= 1,
+        "the unload saved nothing: {:?}",
+        disk(&after_unload)
     );
     assert!(
         disk(&end).2 >= 1,
