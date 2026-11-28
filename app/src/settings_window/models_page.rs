@@ -1,9 +1,14 @@
-//! The Settings window's Models page: the models of the settings file, each
-//! with its name and what it does.
+//! The Settings window's Models page: the models of the settings file, and
+//! the settings of the chosen one's entry. A served model's status names the
+//! keys that its entry takes; while the server does not serve it, the page
+//! shows the keys that every model takes and those that its entry gives.
 
 use serde_json::{Map, Value};
 
-use super::IconShape;
+use super::{
+    IconShape, MOST_COUNT, MOST_MEMORY_GIB, MOST_PROPOSALS, MOST_SECONDS, MOST_TOKENS, SettingKind,
+    SettingSpec,
+};
 use crate::feed::ServedModel;
 
 /// The page's icon: a cube.
@@ -18,6 +23,130 @@ pub(super) static MODELS_ICON: [IconShape; 3] = [
     ]),
     IconShape::Line(&[(3.8, 6.4), (10.0, 10.0), (16.2, 6.4)]),
     IconShape::Line(&[(10.0, 10.0), (10.0, 17.2)]),
+];
+
+/// The keys that every model's entry takes, besides its folder, which the
+/// page shows while the server does not serve the model.
+const EVERY_MODEL_KEYS: [&str; 4] = ["id", "ctx", "memory", "idle_unload"];
+
+/// The settings of a model's entry that the page can edit, in their groups'
+/// order. A model's row shows only when its entry takes the key.
+pub(super) static MODEL_SETTINGS: [SettingSpec; 13] = [
+    SettingSpec {
+        group: "Model",
+        key: "id",
+        label: "Name in requests",
+        unit: "",
+        kind: SettingKind::Text,
+    },
+    SettingSpec {
+        group: "Model",
+        key: "experts",
+        label: "Experts file",
+        unit: "",
+        kind: SettingKind::Path,
+    },
+    SettingSpec {
+        group: "Memory",
+        key: "memory",
+        label: "Its own memory, 0 for none",
+        unit: "GiB",
+        kind: SettingKind::Number {
+            least: 0.0,
+            most: MOST_MEMORY_GIB,
+            whole: false,
+        },
+    },
+    SettingSpec {
+        group: "Memory",
+        key: "max_cached_states",
+        label: "States kept in memory, at most",
+        unit: "",
+        kind: SettingKind::Number {
+            least: 1.0,
+            most: MOST_COUNT,
+            whole: true,
+        },
+    },
+    SettingSpec {
+        group: "Memory",
+        key: "idle_unload",
+        label: "Unload after this long idle, 0 for never",
+        unit: "s",
+        kind: SettingKind::Number {
+            least: 0.0,
+            most: MOST_SECONDS,
+            whole: false,
+        },
+    },
+    SettingSpec {
+        group: "Context and decoding",
+        key: "ctx",
+        label: "Context",
+        unit: "tok",
+        kind: SettingKind::Number {
+            least: 1.0,
+            most: MOST_TOKENS,
+            whole: true,
+        },
+    },
+    SettingSpec {
+        group: "Context and decoding",
+        key: "draft",
+        label: "Draft proposals per pass, at most",
+        unit: "",
+        kind: SettingKind::Number {
+            least: 0.0,
+            most: MOST_PROPOSALS,
+            whole: true,
+        },
+    },
+    SettingSpec {
+        group: "Images and videos",
+        key: "text_encoder",
+        label: "Text and vision encoder",
+        unit: "",
+        kind: SettingKind::Path,
+    },
+    SettingSpec {
+        group: "Images and videos",
+        key: "dit",
+        label: "Diffusion transformer",
+        unit: "",
+        kind: SettingKind::Path,
+    },
+    SettingSpec {
+        group: "Images and videos",
+        key: "vae",
+        label: "Decoder",
+        unit: "",
+        kind: SettingKind::Path,
+    },
+    SettingSpec {
+        group: "Images and videos",
+        key: "audio_vae",
+        label: "Audio decoder",
+        unit: "",
+        kind: SettingKind::Path,
+    },
+    SettingSpec {
+        group: "Images and videos",
+        key: "steps",
+        label: "Denoising steps",
+        unit: "",
+        kind: SettingKind::Number {
+            least: 1.0,
+            most: MOST_COUNT,
+            whole: true,
+        },
+    },
+    SettingSpec {
+        group: "Adapter",
+        key: "lora",
+        label: "Adapter file",
+        unit: "",
+        kind: SettingKind::Path,
+    },
 ];
 
 /// A model's entry in the settings file, as the page lists it.
@@ -67,18 +196,36 @@ pub(super) fn find_served_model<'a>(
     served.iter().find(|model| model.folder == folder)
 }
 
+/// Returns the keys whose rows show for a model's entry, `entry`: the keys
+/// that `served`, the model's status, says that it takes; while it is not
+/// served, the keys that every model takes and those that `entry` gives.
+pub(super) fn list_shown_keys(
+    entry: &Map<String, Value>,
+    served: Option<&ServedModel>,
+) -> Vec<String> {
+    match served {
+        Some(served) => served.settings.clone(),
+        None => EVERY_MODEL_KEYS
+            .iter()
+            .map(|key| key.to_string())
+            .chain(entry.keys().cloned())
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     #[test]
-    fn an_entry_has_a_name_and_its_served_model() {
+    fn an_entry_shows_the_keys_that_its_model_takes() {
         let settings = json!({"models": [
             {"model": "/m/first/", "experts": "/m/experts.gguf"},
             {"model": "/m/second", "id": "named"}
         ]});
-        let entries = list_model_entries(settings.as_object().unwrap());
+        let settings = settings.as_object().unwrap();
+        let entries = list_model_entries(settings);
         assert_eq!(entries[1].id.as_deref(), Some("named"));
         // without a status, a name comes from the id, else the folder
         assert_eq!(entries[0].name(None), "first");
@@ -86,10 +233,18 @@ mod tests {
         let served = [ServedModel {
             id: "served".into(),
             folder: "/m/first/".into(),
+            settings: vec!["id".into(), "ctx".into(), "draft".into()],
             ..ServedModel::default()
         }];
         let first = find_served_model(&served, &entries[0].folder);
         assert_eq!(entries[0].name(first), "served");
         assert!(find_served_model(&served, &entries[1].folder).is_none());
+        let entry = settings["models"][0].as_object().unwrap();
+        assert_eq!(list_shown_keys(entry, first), ["id", "ctx", "draft"]);
+        // a model that is not served shows every model's keys and its own
+        let shown = list_shown_keys(entry, None);
+        assert!(shown.contains(&"memory".to_string()));
+        assert!(shown.contains(&"experts".to_string()));
+        assert!(!shown.contains(&"draft".to_string()));
     }
 }
