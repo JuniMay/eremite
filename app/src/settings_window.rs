@@ -14,7 +14,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, FocusHandle,
+    AnyElement, App, AppContext, Bounds, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
     Focusable, FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Render,
     SharedString, Styled, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds,
     WindowHandle, WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
@@ -550,6 +550,66 @@ fn describe_value(value: &Value) -> SharedString {
     }
 }
 
+/// Returns a setting's line in a group: `label` at its left, then `control`,
+/// `width` wide, and `unit`.
+fn render_setting_line(
+    label: impl Into<SharedString>,
+    (control, width): (AnyElement, f32),
+    unit: &'static str,
+) -> Div {
+    div()
+        .h(px(ROW_HEIGHT))
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .child(div().flex_none().w(px(width)).child(control))
+        .child(
+            div()
+                .flex_none()
+                .w(px(UNIT_WIDTH))
+                .text_size(theme::SMALL_TEXT_SIZE)
+                .text_color(rgb(theme::INK_TERTIARY))
+                .child(unit),
+        )
+}
+
+/// Returns `lines` in a white group with rounded corners and a hairline
+/// between two lines, under the group's name, `group`.
+fn render_group_box(group: &'static str, lines: Vec<AnyElement>) -> impl IntoElement {
+    let last = lines.len().saturating_sub(1);
+    let lines = lines.into_iter().enumerate().map(|(place, line)| {
+        div()
+            .when(place < last, |line| {
+                line.border_b_1().border_color(rgba(theme::HAIRLINE))
+            })
+            .child(line)
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .px_2p5()
+                .text_size(theme::TEXT_SIZE)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::INK_SECONDARY))
+                .child(group),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .rounded(px(GROUP_RADIUS))
+                .bg(rgb(theme::GROUND))
+                .border_1()
+                .border_color(rgba(theme::HAIRLINE))
+                .children(lines),
+        )
+}
+
 /// What edits a row's setting.
 enum Control {
     /// A field of text.
@@ -912,65 +972,22 @@ impl SettingsWindow {
         let indexes: Vec<usize> = (0..self.rows.len())
             .filter(|&index| self.rows[index].spec.group == group)
             .collect();
-        let last = indexes.len().saturating_sub(1);
-        let mut lines = Vec::new();
-        for (place, &index) in indexes.iter().enumerate() {
-            let row = &self.rows[index];
-            let control: AnyElement = match &row.control {
-                Control::Field(field) => field.clone().into_any_element(),
-                Control::Chips(chosen) => self
-                    .render_choices(index, (row.spec.kind, chosen), cx)
-                    .into_any_element(),
-            };
-            lines.push(
-                div()
-                    .h(px(ROW_HEIGHT))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when(place < last, |line| {
-                        line.border_b_1().border_color(rgba(theme::HAIRLINE))
-                    })
-                    .child(div().flex_1().min_w_0().truncate().child(row.spec.label))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(row.spec.kind.find_control_width()))
-                            .child(control),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(UNIT_WIDTH))
-                            .text_size(theme::SMALL_TEXT_SIZE)
-                            .text_color(rgb(theme::INK_TERTIARY))
-                            .child(row.spec.unit),
-                    ),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(
-                div()
-                    .px_2p5()
-                    .text_size(theme::TEXT_SIZE)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::INK_SECONDARY))
-                    .child(group),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .rounded(px(GROUP_RADIUS))
-                    .bg(rgb(theme::GROUND))
-                    .border_1()
-                    .border_color(rgba(theme::HAIRLINE))
-                    .children(lines),
-            )
+        let lines: Vec<AnyElement> = indexes
+            .iter()
+            .map(|&index| {
+                let row = &self.rows[index];
+                let control: AnyElement = match &row.control {
+                    Control::Field(field) => field.clone().into_any_element(),
+                    Control::Chips(chosen) => self
+                        .render_choices(index, (row.spec.kind, chosen), cx)
+                        .into_any_element(),
+                };
+                let width = row.spec.kind.find_control_width();
+                render_setting_line(row.spec.label, (control, width), row.spec.unit)
+                    .into_any_element()
+            })
+            .collect();
+        render_group_box(group, lines)
     }
 
     /// Returns the groups of the page's rows, in their order, with the
