@@ -106,6 +106,15 @@ const DECIMAL_BASE: u64 = 10;
 /// The gray of an idle session's run.
 const IDLE_RUN: u32 = 0xAEAEB2;
 
+/// A change to a session's state that the session panel asks the server for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateChange {
+    /// Deletes the state from memory without saving it to the SSD.
+    Delete,
+    /// Saves the state to the SSD, then deletes it from memory.
+    Unload,
+}
+
 /// What the Models tab chose.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ModelsChoice {
@@ -122,8 +131,9 @@ pub struct ModelsChoice {
     pub panel_width: Option<f32>,
     /// The session whose state the next click on its delete button deletes.
     pub delete_armed: Option<u64>,
-    /// The session whose state the window asks the server to delete.
-    pub delete_asked: Option<u64>,
+    /// The session whose state the window asks the server to change, with the
+    /// change.
+    pub change_asked: Option<(u64, StateChange)>,
 }
 
 impl ModelsChoice {

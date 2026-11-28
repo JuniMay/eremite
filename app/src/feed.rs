@@ -346,6 +346,28 @@ pub fn ask_to_delete_session(
         .map_err(|failure| failure.reason)
 }
 
+/// Asks the server of `settings` to unload the state of session `session` of
+/// the model `model` to the SSD: POST
+/// /v1/models/{model}/sessions/{session}/unload.
+pub fn ask_to_unload_session(
+    settings: &ServerSettings,
+    model: &str,
+    session: u64,
+) -> Result<(), String> {
+    let url = format!(
+        "{}/v1/models/{model}/sessions/{session}/unload",
+        settings.base_url
+    );
+    let mut request = make_agent(settings).post(url);
+    if let Some(key) = &settings.key {
+        request = request.header("Authorization", format!("Bearer {key}"));
+    }
+    request
+        .send_empty()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

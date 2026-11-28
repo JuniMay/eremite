@@ -1,7 +1,8 @@
 //! The session panel of the Models tab: the chosen session's number and GiB,
 //! how full its context window is, with a mark at each of its snapshots, its
 //! text as its state holds it, and the
-//! buttons that copy its text and delete its state. A switch shows the text
+//! buttons that copy its text, unload its state to the SSD and delete its
+//! state. A switch shows the text
 //! formatted or raw, in a monospaced font. Formatted, each message shows its
 //! role and its token positions, then its text as it reads, with every other
 //! special token in line, in the accent on a tinted ground. Raw, the text
@@ -20,7 +21,9 @@ use gpui::{
 };
 
 use crate::bar::{BarPart, render_bar};
-use crate::models::{ModelsChoice, TICK_HALO, TICK_HOVER_WIDTH, TICK_SIZE, describe_snapshot};
+use crate::models::{
+    ModelsChoice, StateChange, TICK_HALO, TICK_HOVER_WIDTH, TICK_SIZE, describe_snapshot,
+};
 use crate::motion::fade_in;
 use crate::segmented::{SegmentPick, SegmentedLook, render_segmented};
 use crate::smooth::{SmoothLook, render_smooth_ground};
@@ -180,6 +183,30 @@ pub fn render_session_panel<V: 'static>(
         }),
         None => copy.opacity(theme::DISABLED_OPACITY),
     };
+    let unload_refusal = if session.busy {
+        Some("A request runs in this session")
+    } else if status.state_disk.is_none() {
+        Some("The server saves no states on the SSD")
+    } else {
+        None
+    };
+    let unload = render_button("unload-state", "Unload", theme::INK, theme::HAIRLINE)
+        .block_mouse_except_scroll();
+    let unload = match unload_refusal {
+        Some(reason) => unload
+            .opacity(theme::DISABLED_OPACITY)
+            .on_hover(show_on_hover(reason)),
+        None => unload
+            .on_hover(show_on_hover(
+                "Save the state on the SSD and free its memory",
+            ))
+            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                let choice = choice_of(view);
+                choice.delete_armed = None;
+                choice.change_asked = Some((number, StateChange::Unload));
+                cx.notify();
+            })),
+    };
     let armed = choice.delete_armed == Some(number);
     let delete = if session.busy {
         render_button(
@@ -199,7 +226,7 @@ pub fn render_session_panel<V: 'static>(
             .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
                 let choice = choice_of(view);
                 choice.delete_armed = None;
-                choice.delete_asked = Some(number);
+                choice.change_asked = Some((number, StateChange::Delete));
                 cx.notify();
             }))
     } else {
@@ -233,7 +260,7 @@ pub fn render_session_panel<V: 'static>(
         .child(header)
         .children(context)
         .child(messages)
-        .child(div().flex().gap_2().child(copy).child(delete))
+        .child(div().flex().gap_2().child(copy).child(unload).child(delete))
 }
 
 /// Returns the switch of the text's modes, with `mode` chosen. A click on a
@@ -271,6 +298,7 @@ fn render_button(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .debug_selector(move || id.to_string())
         .h(theme::BUTTON_HEIGHT)
         .px_3()
         .flex()
@@ -518,7 +546,8 @@ fn write_plain_text(text: &SessionText) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Pixels, Render, TestAppContext};
+    use eremite_status_view::status::StateDisk;
+    use gpui::{Modifiers, Pixels, Render, TestAppContext};
 
     /// The width of the tests' cards: room for a message on one line.
     const CARD_WIDTH: f32 = 600.0;
@@ -589,6 +618,75 @@ mod tests {
             assert!(
                 (middle - wanted).abs() < 1.0,
                 "{selector} at {middle}, not {wanted}"
+            );
+        }
+    }
+
+    /// A view of the panel of a model's first session, for the tests, with the
+    /// Models tab's choice that the panel's clicks change and the scroll of
+    /// the session's text.
+    struct Panel(ModelStatus, ModelsChoice, ScrollHandle);
+
+    impl Render for Panel {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let choice_of: fn(&mut Panel) -> &mut ModelsChoice = |panel| &mut panel.1;
+            render_session_panel(
+                &self.0,
+                0,
+                (None, &self.2),
+                (self.1, choice_of),
+                (window, cx),
+            )
+        }
+    }
+
+    /// Copy does nothing before the session's text arrived: the clipboard
+    /// keeps what it held.
+    #[gpui::test]
+    fn copy_keeps_the_clipboard_until_the_text_arrives(cx: &mut TestAppContext) {
+        let status: ModelStatus = serde_json::from_value(serde_json::json!({
+            "sessions": [{"session": 3, "tokens": 48}]
+        }))
+        .unwrap();
+        let (_, cx) =
+            cx.add_window_view(|_, _| Panel(status, ModelsChoice::default(), ScrollHandle::new()));
+        cx.write_to_clipboard(ClipboardItem::new_string("kept".into()));
+        let button = cx.debug_bounds("copy-session").expect("the button showed");
+        cx.simulate_click(button.center(), Modifiers::none());
+        let held = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(held.as_deref(), Some("kept"));
+    }
+
+    /// A click on Unload asks the window to unload the session's state. The
+    /// button does nothing for a session that a request runs in, nor when the
+    /// server saves no states on the SSD.
+    #[gpui::test]
+    fn unload_asks_to_unload_an_idle_sessions_state(cx: &mut TestAppContext) {
+        for (busy, saves_states, asked) in [
+            (false, true, Some((3, StateChange::Unload))),
+            (true, true, None),
+            (false, false, None),
+        ] {
+            let mut status: ModelStatus = serde_json::from_value(serde_json::json!({
+                "sessions": [{"session": 3, "tokens": 48, "busy": busy}]
+            }))
+            .unwrap();
+            if saves_states {
+                status.state_disk = Some(StateDisk {
+                    dir: "/states".into(),
+                    gib: 0.0,
+                    limit_gib: 32.0,
+                });
+            }
+            let (panel, cx) = cx.add_window_view(|_, _| {
+                Panel(status, ModelsChoice::default(), ScrollHandle::new())
+            });
+            let button = cx.debug_bounds("unload-state").expect("the button showed");
+            cx.simulate_click(button.center(), Modifiers::none());
+            let choice = panel.read_with(cx, |panel, _| panel.1);
+            assert_eq!(
+                choice.change_asked, asked,
+                "busy {busy}, saves states {saves_states}"
             );
         }
     }

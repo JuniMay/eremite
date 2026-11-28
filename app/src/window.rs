@@ -19,7 +19,7 @@ use gpui::{
 
 use crate::feed::{
     Reading, ServedModel, ServerStatus, ask_session_text, ask_to_delete_session, ask_to_stop,
-    start_feed,
+    ask_to_unload_session, start_feed,
 };
 use crate::history;
 use crate::library::{self, LibraryView};
@@ -27,7 +27,7 @@ use crate::log_view::LogView;
 use crate::memory;
 #[cfg(target_os = "macos")]
 use crate::menu_bar::{MenuBarItem, MenuCommand, MenuState};
-use crate::models::{self, ModelsChoice, find_chosen_session};
+use crate::models::{self, ModelsChoice, StateChange, find_chosen_session};
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
 use crate::overview;
 use crate::server_card::{
@@ -622,10 +622,11 @@ impl MainWindow {
         }));
     }
 
-    /// Asks the server to delete the state that the session panel asked to
-    /// delete, if it asked.
-    fn send_asked_deletion(&mut self, cx: &mut Context<Self>) {
-        let Some(number) = self.models.delete_asked.take() else {
+    /// Asks the server for the change to a session's state that the session
+    /// panel asked for, if it asked: to delete the state, or to unload it to
+    /// the SSD.
+    fn send_asked_state_change(&mut self, cx: &mut Context<Self>) {
+        let Some((number, change)) = self.models.change_asked.take() else {
             return;
         };
         let (Some(status), Some(settings)) = (&self.status, &self.settings) else {
@@ -636,8 +637,12 @@ impl MainWindow {
         };
         let (settings, id) = (settings.clone(), model.id.clone());
         cx.background_spawn(async move {
-            // A failed deletion leaves the session in the tree, which shows it.
-            let _ = ask_to_delete_session(&settings, &id, number);
+            // A change that fails leaves the session in the tree, which shows
+            // it.
+            let _ = match change {
+                StateChange::Delete => ask_to_delete_session(&settings, &id, number),
+                StateChange::Unload => ask_to_unload_session(&settings, &id, number),
+            };
         })
         .detach();
     }
@@ -1068,7 +1073,7 @@ impl Render for MainWindow {
         // the header, it keeps the first row a gap below the tabs.
         let view_top = theme::GAP - (theme::HEADER_HEIGHT - theme::CONTROL_HEIGHT) / 2.0;
         self.ask_shown_session_text(cx);
-        self.send_asked_deletion(cx);
+        self.send_asked_state_change(cx);
         div()
             .track_focus(&self.focus)
             .size_full()
