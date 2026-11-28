@@ -101,6 +101,27 @@ impl Tab {
     }
 }
 
+/// What acting on the server's run does now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RunAction {
+    /// Start the server, which does not run.
+    Start,
+    /// Stop the server, which runs or starts.
+    Stop,
+    /// Nothing, while the server stops or the app has not heard from it.
+    Wait,
+}
+
+impl RunAction {
+    /// Returns the action's title: Start server or Stop server.
+    fn title(self) -> &'static str {
+        match self {
+            RunAction::Start => "Start server",
+            RunAction::Stop | RunAction::Wait => "Stop server",
+        }
+    }
+}
+
 /// The window's view: the tab that it shows, and what it read of the server.
 pub struct MainWindow {
     /// The tab whose view the window shows.
@@ -389,6 +410,30 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// Returns what acting on the server's run does now: start the server
+    /// while it does not run, stop it while it runs or starts, and nothing
+    /// while it stops or the app has not heard from it.
+    fn find_run_action(&self) -> RunAction {
+        match self.run {
+            ServerRun::Stopped | ServerRun::Failed { .. } => RunAction::Start,
+            ServerRun::Serving | ServerRun::Starting { .. } => RunAction::Stop,
+            ServerRun::Unknown | ServerRun::Stopping { .. } => RunAction::Wait,
+        }
+    }
+
+    /// Starts the server while it does not run, and stops it while it runs or
+    /// starts.
+    fn act_on_run(&mut self, cx: &mut Context<Self>) {
+        match self.find_run_action() {
+            RunAction::Start => {
+                self.start_server(cx);
+                cx.notify();
+            }
+            RunAction::Stop => self.stop_server(false, cx),
+            RunAction::Wait => {}
+        }
+    }
+
     /// Starts the server again, as the Settings window's Restart asks: stops
     /// it first when it runs, and starts it when it does not.
     pub fn restart_server(&mut self, cx: &mut Context<Self>) {
@@ -481,10 +526,10 @@ impl MainWindow {
         .detach();
     }
 
-    /// Returns what the header's right side says of the server: whether it
-    /// serves, and how many requests run and wait.
-    fn render_server_state(&self) -> impl IntoElement {
-        let (dot, state, detail) = match (self.run, &self.status, &self.trouble) {
+    /// Returns what the header says of the server: the color of its dot, its
+    /// state, and what it adds, such as how many requests run and wait.
+    fn describe_server_state(&self) -> (u32, &'static str, String) {
+        match (self.run, &self.status, &self.trouble) {
             (_, _, Some(_)) => (theme::INK_TERTIARY, "Not reachable", String::new()),
             (ServerRun::Stopping { .. }, _, None) => (theme::STARTING, "Stopping", String::new()),
             (_, Some(status), None) => (
@@ -508,7 +553,13 @@ impl MainWindow {
             (ServerRun::Unknown | ServerRun::Serving, None, None) => {
                 (theme::INK_TERTIARY, "Connecting", String::new())
             }
-        };
+        }
+    }
+
+    /// Returns what the header's right side says of the server: whether it
+    /// serves, and how many requests run and wait.
+    fn render_server_state(&self) -> impl IntoElement {
+        let (dot, state, detail) = self.describe_server_state();
         div()
             .absolute()
             .right(theme::MARGIN)
@@ -828,23 +879,16 @@ impl MainWindow {
     /// server while it does not run, Stop server while it runs or starts, and
     /// a dimmed Stop server while it stops or the app has not heard from it.
     fn render_run_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        match self.run {
-            ServerRun::Stopped | ServerRun::Failed { .. } => {
-                footer_button("run", "Start server", theme::ACCENT, theme::ACCENT_OUTLINE).on_click(
-                    cx.listener(|view, _: &ClickEvent, _, cx| {
-                        view.start_server(cx);
-                        cx.notify();
-                    }),
-                )
-            }
-            ServerRun::Serving | ServerRun::Starting { .. } => {
-                footer_button("run", "Stop server", theme::DANGER, theme::DANGER_OUTLINE).on_click(
-                    cx.listener(|view, _: &ClickEvent, _, cx| view.stop_server(false, cx)),
-                )
-            }
-            ServerRun::Unknown | ServerRun::Stopping { .. } => {
-                footer_button("run", "Stop server", theme::DANGER, theme::DANGER_OUTLINE)
-                    .opacity(theme::DISABLED_OPACITY)
+        let action = self.find_run_action();
+        let (ink, outline) = match action {
+            RunAction::Start => (theme::ACCENT, theme::ACCENT_OUTLINE),
+            RunAction::Stop | RunAction::Wait => (theme::DANGER, theme::DANGER_OUTLINE),
+        };
+        let button = footer_button("run", action.title(), ink, outline);
+        match action {
+            RunAction::Wait => button.opacity(theme::DISABLED_OPACITY),
+            RunAction::Start | RunAction::Stop => {
+                button.on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.act_on_run(cx)))
             }
         }
     }
