@@ -1,8 +1,10 @@
 //! The Settings window: the server's settings from its settings file, each
 //! saved to the file when its field is done. Its Server page holds where the
-//! server listens. A setting left empty leaves the server's own default. The
-//! server reads the file when it starts.
+//! server listens, its memory, its saved states and its waits. A setting left
+//! empty leaves the server's own default. The server reads the file when it
+//! starts.
 
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use gpui::{
@@ -32,12 +34,23 @@ const DEFAULT_PLACEHOLDER: &str = "default";
 /// What a setting holds, which says how its text reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SettingKind {
-    /// Text, such as an address.
-    Text,
+    /// An IPv4 address, or localhost.
+    Host,
     /// A path, in the monospaced font.
     Path,
     /// A port, from 1 to 65535. The server needs one.
     Port,
+    /// A number from `least` to `most`; `whole` asks for a whole number.
+    Number {
+        /// The smallest number that the setting takes.
+        least: f64,
+        /// The largest.
+        most: f64,
+        /// Whether the number must be whole.
+        whole: bool,
+    },
+    /// A number of seconds: more than 0, and at most MOST_SECONDS.
+    Seconds,
 }
 
 impl SettingKind {
@@ -49,10 +62,13 @@ impl SettingKind {
         const PATH_WIDTH: f32 = 240.0;
         /// The width of a field of a port.
         const PORT_WIDTH: f32 = 80.0;
+        /// The width of a field of a number.
+        const NUMBER_WIDTH: f32 = 72.0;
         match self {
-            SettingKind::Text => TEXT_WIDTH,
+            SettingKind::Host => TEXT_WIDTH,
             SettingKind::Path => PATH_WIDTH,
             SettingKind::Port => PORT_WIDTH,
+            SettingKind::Number { .. } | SettingKind::Seconds => NUMBER_WIDTH,
         }
     }
 }
@@ -71,14 +87,27 @@ struct SettingSpec {
     kind: SettingKind,
 }
 
+/// The most GiB that the server takes for a memory setting.
+const MOST_MEMORY_GIB: f64 = 1024.0;
+/// The fewest GiB that the server takes for the reserve.
+const LEAST_RESERVE_GIB: f64 = 2.0;
+/// The most GiB of the SSD that the server takes for saved states.
+const MOST_STATE_DISK_GIB: f64 = 65536.0;
+/// The most tokens that a context holds, and so a setting of tokens.
+const MOST_TOKENS: f64 = 1048576.0;
+/// The most requests that the server takes for a count of them.
+const MOST_COUNT: f64 = 65536.0;
+/// The most seconds that the server takes for a time.
+const MOST_SECONDS: f64 = 1e6;
+
 /// The settings of the Server page, in their groups' order.
-static SERVER_SETTINGS: [SettingSpec; 3] = [
+static SERVER_SETTINGS: [SettingSpec; 12] = [
     SettingSpec {
         group: "Serving",
         key: "host",
         label: "Address",
         unit: "",
-        kind: SettingKind::Text,
+        kind: SettingKind::Host,
     },
     SettingSpec {
         group: "Serving",
@@ -93,6 +122,93 @@ static SERVER_SETTINGS: [SettingSpec; 3] = [
         label: "API key file",
         unit: "",
         kind: SettingKind::Path,
+    },
+    SettingSpec {
+        group: "Memory",
+        key: "memory",
+        label: "Memory for all models",
+        unit: "GiB",
+        kind: SettingKind::Number {
+            least: 0.0,
+            most: MOST_MEMORY_GIB,
+            whole: false,
+        },
+    },
+    SettingSpec {
+        group: "Memory",
+        key: "reserve",
+        label: "Reserve for other programs",
+        unit: "GiB",
+        kind: SettingKind::Number {
+            least: LEAST_RESERVE_GIB,
+            most: MOST_MEMORY_GIB,
+            whole: false,
+        },
+    },
+    SettingSpec {
+        group: "Saved states",
+        key: "state_disk",
+        label: "SSD space for states",
+        unit: "GiB",
+        kind: SettingKind::Number {
+            least: 0.0,
+            most: MOST_STATE_DISK_GIB,
+            whole: false,
+        },
+    },
+    SettingSpec {
+        group: "Saved states",
+        key: "state_dir",
+        label: "Folder",
+        unit: "",
+        kind: SettingKind::Path,
+    },
+    SettingSpec {
+        group: "Saved states",
+        key: "state_disk_tokens",
+        label: "Save a state from",
+        unit: "tok",
+        kind: SettingKind::Number {
+            least: 1.0,
+            most: MOST_TOKENS,
+            whole: true,
+        },
+    },
+    SettingSpec {
+        group: "Saved states",
+        key: "idle_unload",
+        label: "Unload an idle model after",
+        unit: "s",
+        kind: SettingKind::Number {
+            least: 0.0,
+            most: MOST_SECONDS,
+            whole: false,
+        },
+    },
+    SettingSpec {
+        group: "Waits",
+        key: "gpu_timeout",
+        label: "Longest wait for the GPU",
+        unit: "s",
+        kind: SettingKind::Seconds,
+    },
+    SettingSpec {
+        group: "Waits",
+        key: "http_timeout",
+        label: "Longest step of a request",
+        unit: "s",
+        kind: SettingKind::Seconds,
+    },
+    SettingSpec {
+        group: "Waits",
+        key: "max_waiting_requests",
+        label: "Most requests waiting for a model",
+        unit: "",
+        kind: SettingKind::Number {
+            least: 1.0,
+            most: MOST_COUNT,
+            whole: true,
+        },
     },
 ];
 
@@ -157,18 +273,53 @@ fn write_setting_text(value: &Value) -> String {
     }
 }
 
+/// Returns `number` as the file holds it: a whole number without a fraction,
+/// as people write it.
+fn write_number(number: f64) -> Value {
+    if number.fract() == 0.0 {
+        Value::from(number as u64)
+    } else {
+        Value::from(number)
+    }
+}
+
 /// Reads `text`, as typed in the field of a setting of `kind`: the value to
 /// save, None to leave the server's default, or why it cannot be saved.
 fn read_setting_text(kind: SettingKind, text: &str) -> Result<Option<Value>, String> {
     let text = text.trim();
+    let read_number = |text: &str| -> Result<f64, String> {
+        text.replace(',', "")
+            .parse()
+            .map_err(|_| "a number".to_string())
+    };
     match kind {
-        SettingKind::Text | SettingKind::Path => {
-            Ok((!text.is_empty()).then(|| Value::String(text.to_string())))
-        }
         SettingKind::Port => match text.parse::<u16>() {
             Ok(port) if port > 0 => Ok(Some(Value::from(port))),
             _ => Err("a port from 1 to 65535".into()),
         },
+        _ if text.is_empty() => Ok(None),
+        SettingKind::Path => Ok(Some(Value::String(text.to_string()))),
+        SettingKind::Host => {
+            if text != "localhost" && text.parse::<Ipv4Addr>().is_err() {
+                return Err("an IPv4 address, or localhost".into());
+            }
+            Ok(Some(Value::String(text.to_string())))
+        }
+        SettingKind::Number { least, most, whole } => {
+            let number = read_number(text)?;
+            if !(least..=most).contains(&number) || (whole && number.fract() != 0.0) {
+                let what = if whole { "a whole number" } else { "a number" };
+                return Err(format!("{what} from {least} to {most}"));
+            }
+            Ok(Some(write_number(number)))
+        }
+        SettingKind::Seconds => {
+            let seconds = read_number(text)?;
+            if !(seconds > 0.0 && seconds <= MOST_SECONDS) {
+                return Err(format!("seconds, more than 0 and up to {MOST_SECONDS}"));
+            }
+            Ok(Some(write_number(seconds)))
+        }
     }
 }
 
@@ -215,8 +366,10 @@ impl SettingsWindow {
                 );
                 match spec.kind {
                     SettingKind::Path => field.monospaced(),
-                    SettingKind::Port => field.right_aligned(),
-                    SettingKind::Text => field,
+                    SettingKind::Port | SettingKind::Number { .. } | SettingKind::Seconds => {
+                        field.right_aligned()
+                    }
+                    SettingKind::Host => field,
                 }
             });
             subscriptions.push(cx.subscribe(&field, move |view, field, event, cx| {
@@ -359,12 +512,41 @@ mod tests {
 
     #[test]
     fn a_settings_text_reads_by_its_kind() {
+        let gib = SettingKind::Number {
+            least: LEAST_RESERVE_GIB,
+            most: MOST_MEMORY_GIB,
+            whole: false,
+        };
+        let tokens = SettingKind::Number {
+            least: 1.0,
+            most: MOST_TOKENS,
+            whole: true,
+        };
+        assert_eq!(read_setting_text(gib, " 10 "), Ok(Some(Value::from(10))));
+        assert_eq!(read_setting_text(gib, "10.5"), Ok(Some(Value::from(10.5))));
+        assert_eq!(read_setting_text(gib, ""), Ok(None));
+        assert!(read_setting_text(gib, "1").is_err(), "under the least");
+        assert_eq!(
+            read_setting_text(tokens, "8,192"),
+            Ok(Some(Value::from(8192)))
+        );
+        assert!(read_setting_text(tokens, "1.5").is_err(), "not whole");
+        assert_eq!(
+            read_setting_text(SettingKind::Seconds, "0.5"),
+            Ok(Some(Value::from(0.5)))
+        );
+        assert!(read_setting_text(SettingKind::Seconds, "0").is_err());
         assert_eq!(
             read_setting_text(SettingKind::Port, "8010"),
             Ok(Some(Value::from(8010)))
         );
         assert!(read_setting_text(SettingKind::Port, "").is_err());
         assert!(read_setting_text(SettingKind::Port, "70000").is_err());
+        assert_eq!(
+            read_setting_text(SettingKind::Host, "localhost"),
+            Ok(Some(Value::from("localhost")))
+        );
+        assert!(read_setting_text(SettingKind::Host, "my-mac").is_err());
         assert_eq!(read_setting_text(SettingKind::Path, "  "), Ok(None));
         assert_eq!(write_setting_text(&Value::from("~/states")), "~/states");
         assert_eq!(write_setting_text(&Value::from(32)), "32");
