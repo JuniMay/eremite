@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{ConnectInfo, Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -444,6 +444,26 @@ fn find_model_kind(format: &Format) -> status::ModelKind {
         Format::MinimaxH3Video(_) => status::ModelKind::Video,
         Format::NemotronTranscribe { .. } => status::ModelKind::Transcription,
     }
+}
+
+/// Answers GET /v1/log with the server's newest log lines. `query` may give
+/// after=N, which leaves out the first N lines logged since the start.
+async fn report_log(State(shared): App, RawQuery(query): RawQuery) -> Response {
+    let seen = query.as_deref().and_then(find_after).unwrap_or(0);
+    let (lines, logged) = ui::log::copy_lines_after(seen);
+    let ids: Vec<&str> = shared
+        .models
+        .iter()
+        .map(|model| model.id.as_str())
+        .collect();
+    build_json_response(ui::log::build_log_json(&lines, logged, &ids).to_string())
+}
+
+/// Returns the number that `query`, the query of a URL, gives after "after=".
+fn find_after(query: &str) -> Option<u64> {
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("after=")?.parse().ok())
 }
 
 /// Answers GET /v1/status with every served model's object, its kind and its
@@ -1752,16 +1772,19 @@ fn main() {
     } else {
         None
     };
-    let (on_log, on_die, view_options) = match opened {
+    // The log keeps its lines, each with its model, for GET /v1/log with the
+    // terminal UI or without it; without it, each line also goes to stderr.
+    let (on_die, kept_route_tokens) = match opened {
         Some(_) => (
-            Some(ui::log::ENGINE_LOG_HOOK),
             Some(ui::terminal::leave_before_fatal_error as extern "C" fn()),
-            worker::ViewOptions {
-                kept_route_tokens: settings.tui_expert_map_tokens,
-                on_model_log: Some(ui::log::keep_model_line),
-            },
+            settings.tui_expert_map_tokens,
         ),
-        None => (None, None, worker::ViewOptions::default()),
+        None => (None, 0),
+    };
+    let on_log = Some(ui::log::ENGINE_LOG_HOOK);
+    let view_options = worker::ViewOptions {
+        kept_route_tokens,
+        on_model_log: Some(ui::log::keep_model_line),
     };
     if !worker::start(
         served.clone(),
@@ -1964,6 +1987,7 @@ fn main() {
             "/v1/status",
             get(report_server_status).fallback(refuse_other_than_get),
         )
+        .route("/v1/log", get(report_log).fallback(refuse_other_than_get))
         .route(
             "/status",
             get(report_server_status).fallback(refuse_other_than_get),

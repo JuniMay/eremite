@@ -1,7 +1,9 @@
-//! The terminal UI's log: the lines of the engine, of the server and of each
+//! The server's log: the lines of the engine, of the server and of each
 //! model, each with the model it is about. The engine's log hook, the
-//! worker's hook for model lines and the capture of stderr keep them here.
-//! The log view draws the newest lines that pass its filter.
+//! worker's hook for model lines and the capture of stderr keep them here,
+//! for the terminal UI's log view and for GET /v1/log. While the view is not
+//! on the screen, each line also goes to stderr. The log view draws the
+//! newest lines that pass its filter.
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char};
@@ -13,10 +15,10 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use serde_json::{Value, json};
 
 use super::draw::{clip_text, colored, fit_line, label, plain, strong};
 use super::frame::{Choices, ModelInfo, Screen};
-use crate::engine;
 
 /// The lines that the log keeps. The hooks reach them here, so they are
 /// global.
@@ -142,13 +144,8 @@ extern "C" fn keep_engine_line(line: *const c_char) {
 }
 
 /// Keeps `line`, a line about the model at `model_index`: the worker's hook
-/// for model lines. While the view is not on the screen, the line goes to the
-/// engine's log instead.
+/// for model lines.
 pub fn keep_model_line(model_index: usize, line: &str) {
-    if !ON_SCREEN.load(Ordering::Acquire) {
-        engine::log(line);
-        return;
-    }
     keep(LogLine {
         time: format_time_of_day(SystemTime::now()),
         model: Some(model_index),
@@ -182,6 +179,45 @@ pub fn set_on_screen(on: bool) {
 /// Returns a copy of the kept lines, the oldest first.
 pub fn copy_lines() -> Vec<LogLine> {
     lock_kept().lines.iter().cloned().collect()
+}
+
+/// Returns the kept lines that came after the first `seen` lines logged since
+/// the start, the oldest first, and how many lines were logged since the
+/// start.
+pub fn copy_lines_after(seen: u64) -> (Vec<LogLine>, u64) {
+    let kept = lock_kept();
+    (
+        select_lines_after(&kept.lines, kept.logged, seen),
+        kept.logged,
+    )
+}
+
+/// Returns the lines of `lines`, the newest of the `logged` lines since the
+/// start, that came after the first `seen` of those. A reader that saw more
+/// lines than were logged read an earlier run of the server: it gets every
+/// kept line.
+fn select_lines_after(lines: &VecDeque<LogLine>, logged: u64, seen: u64) -> Vec<LogLine> {
+    let seen = if seen > logged { 0 } else { seen };
+    let first = logged - lines.len() as u64;
+    let skipped = seen.saturating_sub(first) as usize;
+    lines.iter().skip(skipped).cloned().collect()
+}
+
+/// Returns the answer of GET /v1/log: `lines`, each with its time of day, the
+/// id from `ids` of the model that it is about or null, and its text; how
+/// many lines were `logged` since the start; and how many the log keeps.
+pub fn build_log_json(lines: &[LogLine], logged: u64, ids: &[&str]) -> Value {
+    let lines: Vec<Value> = lines
+        .iter()
+        .map(|line| {
+            json!({
+                "time": line.time,
+                "model": line.model.and_then(|index| ids.get(index)),
+                "text": line.text,
+            })
+        })
+        .collect();
+    json!({"object": "server.log", "logged": logged, "kept": KEPT_LINES, "lines": lines})
 }
 
 /// Returns the kept lines that stderr has not shown, as the engine's log
@@ -425,6 +461,30 @@ mod tests {
         choices.log_filter = LogFilter::Server;
         let buf = draw(&lines(40), 3, &mut choices);
         assert!(read_row(&buf, 2).contains("server               line 39"));
+    }
+
+    #[test]
+    fn a_reader_gets_the_lines_after_those_it_saw() {
+        // the kept lines are the 8th to the 10th of 10 logged
+        let kept: VecDeque<LogLine> = lines(3).into();
+        let texts = |seen| -> Vec<String> {
+            select_lines_after(&kept, 10, seen)
+                .into_iter()
+                .map(|line| line.text)
+                .collect()
+        };
+        assert_eq!(texts(0), ["line 0", "line 1", "line 2"]);
+        assert_eq!(texts(8), ["line 1", "line 2"]);
+        assert!(texts(10).is_empty());
+        // a reader of an earlier run saw more than this run logged
+        assert_eq!(texts(500).len(), 3);
+        let answer = build_log_json(&lines(2), 10, &["deepseek-v4.1-flash"]);
+        assert_eq!(answer["logged"], 10);
+        assert_eq!(answer["kept"], KEPT_LINES);
+        assert_eq!(answer["lines"][1]["text"], "line 1");
+        let models: Vec<&Value> = (0..2).map(|i| &answer["lines"][i]["model"]).collect();
+        assert!(models.contains(&&Value::Null));
+        assert!(models.contains(&&json!("deepseek-v4.1-flash")));
     }
 
     #[test]

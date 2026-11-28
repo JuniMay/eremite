@@ -120,6 +120,16 @@ fresh status, as the terminal UI does once a sample. It holds:
   `video` or `transcription`; and its live `status`, as `GET /v1/models/{id}`
   answers it.
 
+`GET /v1/log` answers with the server's newest log lines, which it keeps in
+memory with the terminal UI or without it: `logged`, the lines logged since
+the server started; `kept`, how many of the newest it keeps; and `lines`, the
+oldest first, each with its `time` of day, the `id` of the `model` that it is
+about or null for a line about no model, and its `text`. `?after=N` leaves
+out the first N lines logged since the start, so that a reader who asks with
+the `logged` of its last answer gets only the new lines. A reader whose N is
+more than this run of the server logged gets every kept line. Without the
+terminal UI, each line also goes to stderr.
+
 `GET /v1/models/{id}/sessions/{session}` answers with a session's text, as its
 state holds it, for the desktop app's session panel: `session`, the `tokens`
 that its state holds, the model's `context_length`, and its `messages`. A
