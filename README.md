@@ -177,7 +177,8 @@ downloads about 100 MB.
 
 `make app` builds `build/eremite-app`, eremite's desktop app: a window with
 the views of the server's terminal UI, and an item in the menu bar.
-`docs/app.md` describes it.
+`make bundle` builds `build/eremite.app`, the same app as a Mac app with the
+server inside, which Finder and the Dock open. `docs/app.md` describes it.
 
 ## Credits
 
