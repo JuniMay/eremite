@@ -1,15 +1,16 @@
 //! The Settings window: the server's settings from its settings file, each
 //! saved to the file when its control is done. A toolbar at the window's top
 //! chooses the page: Server holds where the server listens, its memory, its
-//! saved states and its waits; Models holds each model's entry; Search holds
-//! SearXNG and the web tool; Clients sets up a new Codex home. A setting left
+//! saved states and its waits; Models holds each model's entry; Tools holds
+//! the tools that the server gives, web search first; Clients sets up a new
+//! Codex home. A setting left
 //! empty leaves the server's own default. The server reads the file when it
 //! starts, which Restart server at the window's foot asks of the main window.
 
 mod clients_page;
 mod models_page;
-mod search_page;
 mod server_page;
+mod tools_page;
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -249,8 +250,8 @@ enum SettingsPage {
     /// Each model's entry: its name, its memory, its context and decoding,
     /// and its checkpoint's files.
     Models,
-    /// SearXNG and the web tool, which search the web for a client's agent.
-    Search,
+    /// The tools that the server gives a client's agent: web search first.
+    Tools,
     /// The clients that use the server: a new Codex home.
     Clients,
 }
@@ -259,7 +260,7 @@ enum SettingsPage {
 const PAGES: [SettingsPage; 4] = [
     SettingsPage::Server,
     SettingsPage::Models,
-    SettingsPage::Search,
+    SettingsPage::Tools,
     SettingsPage::Clients,
 ];
 
@@ -269,7 +270,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Server => "Server",
             SettingsPage::Models => "Models",
-            SettingsPage::Search => "Search",
+            SettingsPage::Tools => "Tools",
             SettingsPage::Clients => "Clients",
         }
     }
@@ -279,7 +280,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Server => &server_page::SERVER_SETTINGS,
             SettingsPage::Models => &models_page::MODEL_SETTINGS,
-            SettingsPage::Search => &search_page::SEARCH_SETTINGS,
+            SettingsPage::Tools => &tools_page::TOOL_SETTINGS,
             SettingsPage::Clients => &[],
         }
     }
@@ -289,7 +290,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Server => &server_page::SERVER_ICON,
             SettingsPage::Models => &models_page::MODELS_ICON,
-            SettingsPage::Search => &search_page::SEARCH_ICON,
+            SettingsPage::Tools => &tools_page::TOOLS_ICON,
             SettingsPage::Clients => &clients_page::CLIENTS_ICON,
         }
     }
@@ -874,7 +875,7 @@ impl SettingsWindow {
                 let shown = models_page::list_shown_keys(&entry, served.as_ref());
                 (SettingPlace::Model { index, folder }, entry, Some(shown))
             }
-            SettingsPage::Server | SettingsPage::Search | SettingsPage::Clients => {
+            SettingsPage::Server | SettingsPage::Tools | SettingsPage::Clients => {
                 (SettingPlace::Root, settings, None)
             }
         };
@@ -1460,7 +1461,7 @@ impl Render for SettingsWindow {
                     .child(fade_in(column, ("settings-model-fade", self.chosen_model)))
                     .into_any_element()
             }
-            SettingsPage::Server | SettingsPage::Search => fade_in(
+            SettingsPage::Server | SettingsPage::Tools => fade_in(
                 column.children(self.render_groups(cx)),
                 ("settings-page-fade", shown),
             ),

@@ -307,15 +307,16 @@ else the page says that the file no longer lists it there. The page takes up
 to 15 draft proposals; a model whose draft head makes fewer refuses more
 when the server starts.
 
-The Search page holds two:
+The Tools page holds the tools that the server gives a client's agent, each
+in its groups. Web search is the first:
 
+- Web search: what ranks each query's results, a chip for SearXNG's order
+  and one for each decision model that the server serves; the seconds that
+  each fetch, search and check may take; the seconds without a web call
+  after which the tool forgets a session's pages; and the folder of its turn
+  counters;
 - SearXNG: its folder, its socket, and the seconds without a search after
-  which it stops;
-- Web tool: what ranks each query's results, a chip for SearXNG's order and
-  one for each decision model that the server serves; the seconds that each
-  fetch, search and check may take; the seconds without a web call after
-  which the tool forgets a session's pages; and the folder of its turn
-  counters.
+  which it stops.
 
 The Clients page sets up a new Codex home, whose config.toml sends Codex's
 model, image and search calls to this server as `docs/codex.md` (Setup)
