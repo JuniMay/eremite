@@ -84,6 +84,8 @@ const MODEL_ROW_HEIGHT: f32 = 40.0;
 const MODEL_ROW_RADIUS: f32 = 8.0;
 /// What an empty field shows: the server's own default holds.
 const DEFAULT_PLACEHOLDER: &str = "default";
+/// What the chip of a choice's default says.
+const DEFAULT_CHOICE: &str = "default";
 
 /// The most GiB that the server takes for a memory setting.
 const MOST_MEMORY_GIB: f64 = 1024.0;
@@ -100,6 +102,8 @@ const MOST_SECONDS: f64 = 1e6;
 /// The most proposals of one pass: a verify pass takes its token and up to
 /// 15 more rows. A model's draft head may take fewer.
 const MOST_PROPOSALS: f64 = 15.0;
+/// The fewest tokens that an approximate prefill replays.
+const LEAST_CED_TOKENS: f64 = 128.0;
 
 /// What a setting holds, which says how its text reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -121,8 +125,25 @@ enum SettingKind {
         /// Whether the number must be whole.
         whole: bool,
     },
+    /// A whole number from `least` to `most`, or off.
+    CountOrOff {
+        /// The smallest number that the setting takes.
+        least: f64,
+        /// The largest.
+        most: f64,
+    },
+    /// A number more than 0.
+    Positive,
     /// A number of seconds: more than 0, and at most MOST_SECONDS.
     Seconds,
+    /// A width and a height in pixels: WIDTHxHEIGHT.
+    Size,
+    /// One of `values`, each a JSON value, chosen from chips; none leaves the
+    /// server's default.
+    Choice {
+        /// The values, as JSON text.
+        values: &'static [&'static str],
+    },
     /// The id of a served decision model, chosen from chips; none leaves the
     /// server's own choice.
     DecisionModel {
@@ -142,18 +163,29 @@ impl SettingKind {
         const PORT_WIDTH: f32 = 80.0;
         /// The width of a field of a number.
         const NUMBER_WIDTH: f32 = 72.0;
+        /// The width of a field of a size: room for two numbers.
+        const SIZE_WIDTH: f32 = 100.0;
         match self {
             SettingKind::Text | SettingKind::Host => TEXT_WIDTH,
-            SettingKind::Path | SettingKind::DecisionModel { .. } => PATH_WIDTH,
+            SettingKind::Path | SettingKind::Choice { .. } | SettingKind::DecisionModel { .. } => {
+                PATH_WIDTH
+            }
             SettingKind::Port => PORT_WIDTH,
-            SettingKind::Number { .. } | SettingKind::Seconds => NUMBER_WIDTH,
+            SettingKind::Number { .. }
+            | SettingKind::CountOrOff { .. }
+            | SettingKind::Positive
+            | SettingKind::Seconds => NUMBER_WIDTH,
+            SettingKind::Size => SIZE_WIDTH,
         }
     }
 
     /// Returns whether a setting of the kind is chosen from chips rather than
     /// typed.
     fn takes_chips(self) -> bool {
-        matches!(self, SettingKind::DecisionModel { .. })
+        matches!(
+            self,
+            SettingKind::Choice { .. } | SettingKind::DecisionModel { .. }
+        )
     }
 }
 
@@ -412,9 +444,10 @@ fn read_setting_text(kind: SettingKind, text: &str) -> Result<Option<Value>, Str
             _ => Err("a port from 1 to 65535".into()),
         },
         _ if text.is_empty() => Ok(None),
-        SettingKind::Text | SettingKind::Path | SettingKind::DecisionModel { .. } => {
-            Ok(Some(Value::String(text.to_string())))
-        }
+        SettingKind::Text
+        | SettingKind::Path
+        | SettingKind::Choice { .. }
+        | SettingKind::DecisionModel { .. } => Ok(Some(Value::String(text.to_string()))),
         SettingKind::Host => {
             if text != "localhost" && text.parse::<Ipv4Addr>().is_err() {
                 return Err("an IPv4 address, or localhost".into());
@@ -429,12 +462,39 @@ fn read_setting_text(kind: SettingKind, text: &str) -> Result<Option<Value>, Str
             }
             Ok(Some(write_number(number)))
         }
+        SettingKind::CountOrOff { .. } if text.eq_ignore_ascii_case("off") => {
+            Ok(Some(Value::from("off")))
+        }
+        SettingKind::CountOrOff { least, most } => {
+            let number = read_number(text).map_err(|_| "a number, or off".to_string())?;
+            if !(least..=most).contains(&number) || number.fract() != 0.0 {
+                return Err(format!("off, or a whole number from {least} to {most}"));
+            }
+            Ok(Some(write_number(number)))
+        }
+        SettingKind::Positive => {
+            let number = read_number(text)?;
+            if !(number.is_finite() && number > 0.0) {
+                return Err("a number more than 0".into());
+            }
+            Ok(Some(write_number(number)))
+        }
         SettingKind::Seconds => {
             let seconds = read_number(text)?;
             if !(seconds > 0.0 && seconds <= MOST_SECONDS) {
                 return Err(format!("seconds, more than 0 and up to {MOST_SECONDS}"));
             }
             Ok(Some(write_number(seconds)))
+        }
+        SettingKind::Size => {
+            let message = "a width and a height in pixels, as 2048x2048";
+            let (width, height) = text.split_once(['x', 'X']).ok_or(message)?;
+            match (width.trim().parse::<u32>(), height.trim().parse::<u32>()) {
+                (Ok(width), Ok(height)) if width > 0 && height > 0 => {
+                    Ok(Some(Value::String(format!("{width}x{height}"))))
+                }
+                _ => Err(message.into()),
+            }
         }
     }
 }
@@ -454,6 +514,40 @@ fn list_model_choices(served: &[ServedModel], chosen: &Option<String>) -> Vec<Op
         choices.push(chosen.clone());
     }
     choices
+}
+
+/// Returns the choices of a setting of `values`, each a JSON value as text:
+/// the default first, then each value, then `chosen`, the file's choice, when
+/// `values` do not hold it. Each choice has what its chip says.
+fn list_value_choices(
+    values: &[&str],
+    chosen: &Option<Value>,
+) -> Vec<(SharedString, Option<Value>)> {
+    let mut choices = vec![(SharedString::from(DEFAULT_CHOICE), None)];
+    choices.extend(
+        values
+            .iter()
+            .filter_map(|value| serde_json::from_str(value).ok())
+            .map(|value: Value| (describe_value(&value), Some(value))),
+    );
+    if let Some(value) = chosen
+        && !choices
+            .iter()
+            .any(|(_, choice)| choice.as_ref() == Some(value))
+    {
+        choices.push((describe_value(value), Some(value.clone())));
+    }
+    choices
+}
+
+/// Returns what a chip of `value` says: on or off for true or false, and the
+/// value's text else.
+fn describe_value(value: &Value) -> SharedString {
+    match value {
+        Value::Bool(true) => "on".into(),
+        Value::Bool(false) => "off".into(),
+        other => write_setting_text(other).into(),
+    }
 }
 
 /// What edits a row's setting.
@@ -620,10 +714,16 @@ impl SettingsWindow {
             let field = TextField::new(&text, DEFAULT_PLACEHOLDER, window, cx);
             match spec.kind {
                 SettingKind::Path => field.monospaced(),
-                SettingKind::Port | SettingKind::Number { .. } | SettingKind::Seconds => {
-                    field.right_aligned()
-                }
-                SettingKind::Text | SettingKind::Host | SettingKind::DecisionModel { .. } => field,
+                SettingKind::Port
+                | SettingKind::Number { .. }
+                | SettingKind::CountOrOff { .. }
+                | SettingKind::Positive
+                | SettingKind::Seconds
+                | SettingKind::Size => field.right_aligned(),
+                SettingKind::Text
+                | SettingKind::Host
+                | SettingKind::Choice { .. }
+                | SettingKind::DecisionModel { .. } => field,
             }
         });
         let index = self.rows.len();
@@ -773,6 +873,7 @@ impl SettingsWindow {
                     })
                     .collect()
             }
+            SettingKind::Choice { values } => list_value_choices(values, chosen),
             _ => Vec::new(),
         };
         let looks = list_toggle_looks();
@@ -1219,6 +1320,43 @@ mod tests {
         assert_eq!(read_setting_text(SettingKind::Path, "  "), Ok(None));
         assert_eq!(write_setting_text(&Value::from("~/states")), "~/states");
         assert_eq!(write_setting_text(&Value::from(32)), "32");
+    }
+
+    #[test]
+    fn a_models_text_reads_as_its_entry_takes_it() {
+        let lookup = SettingKind::CountOrOff {
+            least: 1.0,
+            most: MOST_PROPOSALS,
+        };
+        assert_eq!(
+            read_setting_text(lookup, "Off"),
+            Ok(Some(Value::from("off")))
+        );
+        assert_eq!(read_setting_text(lookup, "4"), Ok(Some(Value::from(4))));
+        assert!(read_setting_text(lookup, "16").is_err(), "past the most");
+        assert!(read_setting_text(lookup, "2.5").is_err(), "not whole");
+        assert_eq!(
+            read_setting_text(SettingKind::Size, "1024 X 768"),
+            Ok(Some(Value::from("1024x768")))
+        );
+        assert!(read_setting_text(SettingKind::Size, "1024").is_err());
+        assert!(read_setting_text(SettingKind::Size, "0x768").is_err());
+        assert_eq!(
+            read_setting_text(SettingKind::Positive, "0.75"),
+            Ok(Some(Value::from(0.75)))
+        );
+        assert!(read_setting_text(SettingKind::Positive, "0").is_err());
+        assert_eq!(
+            read_setting_text(SettingKind::Text, " a name "),
+            Ok(Some(Value::from("a name")))
+        );
+        // a switch's chips say on and off; a choice in the file shows too
+        let switch = list_value_choices(&["true", "false"], &None);
+        let labels: Vec<&str> = switch.iter().map(|(label, _)| label.as_ref()).collect();
+        assert_eq!(labels, ["default", "on", "off"]);
+        assert_eq!(switch[1].1, Some(Value::Bool(true)));
+        let other = Some(Value::from("other"));
+        assert_eq!(list_value_choices(&["\"one\""], &other).len(), 3);
     }
 
     #[test]

@@ -274,11 +274,15 @@ in up to five groups:
   the checkpoint's;
 - Memory: its own memory in GiB, 0 for none; the most states that it keeps
   in memory; and the seconds idle after which it unloads, 0 for never;
-- Context and decoding: its context in tokens, and the most draft proposals
-  per pass;
+- Context and decoding: its context in tokens; the most draft proposals per
+  pass; the context-copy proposals per pass, or off; the tokens that an
+  approximate prefill replays, or off; and whether its state is approximate
+  in FP8, from chips;
 - Images and videos: the files of its text and vision encoder, its diffusion
-  transformer, its decoder and its audio decoder, and its denoising steps;
-- Adapter: an adapter's file.
+  transformer, its decoder and its audio decoder; the size of an image whose
+  size is auto; its denoising steps; its video and audio shifts; and its
+  task, from chips;
+- Adapter: an adapter's file and its strength.
 
 A row shows only for a key that the model's entry takes: those that the
 server's status names for the model (`docs/server.md`, Status), or, while

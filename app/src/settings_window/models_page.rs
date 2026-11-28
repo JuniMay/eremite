@@ -6,8 +6,8 @@
 use serde_json::{Map, Value};
 
 use super::{
-    IconShape, MOST_COUNT, MOST_MEMORY_GIB, MOST_PROPOSALS, MOST_SECONDS, MOST_TOKENS, SettingKind,
-    SettingSpec,
+    IconShape, LEAST_CED_TOKENS, MOST_COUNT, MOST_MEMORY_GIB, MOST_PROPOSALS, MOST_SECONDS,
+    MOST_TOKENS, SettingKind, SettingSpec,
 };
 use crate::feed::ServedModel;
 
@@ -31,7 +31,7 @@ const EVERY_MODEL_KEYS: [&str; 4] = ["id", "ctx", "memory", "idle_unload"];
 
 /// The settings of a model's entry that the page can edit, in their groups'
 /// order. A model's row shows only when its entry takes the key.
-pub(super) static MODEL_SETTINGS: [SettingSpec; 13] = [
+pub(super) static MODEL_SETTINGS: [SettingSpec; 21] = [
     SettingSpec {
         group: "Model",
         key: "id",
@@ -102,6 +102,35 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 13] = [
         },
     },
     SettingSpec {
+        group: "Context and decoding",
+        key: "lookup",
+        label: "Context-copy proposals per pass, or off",
+        unit: "",
+        kind: SettingKind::CountOrOff {
+            least: 1.0,
+            most: MOST_PROPOSALS,
+        },
+    },
+    SettingSpec {
+        group: "Context and decoding",
+        key: "ced",
+        label: "Approximate prefill: tokens to replay, or off",
+        unit: "tok",
+        kind: SettingKind::CountOrOff {
+            least: LEAST_CED_TOKENS,
+            most: MOST_TOKENS,
+        },
+    },
+    SettingSpec {
+        group: "Context and decoding",
+        key: "fp8_kv",
+        label: "Approximate state in FP8",
+        unit: "",
+        kind: SettingKind::Choice {
+            values: &["true", "false"],
+        },
+    },
+    SettingSpec {
         group: "Images and videos",
         key: "text_encoder",
         label: "Text and vision encoder",
@@ -131,6 +160,13 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 13] = [
     },
     SettingSpec {
         group: "Images and videos",
+        key: "default_size",
+        label: "Size of an image whose size is auto",
+        unit: "",
+        kind: SettingKind::Size,
+    },
+    SettingSpec {
+        group: "Images and videos",
         key: "steps",
         label: "Denoising steps",
         unit: "",
@@ -141,11 +177,41 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 13] = [
         },
     },
     SettingSpec {
+        group: "Images and videos",
+        key: "shift_video",
+        label: "Video shift",
+        unit: "",
+        kind: SettingKind::Positive,
+    },
+    SettingSpec {
+        group: "Images and videos",
+        key: "shift_audio",
+        label: "Audio shift",
+        unit: "",
+        kind: SettingKind::Positive,
+    },
+    SettingSpec {
+        group: "Images and videos",
+        key: "variant",
+        label: "Task",
+        unit: "",
+        kind: SettingKind::Choice {
+            values: &["\"fl2va\"", "\"ref2va\""],
+        },
+    },
+    SettingSpec {
         group: "Adapter",
         key: "lora",
         label: "Adapter file",
         unit: "",
         kind: SettingKind::Path,
+    },
+    SettingSpec {
+        group: "Adapter",
+        key: "lora_strength",
+        label: "Adapter strength",
+        unit: "",
+        kind: SettingKind::Positive,
     },
 ];
 
