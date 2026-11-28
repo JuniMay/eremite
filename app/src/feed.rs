@@ -142,12 +142,43 @@ pub enum Reading {
         lines: Vec<LogLine>,
         /// How many of its newest lines the server keeps.
         kept: usize,
-        /// Whether the server started again since the last lines, so that the
-        /// lines kept before belong to an earlier run.
+        /// Whether the lines start the log afresh: the server started again
+        /// since the last lines, or the feed is new, so that the lines kept
+        /// before belong to an earlier run or to another feed.
         restarted: bool,
     },
-    /// The server gave no answer, for this reason.
-    Unreachable(String),
+    /// The server gave no answer.
+    Unreachable(Failure),
+}
+
+/// Why an ask of the server got no answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    /// What went wrong.
+    pub reason: String,
+    /// Whether nothing listens at the server's address, as when the server
+    /// does not run.
+    pub refused: bool,
+}
+
+impl Failure {
+    /// Returns the failure of an answer that came but could not be read, for
+    /// `reason`.
+    fn unreadable(reason: String) -> Failure {
+        Failure {
+            reason,
+            refused: false,
+        }
+    }
+}
+
+/// Returns whether `error` says that nothing listens at the server's address.
+fn is_refused(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(io) => io.kind() == std::io::ErrorKind::ConnectionRefused,
+        _ => false,
+    }
 }
 
 /// Starts the thread that reads the server's status, and returns its readings
@@ -174,8 +205,9 @@ fn read_statuses(settings: ServerSettings, sender: UnboundedSender<Reading>) {
     let mut sample = Duration::from_secs_f64(settings.history_window / CHART_COLUMNS as f64);
     let mut next = Instant::now();
     // The log lines that the feed has seen, of those logged since the
-    // server's start.
+    // server's start, and whether it has asked for any yet.
     let mut seen = 0;
+    let mut first_log = true;
     loop {
         let reading = match ask_status(&agent, &settings) {
             Ok(status) => {
@@ -187,14 +219,15 @@ fn read_statuses(settings: ServerSettings, sender: UnboundedSender<Reading>) {
                     status: Box::new(status),
                 }
             }
-            Err(reason) => Reading::Unreachable(reason),
+            Err(failure) => Reading::Unreachable(failure),
         };
         let answered = matches!(reading, Reading::Status { .. });
         if sender.unbounded_send(reading).is_err() {
             return;
         }
         if answered && let Ok(answer) = ask_log(&agent, &settings, seen) {
-            let restarted = answer.logged < seen;
+            let restarted = starts_log_afresh(first_log, answer.logged, seen);
+            first_log = false;
             seen = answer.logged;
             if restarted || !answer.lines.is_empty() {
                 let log = Reading::Log {
@@ -212,21 +245,47 @@ fn read_statuses(settings: ServerSettings, sender: UnboundedSender<Reading>) {
     }
 }
 
+/// Returns whether a log answer starts the window's log afresh: the feed's
+/// first, when `first`, as of a feed that took another's place; or one that
+/// counts `logged` lines since the server's start, fewer than the `seen`
+/// before it, of a server that started again.
+fn starts_log_afresh(first: bool, logged: u64, seen: u64) -> bool {
+    first || logged < seen
+}
+
 /// Returns the server's status, or why it gave none.
-fn ask_status(agent: &ureq::Agent, settings: &ServerSettings) -> Result<ServerStatus, String> {
+fn ask_status(agent: &ureq::Agent, settings: &ServerSettings) -> Result<ServerStatus, Failure> {
     let body = send(
         agent.get(format!("{}/v1/status", settings.base_url)),
         settings,
     )?;
-    serde_json::from_str(&body).map_err(|error| format!("cannot read the status: {error}"))
+    serde_json::from_str(&body)
+        .map_err(|error| Failure::unreadable(format!("cannot read the status: {error}")))
 }
 
 /// Returns the server's log lines after the first `seen` since its start, or
 /// why it gave none.
-fn ask_log(agent: &ureq::Agent, settings: &ServerSettings, seen: u64) -> Result<LogAnswer, String> {
+fn ask_log(
+    agent: &ureq::Agent,
+    settings: &ServerSettings,
+    seen: u64,
+) -> Result<LogAnswer, Failure> {
     let url = format!("{}/v1/log?after={seen}", settings.base_url);
     let body = send(agent.get(url), settings)?;
-    serde_json::from_str(&body).map_err(|error| format!("cannot read the log: {error}"))
+    serde_json::from_str(&body)
+        .map_err(|error| Failure::unreadable(format!("cannot read the log: {error}")))
+}
+
+/// Asks the server of `settings` to stop: POST /v1/control/stop.
+pub fn ask_to_stop(settings: &ServerSettings) -> Result<(), String> {
+    let mut request = make_agent(settings).post(format!("{}/v1/control/stop", settings.base_url));
+    if let Some(key) = &settings.key {
+        request = request.header("Authorization", format!("Bearer {key}"));
+    }
+    request
+        .send_empty()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// Returns a new agent for one request to the server of `settings`, which
@@ -243,15 +302,18 @@ fn make_agent(settings: &ServerSettings) -> ureq::Agent {
 fn send(
     mut request: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
     settings: &ServerSettings,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     if let Some(key) = &settings.key {
         request = request.header("Authorization", format!("Bearer {key}"));
     }
-    let mut response = request.call().map_err(|error| error.to_string())?;
+    let mut response = request.call().map_err(|error| Failure {
+        refused: is_refused(&error),
+        reason: error.to_string(),
+    })?;
     response
         .body_mut()
         .read_to_string()
-        .map_err(|error| error.to_string())
+        .map_err(|error| Failure::unreadable(error.to_string()))
 }
 
 /// Asks the server of `settings` for the text of session `session` of the
@@ -262,7 +324,7 @@ pub fn ask_session_text(
     session: u64,
 ) -> Result<SessionText, String> {
     let url = format!("{}/v1/models/{model}/sessions/{session}", settings.base_url);
-    let body = send(make_agent(settings).get(url), settings)?;
+    let body = send(make_agent(settings).get(url), settings).map_err(|failure| failure.reason)?;
     serde_json::from_str(&body).map_err(|error| format!("cannot read the session: {error}"))
 }
 
@@ -274,12 +336,24 @@ pub fn ask_to_delete_session(
     session: u64,
 ) -> Result<(), String> {
     let url = format!("{}/v1/models/{model}/sessions/{session}", settings.base_url);
-    send(make_agent(settings).delete(url), settings).map(|_| ())
+    send(make_agent(settings).delete(url), settings)
+        .map(|_| ())
+        .map_err(|failure| failure.reason)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A log answer starts the log afresh when it is a feed's first, as of a
+    /// feed that took another's place, or counts fewer lines than the feed
+    /// saw, after the server started again; else it adds to the log.
+    #[test]
+    fn a_new_feed_or_a_new_start_starts_the_log_afresh() {
+        assert!(starts_log_afresh(true, 40, 0), "a new feed");
+        assert!(starts_log_afresh(false, 3, 40), "a new start");
+        assert!(!starts_log_afresh(false, 41, 40), "more lines");
+    }
 
     /// A status answer gives its models with their kinds and statuses, and
     /// the counts of running and waiting requests.

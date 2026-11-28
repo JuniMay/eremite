@@ -4,7 +4,9 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::process::Child;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use eremite_status_view::samples::{Samples, Windows as SampleWindows};
 use eremite_status_view::status::Activity;
@@ -16,16 +18,22 @@ use gpui::{
     prelude::*, rgb, rgba,
 };
 
-use crate::feed::{Reading, ServerStatus, ask_session_text, ask_to_delete_session, start_feed};
+use crate::feed::{
+    Reading, ServerStatus, ask_session_text, ask_to_delete_session, ask_to_stop, start_feed,
+};
 use crate::history;
 use crate::log_view::LogView;
 use crate::memory;
 use crate::models::{self, ModelsChoice, find_chosen_session};
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
 use crate::overview;
-use crate::settings::ServerSettings;
+use crate::server_card::{
+    list_checks, render_card, render_card_button, render_check, render_log_lines,
+};
+use crate::server_run::{Ending, ServerRun, find_server_program, read_last_lines, start_server};
+use crate::settings::{ServerSettings, read_server_settings};
 use crate::settings_window::{SettingsWindow, open_settings_window};
-use crate::text::render_message;
+use crate::text::{render_message, section_label};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme;
 use crate::tooltip::{hide_tooltip, note_pointer_move, render_tooltips};
@@ -33,6 +41,27 @@ use eremite_status_view::session::SessionText;
 
 /// What the log's search field shows while it is empty.
 const LOG_SEARCH_PLACEHOLDER: &str = "Search";
+/// The log's last lines that the card of the server's run shows when it
+/// shows the log: as many as fill a screen or two of them.
+const LOG_TAIL: usize = 200;
+
+/// Returns the colors of a button that toggles, plain and on: white inside a
+/// hairline, or in the accent's tint.
+fn list_toggle_looks() -> (ChoiceLook, ChoiceLook) {
+    let picked_ground = lay_over(theme::ACCENT_TINT, theme::GROUND);
+    (
+        ChoiceLook {
+            ground: theme::GROUND,
+            outline: lay_over(theme::HAIRLINE, theme::GROUND),
+            ink: theme::INK,
+        },
+        ChoiceLook {
+            ground: picked_ground,
+            outline: lay_over(theme::ACCENT_OUTLINE, picked_ground),
+            ink: theme::ACCENT,
+        },
+    )
+}
 
 /// A view of the window's tab row.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,6 +138,10 @@ pub struct MainWindow {
     memory_map_size: Rc<Cell<Size<Pixels>>>,
     /// The task that takes the feed's readings. The feed stops with it.
     _feed: Option<Task<()>>,
+    /// The number of the feed whose readings the window takes: a feed that
+    /// a start with new settings replaced may still send one, which the
+    /// window drops.
+    feed_number: u64,
     /// The server's settings file, which the Settings window edits, or None
     /// when there is no home folder to find it in.
     settings_path: Option<PathBuf>,
@@ -118,16 +151,28 @@ pub struct MainWindow {
     log: LogView,
     /// The subscription to the changes of the log's search field.
     _log_search: Subscription,
+    /// What the app knows of the server's run.
+    run: ServerRun,
+    /// The server's process, while the app started it and it has not ended.
+    child: Option<Child>,
+    /// The server's program, next to the app's.
+    program: Option<PathBuf>,
+    /// The log file of a server that the app starts.
+    log_path: Option<PathBuf>,
+    /// Why the app could not start the server, if it could not.
+    start_error: Option<String>,
+    /// Whether the card of the server's run shows the log's last lines.
+    card_log: bool,
 }
 
 impl MainWindow {
     /// Returns a window view, in `window`, that shows the Overview tab and
     /// reads the status of the server of `settings`, read from the settings
     /// file at `settings_path`, or that shows why the settings could not be
-    /// read.
+    /// read. A server that the app starts writes its log to `log_path`.
     pub fn new(
         settings: Result<ServerSettings, String>,
-        settings_path: Option<PathBuf>,
+        (settings_path, log_path): (Option<PathBuf>, Option<PathBuf>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -144,6 +189,12 @@ impl MainWindow {
             settings_window: None,
             log: LogView::new(search),
             _log_search: log_search,
+            run: ServerRun::Unknown,
+            child: None,
+            program: find_server_program(),
+            log_path,
+            start_error: None,
+            card_log: false,
             tab: Tab::Overview,
             focus: cx.focus_handle(),
             address: None,
@@ -159,32 +210,48 @@ impl MainWindow {
             chips_scroll: ScrollHandle::new(),
             memory_map_size: Rc::new(Cell::new(Size::default())),
             _feed: None,
+            feed_number: 0,
         };
         match settings {
-            Ok(settings) => {
-                view.address = Some(settings.address.clone());
-                view.settings = Some(settings.clone());
-                let mut readings = start_feed(settings);
-                view._feed = Some(cx.spawn(async move |window, cx| {
-                    while let Some(reading) = readings.next().await {
-                        let taken = window.update(cx, |window, cx| {
-                            window.take_reading(reading);
-                            cx.notify();
-                        });
-                        if taken.is_err() {
-                            break;
-                        }
-                    }
-                }));
-            }
+            Ok(settings) => view.follow_settings(settings, cx),
             Err(trouble) => view.trouble = Some(trouble),
         }
         view
     }
 
-    /// Takes one reading of the feed: keeps the server's status and adds its
-    /// sample, or keeps why there was none.
-    fn take_reading(&mut self, reading: Reading) {
+    /// Reads the status of the server that `settings` give, at their address
+    /// and with their key, from a new feed, in place of the feed before.
+    fn follow_settings(&mut self, settings: ServerSettings, cx: &mut Context<Self>) {
+        self.address = Some(settings.address.clone());
+        self.settings = Some(settings.clone());
+        // The samples of the feed before came by another clock, of another
+        // start; the new feed's log starts afresh too.
+        self.samples = None;
+        self.feed_number += 1;
+        let number = self.feed_number;
+        let mut readings = start_feed(settings);
+        // The feed before ends once its task, which holds its readings, is
+        // dropped here.
+        self._feed = Some(cx.spawn(async move |window, cx| {
+            while let Some(reading) = readings.next().await {
+                let taken = window.update(cx, |window, cx| {
+                    window.take_reading(number, reading, cx);
+                    cx.notify();
+                });
+                if taken.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Takes one reading of the feed numbered `number`: keeps the server's
+    /// status and adds its sample, or keeps why there was none. A reading of
+    /// a feed that a newer one replaced is dropped.
+    fn take_reading(&mut self, number: u64, reading: Reading, cx: &mut Context<Self>) {
+        if number != self.feed_number {
+            return;
+        }
         match reading {
             Reading::Status { at, status } => {
                 let windows = SampleWindows {
@@ -201,13 +268,126 @@ impl MainWindow {
                 samples.add_sample(at, &statuses);
                 self.status = Some(*status);
                 self.trouble = None;
+                self.run = self.run.answer();
+                self.reap_server();
             }
             Reading::Log {
                 lines,
                 kept,
                 restarted,
             } => self.log.take(lines, kept, restarted),
-            Reading::Unreachable(reason) => self.trouble = Some(reason),
+            // Nothing listens: the server does not run, which the run's card
+            // shows; another failure is trouble.
+            Reading::Unreachable(failure) if failure.refused => {
+                let ended = self.reap_server();
+                let before = self.run;
+                self.run = before.refuse(ended, Instant::now());
+                self.status = None;
+                self.trouble = None;
+                if matches!(before, ServerRun::Stopping { then_start: true }) {
+                    self.start_server(cx);
+                }
+            }
+            Reading::Unreachable(failure) => self.trouble = Some(failure.reason),
+        }
+    }
+
+    /// Learns whether the server that the app started ended, and returns how
+    /// it ended if it did.
+    fn reap_server(&mut self) -> Option<Ending> {
+        let ended = match self.child.as_mut()?.try_wait() {
+            Ok(Some(status)) => Some(Ending::of(status)),
+            Ok(None) => return None,
+            Err(_) => None,
+        };
+        self.child = None;
+        ended
+    }
+
+    /// Starts the server's program with the settings file, its log going to
+    /// the log file. The window reads the settings file again first, as the
+    /// server does at its start, and follows the address and key that it
+    /// gives now. The run starts, or fails when the settings file cannot be
+    /// read or the program cannot start.
+    fn start_server(&mut self, cx: &mut Context<Self>) {
+        self.card_log = false;
+        let (Some(program), Some(settings), Some(log)) = (
+            self.program.clone(),
+            self.settings_path.clone(),
+            self.log_path.clone(),
+        ) else {
+            self.start_error = Some("no server program, settings file or log file".into());
+            self.run = ServerRun::Failed {
+                after: Duration::ZERO,
+                ending: Ending::NotStarted,
+            };
+            return;
+        };
+        match read_server_settings(&settings) {
+            Ok(now) if self.settings.as_ref() != Some(&now) => self.follow_settings(now, cx),
+            Ok(_) => {}
+            Err(why) => {
+                self.start_error = Some(why);
+                self.run = ServerRun::Failed {
+                    after: Duration::ZERO,
+                    ending: Ending::NotStarted,
+                };
+                return;
+            }
+        }
+        match start_server(&program, &settings, &log) {
+            Ok(child) => {
+                self.child = Some(child);
+                self.start_error = None;
+                self.run = ServerRun::Starting {
+                    since: Instant::now(),
+                };
+            }
+            Err(why) => {
+                self.start_error = Some(why);
+                self.run = ServerRun::Failed {
+                    after: Duration::ZERO,
+                    ending: Ending::NotStarted,
+                };
+            }
+        }
+    }
+
+    /// Asks the server to stop, and to start again after when `then_start`.
+    /// A server that the app started and that has not answered yet ends at
+    /// once, and the run stops.
+    fn stop_server(&mut self, then_start: bool, cx: &mut Context<Self>) {
+        if matches!(self.run, ServerRun::Starting { .. }) {
+            // The process ends at the signal, so the wait is short.
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.run = self.run.stop(then_start);
+            cx.notify();
+            return;
+        }
+        let Some(settings) = self.settings.clone() else {
+            return;
+        };
+        self.run = self.run.stop(then_start);
+        cx.background_spawn(async move {
+            let _ = ask_to_stop(&settings);
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Starts the server again, as the Settings window's Restart asks: stops
+    /// it first when it runs, and starts it when it does not.
+    pub fn restart_server(&mut self, cx: &mut Context<Self>) {
+        match self.run {
+            ServerRun::Serving => self.stop_server(true, cx),
+            ServerRun::Stopped | ServerRun::Failed { .. } => {
+                self.start_server(cx);
+                cx.notify();
+            }
+            ServerRun::Unknown | ServerRun::Starting { .. } | ServerRun::Stopping { .. } => {}
         }
     }
 
@@ -279,9 +459,10 @@ impl MainWindow {
     /// Returns what the header's right side says of the server: whether it
     /// serves, and how many requests run and wait.
     fn render_server_state(&self) -> impl IntoElement {
-        let (dot, state, detail) = match (&self.status, &self.trouble) {
-            (_, Some(_)) => (theme::INK_TERTIARY, "Not reachable", String::new()),
-            (Some(status), None) => (
+        let (dot, state, detail) = match (self.run, &self.status, &self.trouble) {
+            (_, _, Some(_)) => (theme::INK_TERTIARY, "Not reachable", String::new()),
+            (ServerRun::Stopping { .. }, _, None) => (theme::STARTING, "Stopping", String::new()),
+            (_, Some(status), None) => (
                 theme::ACCENT,
                 "Serving",
                 format!(
@@ -290,7 +471,18 @@ impl MainWindow {
                     status.count_requests(Activity::Waiting, true)
                 ),
             ),
-            (None, None) => (theme::INK_TERTIARY, "Connecting", String::new()),
+            (ServerRun::Starting { since }, None, None) => (
+                theme::STARTING,
+                "Starting",
+                format!("{} s", since.elapsed().as_secs()),
+            ),
+            (ServerRun::Stopped, None, None) => (theme::INK_TERTIARY, "Stopped", String::new()),
+            (ServerRun::Failed { .. }, None, None) => {
+                (theme::DANGER, "Ended with an error", String::new())
+            }
+            (ServerRun::Unknown | ServerRun::Serving, None, None) => {
+                (theme::INK_TERTIARY, "Connecting", String::new())
+            }
         };
         div()
             .absolute()
@@ -413,12 +605,143 @@ impl MainWindow {
                 Tab::Library => {}
             }
         }
+        // Without its settings, the window cannot ask the server: the card
+        // says what a start needs.
+        if (self.trouble.is_none() || self.settings.is_none())
+            && let Some(card) = self.render_run_card(cx)
+        {
+            return card;
+        }
         let text = match (&self.trouble, &self.status) {
             (Some(trouble), _) => format!("The server gives no status: {trouble}"),
             (None, None) => "Waiting for the server's first answer".to_string(),
             (None, Some(_)) => format!("{} is not built yet", self.tab.name()),
         };
         render_message(text)
+    }
+
+    /// Returns the card of the server's run while the server does not
+    /// answer: ready to start, starting, or ended with an error. Ready to
+    /// start too while the window has no settings to ask the server with.
+    /// None while it serves, stops, or the app has not heard from it yet.
+    fn render_run_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let read_log = |count| {
+            self.log_path
+                .as_deref()
+                .map_or_else(Vec::new, |path| read_last_lines(path, count))
+        };
+        let settings = render_card_button("card-settings", "Settings", false)
+            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.open_settings(cx)));
+        let log_button = show_choice(
+            render_card_button("card-log", "Log", false).on_click(cx.listener(
+                |view, _: &ClickEvent, _, cx| {
+                    view.card_log = !view.card_log;
+                    cx.notify();
+                },
+            )),
+            "card-log-shown",
+            self.card_log,
+            list_toggle_looks(),
+        );
+        let buttons =
+            |buttons: Vec<AnyElement>| div().flex().items_center().gap_2().children(buttons);
+        let mut body: Vec<AnyElement> = Vec::new();
+        let ready = match self.run {
+            ServerRun::Stopped => true,
+            ServerRun::Unknown => self.settings.is_none(),
+            _ => false,
+        };
+        match self.run {
+            _ if ready => {
+                body.push(section_label("Ready to start").into_any_element());
+                let checks = list_checks(self.program.as_deref(), self.settings_path.as_deref());
+                body.extend(
+                    checks
+                        .iter()
+                        .map(|check| render_check(check).into_any_element()),
+                );
+                let start = render_card_button("card-start", "Start", true).on_click(cx.listener(
+                    |view, _: &ClickEvent, _, cx| {
+                        view.start_server(cx);
+                        cx.notify();
+                    },
+                ));
+                let quit = render_card_button("card-quit", "Quit eremite", false)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.quit()));
+                body.push(
+                    buttons(vec![
+                        start.into_any_element(),
+                        settings.into_any_element(),
+                        div().flex_1().into_any_element(),
+                        quit.into_any_element(),
+                    ])
+                    .into_any_element(),
+                );
+            }
+            ServerRun::Starting { since } => {
+                body.push(
+                    div()
+                        .text_size(theme::NAME_SIZE)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(SharedString::from(format!(
+                            "Starting · {} s",
+                            since.elapsed().as_secs()
+                        )))
+                        .into_any_element(),
+                );
+                body.push(
+                    render_log_lines(&read_log(if self.card_log { LOG_TAIL } else { 1 }))
+                        .into_any_element(),
+                );
+                let stop = render_card_button("card-stop", "Stop", false).on_click(
+                    cx.listener(|view, _: &ClickEvent, _, cx| view.stop_server(false, cx)),
+                );
+                body.push(buttons(vec![stop.into_any_element(), log_button]).into_any_element());
+            }
+            ServerRun::Failed { after, ending } => {
+                body.push(
+                    div()
+                        .text_size(theme::NAME_SIZE)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Ended with an error")
+                        .into_any_element(),
+                );
+                body.push(
+                    div()
+                        .text_color(rgb(theme::INK_SECONDARY))
+                        .child(SharedString::from(format!(
+                            "The server ended {} s after its start, {}.",
+                            after.as_secs(),
+                            ending.describe()
+                        )))
+                        .into_any_element(),
+                );
+                let lines = match &self.start_error {
+                    Some(why) => vec![why.clone()],
+                    None => read_log(if self.card_log { LOG_TAIL } else { 1 }),
+                };
+                body.push(render_log_lines(&lines).into_any_element());
+                let again = render_card_button("card-start", "Start again", true).on_click(
+                    cx.listener(|view, _: &ClickEvent, _, cx| {
+                        view.start_server(cx);
+                        cx.notify();
+                    }),
+                );
+                body.push(
+                    buttons(vec![
+                        again.into_any_element(),
+                        log_button,
+                        settings.into_any_element(),
+                    ])
+                    .into_any_element(),
+                );
+            }
+            ServerRun::Unknown
+            | ServerRun::Serving
+            | ServerRun::Stopped
+            | ServerRun::Stopping { .. } => return None,
+        }
+        Some(render_card(body))
     }
 
     /// Brings the Settings window forward, or opens it on the settings file.
@@ -431,7 +754,7 @@ impl MainWindow {
             return;
         }
         if let Some(path) = self.settings_path.clone() {
-            self.settings_window = open_settings_window(path, cx);
+            self.settings_window = open_settings_window(path, cx.entity().downgrade(), cx);
         }
     }
 
@@ -461,12 +784,32 @@ impl MainWindow {
                 footer_button("settings", "Settings", theme::INK, theme::HAIRLINE)
                     .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.open_settings(cx))),
             )
-            .child(footer_button(
-                "stop",
-                "Stop server",
-                theme::DANGER,
-                theme::DANGER_OUTLINE,
-            ))
+            .child(self.render_run_button(cx))
+    }
+
+    /// Returns the footer's button that acts on the server's run: Start
+    /// server while it does not run, Stop server while it runs or starts, and
+    /// a dimmed Stop server while it stops or the app has not heard from it.
+    fn render_run_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        match self.run {
+            ServerRun::Stopped | ServerRun::Failed { .. } => {
+                footer_button("run", "Start server", theme::ACCENT, theme::ACCENT_OUTLINE).on_click(
+                    cx.listener(|view, _: &ClickEvent, _, cx| {
+                        view.start_server(cx);
+                        cx.notify();
+                    }),
+                )
+            }
+            ServerRun::Serving | ServerRun::Starting { .. } => {
+                footer_button("run", "Stop server", theme::DANGER, theme::DANGER_OUTLINE).on_click(
+                    cx.listener(|view, _: &ClickEvent, _, cx| view.stop_server(false, cx)),
+                )
+            }
+            ServerRun::Unknown | ServerRun::Stopping { .. } => {
+                footer_button("run", "Stop server", theme::DANGER, theme::DANGER_OUTLINE)
+                    .opacity(theme::DISABLED_OPACITY)
+            }
+        }
     }
 }
 
@@ -592,18 +935,86 @@ mod tests {
             "status": {"loaded": true, "requests": []}}]
     }"#;
 
+    /// A window that cannot read its settings file shows the card of what a
+    /// start needs. A start reads the file again and follows the address that
+    /// it gives now, from a new feed; a reading of the feed before is dropped.
+    #[gpui::test]
+    fn a_start_reads_the_settings_file_again(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!(
+            "eremite-start-settings-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("server.json");
+        let log = folder.join("server.log");
+        let (main, cx) = cx.add_window_view(|window, cx| {
+            let settings = read_server_settings(&path);
+            let mut main = MainWindow::new(settings, Default::default(), window, cx);
+            main.settings_path = Some(path.clone());
+            main.log_path = Some(log.clone());
+            main
+        });
+        let card = main.update(cx, |main, cx| main.render_run_card(cx).is_some());
+        let key = folder.join("api-key");
+        std::fs::write(&key, "a-key-of-twenty-chars\n").unwrap();
+        let text = format!(r#"{{"port": 1, "api_key_file": "{}"}}"#, key.display());
+        std::fs::write(&path, text).unwrap();
+        main.update(cx, |main, cx| main.start_server(cx));
+        let followed = main.read_with(cx, |main, _| (main.address.clone(), main.feed_number));
+        let status: ServerStatus = serde_json::from_str(STATUS_ANSWER).unwrap();
+        let stale = main.update(cx, |main, cx| {
+            let reading = Reading::Status {
+                at: 0.0,
+                status: Box::new(status),
+            };
+            main.take_reading(main.feed_number - 1, reading, cx);
+            main.status.is_some()
+        });
+        // a restart whose stop finds the settings file changed follows it
+        // too, and its samples start afresh
+        let moved = format!(r#"{{"port": 2, "api_key_file": "{}"}}"#, key.display());
+        std::fs::write(&path, moved).unwrap();
+        let status: ServerStatus = serde_json::from_str(STATUS_ANSWER).unwrap();
+        let restarted = main.update(cx, |main, cx| {
+            let reading = Reading::Status {
+                at: 0.0,
+                status: Box::new(status),
+            };
+            main.take_reading(main.feed_number, reading, cx);
+            let sampled = main.samples.is_some();
+            main.run = ServerRun::Stopping { then_start: true };
+            let refused = crate::feed::Failure {
+                reason: "nothing listens".into(),
+                refused: true,
+            };
+            main.take_reading(main.feed_number, Reading::Unreachable(refused), cx);
+            let followed = (main.address.clone(), main.feed_number);
+            (sampled, followed, main.samples.is_none())
+        });
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(
+            card,
+            "the card shows while the settings file cannot be read"
+        );
+        assert_eq!(followed, (Some("127.0.0.1:1".to_string()), 1));
+        assert!(!stale, "a reading of the feed before is dropped");
+        let moved = (Some("127.0.0.1:2".to_string()), 2);
+        assert_eq!(restarted, (true, moved, true));
+    }
+
     /// A click on the main window outside the log's search field ends the
     /// field's editing.
     #[gpui::test]
     fn a_click_elsewhere_ends_the_log_search(cx: &mut TestAppContext) {
         let (main, cx) = cx.add_window_view(|window, cx| {
             let settings = Err(String::from("the test runs no server"));
-            MainWindow::new(settings, None, window, cx)
+            MainWindow::new(settings, (None, None), window, cx)
         });
         let status: ServerStatus = serde_json::from_str(STATUS_ANSWER).unwrap();
         main.update(cx, |main, cx| {
             let status = Box::new(status);
-            main.take_reading(Reading::Status { at: 0.0, status });
+            let number = main.feed_number;
+            main.take_reading(number, Reading::Status { at: 0.0, status }, cx);
             cx.notify();
         });
         let search = main.read_with(cx, |main, _| main.log.find_search_field().clone());
@@ -632,7 +1043,8 @@ mod tests {
         let status: ServerStatus = serde_json::from_str(STATUS_ANSWER).unwrap();
         main.update(cx, |main, cx| {
             let status = Box::new(status);
-            main.take_reading(Reading::Status { at: 0.0, status });
+            let number = main.feed_number;
+            main.take_reading(number, Reading::Status { at: 0.0, status }, cx);
             cx.notify();
         });
         let search = main.read_with(cx, |main, _| main.log.find_search_field().clone());
@@ -684,7 +1096,8 @@ mod tests {
         let status: ServerStatus = serde_json::from_str(STATUS_ANSWER).unwrap();
         main.update(cx, |main, cx| {
             let status = Box::new(status);
-            main.take_reading(Reading::Status { at: 0.0, status });
+            let number = main.feed_number;
+            main.take_reading(number, Reading::Status { at: 0.0, status }, cx);
             cx.notify();
         });
         let search = main.read_with(cx, |main, _| main.log.find_search_field().clone());

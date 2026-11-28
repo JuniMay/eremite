@@ -2,21 +2,24 @@
 //! saved to the file when its field is done. Its Server page holds where the
 //! server listens, its memory, its saved states and its waits. A setting left
 //! empty leaves the server's own default. The server reads the file when it
-//! starts.
+//! starts, which Restart server at the window's foot asks of the main window.
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight, IntoElement,
-    ParentElement, Render, SharedString, Styled, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, rgb, rgba, size,
+    AnyElement, App, AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle, FontWeight,
+    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, rgb, rgba,
+    size,
 };
 use serde_json::{Map, Value};
 
+use crate::server_card::render_card_button;
 use crate::text::render_message;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme;
+use crate::window::MainWindow;
 
 /// The window's first width.
 const WINDOW_WIDTH: f32 = 640.0;
@@ -214,7 +217,11 @@ static SERVER_SETTINGS: [SettingSpec; 12] = [
 
 /// Opens the Settings window on the settings file at `path`, centered on the
 /// main screen, and returns it, or None when it cannot open.
-pub fn open_settings_window(path: PathBuf, cx: &mut App) -> Option<WindowHandle<SettingsWindow>> {
+pub fn open_settings_window(
+    path: PathBuf,
+    main: WeakEntity<MainWindow>,
+    cx: &mut App,
+) -> Option<WindowHandle<SettingsWindow>> {
     let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -225,13 +232,13 @@ pub fn open_settings_window(path: PathBuf, cx: &mut App) -> Option<WindowHandle<
         ..WindowOptions::default()
     };
     cx.open_window(options, |window, cx| {
-        cx.new(|cx| SettingsWindow::new(path, window, cx))
+        cx.new(|cx| SettingsWindow::new(path, main, window, cx))
     })
     .ok()
 }
 
 /// Returns the settings file at `path` as its object of settings.
-fn read_settings_file(path: &Path) -> Result<Map<String, Value>, String> {
+pub fn read_settings_file(path: &Path) -> Result<Map<String, Value>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     match serde_json::from_str(&text) {
@@ -342,13 +349,21 @@ pub struct SettingsWindow {
     /// The window's own focus, which a click outside the fields takes, so
     /// that a field's editing ends.
     focus: FocusHandle,
+    /// The app's main window, which restarts the server.
+    main: WeakEntity<MainWindow>,
     /// The subscriptions to the fields' editing.
     _subscriptions: Vec<Subscription>,
 }
 
 impl SettingsWindow {
     /// Returns the window's view of the settings file at `path`, in `window`.
-    pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<SettingsWindow>) -> Self {
+    /// Its Restart server asks `main`, the app's main window.
+    pub fn new(
+        path: PathBuf,
+        main: WeakEntity<MainWindow>,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> Self {
         let (settings, trouble) = match read_settings_file(&path) {
             Ok(settings) => (settings, None),
             Err(trouble) => (Map::new(), Some(trouble)),
@@ -384,6 +399,7 @@ impl SettingsWindow {
             rows,
             trouble,
             focus: cx.focus_handle(),
+            main,
             _subscriptions: subscriptions,
         }
     }
@@ -487,23 +503,48 @@ impl Render for SettingsWindow {
                 .child(SharedString::from(trouble.clone()))
                 .into_any_element()
         });
-        div()
+        let page = div()
             .id("settings")
-            .track_focus(&self.focus)
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(theme::GAP)
             .p(theme::MARGIN)
-            .bg(rgb(theme::PANEL))
-            .text_color(rgb(theme::INK))
-            .text_size(theme::TEXT_SIZE)
             .children(trouble)
             .children(groups.into_iter().map(|group| self.render_group(group)))
             .when(self.rows.is_empty(), |page| {
                 page.child(render_message("No settings".into()))
-            })
+            });
+        let main = self.main.clone();
+        let restart = render_card_button("restart", "Restart server", true).on_click(
+            move |_: &ClickEvent, _, cx| {
+                let _ = main.update(cx, |main, cx| main.restart_server(cx));
+            },
+        );
+        div()
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::PANEL))
+            .text_color(rgb(theme::INK))
+            .text_size(theme::TEXT_SIZE)
+            .child(page)
+            .child(
+                div()
+                    .h(theme::FOOTER_HEIGHT)
+                    .flex_none()
+                    .px(theme::MARGIN)
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .border_t_1()
+                    .border_color(rgba(theme::HAIRLINE))
+                    .bg(rgb(theme::GROUND))
+                    .child(restart),
+            )
     }
 }
 

@@ -3,6 +3,7 @@
 //! may take, and the history window that sets how often the app reads the
 //! server's status.
 
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,7 +22,10 @@ const DEFAULT_HTTP_TIMEOUT_SECONDS: f64 = 60.0;
 const DEFAULT_HISTORY_WINDOW_SECONDS: f64 = 60.0;
 /// The environment variable that holds the API key when the settings name no
 /// key file, as the server reads it.
-const KEY_VARIABLE: &str = "EREMITE_API_KEY";
+pub const KEY_VARIABLE: &str = "EREMITE_API_KEY";
+/// The characters that the server takes in an API key: its own bounds, below
+/// which it does not start.
+pub const KEY_CHARS: RangeInclusive<usize> = 16..=256;
 /// The settings file that the server reads without --config, under the home
 /// folder.
 const DEFAULT_SETTINGS_FILE: &str = ".config/eremite/server.json";
@@ -44,7 +48,7 @@ struct SettingsFile {
 }
 
 /// What the app needs to read the server's status.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ServerSettings {
     /// The server's base URL, such as http://127.0.0.1:8000.
     pub base_url: String,
@@ -71,7 +75,7 @@ pub fn find_settings_path(arguments: &[String]) -> Option<PathBuf> {
 }
 
 /// Returns `path` with a leading ~/ replaced by the home folder.
-fn expand_home(path: &str) -> PathBuf {
+pub fn expand_home(path: &str) -> PathBuf {
     match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => Path::new(&home).join(rest),
         _ => PathBuf::from(path),

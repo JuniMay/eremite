@@ -30,6 +30,8 @@ pub const ACCENT_TINT: u32 = 0x1C3F941F;
 pub const ACCENT_OUTLINE: u32 = 0x1C3F9473;
 /// The red of actions that stop or delete.
 pub const DANGER: u32 = 0xC2362F;
+/// The dot of a server that starts or stops: amber, as a light that waits.
+pub const STARTING: u32 = 0xF2A93B;
 /// The outline of a button that stops or deletes: the red at 50%.
 pub const DANGER_OUTLINE: u32 = 0xC2362F80;
 
