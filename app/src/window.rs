@@ -93,6 +93,8 @@ pub struct MainWindow {
     _text_task: Option<Task<()>>,
     /// The scroll of the session panel's messages.
     session_scroll: ScrollHandle,
+    /// The scroll of the Models tab's row of chips.
+    chips_scroll: ScrollHandle,
     /// The memory map's size in the last frame, at which the Memory tab lays
     /// out its tiles.
     memory_map_size: Rc<Cell<Size<Pixels>>>,
@@ -128,6 +130,7 @@ impl MainWindow {
             text_asked: None,
             _text_task: None,
             session_scroll: ScrollHandle::new(),
+            chips_scroll: ScrollHandle::new(),
             memory_map_size: Rc::new(Cell::new(Size::default())),
             _feed: None,
         };
@@ -370,6 +373,7 @@ impl MainWindow {
                         status,
                         (self.models, find_models_choice),
                         (text, &self.session_scroll),
+                        &self.chips_scroll,
                         cx,
                     );
                 }

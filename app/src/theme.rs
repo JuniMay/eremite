@@ -8,6 +8,8 @@ use gpui::{Pixels, px};
 
 /// The window's ground.
 pub const GROUND: u32 = 0xFFFFFF;
+/// The window's ground, clear: where a fade into the ground ends.
+pub const CLEAR_GROUND: u32 = 0xFFFFFF00;
 /// The ground of tiles, lists and inactive chips: a step darker than the
 /// window's, so that they stand apart from it.
 pub const PANEL: u32 = 0xF5F5F7;

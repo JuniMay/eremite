@@ -160,8 +160,10 @@ a triangle, which requests began to run.
 Models shows one model at a time. A row of chips names each model, in its
 color, with what it does now: loading, not loaded, failed to load, idle,
 prefill, decoding, generating or held. A model that is not loaded has a ring
-for a dot. Arrows slide the row by one chip when it holds more chips than fit.
-A click on a chip chooses its model. The view follows the model's `kind` in
+for a dot. When the chips do not all fit, the row scrolls sideways, round
+arrows at its ends bring the next hidden chip that way into view, and the row
+fades out at an end where more chips lie past it. A click on a chip chooses
+its model. The view follows the model's `kind` in
 the status.
 
 A model that makes images, videos or transcripts shows its jobs:
