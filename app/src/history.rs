@@ -13,12 +13,14 @@ use eremite_status_view::samples::{
 };
 use eremite_status_view::status::{Activity, ModelStatus};
 use gpui::{
-    AnyElement, Bounds, FontWeight, IntoElement, ParentElement, PathBuilder, Pixels, SharedString,
-    Styled, Window, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    AnyElement, App, Bounds, FontWeight, IntoElement, ParentElement, PathBuilder, Pixels,
+    ScrollHandle, SharedString, Styled, Window, canvas, div, fill, point, prelude::*, px, relative,
+    rgb, rgba, size,
 };
 
 use crate::chart::find_column_edge;
 use crate::feed::{Kind, ServerStatus};
+use crate::scroll_bar::{keep_scroll_handle, render_scroll_bar};
 use crate::text::{format_count, format_percent, section_label};
 use crate::theme;
 use crate::tooltip::show_on_hover;
@@ -118,7 +120,7 @@ const SPEEDS: [Speed; 2] = [
 ];
 
 /// Returns the History tab of `status`, with the figures of `samples`.
-pub fn render_history(status: &ServerStatus, samples: &Samples) -> AnyElement {
+pub fn render_history(status: &ServerStatus, samples: &Samples, cx: &mut App) -> AnyElement {
     let statuses: Vec<&ModelStatus> = status.models.iter().map(|model| &model.status).collect();
     let names: Vec<&str> = status
         .models
@@ -165,6 +167,7 @@ pub fn render_history(status: &ServerStatus, samples: &Samples) -> AnyElement {
             list_request_rows(samples, &names),
             list_arrivals(samples),
             samples.windows.sample_seconds(),
+            keep_scroll_handle("history-requests", cx),
         ))
         .child(render_time_axis(samples.windows.history))
         .into_any_element()
@@ -523,12 +526,13 @@ fn list_axis_marks(history: f64) -> Vec<(usize, String)> {
 }
 
 /// Returns the requests' part: its label, the marks of `arrivals`, and
-/// `rows`, which scroll when they are more than the room holds. A column
-/// spans `sample_seconds`.
+/// `rows`, which scroll with `scroll`, under a scroll bar, when they are more
+/// than the room holds. A column spans `sample_seconds`.
 fn render_requests(
     rows: Vec<RequestRow>,
     arrivals: Vec<(usize, Vec<u64>)>,
     sample_seconds: f64,
+    scroll: ScrollHandle,
 ) -> impl IntoElement {
     let targets = arrivals
         .iter()
@@ -563,12 +567,20 @@ fn render_requests(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .track_scroll(&scroll)
+        .mr(-theme::MARGIN)
+        .pr(theme::MARGIN)
         .flex()
         .flex_col()
         .children(
             rows.into_iter()
                 .map(|row| render_request_row(row, sample_seconds)),
-        );
+        )
+        .child(render_scroll_bar(
+            "history-requests",
+            &scroll,
+            theme::MARGIN,
+        ));
     div()
         .flex_1()
         .min_h_0()
@@ -1167,13 +1179,13 @@ mod tests {
     struct History(ServerStatus, Samples);
 
     impl gpui::Render for History {
-        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
             div()
                 .w(px(VIEW_WIDTH))
                 .h(px(VIEW_HEIGHT))
                 .flex()
                 .flex_col()
-                .child(render_history(&self.0, &self.1))
+                .child(render_history(&self.0, &self.1, cx))
         }
     }
 

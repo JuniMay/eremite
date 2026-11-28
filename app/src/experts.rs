@@ -18,6 +18,7 @@ use gpui::{
 
 use crate::bar::{BarPart, render_bar};
 use crate::models::ModelsChoice;
+use crate::scroll_bar::{keep_scroll_handle, render_scroll_bar};
 use crate::segmented::{SegmentPick, SegmentedLook, render_segmented};
 use crate::text::{format_count, format_duration, render_message};
 use crate::theme;
@@ -289,7 +290,7 @@ pub fn render_experts<V: 'static>(
     };
     let map = shown.and_then(|request| lay_out_expert_map(&status.engine_counters, request));
     let body = match map {
-        Some(map) => render_map(map),
+        Some(map) => render_map(map, cx),
         None if shown.is_some() => {
             render_message("The request's tokens chose no experts yet".into())
         }
@@ -309,7 +310,7 @@ pub fn render_experts<V: 'static>(
 /// Returns the map of `map`'s experts: the experts' numbers along the top,
 /// then a row for each layer, with its label at the left and its bar at the
 /// right. The rows scroll when they are more than the room holds.
-fn render_map(map: ExpertMap) -> AnyElement {
+fn render_map(map: ExpertMap, cx: &mut gpui::App) -> AnyElement {
     let map = Rc::new(map);
     // A number starts at its grid line. The map's end has a line but no
     // number, which would run into the bars' head.
@@ -345,15 +346,20 @@ fn render_map(map: ExpertMap) -> AnyElement {
                 ))),
         );
     let rows = (0..map.layers).map(|layer| render_layer_row(&map, layer));
+    let scroll = keep_scroll_handle("expert-map", cx);
     div()
         .id("expert-map")
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .track_scroll(&scroll)
+        .mr(-theme::MARGIN)
+        .pr(theme::MARGIN)
         .flex()
         .flex_col()
         .child(axis)
         .children(rows)
+        .child(render_scroll_bar("expert-map", &scroll, theme::MARGIN))
         .into_any_element()
 }
 

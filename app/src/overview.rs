@@ -7,14 +7,15 @@ use eremite_status_view::samples::{
 };
 use eremite_status_view::status::{Activity, ModelStatus, Request, SystemMemory};
 use gpui::{
-    AnyElement, Bounds, Context, FontWeight, IntoElement, ParentElement, Pixels, SharedString,
-    Styled, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    AnyElement, Bounds, Context, FontWeight, IntoElement, ParentElement, Pixels, ScrollHandle,
+    SharedString, Styled, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::bar::{BarPart, PartLabel, render_bar, render_labeled_bar};
 use crate::chart::find_column_edge;
 use crate::feed::ServerStatus;
 use crate::log_view::{LogView, render_log};
+use crate::scroll_bar::{keep_scroll_handle, render_scroll_bar};
 use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::text::{format_count, format_gib, format_percent, section_label};
 use crate::theme;
@@ -62,7 +63,11 @@ pub fn render_overview<V: 'static>(
                 .child(render_states_tile(status)),
         )
         .child(section_label("Requests"))
-        .child(render_requests(status, samples))
+        .child(render_requests(
+            status,
+            samples,
+            keep_scroll_handle("requests", cx),
+        ))
         .child(render_log(status, log, cx))
         .into_any_element()
 }
@@ -87,8 +92,12 @@ const REQUEST_ROWS_SHOWN: f32 = 5.0;
 const STATUS_HEIGHT: f32 = 20.0;
 
 /// Returns the requests that run or wait, of every model: a header, then a
-/// row per request. The list scrolls.
-fn render_requests(status: &ServerStatus, samples: &Samples) -> impl IntoElement {
+/// row per request. The list scrolls with `scroll`, under a scroll bar.
+fn render_requests(
+    status: &ServerStatus,
+    samples: &Samples,
+    scroll: ScrollHandle,
+) -> impl IntoElement {
     let latest = samples.samples.back();
     let mut rows: Vec<AnyElement> = vec![render_request_head().into_any_element()];
     for (i, model) in status.models.iter().enumerate() {
@@ -125,9 +134,13 @@ fn render_requests(status: &ServerStatus, samples: &Samples) -> impl IntoElement
             HEAD_HEIGHT + REQUEST_ROWS_SHOWN * f32::from(theme::ROW_HEIGHT)
         ))
         .overflow_y_scroll()
+        .track_scroll(&scroll)
+        .mr(-theme::MARGIN)
+        .pr(theme::MARGIN)
         .flex()
         .flex_col()
         .children(rows)
+        .child(render_scroll_bar("requests", &scroll, theme::MARGIN))
 }
 
 /// Returns the row named `name` of `cells`, each in its column's width, the
@@ -558,18 +571,23 @@ mod tests {
     struct Requests(ServerStatus, Samples);
 
     impl gpui::Render for Requests {
-        fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
             div()
                 .w(px(VIEW_WIDTH))
                 .px(theme::MARGIN)
                 .flex()
                 .flex_col()
-                .child(render_requests(&self.0, &self.1))
+                .child(render_requests(
+                    &self.0,
+                    &self.1,
+                    keep_scroll_handle("requests", cx),
+                ))
         }
     }
 
-    /// In the narrowest window, every row of the requests ends within the
-    /// list, so that no column is cut off, and each cell holds its text whole.
+    /// In the narrowest window, every row of the requests ends before the
+    /// list's scroll bar gutter, so that no column is cut off, and each cell
+    /// holds its text whole.
     #[gpui::test]
     fn the_requests_fit_the_narrowest_window(cx: &mut gpui::TestAppContext) {
         let status: ServerStatus = serde_json::from_str(
@@ -589,6 +607,7 @@ mod tests {
         .expect("the server's form");
         let (_, cx) = cx.add_window_view(|_, _| Requests(status, Samples::new(WINDOWS)));
         let list = cx.debug_bounds("requests").expect("the requests showed");
+        let gutter_left = list.right() - theme::MARGIN;
         for last in [
             "requests-head-6",
             "request-12345-6",
@@ -597,10 +616,10 @@ mod tests {
         ] {
             let cell = cx.debug_bounds(last).expect(last);
             assert!(
-                cell.right() <= list.right(),
-                "{last} ends at {:?}, past the list's edge at {:?}",
+                cell.right() <= gutter_left,
+                "{last} ends at {:?}, past the gutter at {:?}",
                 cell.right(),
-                list.right()
+                gutter_left
             );
         }
         let (bold, plain) = (FontWeight::SEMIBOLD, FontWeight::NORMAL);

@@ -151,6 +151,11 @@ pub const SSD: u32 = 0xEE5A52;
 pub const EXPERT_SOURCES: [u32; 5] = [0x2F6FED, PREFILL, STARTING, 0xA57EF2, SSD];
 /// The gray of the experts that the tokens before the latest chose.
 pub const EARLIER_EXPERT: u32 = 0xC7C7CC;
+/// A scroll bar's thumb: black at 25%, as light as macOS's own on white.
+pub const SCROLL_THUMB: u32 = 0x00000040;
+/// A scroll bar's thumb while the pointer is on the bar or drags it: black at
+/// 45%.
+pub const SCROLL_THUMB_HELD: u32 = 0x00000073;
 /// The ground of a row of the map of experts: black at 3.5%.
 pub const MAP_ROW: u32 = 0x00000009;
 /// A line of the map of experts' grid: black at 8%.
