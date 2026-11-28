@@ -19,8 +19,8 @@ use eremite_status_view::tree::build_session_tree;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, DragMoveEvent, EmptyView, FontWeight,
     IntoElement, ParentElement, PathBuilder, Pixels, ScrollHandle, ShapedLine, SharedString,
-    Stateful, Styled, TextStyle, Window, canvas, div, fill, point, prelude::*, px, relative, rgb,
-    rgba, size,
+    Stateful, Styled, TextStyle, Window, canvas, div, fill, linear_color_stop, linear_gradient,
+    point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 use crate::feed::{ServedModel, ServerStatus};
@@ -37,8 +37,16 @@ const GIB: f64 = (1u64 << 30) as f64;
 const CHIP_HEIGHT: f32 = 26.0;
 /// The width of a model's dot in its chip.
 const CHIP_DOT_SIZE: f32 = 8.0;
-/// The width of an arrow button beside the chips.
-const ARROW_WIDTH: f32 = 24.0;
+/// The width and height of the chevron in an arrow beside the chips.
+const CHEVRON_SIZE: (f32, f32) = (5.0, 9.0);
+/// The width of the chevron's line.
+const CHEVRON_STROKE: f32 = 1.5;
+/// The width of the fade at an end of the chip row where more chips lie past
+/// it.
+const EDGE_FADE_WIDTH: f32 = 28.0;
+/// The angle of a gradient that runs from left to right, in degrees from the
+/// top, clockwise.
+const GRADIENT_TO_RIGHT: f32 = 90.0;
 /// The height of a row of the tree: a session's label, and a shared run's
 /// note above its line.
 const TREE_ROW_HEIGHT: f32 = 48.0;
@@ -112,8 +120,6 @@ const IDLE_RUN: u32 = 0xAEAEB2;
 pub struct ModelsChoice {
     /// The chosen model's index in the server's models.
     pub model: usize,
-    /// The index of the first chip that the chip row shows.
-    pub first_chip: usize,
     /// The number of the chosen session. None chooses the session used last.
     pub session: Option<u64>,
     /// Whether the session panel is closed.
@@ -143,12 +149,13 @@ impl ModelsChoice {
 
 /// Returns the Models tab of `status`, with what `choice` chose. `text` is the
 /// chosen model's session text, once the server answered, and `scroll` keeps
-/// its messages' scroll. A click changes the choice that `choice_of` finds in
-/// the window's view `V`.
+/// its messages' scroll; `chips` keeps the chip row's scroll. A click changes
+/// the choice that `choice_of` finds in the window's view `V`.
 pub fn render_models<V: 'static>(
     status: &ServerStatus,
     (choice, choice_of): (ModelsChoice, fn(&mut V) -> &mut ModelsChoice),
     (text, scroll): (Option<&SessionText>, &ScrollHandle),
+    chips: &ScrollHandle,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let Some(last) = status.models.len().checked_sub(1) else {
@@ -168,12 +175,12 @@ pub fn render_models<V: 'static>(
                 .flex()
                 .items_center()
                 .gap(theme::GAP)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(render_chips(status, choice, choice_of, cx)),
-                )
+                .child(div().flex_1().min_w_0().child(render_chips(
+                    status,
+                    choice,
+                    (choice_of, chips),
+                    cx,
+                )))
                 .when(!status.models[model].kind.makes_jobs(), |row| {
                     row.child(render_states_memory(&status.models[model].status))
                 }),
@@ -191,22 +198,117 @@ pub fn render_models<V: 'static>(
         .into_any_element()
 }
 
-/// Returns the row of the models' chips from the first one that `choice`
-/// shows, between the arrows that slide it by one chip.
+/// Which way an arrow beside the chips scrolls their row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Slide {
+    /// Back, to the chips before.
+    Back,
+    /// On, to the chips after.
+    On,
+}
+
+/// Returns the chip that an arrow going `slide` brings into view: going on,
+/// the first chip that ends past the row's right edge; going back, the last
+/// that starts before its left edge. `view` is the row's left and right edge,
+/// and `spans` each chip's left and right edge where it now shows. None when
+/// every chip that way shows whole.
+fn find_chip_to_show(view: (f32, f32), spans: &[(f32, f32)], slide: Slide) -> Option<usize> {
+    /// The part of a point by which a chip may pass an edge and still count
+    /// as shown whole: layout rounds edges to fractions of a point.
+    const EDGE_SLACK: f32 = 0.5;
+    match slide {
+        Slide::On => spans
+            .iter()
+            .position(|&(_, right)| right > view.1 + EDGE_SLACK),
+        Slide::Back => spans
+            .iter()
+            .rposition(|&(left, _)| left < view.0 - EDGE_SLACK),
+    }
+}
+
+/// Returns the arrow that scrolls the chip row `chips` of `count` chips going
+/// `slide`, or a dimmed arrow when `enabled` is false: a round button with a
+/// chevron.
+fn render_arrow<V: 'static>(
+    slide: Slide,
+    enabled: bool,
+    (chips, count): (&ScrollHandle, usize),
+    cx: &mut Context<V>,
+) -> Stateful<Div> {
+    let chevron = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let (half_width, half_height) = (px(CHEVRON_SIZE.0 / 2.0), px(CHEVRON_SIZE.1 / 2.0));
+            let (tip, tail) = match slide {
+                Slide::Back => (center.x - half_width, center.x + half_width),
+                Slide::On => (center.x + half_width, center.x - half_width),
+            };
+            let mut path = PathBuilder::stroke(px(CHEVRON_STROKE));
+            path.move_to(point(tail, center.y - half_height));
+            path.line_to(point(tip, center.y));
+            path.line_to(point(tail, center.y + half_height));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(theme::INK_SECONDARY));
+            }
+        },
+    )
+    .size_full();
+    let name = match slide {
+        Slide::Back => "earlier-models",
+        Slide::On => "later-models",
+    };
+    let arrow = div()
+        .id(name)
+        .flex_none()
+        .size(px(CHIP_HEIGHT))
+        .rounded_full()
+        .bg(rgb(theme::GROUND))
+        .border_1()
+        .border_color(rgba(theme::HAIRLINE))
+        .child(chevron);
+    if !enabled {
+        return arrow.opacity(theme::DISABLED_OPACITY);
+    }
+    let chips = chips.clone();
+    arrow
+        .hover(|arrow| arrow.bg(rgb(theme::PANEL)))
+        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+            let view = chips.bounds();
+            let shift = chips.offset().x;
+            let spans: Vec<(f32, f32)> = (0..count)
+                .filter_map(|index| chips.bounds_for_item(index))
+                .map(|chip| {
+                    (
+                        f32::from(chip.left() + shift),
+                        f32::from(chip.right() + shift),
+                    )
+                })
+                .collect();
+            let edges = (f32::from(view.left()), f32::from(view.right()));
+            if let Some(index) = find_chip_to_show(edges, &spans, slide) {
+                chips.scroll_to_item(index);
+                cx.notify();
+            }
+        }))
+}
+
+/// Returns the row of the models' chips, which scrolls sideways when they do
+/// not all fit: then round arrows at its ends bring the next chip into view,
+/// and the row fades out at an end where more chips lie past it. `chips`
+/// keeps the row's scroll.
 fn render_chips<V: 'static>(
     status: &ServerStatus,
     choice: ModelsChoice,
-    choice_of: fn(&mut V) -> &mut ModelsChoice,
+    (choice_of, chips): (fn(&mut V) -> &mut ModelsChoice, &ScrollHandle),
     cx: &mut Context<V>,
 ) -> impl IntoElement {
     let count = status.models.len();
-    let first = choice.first_chip.min(count.saturating_sub(1));
     let looks = list_chip_looks();
-    let chips: Vec<AnyElement> = status
+    let row: Vec<AnyElement> = status
         .models
         .iter()
         .enumerate()
-        .skip(first)
         .map(|(index, model)| {
             let chip = render_chip(index, model).on_click(cx.listener(
                 move |view, _: &ClickEvent, _, cx| {
@@ -217,51 +319,56 @@ fn render_chips<V: 'static>(
             show_choice(chip, ("chosen-chip", index), index == choice.model, looks)
         })
         .collect();
-    let slide =
-        |name: &'static str, glyph: &'static str, to: Option<usize>, cx: &mut Context<V>| {
-            let arrow = div()
-                .id(name)
-                .flex_none()
-                .w(px(ARROW_WIDTH))
-                .h(px(CHIP_HEIGHT))
-                .rounded_lg()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(theme::NAME_SIZE)
-                .child(glyph);
-            match to {
-                Some(to) => arrow.bg(rgb(theme::PANEL)).on_click(cx.listener(
-                    move |view, _: &ClickEvent, _, cx| {
-                        choice_of(view).first_chip = to;
-                        cx.notify();
-                    },
-                )),
-                None => arrow.opacity(theme::DISABLED_OPACITY),
-            }
+    // The row's scroll in the frame before tells whether the chips overflow
+    // and how far the row has scrolled.
+    let most = chips.max_offset().width;
+    let overflows = most > px(0.0);
+    let scrolled = -chips.offset().x;
+    let (more_before, more_after) = (scrolled > px(0.0), scrolled < most);
+    let fade = |at_left: bool| {
+        let (from, to) = if at_left {
+            (rgb(theme::GROUND), rgba(theme::CLEAR_GROUND))
+        } else {
+            (rgba(theme::CLEAR_GROUND), rgb(theme::GROUND))
         };
-    let earlier = slide("earlier-models", "‹", first.checked_sub(1), cx);
-    let later = slide(
-        "later-models",
-        "›",
-        (first + 1 < count).then_some(first + 1),
-        cx,
-    );
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(EDGE_FADE_WIDTH))
+            .when(at_left, |fade| fade.left_0())
+            .when(!at_left, |fade| fade.right_0())
+            .bg(linear_gradient(
+                GRADIENT_TO_RIGHT,
+                linear_color_stop(from, 0.0),
+                linear_color_stop(to, 1.0),
+            ))
+    };
+    let earlier = overflows.then(|| render_arrow(Slide::Back, more_before, (chips, count), cx));
+    let later = overflows.then(|| render_arrow(Slide::On, more_after, (chips, count), cx));
     div()
         .flex()
         .items_center()
-        .gap_1()
-        .child(earlier)
+        .gap_1p5()
+        .children(earlier)
         .child(
             div()
+                .relative()
                 .flex_1()
                 .min_w_0()
-                .overflow_hidden()
-                .flex()
-                .gap_1p5()
-                .children(chips),
+                .child(
+                    div()
+                        .id("model-chips")
+                        .overflow_x_scroll()
+                        .track_scroll(chips)
+                        .flex()
+                        .gap_1p5()
+                        .children(row),
+                )
+                .when(overflows && more_before, |row| row.child(fade(true)))
+                .when(overflows && more_after, |row| row.child(fade(false))),
         )
-        .child(later)
+        .children(later)
 }
 
 /// Returns the colors of a model's chip, plain and chosen: gray on the
@@ -1054,6 +1161,22 @@ mod tests {
             describe_run(&status, &look.runs[0]),
             "Session 5: tokens 2 to 604"
         );
+    }
+
+    #[test]
+    fn an_arrow_shows_the_next_chip_that_its_way_hides() {
+        // a row from 0 to 300 that scrolled 50 points on: the first chip is
+        // cut at the left, the third at the right
+        let spans = [(-50.0, 70.0), (76.0, 196.0), (202.0, 322.0)];
+        assert_eq!(find_chip_to_show((0.0, 300.0), &spans, Slide::On), Some(2));
+        assert_eq!(
+            find_chip_to_show((0.0, 300.0), &spans, Slide::Back),
+            Some(0)
+        );
+        // chips that pass an edge by less than the slack count as whole
+        let spans = [(0.0, 120.0), (126.0, 300.3)];
+        assert_eq!(find_chip_to_show((0.0, 300.0), &spans, Slide::On), None);
+        assert_eq!(find_chip_to_show((0.0, 300.0), &spans, Slide::Back), None);
     }
 
     #[test]
