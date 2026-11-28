@@ -32,7 +32,7 @@ use crate::models::describe_model;
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
 use crate::segmented::{SegmentPick, SegmentedLook, render_segmented};
 use crate::server_card::render_card_button;
-use crate::serving::{self, Servable};
+use crate::serving::{self, FillChoice, Servable};
 use crate::settings::expand_home;
 use crate::switch::{SwitchLook, render_switch};
 use crate::text::render_message;
@@ -96,6 +96,9 @@ const MODEL_ROW_RADIUS: f32 = 8.0;
 const DEFAULT_PLACEHOLDER: &str = "default";
 /// What the chip of a choice's default says.
 const DEFAULT_CHOICE: &str = "default";
+/// What the last choice of a part's dropdown says: it opens the Mac's
+/// chooser for a file of the user's own.
+const CHOOSE_FILE: &str = "Choose a file…";
 
 /// The most GiB that the server takes for a memory setting.
 const MOST_MEMORY_GIB: f64 = 1024.0;
@@ -596,6 +599,14 @@ enum Control {
     /// A row of chips, one for each choice, with the value that the file
     /// gives, if it gives one.
     Chips(Option<Value>),
+    /// A dropdown of the files on disk that the catalog's parts give for
+    /// the setting, with the value that the file gives, if it gives one.
+    Parts {
+        /// The value that the settings file gives, if it gives one.
+        value: Option<Value>,
+        /// The files on disk that can fill the setting.
+        parts: Vec<FillChoice>,
+    },
 }
 
 /// A setting's row on screen: its spec, its place in the file and what edits
@@ -710,6 +721,83 @@ impl SettingsWindow {
         let main = self.main.upgrade()?;
         let served = main.read(cx).list_served_models();
         models_page::find_served_model(served, folder).cloned()
+    }
+
+    /// Returns the files on disk that can fill `key` in the entry of the
+    /// catalog's model whose checkpoint's folder is `folder`: none when the
+    /// catalog names no such model on disk.
+    fn list_fill_choices(&self, folder: &str, key: &str, cx: &App) -> Vec<FillChoice> {
+        let full = expand_home(folder);
+        let Some(model) = self.servable.iter().find(|model| model.folder == full) else {
+            return Vec::new();
+        };
+        let models = self
+            .main
+            .upgrade()
+            .and_then(|main| main.read(cx).find_models_folder());
+        match (read_catalog(), models) {
+            (Ok(catalog), Some(models)) => {
+                serving::list_fill_choices(&catalog, &models, (&model.name, key))
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Returns the dropdown of the row at `index`, whose setting a part's file
+    /// fills: the server's default first, then `parts`, the files on disk that
+    /// can fill it; then the file that the settings file gives, `value`, when
+    /// it is none of them; and last a choice that opens the Mac's chooser for
+    /// another file.
+    fn render_part_dropdown(
+        &self,
+        index: usize,
+        (value, parts): (&Option<Value>, &[FillChoice]),
+        cx: &mut Context<SettingsWindow>,
+    ) -> AnyElement {
+        let key = format!("settings-row-{index}");
+        let open = self.open_dropdown.as_deref() == Some(key.as_str());
+        let mut labels = vec![SharedString::from(DEFAULT_CHOICE)];
+        let mut values: Vec<Option<Value>> = vec![None];
+        for part in parts {
+            labels.push(part.name.clone().into());
+            values.push(Some(Value::String(part.path.display().to_string())));
+        }
+        let given = value.as_ref().and_then(Value::as_str).map(expand_home);
+        let place = match &given {
+            None => 0,
+            Some(given) => match parts.iter().position(|part| &part.path == given) {
+                Some(place) => place + 1,
+                None => {
+                    // A file of the user's own shows by its name.
+                    let name = given.file_name().unwrap_or(given.as_os_str());
+                    labels.push(name.to_string_lossy().into_owned().into());
+                    values.push(value.clone());
+                    labels.len() - 1
+                }
+            },
+        };
+        let choose = labels.len();
+        labels.push(CHOOSE_FILE.into());
+        let pick_kind = match self.rows.get(index).map(|row| row.spec.kind) {
+            Some(SettingKind::Path(pick)) => pick,
+            _ => PathPick::File,
+        };
+        let actions = DropdownActions {
+            open: open_dropdown(key.clone()),
+            close: close_dropdowns(),
+            pick: Rc::new(move |view: &mut SettingsWindow, place, cx| {
+                view.open_dropdown = None;
+                if place == choose {
+                    view.choose_path(index, pick_kind, cx);
+                } else if let Some(choice) = values.get(place) {
+                    view.save_choice(index, choice.clone(), cx);
+                }
+            }),
+        };
+        let title = self.rows.get(index).map_or("", |row| row.spec.label);
+        // A part's dropdown stands for a path, as wide as a path's field.
+        let width = SettingKind::Path(pick_kind).find_control_width();
+        render_dropdown((&key, title), (&labels, place), width, open, actions, cx)
     }
 
     /// Returns the catalog's models whose parts lie in the models folder that
@@ -863,8 +951,20 @@ impl SettingsWindow {
         });
         for spec in specs {
             let value = values.get(spec.key);
+            // A path that the catalog's parts fill is chosen from them.
+            let parts = match (&place, spec.kind) {
+                (SettingPlace::Model { folder, .. }, SettingKind::Path(_)) => {
+                    self.list_fill_choices(folder, spec.key, cx)
+                }
+                _ => Vec::new(),
+            };
             let control = if spec.kind.takes_chips() {
                 Control::Chips(value.cloned())
+            } else if !parts.is_empty() {
+                Control::Parts {
+                    value: value.cloned(),
+                    parts,
+                }
             } else {
                 Control::Field(self.make_field(spec, value, window, cx))
             };
@@ -930,7 +1030,7 @@ impl SettingsWindow {
         let keys = served.map(|served| served.settings);
         let editing = self.rows.iter().any(|row| match &row.control {
             Control::Field(field) => field.focus_handle(cx).is_focused(window),
-            Control::Chips(_) => false,
+            Control::Chips(_) | Control::Parts { .. } => false,
         });
         if keys != self.served_keys && !editing {
             self.build_rows(window, cx);
@@ -1025,7 +1125,11 @@ impl SettingsWindow {
         match self.save_row(index, choice.clone()) {
             Ok(()) => {
                 self.trouble = None;
-                self.rows[index].control = Control::Chips(choice);
+                let control = &mut self.rows[index].control;
+                match control {
+                    Control::Parts { value, .. } => *value = choice,
+                    _ => *control = Control::Chips(choice),
+                }
             }
             Err(why) => self.trouble = Some(format!("{}: {why}", spec.label)),
         }
@@ -1169,6 +1273,9 @@ impl SettingsWindow {
                         .into_any_element(),
                     None,
                 ),
+                Control::Parts { value, parts } => {
+                    (self.render_part_dropdown(index, (value, parts), cx), None)
+                }
             };
             let width = row.spec.kind.find_control_width();
             lines.push(
@@ -1204,11 +1311,15 @@ impl SettingsWindow {
     /// Puts `path`, which the chooser gave, in the field of the row at
     /// `index`, and saves it.
     fn take_chosen_path(&mut self, index: usize, path: &Path, cx: &mut Context<SettingsWindow>) {
+        let text = path.display().to_string();
+        if let Some(Control::Parts { .. }) = self.rows.get(index).map(|row| &row.control) {
+            self.save_choice(index, Some(Value::String(text)), cx);
+            return;
+        }
         let Some(Control::Field(field)) = self.rows.get(index).map(|row| &row.control) else {
             return;
         };
         let field = field.clone();
-        let text = path.display().to_string();
         field.update(cx, |field, cx| field.set_text(&text, cx));
         self.save_field(index, &field, &text, cx);
     }
