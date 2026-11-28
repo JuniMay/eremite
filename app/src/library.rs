@@ -1,7 +1,9 @@
 //! The Library tab: the families of models that scripts/download-models.sh
 //! fetches, from the catalog in scripts/models.json, each with its parts:
-//! the checkpoints and files that its models need. The catalog, not the
-//! app's code, names the models.
+//! the checkpoints and files that its models need, and what of each lies in
+//! the models folder. The catalog, not the app's code, names the models.
+
+use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, FontWeight, Hsla, IntoElement, ParentElement,
@@ -9,13 +11,33 @@ use gpui::{
     rgba,
 };
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::motion::fade_in;
-use crate::text::render_message;
+use crate::settings::expand_home;
+use crate::settings_window::read_settings_file;
+use crate::text::{render_message, section_label};
 use crate::theme;
 
 /// The catalog, built into the app from the repository's scripts folder.
 const CATALOG: &str = include_str!("../../scripts/models.json");
+/// The models folder under the home folder when nothing else names one:
+/// eremite's own.
+const DEFAULT_MODELS_FOLDER: &str = ".local/share/eremite/models";
+/// The keys of a model's entry in the settings file that name a part's
+/// folder or file.
+const PATH_KEYS: [&str; 6] = [
+    "model",
+    "experts",
+    "text_encoder",
+    "dit",
+    "vae",
+    "audio_vae",
+];
+/// The end of the name of a checkpoint's index, which names its shards.
+const INDEX_SUFFIX: &str = ".safetensors.index.json";
+/// The width of a part's state on disk.
+const STATE_WIDTH: f32 = 110.0;
 /// The height of a family's row.
 const FAMILY_ROW_HEIGHT: f32 = 54.0;
 /// The height of a part's row.
@@ -65,6 +87,10 @@ pub struct Part {
     /// What it is for, or empty.
     #[serde(default)]
     pub note: String,
+    /// The folder that the part fills, under the models folder, when it
+    /// fills one: its bytes are all of the folder's.
+    #[serde(default)]
+    pub folder: Option<String>,
     /// The files that it holds, under the models folder; a * in a name
     /// stands for any text.
     pub files: Vec<String>,
@@ -122,23 +148,287 @@ pub fn format_disk_bytes(bytes: u64) -> String {
     }
 }
 
-/// The Library tab's state: the catalog, and which families show their
-/// parts.
+/// What of a part lies on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartState {
+    /// Every file that the catalog names, and every shard that an index of
+    /// them names.
+    OnDisk,
+    /// Some of its files, not all.
+    Partial,
+    /// None of its files.
+    Missing,
+}
+
+/// A part's files on disk: what of them lies there, and their bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartDisk {
+    /// What of the part lies on disk.
+    pub state: PartState,
+    /// The bytes of its files on disk.
+    pub bytes: u64,
+}
+
+/// Returns whether `name` matches `pattern`, in which a * stands for any
+/// text.
+fn match_name(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == name,
+        Some((head, tail)) => {
+            let Some(rest) = name.strip_prefix(head) else {
+                return false;
+            };
+            // The * takes as little text as lets the rest match.
+            (0..=rest.len())
+                .filter(|&at| rest.is_char_boundary(at))
+                .any(|at| match_name(tail, &rest[at..]))
+        }
+    }
+}
+
+/// Returns the files under `root` that `pattern` names: names split by /,
+/// each of which may hold a *.
+fn find_files(root: &Path, pattern: &str) -> Vec<PathBuf> {
+    let mut found = vec![root.to_path_buf()];
+    for name in pattern.split('/') {
+        let mut next = Vec::new();
+        for folder in &found {
+            if !name.contains('*') {
+                next.push(folder.join(name));
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(folder) else {
+                continue;
+            };
+            let mut matched: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .filter(|entry| match_name(name, &entry.file_name().to_string_lossy()))
+                .map(|entry| entry.path())
+                .collect();
+            matched.sort();
+            next.extend(matched);
+        }
+        found = next;
+    }
+    found.retain(|path| path.is_file());
+    found
+}
+
+/// Returns the bytes of the files under `folder`, those of its subfolders
+/// too, but those of hidden folders, such as a download's cache.
+fn measure_folder(folder: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            match entry.metadata() {
+                Ok(metadata) if metadata.is_dir() && !hidden => measure_folder(&path),
+                Ok(metadata) if metadata.is_file() => metadata.len(),
+                _ => 0,
+            }
+        })
+        .sum()
+}
+
+/// Returns whether every shard that the checkpoint's index at `index` names
+/// lies beside it.
+fn holds_every_shard(index: &Path) -> bool {
+    let Some(folder) = index.parent() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(index) else {
+        return false;
+    };
+    let Ok(Value::Object(index)) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    let Some(Value::Object(shards)) = index.get("weight_map") else {
+        return false;
+    };
+    shards
+        .values()
+        .filter_map(Value::as_str)
+        .all(|shard| folder.join(shard).is_file())
+}
+
+/// Returns what of `part` lies under `models`, the models folder: on disk
+/// when every file that the catalog names is there, and every shard that an
+/// index among them names.
+pub fn read_part_disk(models: &Path, part: &Part) -> PartDisk {
+    let mut every = true;
+    let mut files = Vec::new();
+    for pattern in &part.files {
+        let found = find_files(models, pattern);
+        let whole = found
+            .iter()
+            .all(|file| !file.to_string_lossy().ends_with(INDEX_SUFFIX) || holds_every_shard(file));
+        every &= !found.is_empty() && whole;
+        files.extend(found);
+    }
+    let bytes = match &part.folder {
+        Some(folder) => measure_folder(&models.join(folder)),
+        None => files
+            .iter()
+            .filter_map(|file| std::fs::metadata(file).ok())
+            .map(|metadata| metadata.len())
+            .sum(),
+    };
+    let state = match (every, files.is_empty() && bytes == 0) {
+        (true, _) => PartState::OnDisk,
+        (false, false) => PartState::Partial,
+        (false, true) => PartState::Missing,
+    };
+    PartDisk { state, bytes }
+}
+
+/// Returns the folder that `arguments` name after --models.
+pub fn find_models_argument(arguments: &[String]) -> Option<PathBuf> {
+    let at = arguments
+        .iter()
+        .position(|argument| argument == "--models")?;
+    arguments.get(at + 1).map(PathBuf::from)
+}
+
+/// Returns `path` less the names at its end that `pattern` matches, when
+/// they match: the folder under which `path` lies as `pattern` says.
+fn strip_pattern(path: &Path, pattern: &str) -> Option<PathBuf> {
+    let names: Vec<&str> = pattern.split('/').collect();
+    let parts: Vec<_> = path.iter().collect();
+    let kept = parts
+        .len()
+        .checked_sub(names.len())
+        .filter(|&kept| kept > 0)?;
+    let matches = names
+        .iter()
+        .zip(&parts[kept..])
+        .all(|(name, part)| match_name(name, &part.to_string_lossy()));
+    matches.then(|| parts[..kept].iter().collect())
+}
+
+/// Returns the folder under which an entry of `settings`' models list keeps
+/// a part of `catalog`: the entry's path less the part's folder or file.
+fn find_folder_of_entries(settings: &Map<String, Value>, catalog: &Catalog) -> Option<PathBuf> {
+    let entries = settings.get("models")?.as_array()?;
+    let paths = entries.iter().flat_map(|entry| {
+        PATH_KEYS
+            .iter()
+            .filter_map(|key| entry.get(*key)?.as_str())
+            .map(expand_home)
+    });
+    let patterns: Vec<&String> = catalog
+        .families
+        .iter()
+        .flat_map(|family| &family.parts)
+        .flat_map(|part| part.folder.iter().chain(&part.files))
+        .collect();
+    for path in paths {
+        if let Some(folder) = patterns
+            .iter()
+            .find_map(|pattern| strip_pattern(&path, pattern))
+        {
+            return Some(folder);
+        }
+    }
+    None
+}
+
+/// Returns the models folder: `named`, the folder that --models names; else
+/// the folder under which an entry of `settings` keeps a part of `catalog`;
+/// else eremite's own folder of models under the home folder.
+pub fn find_models_folder(
+    named: Option<PathBuf>,
+    settings: Option<&Map<String, Value>>,
+    catalog: &Catalog,
+) -> Option<PathBuf> {
+    named
+        .or_else(|| settings.and_then(|settings| find_folder_of_entries(settings, catalog)))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| Path::new(&home).join(DEFAULT_MODELS_FOLDER))
+        })
+}
+
+/// Returns `path` as the Library shows it: with ~ for the home folder.
+fn write_home_path(path: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home
+        .as_deref()
+        .and_then(|home| path.strip_prefix(home).ok())
+    {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// The Library tab's state: the catalog, which families show their parts,
+/// the models folder, and what of each part lies in it.
 pub struct LibraryView {
     /// The catalog, or why it cannot be read.
     catalog: Result<Catalog, String>,
     /// Whether each family, by its place in the catalog, shows its parts.
     expanded: Vec<bool>,
+    /// The folder under which the parts' files lie, if one is known.
+    folder: Option<PathBuf>,
+    /// What of each part lies on disk, by its family and its place.
+    disk: Vec<Vec<PartDisk>>,
 }
 
 impl LibraryView {
     /// Returns the tab's state with the app's catalog, the first family's
-    /// parts shown.
-    pub fn new() -> LibraryView {
+    /// parts shown. The models folder is `named`, which --models names, else
+    /// the one that the settings file at `settings` keeps parts under, else
+    /// eremite's own.
+    pub fn new(named: Option<PathBuf>, settings: Option<&Path>) -> LibraryView {
         let catalog = read_catalog();
         let count = catalog.as_ref().map_or(0, |catalog| catalog.families.len());
         let expanded = (0..count).map(|index| index == 0).collect();
-        LibraryView { catalog, expanded }
+        let entries = settings.and_then(|path| read_settings_file(path).ok());
+        let folder = match &catalog {
+            Ok(catalog) => find_models_folder(named, entries.as_ref(), catalog),
+            Err(_) => named,
+        };
+        let mut library = LibraryView {
+            catalog,
+            expanded,
+            folder,
+            disk: Vec::new(),
+        };
+        library.read_disk();
+        library
+    }
+
+    /// Reads again what of each part lies in the models folder.
+    pub fn read_disk(&mut self) {
+        self.disk = match (&self.catalog, &self.folder) {
+            (Ok(catalog), Some(folder)) => catalog
+                .families
+                .iter()
+                .map(|family| {
+                    family
+                        .parts
+                        .iter()
+                        .map(|part| read_part_disk(folder, part))
+                        .collect()
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+    }
+
+    /// Returns what of the part at `part` of the family at `family` lies on
+    /// disk, as last read.
+    fn find_disk(&self, family: usize, part: usize) -> PartDisk {
+        self.disk
+            .get(family)
+            .and_then(|parts| parts.get(part))
+            .copied()
+            .unwrap_or(PartDisk {
+                state: PartState::Missing,
+                bytes: 0,
+            })
     }
 }
 
@@ -164,8 +454,58 @@ fn paint_chevron(bounds: Bounds<Pixels>, open: bool, color: Hsla, window: &mut W
     }
 }
 
-/// Returns the row of `part`: its name and what it is for, and its size.
-fn render_part(part: &Part) -> impl IntoElement {
+/// Paints a check mark in `bounds`, in `color`.
+fn paint_check(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    // The check's three points in a box CHEVRON_SIZE wide.
+    let points: [(f32, f32); 3] = [(1.5, 5.2), (3.8, 7.5), (8.5, 2.5)];
+    let mut path = PathBuilder::stroke(px(CHEVRON_STROKE));
+    let points: Vec<_> = points
+        .iter()
+        .map(|&(left, top)| bounds.origin + point(px(left), px(top)))
+        .collect();
+    path.add_polygon(&points, false);
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Returns what of a part lies on disk, as `disk` says: a check and "on
+/// disk", the bytes that lie there of a part that is not whole, or "not on
+/// disk".
+fn render_part_state(disk: PartDisk) -> impl IntoElement {
+    let state = div()
+        .flex_none()
+        .w(px(STATE_WIDTH))
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap_1p5()
+        .text_size(theme::SMALL_TEXT_SIZE);
+    match disk.state {
+        PartState::OnDisk => state
+            .text_color(rgb(theme::INK_SECONDARY))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    |bounds, (), window, _| {
+                        paint_check(bounds, rgb(theme::GENERATING_INK).into(), window);
+                    },
+                )
+                .size(px(CHEVRON_SIZE)),
+            )
+            .child("on disk"),
+        PartState::Partial => state
+            .text_color(rgb(theme::WAITING_INK))
+            .child(format!("{} on disk", format_disk_bytes(disk.bytes))),
+        PartState::Missing => state
+            .text_color(rgb(theme::INK_TERTIARY))
+            .child("not on disk"),
+    }
+}
+
+/// Returns the row of `part`: its name and what it is for, its size, and
+/// what of it lies on disk, as `disk` says.
+fn render_part(part: &Part, disk: PartDisk) -> impl IntoElement {
     div()
         .h(px(PART_ROW_HEIGHT))
         .px_3()
@@ -198,15 +538,16 @@ fn render_part(part: &Part) -> impl IntoElement {
                 .text_color(rgb(theme::INK_SECONDARY))
                 .child(format_disk_bytes(part.bytes)),
         )
+        .child(render_part_state(disk))
 }
 
 /// Returns the card of `family`, the family at `index`: its toggle, its name
-/// and what its models do, its repositories, and its size; with its parts
-/// under them when `expanded`. A click on the toggle shows or hides the
-/// parts, through `library_of`, the tab's state in `V`.
+/// and what its models do, its repositories, and its bytes on disk; with its
+/// parts under them when `expanded`. A click on the toggle shows or hides
+/// the parts, through `library_of`, the tab's state in `V`.
 fn render_family<V: 'static>(
     (index, family): (usize, &Family),
-    expanded: bool,
+    (library, expanded): (&LibraryView, bool),
     library_of: fn(&mut V) -> &mut LibraryView,
     cx: &mut Context<V>,
 ) -> AnyElement {
@@ -234,7 +575,13 @@ fn render_family<V: 'static>(
             }
             cx.notify();
         }));
-    let bytes: u64 = family.parts.iter().map(|part| part.bytes).sum();
+    let bytes: u64 = (0..family.parts.len())
+        .map(|part| library.find_disk(index, part).bytes)
+        .sum();
+    let summary = match bytes {
+        0 => "not on disk".to_string(),
+        bytes => format!("{} on disk", format_disk_bytes(bytes)),
+    };
     let row = div()
         .h(px(FAMILY_ROW_HEIGHT))
         .pl_2p5()
@@ -284,7 +631,7 @@ fn render_family<V: 'static>(
                 .justify_end()
                 .text_size(theme::SMALL_TEXT_SIZE)
                 .text_color(rgb(theme::INK_SECONDARY))
-                .child(format!("{} in all", format_disk_bytes(bytes))),
+                .child(summary),
         );
     let parts = expanded.then(|| {
         let last = family.parts.len().saturating_sub(1);
@@ -293,7 +640,7 @@ fn render_family<V: 'static>(
                 .when(place < last, |row| {
                     row.border_b_1().border_color(rgba(theme::HAIRLINE))
                 })
-                .child(render_part(part))
+                .child(render_part(part, library.find_disk(index, place)))
         });
         fade_in(
             div()
@@ -321,9 +668,37 @@ fn render_family<V: 'static>(
         .into_any_element()
 }
 
-/// Returns the Library tab: a card for each family of the catalog, or why
-/// the catalog cannot be read. Clicks change `library`, the tab's state,
-/// through `library_of`.
+/// Returns the line over the cards: the models folder, and the bytes of the
+/// parts that lie in it.
+fn render_folder_line(library: &LibraryView) -> impl IntoElement {
+    let folder = library
+        .folder
+        .as_deref()
+        .map_or_else(|| "none: HOME is not set".to_string(), write_home_path);
+    let bytes: u64 = library.disk.iter().flatten().map(|disk| disk.bytes).sum();
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2p5()
+        .child(section_label("Models folder"))
+        .child(
+            div()
+                .font_family(theme::CODE_FONT)
+                .text_size(theme::SMALL_TEXT_SIZE)
+                .child(SharedString::from(folder)),
+        )
+        .child(
+            div()
+                .text_size(theme::SMALL_TEXT_SIZE)
+                .text_color(rgb(theme::INK_SECONDARY))
+                .child(format!("{} in models", format_disk_bytes(bytes))),
+        )
+}
+
+/// Returns the Library tab: the models folder, and a card for each family of
+/// the catalog; or why the catalog cannot be read. Clicks change `library`,
+/// the tab's state, through `library_of`.
 pub fn render_library<V: 'static>(
     library: &LibraryView,
     library_of: fn(&mut V) -> &mut LibraryView,
@@ -339,7 +714,7 @@ pub fn render_library<V: 'static>(
         .enumerate()
         .map(|(index, family)| {
             let expanded = library.expanded.get(index).copied().unwrap_or(false);
-            render_family((index, family), expanded, library_of, cx)
+            render_family((index, family), (library, expanded), library_of, cx)
         })
         .collect();
     // The same margins as the other views.
@@ -348,8 +723,10 @@ pub fn render_library<V: 'static>(
         .min_h_0()
         .flex()
         .flex_col()
+        .gap(theme::GAP)
         .px(theme::MARGIN)
         .pb(theme::MARGIN)
+        .child(render_folder_line(library))
         .child(
             div()
                 .id("library")
@@ -385,6 +762,70 @@ mod tests {
             }
             assert!(!list_repositories(family).is_empty(), "{}", family.name);
         }
+    }
+
+    #[test]
+    fn a_pattern_matches_names_and_ends_of_paths() {
+        assert!(match_name("*-00001-of-*.gguf", "set-00001-of-00006.gguf"));
+        assert!(!match_name("*-00001-of-*.gguf", "set-00002-of-00006.gguf"));
+        assert!(match_name("config.json", "config.json"));
+        assert!(!match_name("config.json", "config.jsonl"));
+        let path = Path::new("/disk/models/maker/set/q/set-00001-of-00006.gguf");
+        assert_eq!(
+            strip_pattern(path, "maker/set/q/*-00001-of-*.gguf"),
+            Some(PathBuf::from("/disk/models"))
+        );
+        assert_eq!(strip_pattern(path, "maker/other/q/*.gguf"), None);
+        // the models folder comes from an entry that keeps a part under it
+        let catalog = read_catalog().unwrap();
+        let part = &catalog.families[0].parts[0];
+        let entry = format!("/disk/models/{}", part.folder.as_ref().unwrap());
+        let settings = serde_json::json!({"models": [{"model": "/elsewhere/x"}, {"model": entry}]});
+        assert_eq!(
+            find_models_folder(None, settings.as_object(), &catalog),
+            Some(PathBuf::from("/disk/models"))
+        );
+        let named = Some(PathBuf::from("/named"));
+        assert_eq!(
+            find_models_folder(named.clone(), settings.as_object(), &catalog),
+            named
+        );
+        let arguments = ["eremite-app".to_string(), "--models".into(), "/m".into()];
+        assert_eq!(find_models_argument(&arguments), Some(PathBuf::from("/m")));
+    }
+
+    /// A part lies on disk once its files are there and its index's shards
+    /// too; a part with some of them lies there in part.
+    #[test]
+    fn a_part_lies_on_disk_with_its_files_and_shards() {
+        let folder =
+            std::env::temp_dir().join(format!("eremite-library-test-{}", std::process::id()));
+        let checkpoint = folder.join("maker/model");
+        std::fs::create_dir_all(&checkpoint).unwrap();
+        let part = Part {
+            name: "Checkpoint".into(),
+            note: String::new(),
+            folder: Some("maker/model".into()),
+            files: vec![
+                "maker/model/config.json".into(),
+                "maker/model/model.safetensors.index.json".into(),
+            ],
+            bytes: 1,
+        };
+        let missing = read_part_disk(&folder, &part);
+        std::fs::write(checkpoint.join("config.json"), "{}").unwrap();
+        let index = r#"{"weight_map": {"a": "one.safetensors", "b": "two.safetensors"}}"#;
+        std::fs::write(checkpoint.join("model.safetensors.index.json"), index).unwrap();
+        std::fs::write(checkpoint.join("one.safetensors"), "1234").unwrap();
+        let partial = read_part_disk(&folder, &part);
+        std::fs::write(checkpoint.join("two.safetensors"), "5678").unwrap();
+        let whole = read_part_disk(&folder, &part);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(missing.state, PartState::Missing);
+        assert_eq!(partial.state, PartState::Partial);
+        assert_eq!(whole.state, PartState::OnDisk);
+        let all = (2 + index.len() + 8) as u64;
+        assert_eq!(whole.bytes, all);
     }
 
     #[test]

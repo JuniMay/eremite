@@ -173,13 +173,20 @@ impl MainWindow {
     /// Returns a window view, in `window`, that shows the Overview tab and
     /// reads the status of the server of `settings`, read from the settings
     /// file at `settings_path`, or that shows why the settings could not be
-    /// read. A server that the app starts writes its log to `log_path`.
+    /// read. A server that the app starts writes its log to `log_path`. The
+    /// Library finds the models in `models_folder`, which --models names,
+    /// else in the folder that the settings file keeps them under.
     pub fn new(
         settings: Result<ServerSettings, String>,
-        (settings_path, log_path): (Option<PathBuf>, Option<PathBuf>),
+        (settings_path, log_path, models_folder): (
+            Option<PathBuf>,
+            Option<PathBuf>,
+            Option<PathBuf>,
+        ),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let library = LibraryView::new(models_folder, settings_path.as_deref());
         let search =
             cx.new(|cx| TextField::new("", LOG_SEARCH_PLACEHOLDER, window, cx).searching());
         let log_search = cx.subscribe(&search, |view, _, event, cx| {
@@ -193,7 +200,7 @@ impl MainWindow {
             settings_window: None,
             log: LogView::new(search),
             _log_search: log_search,
-            library: LibraryView::new(),
+            library,
             run: ServerRun::Unknown,
             child: None,
             program: find_server_program(),
@@ -553,6 +560,10 @@ impl MainWindow {
                     .child(tab.name())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.tab = tab;
+                        // The Library reads the disk again each time it shows.
+                        if tab == Tab::Library {
+                            this.library.read_disk();
+                        }
                         hide_tooltip(cx);
                         cx.notify();
                     }));
@@ -1031,7 +1042,7 @@ mod tests {
     fn a_click_elsewhere_ends_the_log_search(cx: &mut TestAppContext) {
         let (main, cx) = cx.add_window_view(|window, cx| {
             let settings = Err(String::from("the test runs no server"));
-            MainWindow::new(settings, (None, None), window, cx)
+            MainWindow::new(settings, (None, None, None), window, cx)
         });
         let status: ServerStatus = serde_json::from_str(STATUS_ANSWER).unwrap();
         main.update(cx, |main, cx| {
