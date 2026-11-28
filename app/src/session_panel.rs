@@ -31,9 +31,6 @@ const PANEL_RADIUS: f32 = 16.0;
 const CLOSE_SIZE: f32 = 22.0;
 /// The height of a choice on the switch of the text's mode.
 const SWITCH_HEIGHT: f32 = 22.0;
-/// The family of the session's text and its tags: a monospaced font that
-/// macOS has.
-const TEXT_FONT: &str = "Menlo";
 /// The size of the session's text: a step under the app's text, as Menlo's
 /// letters are wider than those of the app's font.
 const TEXT_SIZE: f32 = 11.0;
@@ -332,7 +329,7 @@ fn render_card() -> gpui::Div {
 /// Returns `text` as it reads, in the monospaced font.
 fn render_text(text: String) -> AnyElement {
     div()
-        .font_family(TEXT_FONT)
+        .font_family(theme::CODE_FONT)
         .text_size(px(TEXT_SIZE))
         .child(SharedString::from(text))
         .into_any_element()
@@ -419,7 +416,7 @@ fn render_pills(tags: Vec<&str>) -> AnyElement {
                 .rounded_md()
                 .bg(rgba(theme::ACCENT_TINT))
                 .text_color(rgb(theme::ACCENT))
-                .font_family(TEXT_FONT)
+                .font_family(theme::CODE_FONT)
                 .text_size(theme::LABEL_SIZE)
                 .child(SharedString::from(tag.to_string()))
         }))

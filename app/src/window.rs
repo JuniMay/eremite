@@ -3,15 +3,16 @@
 //! address and the buttons that act on the server.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use eremite_status_view::samples::{Samples, Windows as SampleWindows};
 use eremite_status_view::status::Activity;
 use futures::StreamExt;
 use gpui::{
-    AnyElement, ClickEvent, Context, DispatchPhase, FontWeight, IntoElement, MouseExitEvent,
-    MouseMoveEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString, Size, Styled, Task,
-    Window, canvas, div, prelude::*, rgb, rgba,
+    AnyElement, ClickEvent, Context, DispatchPhase, Div, FontWeight, IntoElement, MouseExitEvent,
+    MouseMoveEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString, Size, Stateful,
+    Styled, Task, Window, WindowHandle, canvas, div, prelude::*, rgb, rgba,
 };
 
 use crate::feed::{Reading, ServerStatus, ask_session_text, ask_to_delete_session, start_feed};
@@ -21,6 +22,7 @@ use crate::models::{self, ModelsChoice, find_chosen_session};
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
 use crate::overview;
 use crate::settings::ServerSettings;
+use crate::settings_window::{SettingsWindow, open_settings_window};
 use crate::text::render_message;
 use crate::theme;
 use crate::tooltip::{hide_tooltip, note_pointer_move, render_tooltips};
@@ -96,14 +98,25 @@ pub struct MainWindow {
     memory_map_size: Rc<Cell<Size<Pixels>>>,
     /// The task that takes the feed's readings. The feed stops with it.
     _feed: Option<Task<()>>,
+    /// The server's settings file, which the Settings window edits, or None
+    /// when there is no home folder to find it in.
+    settings_path: Option<PathBuf>,
+    /// The Settings window, once it opened.
+    settings_window: Option<WindowHandle<SettingsWindow>>,
 }
 
 impl MainWindow {
     /// Returns a window view that shows the Overview tab and reads the status
-    /// of the server of `settings`, or that shows why the settings could not
-    /// be read.
-    pub fn new(settings: Result<ServerSettings, String>, cx: &mut Context<Self>) -> Self {
+    /// of the server of `settings`, read from the settings file at
+    /// `settings_path`, or that shows why the settings could not be read.
+    pub fn new(
+        settings: Result<ServerSettings, String>,
+        settings_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut view = Self {
+            settings_path,
+            settings_window: None,
             tab: Tab::Overview,
             address: None,
             status: None,
@@ -371,9 +384,23 @@ impl MainWindow {
         render_message(text)
     }
 
+    /// Brings the Settings window forward, or opens it on the settings file.
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        if let Some(path) = self.settings_path.clone() {
+            self.settings_window = open_settings_window(path, cx);
+        }
+    }
+
     /// Returns the footer: the server's address and state at the left, and the
     /// buttons that open the settings and stop the server at the right.
-    fn render_footer(&self) -> impl IntoElement {
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .h(theme::FOOTER_HEIGHT)
             .flex_none()
@@ -393,12 +420,10 @@ impl MainWindow {
                     .text_color(rgb(theme::INK_TERTIARY))
                     .child(SharedString::from(self.describe_server())),
             )
-            .child(footer_button(
-                "settings",
-                "Settings",
-                theme::INK,
-                theme::HAIRLINE,
-            ))
+            .child(
+                footer_button("settings", "Settings", theme::INK, theme::HAIRLINE)
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.open_settings(cx))),
+            )
             .child(footer_button(
                 "stop",
                 "Stop server",
@@ -439,12 +464,7 @@ fn find_models_choice(window: &mut MainWindow) -> &mut ModelsChoice {
 
 /// Returns a footer button named `id`, with `label` in `ink` inside an
 /// outline of the color `outline`.
-fn footer_button(
-    id: &'static str,
-    label: &'static str,
-    ink: u32,
-    outline: u32,
-) -> impl IntoElement {
+fn footer_button(id: &'static str, label: &'static str, ink: u32, outline: u32) -> Stateful<Div> {
     div()
         .id(id)
         .h(theme::BUTTON_HEIGHT)
@@ -488,7 +508,7 @@ impl Render for MainWindow {
                     .child(self.render_view(window, cx)),
                 ("view", self.tab as usize),
             ))
-            .child(self.render_footer())
+            .child(self.render_footer(cx))
             .child(render_pointer_watch())
             .children(render_tooltips(cx))
     }
