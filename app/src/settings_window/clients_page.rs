@@ -638,9 +638,6 @@ pub(super) struct CodexChoice {
     image_tool: Option<bool>,
     /// Whether Codex's web tool searches through this server.
     web_search: bool,
-    /// Whether the web search's switch moved since the page showed: its
-    /// knob slides.
-    search_moved: bool,
     /// The home's config.toml as the page read it last, while it has
     /// eremite's provider: a choice then writes its lines into it at once.
     file_text: Option<String>,
@@ -705,7 +702,6 @@ impl CodexChoice {
             model: None,
             image_tool: None,
             web_search: true,
-            search_moved: false,
             file_text: None,
             base_url: None,
             key_file: None,
@@ -791,8 +787,6 @@ impl CodexChoice {
     /// Reads the server's base URL and API key file from the settings file
     /// at `path`.
     pub(super) fn read_server(&mut self, path: &Path) {
-        // The page shows anew: no switch slides yet.
-        self.search_moved = false;
         self.base_url = read_server_settings(path)
             .ok()
             .map(|settings| settings.base_url);
@@ -930,7 +924,11 @@ impl SettingsWindow {
     /// folder; what the home gets, from its config.toml and the served
     /// models; the command that starts Codex with it; and the config.toml
     /// that Set up leaves.
-    pub(super) fn render_clients_page(&self, cx: &mut Context<SettingsWindow>) -> Vec<AnyElement> {
+    pub(super) fn render_clients_page(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> Vec<AnyElement> {
         let Some(codex) = &self.codex else {
             return Vec::new();
         };
@@ -1063,14 +1061,12 @@ impl SettingsWindow {
         let look = SwitchLook {
             on: codex.web_search,
             armed: false,
-            slides: codex.search_moved,
         };
-        let switch = render_switch("codex-web-search", look).on_click(cx.listener(
+        let switch = render_switch("codex-web-search", look, window, cx).on_click(cx.listener(
             |view, _: &ClickEvent, _, cx| {
                 let served = view.list_served(cx);
                 if let Some(codex) = &mut view.codex {
                     codex.web_search = !codex.web_search;
-                    codex.search_moved = true;
                     codex.outcome = None;
                     codex.write_choice(CodexLines::WebSearch, &served);
                 }
