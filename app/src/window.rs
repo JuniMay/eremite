@@ -23,6 +23,7 @@ use crate::feed::{
     start_feed,
 };
 use crate::history;
+use crate::library::{self, LibraryView};
 use crate::log_view::LogView;
 use crate::memory;
 use crate::models::{self, ModelsChoice, find_chosen_session};
@@ -152,6 +153,8 @@ pub struct MainWindow {
     log: LogView,
     /// The subscription to the changes of the log's search field.
     _log_search: Subscription,
+    /// The Library tab's catalog and which families show their parts.
+    library: LibraryView,
     /// What the app knows of the server's run.
     run: ServerRun,
     /// The server's process, while the app started it and it has not ended.
@@ -190,6 +193,7 @@ impl MainWindow {
             settings_window: None,
             log: LogView::new(search),
             _log_search: log_search,
+            library: LibraryView::new(),
             run: ServerRun::Unknown,
             child: None,
             program: find_server_program(),
@@ -586,6 +590,11 @@ impl MainWindow {
     /// Returns the chosen tab's view, or why the server gives no status.
     /// `window` measures the views' labels.
     fn render_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // The Library reads the catalog and the disk, so it shows whether or
+        // not the server runs.
+        if self.tab == Tab::Library {
+            return library::render_library(&self.library, find_library, cx);
+        }
         if let (None, Some(status), Some(samples)) = (&self.trouble, &self.status, &self.samples) {
             match self.tab {
                 Tab::Overview => {
@@ -874,6 +883,11 @@ fn find_models_choice(window: &mut MainWindow) -> &mut ModelsChoice {
 /// Returns the log of `window`, which Overview's chips change.
 fn find_log(window: &mut MainWindow) -> &mut LogView {
     &mut window.log
+}
+
+/// Returns the Library tab's state in `window`, which its clicks change.
+fn find_library(window: &mut MainWindow) -> &mut LibraryView {
+    &mut window.library
 }
 
 /// Returns a footer button named `id`, with `label` in `ink` inside an

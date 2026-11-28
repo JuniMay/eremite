@@ -1,0 +1,130 @@
+{
+  "families": [
+    {
+      "name": "DeepSeek V4.1 Flash",
+      "use": "chat and code",
+      "parts": [
+        {
+          "id": "checkpoint",
+          "name": "Checkpoint",
+          "note": "needed",
+          "folder": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+          "files": [
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017/config.json",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017/model.safetensors.index.json"
+          ],
+          "bytes": 510000000000
+        },
+        {
+          "id": "experts-ud-iq2-xxs",
+          "name": "Routed experts, UD-IQ2_XXS",
+          "note": "the experts that it serves with",
+          "folder": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS",
+          "files": [
+            "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/*-00001-of-*.gguf"
+          ],
+          "bytes": 165000000000
+        },
+        {
+          "id": "experts-ud-iq1-m",
+          "name": "Routed experts, UD-IQ1_M",
+          "note": "smaller, for less memory",
+          "folder": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ1_M",
+          "files": [
+            "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ1_M/*-00001-of-*.gguf"
+          ],
+          "bytes": 140000000000
+        }
+      ]
+    },
+    {
+      "name": "MiniMax-H3",
+      "use": "images, and video with sound",
+      "parts": [
+        {
+          "id": "text-encoder",
+          "name": "Text and vision encoder",
+          "note": "both models use it",
+          "files": [
+            "Comfy-Org/MiniMax-H3/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+          ],
+          "bytes": 15700000000
+        },
+        {
+          "id": "image",
+          "name": "Image: DiT and VAE",
+          "note": "the image model",
+          "files": [
+            "Comfy-Org/MiniMax-H3-Image/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+            "Comfy-Org/MiniMax-H3-Image/vae/minimax_h3_image_vae_fp16.safetensors"
+          ],
+          "bytes": 22200000000
+        },
+        {
+          "id": "video",
+          "name": "Video: two DiTs, the video and audio VAEs",
+          "note": "the video model",
+          "files": [
+            "Comfy-Org/MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+            "Comfy-Org/MiniMax-H3/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+            "Comfy-Org/MiniMax-H3/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+            "Comfy-Org/MiniMax-H3/vae/minimax_h3_audio_vae_fp32.safetensors"
+          ],
+          "bytes": 45400000000
+        },
+        {
+          "id": "metadata",
+          "name": "Metadata and tokenizers",
+          "note": "needed",
+          "files": [
+            "MiniMaxAI/MiniMax-H3-Image/model_index.json",
+            "MiniMaxAI/MiniMax-H3-Image/pdd_config.json",
+            "MiniMaxAI/MiniMax-H3-Image/tokenizer/*",
+            "MiniMaxAI/MiniMax-H3-Image/processor/*",
+            "MiniMaxAI/MiniMax-H3-Image/transformer/config.json",
+            "MiniMaxAI/MiniMax-H3-Image/vae/config.json",
+            "MiniMaxAI/MiniMax-H3/model_index.json",
+            "MiniMaxAI/MiniMax-H3/FL2VA/model_index.json",
+            "MiniMaxAI/MiniMax-H3/Ref2VA/model_index.json",
+            "MiniMaxAI/MiniMax-H3/processor/*"
+          ],
+          "bytes": 46000000
+        }
+      ]
+    },
+    {
+      "name": "Inkling-2-Mini",
+      "use": "chat, with images in",
+      "parts": [
+        {
+          "id": "checkpoint",
+          "name": "Checkpoint",
+          "note": "with its MTP draft head",
+          "folder": "thinkingmachines/Inkling-2-Mini",
+          "files": [
+            "thinkingmachines/Inkling-2-Mini/config.json",
+            "thinkingmachines/Inkling-2-Mini/model.safetensors.index.json"
+          ],
+          "bytes": 20200000000
+        }
+      ]
+    },
+    {
+      "name": "d1-2B",
+      "use": "decisions, such as ranking search results",
+      "parts": [
+        {
+          "id": "checkpoint",
+          "name": "Checkpoint",
+          "note": "",
+          "folder": "LiquidAI/d1-2B",
+          "files": [
+            "LiquidAI/d1-2B/config.json",
+            "LiquidAI/d1-2B/model.safetensors"
+          ],
+          "bytes": 3900000000
+        }
+      ]
+    }
+  ]
+}
