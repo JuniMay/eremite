@@ -24,7 +24,7 @@ Metal engine and a Rust server. README.md covers building, testing and use,
 
 ## Requirements
 
-- Settings come from one JSON file. Requests set their own sampling.
+- Settings come from JSON files. Requests set their own sampling.
 - No fixed times or thresholds in logic: use events or measured values. A
   limit on a wait that may never end is a setting with a default.
 - Judge policies by measurement: the worst slowdown of any request. Changes

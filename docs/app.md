@@ -12,7 +12,9 @@ toolchain. The app links no engine code: it reads the server over HTTP.
 
 The app reads the server's own settings file: the one that
 `build/eremite-app --config FILE` names, else `~/.config/eremite/server.json`,
-the server's default. From it the app takes:
+the server's default, and the models file beside it, `models.json`, which lists
+the models that the server serves (`docs/server.md`, Settings). From the
+settings file the app takes:
 
 - the server's `host` and `port`; a server on `0.0.0.0` is reached on
   `127.0.0.1`;
@@ -263,13 +265,13 @@ the pointer is on it.
 
 ## Settings
 
-The footer's Settings opens the Settings window, or brings it forward. It
-edits the server's settings in the settings file that the app reads
-(`docs/server.md`, Settings). A toolbar at its top holds a button for each
-page, an icon over its name; a click shows the page, and the title row and
-the window's title name it. The icons are Lucide's 0.468.0, a free set of
-icons under the ISC license, in `app/icons` with their license; the app
-holds them from its build. The Server page holds four groups:
+The footer's Settings opens the Settings window, or brings it forward. It edits
+the server's settings in the settings file that the app reads, and the models'
+settings in the models file beside it (`docs/server.md`, Settings). A toolbar at
+its top holds a button for each page, an icon over its name; a click shows the
+page, and the title row and the window's title name it. The icons are Lucide's
+0.468.0, a free set of icons under the ISC license, in `app/icons` with their
+license; the app holds them from its build. The Server page holds four groups:
 
 - Serving: the address, the port and the API key file;
 - Memory: the memory for all models and the reserve for other programs, in
@@ -280,7 +282,7 @@ holds them from its build. The Server page holds four groups:
 - Waits: the longest wait for the GPU and the longest step of a request, in
   seconds, and the most requests that wait for one model.
 
-The Models page lists the settings file's models at its left: each one's dot
+The Models page lists the models file's models at its left: each one's dot
 in its color, its name and, while the server answers, what it does, or
 "served at the next start" for an entry that the server does not serve yet.
 After them come the catalog's models whose parts lie in the models folder
@@ -384,7 +386,7 @@ The home's folder is the app's own choice, not the server's: `clients.json`,
 beside the settings file that the app reads, keeps it once it is typed or
 chosen. The home's config.toml keeps the other choices.
 
-Each field saves its setting to the file when its editing ends: at Return,
+Each field saves its setting to its file when its editing ends: at Return,
 or when the focus leaves it, as when another field or the page takes a
 click. A switch, a segment, or a choice in a dropdown, saves its choice when
 clicked. A setting that is on or off has a switch: a round track, in the
@@ -398,15 +400,16 @@ click opens its list under it, at least as wide as the button, and a click
 outside the list closes it, as a Mac's pop-up button does. The list fades
 in. Its title names what it chooses; its rows, under it, check the choice in
 a room at their left, shade the row under the pointer, and scroll past eight
-rows. Models are chosen from dropdowns, as more of them may come. The file
-keeps its other keys in their order. An empty field removes its key, so that
-the server's default holds, and shows "default"; a port cannot be empty. A
-text that does not read as its setting, such as a number past the server's
-range or an address that is not IPv4 or localhost, rings its field in red,
-says at the page's top what it must be, and saves nothing. The server reads
-the file when it starts: Restart server, at the window's foot, stops the
-server and starts it again, or starts it when it does not run, and the window
-follows the address and key that the settings file gives then.
+rows. Models are chosen from dropdowns, as more of them may come. Each file
+keeps its other keys in their order, and only a file whose settings change is
+written. An empty field removes its key, so that the server's default holds, and
+shows "default"; a port cannot be empty. A text that does not read as its
+setting, such as a number past the server's range or an address that is not IPv4
+or localhost, rings its field in red, says at the page's top what it must be,
+and saves nothing. The server reads the files when it starts: Restart server, at
+the window's foot, stops the server and starts it again, or starts it when it
+does not run, and the window follows the address and key that the settings
+file gives then.
 
 A text field edits one line. The arrows move the caret, and with Shift they
 select; Command with the arrows, Home and End go to the ends; Command A, C,
@@ -423,7 +426,7 @@ Mac's own chooser, for a file or a folder as the setting takes, and saves
 the path chosen; a socket's path, which the server makes, is typed. A
 model's path that the catalog's parts can fill is a dropdown instead: the
 server's default first, then the parts' files that lie in the models folder,
-by their names; the file that the settings file gives, by its name, when it
+by their names; the file that the models file gives, by its name, when it
 is none of them; and last Choose a file…, which opens the chooser. A model
 chooses only from the parts that it needs and its optional parts, so a
 family's image model never gets its video model's decoder. A field that
@@ -451,9 +454,9 @@ window stands for the views, all but Library:
 - Ready to start: the checks of what a start needs, each passed or not: the
   server's program, the settings file with the address it gives, the API key,
   which the server takes with 16 to 256 characters, and each model's folder
-  that the file names; then Start, Settings and Quit eremite. The card shows
-  too while the window cannot read the settings file, with the check that
-  says why.
+  that the models file names; then Start, Settings and Quit eremite. The card
+  shows too while the window cannot read the settings file, with the check
+  that says why.
 - Starting: the seconds since the start and the log's last line, with Stop
   and Log.
 - Ended with an error, for a server that the app started and that ended before
@@ -475,7 +478,7 @@ eremite reads from the checkpoint. Library reads no status, so it shows
 whether or not the server runs.
 
 The models folder is the one that `build/eremite-app --models FOLDER` names,
-else the folder under which an entry of the settings file keeps a part of
+else the folder under which an entry of the models file keeps a part of
 the catalog, else `~/.local/share/eremite/models`, eremite's own. A line over
 the cards gives the folder and the bytes of the parts that lie in it.
 
@@ -517,7 +520,7 @@ Its two lines stand closer together than that, so that they read together.
 The catalog also names each model that the server can serve from a family's
 parts, with the parts that it needs, the parts that it may also use (its
 options, such as other quantizations of its experts), and its entry in the
-settings file; a server test reads each entry as a model's entry. Settings
+models file; a server test reads each entry as a model's entry. Settings
 serves them (The Models page). A part lists the settings that its files can
 fill (its fills): for each, the entry's key, what its choice says, and the
 file. A new family's choices come from its catalog entry alone.

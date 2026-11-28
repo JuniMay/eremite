@@ -110,7 +110,15 @@ Its settings are in a JSON file: `build/eremite-server --config FILE`, or
 ```json
 {
   "port": 8000,
-  "api_key_file": "/path/to/api-key",
+  "api_key_file": "/path/to/api-key"
+}
+```
+
+The models that it serves are in `models.json` beside that file. For
+example:
+
+```json
+{
   "models": [
     {
       "model": "/path/to/DeepSeek-V4.1-Flash-1017",

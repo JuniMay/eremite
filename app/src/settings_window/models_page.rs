@@ -201,7 +201,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 21] = [
     },
 ];
 
-/// A model's entry in the settings file, as the page lists it.
+/// A model's entry in the models file, as the page lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ModelEntry {
     /// The checkpoint's folder: the entry's model.

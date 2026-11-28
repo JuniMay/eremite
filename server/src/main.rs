@@ -14,8 +14,8 @@
 //! - With the setting tui, the terminal UI (ui/) shows the server's status, its
 //!   requests, its memory and its log on stderr's terminal instead of the log.
 //!
-//! The configuration file (config.rs) holds every setting. The command line
-//! names only that file.
+//! The settings file and the models file beside it (config.rs) hold every
+//! setting. The command line names only the settings file.
 
 use eremite_server::{
     audio, chat, codex, config, control, decision, engine, http, image, status, ui, video, worker,
@@ -50,12 +50,12 @@ const MIN_KEY_CHARS: usize = 16;
 /// The reason for this value is unknown.
 const MAX_KEY_CHARS: usize = 256;
 
-/// eremite-server serves the models that a configuration file lists, over the
-/// OpenAI and Codex APIs. The file holds every setting.
+/// eremite-server serves the models that its models file lists, over the
+/// OpenAI and Codex APIs, with the settings of its settings file beside it.
 #[derive(Parser)]
 struct Arguments {
-    /// The configuration file in JSON: the server's settings and the models it
-    /// serves [default: ~/.config/eremite/server.json]
+    /// The settings file in JSON, with the models that the server serves in
+    /// models.json beside it [default: ~/.config/eremite/server.json]
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
 }

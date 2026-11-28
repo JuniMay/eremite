@@ -808,7 +808,7 @@ fn list_counted_models(status: &ServerStatus) -> Vec<bool> {
 /// Lists the rows of the Jobs table: for each model that it counts, the
 /// images and videos that it made now, recently and since the start, then its
 /// seconds per denoising step. `names`, `counted` and `statuses` are the
-/// models', in the settings file's order.
+/// models', in the models file's order.
 fn list_job_rows(
     (names, counted): (&[&str], &[bool]),
     statuses: &[&ModelStatus],

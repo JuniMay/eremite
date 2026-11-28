@@ -146,7 +146,7 @@ pub fn list_checks(program: Option<&Path>, settings_path: Option<&Path>) -> Vec<
                 if models.len() == 1 { "" } else { "s" }
             ),
             detail: match (models.is_empty(), missing.as_slice()) {
-                (true, _) => "none in the settings file".into(),
+                (true, _) => "none in the models file".into(),
                 (false, []) => "every model's folder is there".into(),
                 (false, missing) => format!("no folder for {}", missing.join(", ")),
             },
@@ -308,12 +308,13 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("eremite-card-test-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("server.json");
-        let text = format!(
-            r#"{{"port": 8010, "models": [{{"model": "{}", "id": "here"}},
+        std::fs::write(&path, r#"{"port": 8010}"#).unwrap();
+        let models = format!(
+            r#"{{"models": [{{"model": "{}", "id": "here"}},
                 {{"model": "/no/such/folder", "id": "gone"}}]}}"#,
             folder.display()
         );
-        std::fs::write(&path, text).unwrap();
+        std::fs::write(folder.join("models.json"), models).unwrap();
         let settings = crate::settings::read_server_settings(&path).ok();
         let checks = list_checks(Some(&folder.join("no-program")), Some(&path));
         // the server takes a key of 16 to 256 characters, and a key file that
