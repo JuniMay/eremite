@@ -23,7 +23,7 @@ use crate::tooltip::show_on_hover;
 
 /// The bytes of a GiB.
 const GIB: f64 = (1u64 << 30) as f64;
-/// The width of the panel.
+/// The width of the panel until its edge is dragged.
 const PANEL_WIDTH: f32 = 360.0;
 /// The radius of the panel's corners.
 const PANEL_RADIUS: f32 = 16.0;
@@ -219,7 +219,7 @@ pub fn render_session_panel<V: 'static>(
         }))
     };
     div()
-        .w(px(PANEL_WIDTH))
+        .w(px(choice.panel_width.unwrap_or(PANEL_WIDTH)))
         .flex_none()
         .flex()
         .flex_col()

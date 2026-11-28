@@ -220,7 +220,10 @@ for it again when the session's tokens change:
   forgets the first click.
 
 The panel closes with its × button; a click on a session's label opens it
-again.
+again. Dragging the edge between the tree and the panel widens or narrows the
+panel, and the tree takes the rest: the panel keeps room for its header, and
+the tree for its labels and some of its runs. A line shows on the edge while
+the pointer is on it.
 
 The other tabs' views and the footer's buttons are not built yet: each view
 says so, or why the server gives no status.

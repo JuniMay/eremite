@@ -17,9 +17,10 @@ use eremite_status_view::session::SessionText;
 use eremite_status_view::status::{Activity, ModelStatus, Phase, Session};
 use eremite_status_view::tree::build_session_tree;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, FontWeight, IntoElement, ParentElement,
-    PathBuilder, Pixels, ScrollHandle, ShapedLine, SharedString, Stateful, Styled, TextStyle,
-    Window, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, DragMoveEvent, EmptyView, FontWeight,
+    IntoElement, ParentElement, PathBuilder, Pixels, ScrollHandle, ShapedLine, SharedString,
+    Stateful, Styled, TextStyle, Window, canvas, div, fill, point, prelude::*, px, relative, rgb,
+    rgba, size,
 };
 
 use crate::feed::{ServedModel, ServerStatus};
@@ -48,6 +49,18 @@ const TREE_PAD: f32 = 12.0;
 const TREE_LEFT: f32 = 8.0;
 /// The room at the tree's right for the labels after the sessions' ends.
 const LABEL_ROOM: f32 = 260.0;
+/// The least room for the tree's runs, between its left space and its
+/// labels' room, when the session panel is dragged wider.
+const TREE_LEAST_RUNS: f32 = 200.0;
+/// The narrowest the tree can be: its left space, the least room for its
+/// runs, and its labels' room.
+const TREE_LEAST_WIDTH: f32 = TREE_LEFT + TREE_LEAST_RUNS + LABEL_ROOM;
+/// The narrowest the session panel can be dragged: room for its header's
+/// name, size, mode switch and close button.
+const PANEL_LEAST_WIDTH: f32 = 320.0;
+/// The width of the line that shows on the edge between the tree and the
+/// session panel while the pointer is on it.
+const EDGE_LINE_WIDTH: f32 = 2.0;
 /// The thickness of a session's own run.
 const BASE_THICKNESS: f32 = 2.0;
 /// The ceiling that a shared run's thickness approaches and never passes.
@@ -107,6 +120,9 @@ pub struct ModelsChoice {
     pub panel_closed: bool,
     /// How the session panel shows the session's text.
     pub text_mode: TextMode,
+    /// The width in points that the session panel was dragged to. None keeps
+    /// its first width.
+    pub panel_width: Option<f32>,
     /// The session whose state the next click on its delete button deletes.
     pub delete_armed: Option<u64>,
     /// The session whose state the window asks the server to delete.
@@ -335,9 +351,22 @@ fn render_states_memory(status: &ModelStatus) -> impl IntoElement {
         )))
 }
 
+/// What the edge between the tree and the session panel drags.
+struct PanelEdge;
+
+/// Returns the width of the session panel when it is dragged to `wanted`
+/// points, in a room `room` points wide that it shares with the tree and the
+/// edge between them: at least PANEL_LEAST_WIDTH, and at most what leaves the
+/// tree its least width.
+fn fit_panel_width(wanted: f32, room: f32) -> f32 {
+    let most = room - TREE_LEAST_WIDTH - f32::from(theme::GAP);
+    wanted.min(most).max(PANEL_LEAST_WIDTH)
+}
+
 /// Returns the States of the model of `status`: the tree of its sessions with
 /// its axis, and the chosen session's panel beside it unless it is closed; or
-/// a note while the model has no sessions.
+/// a note while the model has no sessions. Dragging the edge between the tree
+/// and the panel widens or narrows the panel, and the tree takes the rest.
 fn render_states<V: 'static>(
     status: &ModelStatus,
     (choice, choice_of): (ModelsChoice, fn(&mut V) -> &mut ModelsChoice),
@@ -360,13 +389,42 @@ fn render_states<V: 'static>(
         )),
         None => None,
     };
+    // The edge is the gap between the tree and the panel; a line in it shows
+    // while the pointer is on it.
+    let edge = panel.is_some().then(|| {
+        div()
+            .id("panel-edge")
+            .group("panel-edge")
+            .flex_none()
+            .w(theme::GAP)
+            .flex()
+            .justify_center()
+            .cursor_col_resize()
+            .child(
+                div()
+                    .w(px(EDGE_LINE_WIDTH))
+                    .h_full()
+                    .rounded_full()
+                    .group_hover("panel-edge", |line| line.bg(rgba(theme::ACCENT_OUTLINE))),
+            )
+            .on_drag(PanelEdge, |_, _, _, cx| cx.new(|_| EmptyView))
+    });
     div()
         .flex_1()
         .min_h_0()
         .flex()
-        .gap(theme::GAP)
         .child(div().flex_1().min_w_0().flex().flex_col().child(tree))
+        .children(edge)
         .children(panel)
+        .on_drag_move(
+            cx.listener(move |view, event: &DragMoveEvent<PanelEdge>, _, cx| {
+                let bounds = event.bounds;
+                let wanted = bounds.right() - event.event.position.x - theme::GAP / 2.0;
+                let width = fit_panel_width(f32::from(wanted), f32::from(bounds.size.width));
+                choice_of(view).panel_width = Some(width);
+                cx.notify();
+            }),
+        )
         .into_any_element()
 }
 
@@ -996,6 +1054,19 @@ mod tests {
             describe_run(&status, &look.runs[0]),
             "Session 5: tokens 2 to 604"
         );
+    }
+
+    #[test]
+    fn a_dragged_panel_keeps_its_least_width_and_the_trees() {
+        let room = 1200.0;
+        assert_eq!(fit_panel_width(500.0, room), 500.0);
+        // narrower than its least width
+        assert_eq!(fit_panel_width(100.0, room), PANEL_LEAST_WIDTH);
+        // so wide that the tree would get less than its least width
+        let most = room - TREE_LEAST_WIDTH - f32::from(theme::GAP);
+        assert_eq!(fit_panel_width(room, room), most);
+        // a room too small for both keeps the panel's least width
+        assert_eq!(fit_panel_width(500.0, 400.0), PANEL_LEAST_WIDTH);
     }
 
     #[test]
