@@ -44,6 +44,10 @@ status while it gives none, and holds Settings and the button that starts or
 stops the server (Running the
 server). The accent, for the chosen tab and for what is on, is a deep blue.
 
+The app's menu in the menu bar holds Settings (⌘,), which opens the Settings
+window or brings it forward, Services, and Quit eremite (⌘Q). Its Edit menu
+holds Cut, Copy, Paste and Select All, for the text fields.
+
 The views show rather than explain: they have no keys and no notes about
 themselves. When the pointer stops on a tile, a part of a bar, a run or a
 mark, a tooltip by the pointer tells what it is; it fades in, and fades out
