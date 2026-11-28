@@ -9,6 +9,8 @@
 #                       run when EREMITE_CHECKPOINT names a checkpoint
 #   make app            build/eremite-app, the desktop app in app/
 #   make app-test       run the desktop app's tests
+#   make bundle         build/eremite.app: the desktop app as a Mac app, with
+#                       the server inside, that Finder and the Dock open
 #   make format         format the sources in place with clang-format and
 #                       rustfmt
 #   make format-check   fail if clang-format or rustfmt would change a source
@@ -97,7 +99,7 @@ TEST_CFLAGS =
 
 FORMAT_SRC = $(shell find src tests -name '*.c' -o -name '*.m' -o -name '*.h' 2>/dev/null)
 
-.PHONY: all test gpu-test server server-test app app-test format format-check clean
+.PHONY: all test gpu-test server server-test app app-test bundle format format-check clean
 all: $(LIB) $(CLI) $(TESTS) $(TIME_LIMIT) compile_commands.json
 
 # Each compiled file writes its entry of the compilation database beside its
@@ -182,6 +184,41 @@ app: $(BUILD)/eremite-app
 
 app-test:
 	$(CARGO) test --release --locked --manifest-path app/Cargo.toml --target-dir $(BUILD)/cargo
+
+# eremite.app: the desktop app as a Mac app, with the server inside it, next
+# to the app's program, where the app looks for it. Finder, the Dock and
+# Spotlight open it, and it moves to Applications whole. Its icon is the
+# app's, drawn by sips at each size of an icon set and packed by iconutil.
+# It is signed ad hoc, which suits this Mac and no other.
+APP_VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml)
+# The sizes of an icon set, in points; each comes at twice its pixels too.
+ICON_SIZES := 16 32 128 256 512
+# Where the bundle is made before it takes the place of the last one.
+BUNDLE_STAGE := $(BUILD)/bundle/eremite.app
+
+$(BUILD)/eremite.icns: app/icon/eremite.svg
+	rm -rf $(BUILD)/eremite.iconset && mkdir -p $(BUILD)/eremite.iconset
+	for size in $(ICON_SIZES); do \
+	  sips -s format png -z $$size $$size $< \
+	    --out $(BUILD)/eremite.iconset/icon_$${size}x$${size}.png >/dev/null && \
+	  sips -s format png -z $$((size * 2)) $$((size * 2)) $< \
+	    --out $(BUILD)/eremite.iconset/icon_$${size}x$${size}@2x.png >/dev/null || exit 1; \
+	done
+	iconutil -c icns $(BUILD)/eremite.iconset -o $@
+	rm -rf $(BUILD)/eremite.iconset
+
+$(BUILD)/eremite.app: $(BUILD)/eremite-app $(BUILD)/eremite-server $(BUILD)/eremite.icns app/Info.plist
+	rm -rf $(BUILD)/bundle && mkdir -p $(BUNDLE_STAGE)/Contents/MacOS $(BUNDLE_STAGE)/Contents/Resources
+	cp app/Info.plist $(BUNDLE_STAGE)/Contents/Info.plist
+	plutil -insert CFBundleShortVersionString -string $(APP_VERSION) $(BUNDLE_STAGE)/Contents/Info.plist
+	plutil -insert CFBundleVersion -string $(APP_VERSION) $(BUNDLE_STAGE)/Contents/Info.plist
+	cp $(BUILD)/eremite-app $(BUILD)/eremite-server $(BUNDLE_STAGE)/Contents/MacOS/
+	cp $(BUILD)/eremite.icns $(BUNDLE_STAGE)/Contents/Resources/
+	codesign --force --sign - $(BUNDLE_STAGE)/Contents/MacOS/eremite-server
+	codesign --force --sign - $(BUNDLE_STAGE)
+	rm -rf $@ && mv $(BUNDLE_STAGE) $@ && rmdir $(BUILD)/bundle
+
+bundle: $(BUILD)/eremite.app
 
 format:
 	$(if $(FORMAT_SRC),clang-format -i $(FORMAT_SRC))

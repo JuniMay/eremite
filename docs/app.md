@@ -5,6 +5,12 @@ written in Rust with GPUI, the UI framework of the Zed editor. It shows what
 the server does, with the same views as the server's terminal UI, and keeps
 an item in the menu bar.
 
+`make bundle` builds `build/eremite.app`: the app as a Mac app, with the server
+inside it, next to the app's program, where the app looks for it. Finder, the
+Dock and Spotlight open it, and it shows the app's icon from the start. It moves
+to Applications whole, but a copy there keeps the build that it was made from.
+It is signed ad hoc, which suits the Mac that built it and no other.
+
 GPUI compiles its Metal shaders when the app starts (its `runtime_shaders`
 feature), as the engine compiles its kernels, so a build needs no Metal
 toolchain. The app links no engine code: it reads the server over HTTP.

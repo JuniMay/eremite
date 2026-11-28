@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- What macOS reads of eremite.app. make bundle adds the app's version, from
+     app/Cargo.toml. -->
+<plist version="1.0">
+<dict>
+  <!-- The program that the app runs, in Contents/MacOS. -->
+  <key>CFBundleExecutable</key>
+  <string>eremite-app</string>
+  <!-- The app's icon, in Contents/Resources. -->
+  <key>CFBundleIconFile</key>
+  <string>eremite</string>
+  <!-- The app's own name for macOS, which names its settings too. -->
+  <key>CFBundleIdentifier</key>
+  <string>local.eremite.app</string>
+  <!-- The name that the menu bar, the Dock and Finder show. -->
+  <key>CFBundleName</key>
+  <string>eremite</string>
+  <key>CFBundleDisplayName</key>
+  <string>eremite</string>
+  <!-- An application. -->
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <!-- The macOS that eremite needs, as README.md says. -->
+  <key>LSMinimumSystemVersion</key>
+  <string>27.0</string>
+  <!-- The window draws at the screen's full resolution. -->
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
