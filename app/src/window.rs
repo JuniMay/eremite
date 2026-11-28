@@ -604,7 +604,11 @@ impl MainWindow {
         // The Library reads the catalog and the disk, so it shows whether or
         // not the server runs.
         if self.tab == Tab::Library {
-            return library::render_library(&self.library, find_library, cx);
+            return library::render_library(
+                &self.library,
+                (find_library, restart_from_library),
+                cx,
+            );
         }
         if let (None, Some(status), Some(samples)) = (&self.trouble, &self.status, &self.samples) {
             match self.tab {
@@ -899,6 +903,12 @@ fn find_log(window: &mut MainWindow) -> &mut LogView {
 /// Returns the Library tab's state in `window`, which its clicks change.
 fn find_library(window: &mut MainWindow) -> &mut LibraryView {
     &mut window.library
+}
+
+/// Starts the server of `window` again, as the Library's Restart server
+/// asks after Serve changed the settings file.
+fn restart_from_library(window: &mut MainWindow, cx: &mut Context<MainWindow>) {
+    window.restart_server(cx);
 }
 
 /// Returns a footer button named `id`, with `label` in `ink` inside an
