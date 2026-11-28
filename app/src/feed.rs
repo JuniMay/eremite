@@ -53,6 +53,8 @@ pub struct ServedModel {
     /// The checkpoint's folder, as the model's entry in the settings file
     /// gives it.
     pub folder: String,
+    /// The keys that the model's entry takes.
+    pub settings: Vec<String>,
     /// What the model does now.
     pub status: ModelStatus,
 }
@@ -367,7 +369,9 @@ mod tests {
             "windows": {"now": 5, "recent": 60, "history": 60}, "sample_seconds": 0.5,
             "control": {"state": "running"},
             "models": [
-                {"id": "first", "kind": "chat", "status": {"loaded": true, "phase": "decode",
+                {"id": "first", "kind": "chat", "folder": "/m/first",
+                    "settings": ["model", "id", "draft"],
+                    "status": {"loaded": true, "phase": "decode",
                     "requests": [{"request": 12, "status": "decoding"},
                                  {"request": 14, "status": "waiting"}]}},
                 {"id": "second", "kind": "image", "status": {"loaded": false}}
@@ -379,6 +383,8 @@ mod tests {
         assert_eq!(status.windows.history, 60.0);
         assert_eq!(status.control.state, "running");
         assert_eq!(status.models.len(), 2);
+        assert_eq!(status.models[0].folder, "/m/first");
+        assert_eq!(status.models[0].settings, ["model", "id", "draft"]);
         assert_eq!(status.models[1].kind, Kind::Image);
         assert!(Kind::Image.makes_jobs() && !Kind::Chat.makes_jobs());
         assert!(status.models[0].status.loaded);

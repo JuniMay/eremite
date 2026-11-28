@@ -267,7 +267,28 @@ the window's title name it. The Server page holds four groups:
 The Models page lists the settings file's models at its left: each one's dot
 in its color, its name and, while the server answers, what it does, or "not
 served" for an entry that the server does not serve. A click on a model
-shows its name and its checkpoint's folder at the right.
+shows its settings at the right, under its name and its checkpoint's folder,
+in up to five groups:
+
+- Model: the name that requests give, and the file of experts that replace
+  the checkpoint's;
+- Memory: its own memory in GiB, 0 for none; the most states that it keeps
+  in memory; and the seconds idle after which it unloads, 0 for never;
+- Context and decoding: its context in tokens, and the most draft proposals
+  per pass;
+- Images and videos: the files of its text and vision encoder, its diffusion
+  transformer, its decoder and its audio decoder, and its denoising steps;
+- Adapter: an adapter's file.
+
+A row shows only for a key that the model's entry takes: those that the
+server's status names for the model (`docs/server.md`, Status), or, while
+the server does not serve it, those that every model takes and those that
+its entry gives. When the server begins or stops serving the chosen model,
+its rows follow, unless a field is being edited. A setting saves into the
+model's entry only while the entry at that place names the same folder;
+else the page says that the file no longer lists it there. The page takes up
+to 15 draft proposals; a model whose draft head makes fewer refuses more
+when the server starts.
 
 The Search page holds two:
 

@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, FocusHandle,
-    FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Render, SharedString,
-    Styled, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle,
-    WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size, transparent_black,
+    Focusable, FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Render,
+    SharedString, Styled, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowHandle, WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    transparent_black,
 };
 use serde_json::{Map, Value};
 
@@ -96,10 +97,15 @@ const MOST_TOKENS: f64 = 1048576.0;
 const MOST_COUNT: f64 = 65536.0;
 /// The most seconds that the server takes for a time.
 const MOST_SECONDS: f64 = 1e6;
+/// The most proposals of one pass: a verify pass takes its token and up to
+/// 15 more rows. A model's draft head may take fewer.
+const MOST_PROPOSALS: f64 = 15.0;
 
 /// What a setting holds, which says how its text reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SettingKind {
+    /// Text that is not empty, such as a model's name.
+    Text,
     /// An IPv4 address, or localhost.
     Host,
     /// A path, in the monospaced font.
@@ -137,7 +143,7 @@ impl SettingKind {
         /// The width of a field of a number.
         const NUMBER_WIDTH: f32 = 72.0;
         match self {
-            SettingKind::Host => TEXT_WIDTH,
+            SettingKind::Text | SettingKind::Host => TEXT_WIDTH,
             SettingKind::Path | SettingKind::DecisionModel { .. } => PATH_WIDTH,
             SettingKind::Port => PORT_WIDTH,
             SettingKind::Number { .. } | SettingKind::Seconds => NUMBER_WIDTH,
@@ -163,6 +169,20 @@ struct SettingSpec {
     unit: &'static str,
     /// What it holds.
     kind: SettingKind,
+}
+
+/// Where a setting lies in the settings file.
+#[derive(Clone, Debug, PartialEq)]
+enum SettingPlace {
+    /// At the file's root: a setting of the whole server.
+    Root,
+    /// In the entry of the models list at `index`, whose model is `folder`.
+    Model {
+        /// The entry's place in the list.
+        index: usize,
+        /// The entry's model, the checkpoint's folder, as it was read.
+        folder: String,
+    },
 }
 
 /// A shape of a page's icon, in points of a box ICON_SIZE wide.
@@ -215,7 +235,7 @@ impl SettingsPage {
     fn list_settings(self) -> &'static [SettingSpec] {
         match self {
             SettingsPage::Server => &server_page::SERVER_SETTINGS,
-            SettingsPage::Models => &[],
+            SettingsPage::Models => &models_page::MODEL_SETTINGS,
             SettingsPage::Search => &search_page::SEARCH_SETTINGS,
         }
     }
@@ -311,18 +331,42 @@ pub fn read_settings_file(path: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// Saves `value` as the setting `key` in the settings file at `path`, or
-/// removes the key when `value` is None. The file keeps its other keys, in
-/// their order. A new file takes the place of the old one at once, so that a
+/// Returns the entry of the models list at `index` in `settings`, when it is
+/// an object whose model is `folder`.
+fn find_model_entry<'a>(
+    settings: &'a mut Map<String, Value>,
+    (index, folder): (usize, &str),
+) -> Result<&'a mut Map<String, Value>, String> {
+    let entry = settings
+        .get_mut("models")
+        .and_then(|models| models.get_mut(index))
+        .and_then(Value::as_object_mut)
+        .filter(|entry| entry.get("model").and_then(Value::as_str) == Some(folder));
+    entry.ok_or_else(|| format!("the settings file no longer lists {folder} there"))
+}
+
+/// Saves `value` as the setting `key` at `place` in the settings file at
+/// `path`, or removes the key when `value` is None. A model's entry must
+/// still name the same folder. The file keeps its other keys, in their
+/// order. A new file takes the place of the old one at once, so that a
 /// reader never sees half of it.
-fn save_setting(path: &Path, key: &str, value: Option<Value>) -> Result<(), String> {
+fn save_setting(
+    path: &Path,
+    place: &SettingPlace,
+    key: &str,
+    value: Option<Value>,
+) -> Result<(), String> {
     let mut settings = read_settings_file(path)?;
+    let object = match place {
+        SettingPlace::Root => &mut settings,
+        SettingPlace::Model { index, folder } => find_model_entry(&mut settings, (*index, folder))?,
+    };
     match value {
         Some(value) => {
-            settings.insert(key.to_string(), value);
+            object.insert(key.to_string(), value);
         }
         None => {
-            settings.shift_remove(key);
+            object.shift_remove(key);
         }
     }
     let mut text = serde_json::to_string_pretty(&Value::Object(settings))
@@ -368,7 +412,7 @@ fn read_setting_text(kind: SettingKind, text: &str) -> Result<Option<Value>, Str
             _ => Err("a port from 1 to 65535".into()),
         },
         _ if text.is_empty() => Ok(None),
-        SettingKind::Path | SettingKind::DecisionModel { .. } => {
+        SettingKind::Text | SettingKind::Path | SettingKind::DecisionModel { .. } => {
             Ok(Some(Value::String(text.to_string())))
         }
         SettingKind::Host => {
@@ -421,10 +465,13 @@ enum Control {
     Chips(Option<Value>),
 }
 
-/// A setting's row on screen: its spec and what edits it.
+/// A setting's row on screen: its spec, its place in the file and what edits
+/// it.
 struct SettingRow {
     /// The setting.
     spec: &'static SettingSpec,
+    /// Where it lies in the settings file.
+    place: SettingPlace,
     /// What edits it.
     control: Control,
 }
@@ -435,12 +482,15 @@ pub struct SettingsWindow {
     path: PathBuf,
     /// The page that shows.
     page: SettingsPage,
-    /// The rows of the page.
+    /// The rows of the page; on the Models page, those of the chosen model.
     rows: Vec<SettingRow>,
     /// The entries of the settings file's models list, as last read.
     models: Vec<ModelEntry>,
     /// The entry that the Models page shows, by its place in the list.
     chosen_model: usize,
+    /// The keys that the chosen model's status gave when its rows were
+    /// built; None while the server did not serve it.
+    served_keys: Option<Vec<String>>,
     /// Why the file could not be read or a setting saved, if it could not.
     trouble: Option<String>,
     /// The window's own focus, which a click outside the fields takes, so
@@ -466,15 +516,18 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) -> Self {
-        let main_changes = main
-            .upgrade()
-            .map(|main| cx.observe(&main, |_, _, cx| cx.notify()));
+        let main_changes = main.upgrade().map(|main| {
+            cx.observe_in(&main, window, |view, _, window, cx| {
+                view.follow_served_models(window, cx);
+            })
+        });
         let mut view = SettingsWindow {
             path,
             page: PAGES[0],
             rows: Vec::new(),
             models: Vec::new(),
             chosen_model: 0,
+            served_keys: None,
             trouble: None,
             focus: cx.focus_handle(),
             main,
@@ -494,7 +547,8 @@ impl SettingsWindow {
     }
 
     /// Builds the rows of the page that shows, from the settings file as it
-    /// is now, and reads the models' entries.
+    /// is now. On the Models page, they are the chosen model's: those of the
+    /// keys that its entry takes.
     fn build_rows(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         let settings = match read_settings_file(&self.path) {
             Ok(settings) => {
@@ -509,15 +563,46 @@ impl SettingsWindow {
         self.rows.clear();
         self.fields.clear();
         self.models = models_page::list_model_entries(&settings);
-        self.chosen_model = self.chosen_model.min(self.models.len().saturating_sub(1));
-        for spec in self.page.list_settings() {
-            let value = settings.get(spec.key);
+        self.served_keys = None;
+        let (place, values, shown) = match self.page {
+            SettingsPage::Models => {
+                let Some(last) = self.models.len().checked_sub(1) else {
+                    return;
+                };
+                let index = self.chosen_model.min(last);
+                self.chosen_model = index;
+                let folder = self.models[index].folder.clone();
+                let entry = settings
+                    .get("models")
+                    .and_then(|models| models.get(index))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let served = self.find_served(&folder, cx);
+                self.served_keys = served.as_ref().map(|served| served.settings.clone());
+                let shown = models_page::list_shown_keys(&entry, served.as_ref());
+                (SettingPlace::Model { index, folder }, entry, Some(shown))
+            }
+            SettingsPage::Server | SettingsPage::Search => (SettingPlace::Root, settings, None),
+        };
+        let specs = self.page.list_settings().iter().filter(|spec| {
+            shown
+                .as_ref()
+                .is_none_or(|shown| shown.iter().any(|key| key == spec.key))
+        });
+        for spec in specs {
+            let value = values.get(spec.key);
             let control = if spec.kind.takes_chips() {
                 Control::Chips(value.cloned())
             } else {
                 Control::Field(self.make_field(spec, value, window, cx))
             };
-            self.rows.push(SettingRow { spec, control });
+            let place = place.clone();
+            self.rows.push(SettingRow {
+                spec,
+                place,
+                control,
+            });
         }
     }
 
@@ -538,7 +623,7 @@ impl SettingsWindow {
                 SettingKind::Port | SettingKind::Number { .. } | SettingKind::Seconds => {
                     field.right_aligned()
                 }
-                SettingKind::Host | SettingKind::DecisionModel { .. } => field,
+                SettingKind::Text | SettingKind::Host | SettingKind::DecisionModel { .. } => field,
             }
         });
         let index = self.rows.len();
@@ -549,6 +634,28 @@ impl SettingsWindow {
                 }
             }));
         field
+    }
+
+    /// Builds the chosen model's rows again when the server begins or stops
+    /// serving it, or names other keys for it, while no field is being
+    /// edited.
+    fn follow_served_models(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
+        cx.notify();
+        if self.page != SettingsPage::Models {
+            return;
+        }
+        let Some(entry) = self.models.get(self.chosen_model) else {
+            return;
+        };
+        let served = self.find_served(&entry.folder, cx);
+        let keys = served.map(|served| served.settings);
+        let editing = self.rows.iter().any(|row| match &row.control {
+            Control::Field(field) => field.focus_handle(cx).is_focused(window),
+            Control::Chips(_) => false,
+        });
+        if keys != self.served_keys && !editing {
+            self.build_rows(window, cx);
+        }
     }
 
     /// Shows `page`, with its rows from the settings file as it is now and its
@@ -584,9 +691,15 @@ impl SettingsWindow {
     }
 
     /// Saves `value`, or removes the key when it is None, as the setting of
-    /// the row at `index`.
-    fn save_row(&self, index: usize, value: Option<Value>) -> Result<(), String> {
-        save_setting(&self.path, self.rows[index].spec.key, value)
+    /// the row at `index`; on the Models page, reads the models' names again.
+    fn save_row(&mut self, index: usize, value: Option<Value>) -> Result<(), String> {
+        let row = &self.rows[index];
+        save_setting(&self.path, &row.place, row.spec.key, value)?;
+        if let SettingPlace::Model { .. } = row.place {
+            let settings = read_settings_file(&self.path)?;
+            self.models = models_page::list_model_entries(&settings);
+        }
+        Ok(())
     }
 
     /// Saves the text of the field of the row at `index`, `text`, when it
@@ -1144,14 +1257,46 @@ mod tests {
             r#"{"port": 8010, "models": [{"model": "a"}], "reserve": 10, "tui": true}"#,
         )
         .unwrap();
-        save_setting(&path, "reserve", Some(Value::from(12))).unwrap();
-        save_setting(&path, "tui", None).unwrap();
-        save_setting(&path, "state_disk", Some(Value::from(64))).unwrap();
+        let root = SettingPlace::Root;
+        save_setting(&path, &root, "reserve", Some(Value::from(12))).unwrap();
+        save_setting(&path, &root, "tui", None).unwrap();
+        save_setting(&path, &root, "state_disk", Some(Value::from(64))).unwrap();
         let saved = read_settings_file(&path).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         let keys: Vec<&str> = saved.keys().map(String::as_str).collect();
         assert_eq!(keys, ["port", "models", "reserve", "state_disk"]);
         assert_eq!(saved["reserve"], Value::from(12));
         assert_eq!(saved["models"][0]["model"], "a");
+    }
+
+    #[test]
+    fn a_models_setting_saves_into_its_entry_while_it_names_the_same_folder() {
+        let folder =
+            std::env::temp_dir().join(format!("eremite-model-entry-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("server.json");
+        std::fs::write(
+            &path,
+            r#"{"port": 8010, "models": [{"model": "/m/a", "ctx": 4096}, {"model": "/m/b"}]}"#,
+        )
+        .unwrap();
+        let second = |folder: &str| SettingPlace::Model {
+            index: 1,
+            folder: folder.into(),
+        };
+        save_setting(&path, &second("/m/b"), "id", Some(Value::from("b"))).unwrap();
+        let first = SettingPlace::Model {
+            index: 0,
+            folder: "/m/a".into(),
+        };
+        save_setting(&path, &first, "ctx", None).unwrap();
+        // an entry that names another folder there now takes nothing
+        let moved = save_setting(&path, &second("/m/c"), "id", Some(Value::from("c")));
+        let saved = read_settings_file(&path).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(moved.is_err());
+        assert_eq!(saved["models"][1]["id"], "b");
+        assert_eq!(saved["models"][0], serde_json::json!({"model": "/m/a"}));
+        assert_eq!(saved["port"], 8010);
     }
 }
