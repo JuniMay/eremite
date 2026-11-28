@@ -53,7 +53,10 @@ segments and pills keep plain round corners, at their small radii.
 
 The app's icon, `app/icon/eremite.svg`, is a lantern in a fine line in the
 accent, on a white tile with smooth corners, with a gold flame inside its glass;
-the Dock shows it while the app runs. `app/icon/make_icon.py` writes it.
+the Dock shows it while the app runs. The menu bar glyph,
+`app/icon/menu-bar.svg`, is the same lantern alone, in black, which macOS tints
+as the menu bar's text, with a line thick enough for the menu bar.
+`app/icon/make_icon.py` writes both.
 
 The app's menu in the menu bar holds Settings (⌘,), which opens the Settings
 window or brings it forward, Services, and Quit eremite (⌘Q). Its Edit menu
