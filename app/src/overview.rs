@@ -5,7 +5,7 @@
 use eremite_status_view::samples::{
     CHART_COLUMNS, Sample, Samples, find_gpu_busy_since_start, find_ssd_read_since_start,
 };
-use eremite_status_view::status::{Activity, ModelStatus, Request};
+use eremite_status_view::status::{Activity, ModelStatus, Request, SystemMemory};
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, IntoElement, ParentElement, Pixels, SharedString,
     Styled, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
@@ -427,6 +427,20 @@ fn make_named_part(
     (part, label)
 }
 
+/// Returns the figure of the GPU's memory tile for `memory`: the GPU's
+/// memory in use by all programs, of its limit once the GPU has one, in
+/// GiB.
+pub fn format_gpu_memory(memory: &SystemMemory) -> String {
+    match memory.gpu_limit {
+        Some(limit) => format!(
+            "{} of {} GiB",
+            format_gib(memory.gpu_in_use),
+            format_gib(limit)
+        ),
+        None => format!("{} GiB", format_gib(memory.gpu_in_use)),
+    }
+}
+
 /// Returns the tile of the GPU's memory: in use by all programs against its
 /// limit as its figure, the server's own memory as its note, and a bar as tall
 /// as the other tiles' charts: all models' experts, their weights and the rest,
@@ -450,14 +464,7 @@ fn render_memory_tile(status: &ServerStatus) -> impl IntoElement {
     let weights: u64 = first.status.model_memory.iter().map(|m| m.weights).sum();
     let other = memory.gpu_in_use.saturating_sub(experts + weights);
     let limit = memory.gpu_limit.unwrap_or(memory.total).max(1);
-    let figure = match memory.gpu_limit {
-        Some(limit) => format!(
-            "{} of {} GiB",
-            format_gib(memory.gpu_in_use),
-            format_gib(limit)
-        ),
-        None => format!("{} GiB", format_gib(memory.gpu_in_use)),
-    };
+    let figure = format_gpu_memory(memory);
     let (parts, labels): (Vec<BarPart>, Vec<PartLabel>) = [
         (experts, theme::model_color(0), "Experts", "experts"),
         (weights, theme::PREFILL, "Weights", "weights"),

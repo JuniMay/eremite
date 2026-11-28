@@ -2,7 +2,8 @@
 
 `make app` builds `build/eremite-app`, eremite's desktop app for macOS. It is
 written in Rust with GPUI, the UI framework of the Zed editor. It shows what
-the server does, with the same views as the server's terminal UI.
+the server does, with the same views as the server's terminal UI, and keeps
+an item in the menu bar.
 
 GPUI compiles its Metal shaders when the app starts (its `runtime_shaders`
 feature), as the engine compiles its kernels, so a build needs no Metal
@@ -64,7 +65,8 @@ holds Cut, Copy, Paste and Select All, for the text fields.
 
 The window's close button hides the window rather than closing it, so that the
 app runs on, with its views and its downloads. A click on the Dock's icon while
-no window shows brings the window back. Quit eremite ends the app.
+no window shows brings the window back, as Open eremite in the menu bar item's
+menu does. Quit eremite ends the app.
 
 The views show rather than explain: they have no keys and no notes about
 themselves. When the pointer stops on a tile, a part of a bar, a run or a
@@ -84,6 +86,17 @@ accent's, and keeps its size: only its colors change.
 Bars end round, and the parts of a bar meet in round joints; resting the
 pointer on a part shows what it is and its size. A chart's columns touch,
 with their edges on whole points, so that no seam shows between them.
+
+## The menu bar item
+
+The app keeps an item in the menu bar, with the lantern's glyph, while it runs,
+whether or not its window shows. Its menu first says what the header says of the
+server: its state, over what the header adds; a click on it shows the window.
+GPU memory follows, while the server answers: the memory in use of its limit, as
+Overview's GPU memory tile gives it; a click on it shows the Memory tab. Then
+come Open eremite (⌘O), which shows the window; Start server or Stop server, as
+the footer's button says, dimmed while it does nothing; Settings (⌘,); and Quit
+eremite (⌘Q). The menu follows the server while the window is hidden too.
 
 ## Overview
 

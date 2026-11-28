@@ -176,7 +176,8 @@ downloads about 100 MB.
 ## App
 
 `make app` builds `build/eremite-app`, eremite's desktop app: a window with
-the views of the server's terminal UI. `docs/app.md` describes it.
+the views of the server's terminal UI, and an item in the menu bar.
+`docs/app.md` describes it.
 
 ## Credits
 

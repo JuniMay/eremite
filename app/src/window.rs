@@ -25,6 +25,8 @@ use crate::history;
 use crate::library::{self, LibraryView};
 use crate::log_view::LogView;
 use crate::memory;
+#[cfg(target_os = "macos")]
+use crate::menu_bar::{MenuBarItem, MenuCommand, MenuState};
 use crate::models::{self, ModelsChoice, find_chosen_session};
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
 use crate::overview;
@@ -187,6 +189,17 @@ pub struct MainWindow {
     start_error: Option<String>,
     /// Whether the card of the server's run shows the log's last lines.
     card_log: bool,
+    /// The menu bar item, which shows what the window knows of the server
+    /// while the window is hidden too. None off the main thread, as in the
+    /// tests.
+    #[cfg(target_os = "macos")]
+    menu_bar: Option<MenuBarItem>,
+    /// The task that takes the menu's commands.
+    #[cfg(target_os = "macos")]
+    _menu_commands: Option<Task<()>>,
+    /// The subscription that shows each change of the window in the menu.
+    #[cfg(target_os = "macos")]
+    _menu_watch: Option<Subscription>,
 }
 
 impl MainWindow {
@@ -243,7 +256,15 @@ impl MainWindow {
             memory_map_size: Rc::new(Cell::new(Size::default())),
             _feed: None,
             feed_number: 0,
+            #[cfg(target_os = "macos")]
+            menu_bar: None,
+            #[cfg(target_os = "macos")]
+            _menu_commands: None,
+            #[cfg(target_os = "macos")]
+            _menu_watch: None,
         };
+        #[cfg(target_os = "macos")]
+        view.add_menu_bar_item(window, cx);
         match settings {
             Ok(settings) => view.follow_settings(settings, cx),
             Err(trouble) => view.trouble = Some(trouble),
@@ -322,6 +343,101 @@ impl MainWindow {
             }
             Reading::Unreachable(failure) => self.trouble = Some(failure.reason),
         }
+    }
+
+    /// Puts the menu bar item in the menu bar, when the app runs on the main
+    /// thread: its commands act in `window`, and each change of the view
+    /// shows in its menu.
+    #[cfg(target_os = "macos")]
+    fn add_menu_bar_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(marker) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        let (sender, mut commands) = futures::channel::mpsc::unbounded();
+        let mut item = MenuBarItem::create(sender, marker);
+        item.show_state(&self.describe_menu_state());
+        self.menu_bar = Some(item);
+        self._menu_commands = Some(cx.spawn_in(window, async move |view, cx| {
+            while let Some(command) = commands.next().await {
+                let followed = view.update_in(cx, |view, window, cx| {
+                    view.follow_menu_command(command, window, cx);
+                });
+                if followed.is_err() {
+                    break;
+                }
+            }
+        }));
+        self._menu_watch = Some(cx.observe_self(|view, _| view.show_menu_state()));
+    }
+
+    /// Shows in the menu bar item's menu what the window knows now.
+    #[cfg(target_os = "macos")]
+    fn show_menu_state(&mut self) {
+        let state = self.describe_menu_state();
+        if let Some(item) = &mut self.menu_bar {
+            item.show_state(&state);
+        }
+    }
+
+    /// Returns what the menu bar item's menu shows: the server's state as the
+    /// header says it, the GPU memory in use as Overview's tile gives it while
+    /// the server answers, and the run's row as the footer's button.
+    #[cfg(target_os = "macos")]
+    fn describe_menu_state(&self) -> MenuState {
+        let (_, state, detail) = self.describe_server_state();
+        let memory = self
+            .status
+            .as_ref()
+            .filter(|_| self.trouble.is_none())
+            .and_then(|status| status.models.first())
+            .map(|model| overview::format_gpu_memory(&model.status.engine_counters.memory));
+        let run = self.find_run_action();
+        MenuState {
+            state: state.to_string(),
+            detail,
+            memory,
+            run_title: run.title(),
+            run_acts: run != RunAction::Wait,
+        }
+    }
+
+    /// Does what a click on the menu bar item's menu asks, in `window`.
+    #[cfg(target_os = "macos")]
+    fn follow_menu_command(
+        &mut self,
+        command: MenuCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            MenuCommand::OpenWindow => show_window(window, cx),
+            MenuCommand::OpenMemory => {
+                self.choose_tab(Tab::Memory, cx);
+                show_window(window, cx);
+            }
+            MenuCommand::ActOnRun => self.act_on_run(cx),
+            MenuCommand::OpenSettings => {
+                self.open_settings(cx);
+                cx.activate(true);
+            }
+            MenuCommand::Quit => cx.quit(),
+        }
+        cx.notify();
+    }
+
+    /// Shows the tab `tab`, as a click on it does: the Library's cards settle
+    /// when another tab shows, and the Library reads the disk again each time
+    /// it shows.
+    fn choose_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.library.settle_cards();
+        }
+        self.tab = tab;
+        if tab == Tab::Library {
+            self.library.read_disk();
+        }
+        hide_tooltip(cx);
+        cx.notify();
     }
 
     /// Learns whether the server that the app started ended, and returns how
@@ -615,16 +731,7 @@ impl MainWindow {
                     .font_weight(FontWeight::MEDIUM)
                     .child(tab.name())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if this.tab != tab {
-                            this.library.settle_cards();
-                        }
-                        this.tab = tab;
-                        // The Library reads the disk again each time it shows.
-                        if tab == Tab::Library {
-                            this.library.read_disk();
-                        }
-                        hide_tooltip(cx);
-                        cx.notify();
+                        this.choose_tab(tab, cx);
                     }));
                 show_choice(
                     button,
@@ -894,6 +1001,14 @@ impl MainWindow {
     }
 }
 
+/// Shows `window`, which its close button may have hidden, in front, with
+/// the app active.
+#[cfg(target_os = "macos")]
+fn show_window(window: &mut Window, cx: &mut gpui::App) {
+    window.activate_window();
+    cx.activate(true);
+}
+
 /// Returns an element that hears every press in the window and gives the
 /// window its own focus, `focus`, before the pressed element hears the press:
 /// a press outside the fields ends a field's editing, and a pressed field
@@ -997,6 +1112,18 @@ mod tests {
             "status": {"loaded": true, "requests": []}}]
     }"#;
 
+    /// The status of a server with one chat model, whose GPU memory is 48 GiB
+    /// in use of a 96 GiB limit.
+    #[cfg(target_os = "macos")]
+    const MEMORY_ANSWER: &str = r#"{
+        "object": "server.status", "started": 1700000000,
+        "windows": {"now": 5, "recent": 60, "history": 60}, "sample_seconds": 0.5,
+        "control": {"state": "running"},
+        "models": [{"id": "first", "kind": "chat", "folder": "/m/first",
+            "status": {"loaded": true, "requests": [], "engine_counters": {"memory":
+                {"gpu_in_use": 51539607552, "gpu_limit": 103079215104}}}}]
+    }"#;
+
     /// A window that cannot read its settings file shows the card of what a
     /// start needs. A start reads the file again and follows the address that
     /// it gives now, from a new feed; a reading of the feed before is dropped.
@@ -1062,6 +1189,55 @@ mod tests {
         assert!(!stale, "a reading of the feed before is dropped");
         let moved = (Some("127.0.0.1:2".to_string()), 2);
         assert_eq!(restarted, (true, moved, true));
+    }
+
+    /// Returns a main window that read MEMORY_ANSWER, with no settings file,
+    /// log or models folder.
+    #[cfg(target_os = "macos")]
+    fn open_memory_window(cx: &mut TestAppContext) -> (Entity<MainWindow>, &mut VisualTestContext) {
+        let (main, cx) = cx.add_window_view(|window, cx| {
+            let settings = Err(String::from("the test runs no server"));
+            MainWindow::new(settings, Default::default(), window, cx)
+        });
+        let status: ServerStatus = serde_json::from_str(MEMORY_ANSWER).unwrap();
+        main.update(cx, |main, cx| {
+            let status = Box::new(status);
+            let number = main.feed_number;
+            main.take_reading(number, Reading::Status { at: 0.0, status }, cx);
+        });
+        (main, cx)
+    }
+
+    /// The menu bar item's menu says what the header says of the server, gives
+    /// the GPU memory in use as Overview's tile does, and stops the server
+    /// that serves.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn the_menu_shows_the_server_and_its_memory(cx: &mut TestAppContext) {
+        let (main, cx) = open_memory_window(cx);
+        let state = main.read_with(cx, |main, _| main.describe_menu_state());
+        assert_eq!(
+            state,
+            MenuState {
+                state: "Serving".into(),
+                detail: "0 running · 0 waiting".into(),
+                memory: Some("48.0 of 96.0 GiB".into()),
+                run_title: "Stop server",
+                run_acts: true,
+            }
+        );
+    }
+
+    /// A click on the menu's GPU memory shows the window's Memory tab.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_menu_click_on_the_memory_shows_its_tab(cx: &mut TestAppContext) {
+        let (main, cx) = open_memory_window(cx);
+        main.update_in(cx, |main, window, cx| {
+            main.follow_menu_command(MenuCommand::OpenMemory, window, cx);
+        });
+        let tab = main.read_with(cx, |main, _| main.tab.name());
+        assert_eq!(tab, "Memory");
     }
 
     /// A click on the main window outside the log's search field ends the
