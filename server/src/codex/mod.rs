@@ -6,9 +6,10 @@
 //! Codex has defaults for a model without catalog metadata. It assumes a
 //! context window of 272,000 tokens. It caps `model_context_window` there. It
 //! offers no `apply_patch` tool to such a model. The catalog gives each
-//! served text model its served context and Codex's reasoning levels. The
-//! server maps each level to that model family's thinking effort. The catalog
-//! also gives Codex's own instructions and the `apply_patch` tool. Every
+//! served text model its served context and Codex's reasoning levels.
+//! deepseek-recipe turns each level into DeepSeek's thinking effort, and the
+//! server turns it into Inkling-2-Mini's. The catalog also gives Codex's own
+//! instructions and the `apply_patch` tool. Every
 //! catalog entry must carry instructions. Codex rejects a catalog in which an
 //! entry has none.
 
@@ -16,7 +17,6 @@ pub mod search;
 
 use serde_json::{Value, json};
 
-use crate::chat::deepseek::{EFFORT_HIGH, EFFORT_LOW, EFFORT_MAX};
 use crate::chat::inkling2;
 
 /// Codex's instructions for a model without its own: `prompt.md` of Codex
@@ -26,8 +26,9 @@ pub const INSTRUCTIONS: &str = include_str!("../../assets/codex/prompt.md");
 
 /// A served model family's reasoning effort settings for Codex's catalog.
 pub enum CatalogReasoning {
-    /// DeepSeek V4.1 reasoning effort (1 to 100, or None when thinking is off).
-    DeepSeek(Option<u32>),
+    /// Whether a DeepSeek V4.1 model thinks when a request gives no effort.
+    /// deepseek-recipe then thinks at high effort.
+    DeepSeek(bool),
     /// Inkling-2-Mini reasoning effort in 0.0..=0.99.
     Inkling2(f64),
 }
@@ -42,19 +43,6 @@ pub struct CatalogModel<'a> {
     pub context_window: usize,
     /// The model family's default reasoning effort and supported levels.
     pub reasoning: CatalogReasoning,
-}
-
-/// Chooses Codex's reasoning level for a DeepSeek effort.
-/// No effort gives "none". An effort of 50 or less gives "low".
-/// An effort of 100 or more gives "max". Any other effort gives "high".
-/// The server reads these levels back as the efforts 50, 75 and 100.
-fn choose_reasoning_level(effort: Option<u32>) -> &'static str {
-    match effort {
-        None => "none",
-        Some(effort) if effort <= EFFORT_LOW => "low",
-        Some(effort) if effort >= EFFORT_MAX => "max",
-        Some(_) => "high",
-    }
 }
 
 /// Chooses Codex's reasoning level for an Inkling-2-Mini effort in 0.0..=0.99.
@@ -77,13 +65,14 @@ fn choose_inkling2_reasoning_level(effort: f64) -> &'static str {
 /// Builds the catalog entry of `model` in the form of Codex's `ModelInfo`.
 pub fn build_catalog_entry(model: &CatalogModel) -> Value {
     let (default_level, supported_levels) = match model.reasoning {
-        CatalogReasoning::DeepSeek(effort) => (
-            choose_reasoning_level(effort),
+        CatalogReasoning::DeepSeek(is_thinking_on) => (
+            if is_thinking_on { "high" } else { "none" },
+            // The levels that give DeepSeek V4.1 different efforts.
             json!([
                 {"effort": "none", "description": "Thinking off"},
-                {"effort": "low", "description": format!("DeepSeek reasoning effort {EFFORT_LOW}")},
-                {"effort": "high", "description": format!("DeepSeek reasoning effort {EFFORT_HIGH}")},
-                {"effort": "max", "description": format!("DeepSeek reasoning effort {EFFORT_MAX}")},
+                {"effort": "low", "description": "Low reasoning effort"},
+                {"effort": "high", "description": "High reasoning effort"},
+                {"effort": "max", "description": "Maximum reasoning effort"},
             ]),
         ),
         CatalogReasoning::Inkling2(effort) => (
@@ -159,7 +148,7 @@ mod tests {
             model_id: "deepseek-v4.1-flash",
             display_name: "DeepSeek V4.1 Flash (eremite)",
             context_window: 1_048_576,
-            reasoning: CatalogReasoning::DeepSeek(Some(75)),
+            reasoning: CatalogReasoning::DeepSeek(true),
         }]);
         let entry = &catalog["models"][0];
         assert_eq!(entry["slug"], "deepseek-v4.1-flash");
@@ -192,13 +181,14 @@ mod tests {
     }
 
     #[test]
-    fn efforts_become_the_levels_the_server_reads_back() {
-        assert_eq!(choose_reasoning_level(None), "none");
-        assert_eq!(choose_reasoning_level(Some(50)), "low");
-        assert_eq!(choose_reasoning_level(Some(30)), "low");
-        assert_eq!(choose_reasoning_level(Some(75)), "high");
-        assert_eq!(choose_reasoning_level(Some(62)), "high");
-        assert_eq!(choose_reasoning_level(Some(100)), "max");
+    fn a_deepseek_model_that_does_not_think_by_default_defaults_to_none() {
+        let catalog = build_catalog([CatalogModel {
+            model_id: "deepseek-v4.1-flash",
+            display_name: "DeepSeek V4.1 Flash (eremite)",
+            context_window: 1_048_576,
+            reasoning: CatalogReasoning::DeepSeek(false),
+        }]);
+        assert_eq!(catalog["models"][0]["default_reasoning_level"], "none");
     }
 
     #[test]

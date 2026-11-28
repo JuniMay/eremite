@@ -208,7 +208,6 @@ mod request_tests {
                 seed: Some(73),
             },
             is_thinking_on: false,
-            effort: deepseek::EFFORT_HIGH,
         };
         let body = json!({"messages": [{"role": "user", "content": "Hi"}], "top_k": 31});
         let prepared = deepseek::prepare_request(
@@ -238,7 +237,6 @@ mod request_tests {
                 seed: None,
             },
             is_thinking_on: false,
-            effort: deepseek::EFFORT_HIGH,
         };
         let mut accepted = Vec::new();
         for (key, value) in [
