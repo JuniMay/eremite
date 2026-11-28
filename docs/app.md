@@ -229,16 +229,25 @@ the pointer is on it.
 
 The footer's Settings opens the Settings window, or brings it forward. Its
 Server page shows the server's settings from the settings file that the app
-reads (`docs/server.md`, Settings). Its group Serving holds the address, the
-port and the API key file.
+reads (`docs/server.md`, Settings), in four groups:
+
+- Serving: the address, the port and the API key file;
+- Memory: the memory for all models and the reserve for other programs, in
+  GiB;
+- Saved states: the SSD space for states in GiB, their folder, the tokens
+  from which a state is saved, and the seconds after which an idle model
+  unloads;
+- Waits: the longest wait for the GPU and the longest step of a request, in
+  seconds, and the most requests that wait for one model.
 
 Each field saves its setting to the file when its editing ends: at Return,
 or when the focus leaves it, as when another field or the page takes a
 click. The file keeps its other keys in their order. An empty field removes
 its key, so that the server's default holds, and shows "default"; a port
-cannot be empty. A text that does not read as its setting turns its field's
-outline red, says at the page's top what it must be, and saves nothing. The
-server reads the file when it starts.
+cannot be empty. A text that does not read as its setting, such as a number
+past the server's range or an address that is not IPv4 or localhost, turns
+its field's outline red, says at the page's top what it must be, and saves
+nothing. The server reads the file when it starts.
 
 A text field edits one line. The arrows move the caret, and with Shift they
 select; Command with the arrows, Home and End go to the ends; Command A, C,
