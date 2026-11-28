@@ -11,9 +11,12 @@ publish = false
 eremite-status-view = { path = "../status-view" }
 # The channel that carries the feed's readings to the window.
 futures = "0.3"
-# The server's settings file and its status.
+# The server's settings file and its status. preserve_order: the settings
+# file keeps its keys in their order when the app saves a change.
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+# The characters of a text field: whole graphemes, as the system counts them.
+unicode-segmentation = "1"
 # The requests to the server: plain HTTP to the server's own address, so no
 # TLS.
 ureq = { version = "3", default-features = false }

@@ -176,6 +176,9 @@ pub const CONTROL_HEIGHT: Pixels = px(26.0);
 pub const BUTTON_HEIGHT: Pixels = px(28.0);
 /// The size of most text.
 pub const TEXT_SIZE: Pixels = px(12.0);
+/// The family of text that reads letter by letter, such as a session's text,
+/// a tag or a path: a monospaced font that macOS has.
+pub const CODE_FONT: &str = "Menlo";
 /// The size of the footer's line and of small labels and figures.
 pub const SMALL_TEXT_SIZE: Pixels = px(11.5);
 /// The width of the dot before the server's state in the header.

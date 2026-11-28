@@ -225,5 +225,24 @@ panel, and the tree takes the rest: the panel keeps room for its header, and
 the tree for its labels and some of its runs. A line shows on the edge while
 the pointer is on it.
 
-The other tabs' views and the footer's buttons are not built yet: each view
-says so, or why the server gives no status.
+## Settings
+
+The footer's Settings opens the Settings window, or brings it forward. Its
+Server page shows the server's settings from the settings file that the app
+reads (`docs/server.md`, Settings). Its group Serving holds the address, the
+port and the API key file.
+
+Each field saves its setting to the file when its editing ends: at Return,
+or when the focus leaves it, as when another field or the page takes a
+click. The file keeps its other keys in their order. An empty field removes
+its key, so that the server's default holds, and shows "default"; a port
+cannot be empty. A text that does not read as its setting turns its field's
+outline red, says at the page's top what it must be, and saves nothing. The
+server reads the file when it starts.
+
+A text field edits one line. The arrows move the caret, and with Shift they
+select; Command with the arrows, Home and End go to the ends; Command A, C,
+X and V select all, copy, cut and paste. Input methods compose text, and
+Control Command Space opens the character palette.
+
+Library and the footer's Stop server are not built yet: Library says so.

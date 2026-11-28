@@ -12,7 +12,9 @@ mod motion;
 mod overview;
 mod session_panel;
 mod settings;
+mod settings_window;
 mod text;
+mod text_field;
 mod theme;
 mod tooltip;
 mod window;
@@ -37,10 +39,13 @@ const WINDOW_MIN_HEIGHT: f32 = 560.0;
 /// server of the settings file that the command line names after --config,
 /// else the server's default settings file.
 fn open_main_window(cx: &mut App) {
+    text_field::bind_text_field_keys(cx);
     let arguments: Vec<String> = std::env::args().collect();
-    let settings = settings::find_settings_path(&arguments)
+    let path = settings::find_settings_path(&arguments);
+    let settings = path
+        .as_deref()
         .ok_or_else(|| "no settings file: HOME is not set".to_string())
-        .and_then(|path| settings::read_server_settings(&path));
+        .and_then(settings::read_server_settings);
     let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -55,8 +60,10 @@ fn open_main_window(cx: &mut App) {
         }),
         ..Default::default()
     };
-    cx.open_window(options, |_, cx| cx.new(|cx| MainWindow::new(settings, cx)))
-        .expect("the window opens");
+    cx.open_window(options, |_, cx| {
+        cx.new(|cx| MainWindow::new(settings, path, cx))
+    })
+    .expect("the window opens");
     cx.activate(true);
 }
 
