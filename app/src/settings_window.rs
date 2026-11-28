@@ -373,8 +373,9 @@ impl SettingsWindow {
                 }
             });
             subscriptions.push(cx.subscribe(&field, move |view, field, event, cx| {
-                let TextFieldEvent::Committed(text) = event;
-                view.save_field(spec, &field, text, cx);
+                if let TextFieldEvent::Committed(text) = event {
+                    view.save_field(spec, &field, text, cx);
+                }
             }));
             rows.push(SettingRow { spec, field });
         }

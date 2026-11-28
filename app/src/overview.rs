@@ -1,24 +1,32 @@
-//! The Overview tab: the work and the memory of the whole system, and the
-//! requests that run or wait. Its figures are the terminal UI's Overview's,
-//! from the same samples.
+//! The Overview tab: the work and the memory of the whole system, the
+//! requests that run or wait, and the server's log. Its figures are the
+//! terminal UI's Overview's, from the same samples.
 
 use eremite_status_view::samples::{
     CHART_COLUMNS, Sample, Samples, find_gpu_busy_since_start, find_ssd_read_since_start,
 };
 use eremite_status_view::status::{Activity, ModelStatus, Request};
 use gpui::{
-    AnyElement, Bounds, FontWeight, IntoElement, ParentElement, Pixels, SharedString, Styled,
-    canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    AnyElement, Bounds, Context, FontWeight, IntoElement, ParentElement, Pixels, SharedString,
+    Styled, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::bar::{BarPart, PartLabel, render_bar, render_labeled_bar};
 use crate::chart::find_column_edge;
 use crate::feed::ServerStatus;
+use crate::log_view::{LogView, render_log};
 use crate::text::{format_count, format_gib, format_percent, section_label};
 use crate::theme;
 
-/// Returns the Overview of `status`, with the figures of `samples`.
-pub fn render_overview(status: &ServerStatus, samples: &Samples) -> AnyElement {
+/// Returns the Overview of `status`, with the figures of `samples` and the
+/// window's log, which a click changes through `log_of` in the window's view
+/// `V`.
+pub fn render_overview<V: 'static>(
+    status: &ServerStatus,
+    samples: &Samples,
+    log: (&LogView, fn(&mut V) -> &mut LogView),
+    cx: &mut Context<V>,
+) -> AnyElement {
     let statuses: Vec<ModelStatus> = status.models.iter().map(|m| m.status.clone()).collect();
     div()
         .flex_1()
@@ -54,6 +62,7 @@ pub fn render_overview(status: &ServerStatus, samples: &Samples) -> AnyElement {
         )
         .child(section_label("Requests"))
         .child(render_requests(status, samples))
+        .child(render_log(status, log, cx))
         .into_any_element()
 }
 
@@ -70,6 +79,9 @@ const COLUMN_WIDTHS: [f32; 7] = [56.0, 150.0, 88.0, 96.0, 234.0, 90.0, 106.0];
 const PROGRESS_COLUMN: usize = 4;
 /// The height of the requests' header row.
 const HEAD_HEIGHT: f32 = 22.0;
+/// The request rows that show before the list scrolls, so that the log
+/// under it keeps its room.
+const REQUEST_ROWS_SHOWN: f32 = 5.0;
 /// The height of a request's status.
 const STATUS_HEIGHT: f32 = 20.0;
 
@@ -107,8 +119,10 @@ fn render_requests(status: &ServerStatus, samples: &Samples) -> impl IntoElement
     div()
         .id("requests")
         .debug_selector(|| "requests".into())
-        .flex_1()
-        .min_h_0()
+        .flex_none()
+        .max_h(px(
+            HEAD_HEIGHT + REQUEST_ROWS_SHOWN * f32::from(theme::ROW_HEIGHT)
+        ))
         .overflow_y_scroll()
         .flex()
         .flex_col()
@@ -512,4 +526,107 @@ fn render_states_tile(status: &ServerStatus) -> impl IntoElement {
         render_labeled_bar("states", parts, labels, Some(left), theme::SPARK_HEIGHT)
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eremite_status_view::samples::Windows;
+
+    /// The width of the tests' Overview: the narrowest window's.
+    const VIEW_WIDTH: f32 = 860.0;
+    /// The windows of the tests' samples: one sample a second.
+    const WINDOWS: Windows = Windows {
+        now: 2.0,
+        recent: 10.0,
+        history: 120.0,
+    };
+
+    /// A view of Overview's requests in the narrowest window, between the
+    /// view's margins.
+    struct Requests(ServerStatus, Samples);
+
+    impl gpui::Render for Requests {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(VIEW_WIDTH))
+                .px(theme::MARGIN)
+                .flex()
+                .flex_col()
+                .child(render_requests(&self.0, &self.1))
+        }
+    }
+
+    /// In the narrowest window, every row of the requests ends within the
+    /// list, so that no column is cut off, and each cell holds its text whole.
+    #[gpui::test]
+    fn the_requests_fit_the_narrowest_window(cx: &mut gpui::TestAppContext) {
+        let status: ServerStatus = serde_json::from_str(
+            r#"{"models": [
+                {"id": "deepseek-v4.1-flash", "kind": "chat", "status": {"requests": [
+                    {"request": 12345, "status": "decoding", "session": 1234,
+                     "prompt_tokens": 50000, "generated_tokens": 12345}]}},
+                {"id": "d1-2b", "kind": "decision", "status": {
+                    "requests": [{"request": 12346, "status": "prefill", "session": 1235,
+                                  "prompt_tokens": 123456}],
+                    "engine_counters": {"layers": 43, "prefill_layer": 31}}},
+                {"id": "minimax-h3-image", "kind": "image", "status": {
+                    "requests": [{"request": 12347, "status": "generating",
+                                  "images_requested": 4, "generated_images": 1}],
+                    "engine_counters": {"image_step": 12, "image_steps_total": 30}}}]}"#,
+        )
+        .expect("the server's form");
+        let (_, cx) = cx.add_window_view(|_, _| Requests(status, Samples::new(WINDOWS)));
+        let list = cx.debug_bounds("requests").expect("the requests showed");
+        for last in [
+            "requests-head-6",
+            "request-12345-6",
+            "request-12346-6",
+            "request-12347-6",
+        ] {
+            let cell = cx.debug_bounds(last).expect(last);
+            assert!(
+                cell.right() <= list.right(),
+                "{last} ends at {:?}, past the list's edge at {:?}",
+                cell.right(),
+                list.right()
+            );
+        }
+        let (bold, plain) = (FontWeight::SEMIBOLD, FontWeight::NORMAL);
+        // The model's dot and the space after it, before its id.
+        let dot = theme::DOT_SIZE + px(6.0);
+        // The progress bar and the space after it, before its words.
+        let bar = theme::PROGRESS_WIDTH + px(10.0);
+        // Each cell, the text that it shows, that text's weight, and the room
+        // before the text in the cell.
+        let cells = [
+            ("request-12345-0", "#12345", bold, px(0.0)),
+            ("request-12345-1", "deepseek-v4.1-flash", plain, dot),
+            ("request-12347-1", "minimax-h3-image", plain, dot),
+            ("request-12345-2", "session 1234", plain, px(0.0)),
+            ("request-12346-4", "layer 31 of 43", plain, bar),
+            ("request-12347-4", "step 12 of 30", plain, bar),
+            ("request-12345-6", "12,345 tokens", plain, px(0.0)),
+            ("request-12346-6", "123,456 tokens", plain, px(0.0)),
+            ("request-12347-6", "1 of 4 images", plain, px(0.0)),
+        ];
+        for (selector, shown, weight, before) in cells {
+            let cell = cx.debug_bounds(selector).expect(selector);
+            let whole = cx.update(|window, _| {
+                let mut style = window.text_style();
+                style.font_weight = weight;
+                let runs = [style.to_run(shown.len())];
+                window
+                    .text_system()
+                    .shape_line(SharedString::from(shown), theme::TEXT_SIZE, &runs, None)
+                    .width
+            });
+            assert!(
+                cell.size.width >= before + whole,
+                "{selector}: {:?} of room for {:?}",
+                cell.size.width,
+                before + whole
+            );
+        }
+    }
 }

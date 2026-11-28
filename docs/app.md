@@ -26,7 +26,10 @@ Once a sample of the history charts, as the terminal UI does, the app asks
 the answer to the samples that the views draw. It reads a model's status, and
 computes its figures, with the terminal UI's own code (`status-view/`). Until
 the server answers, a sample is `tui_history_window` over the charts' 120
-columns; after, the app takes the server's `sample_seconds`.
+columns; after, the app takes the server's `sample_seconds`. After each status,
+it asks `GET /v1/log` for the log lines that it has not read, and keeps as many
+of the newest as the server keeps; after the server starts again, it keeps only
+the new run's.
 
 ## The window
 
@@ -56,8 +59,8 @@ with their edges on whole points, so that no seam shows between them.
 
 ## Overview
 
-Overview shows the work and the memory of the whole system, and the requests
-that run or wait, with the terminal UI's figures:
+Overview shows the work and the memory of the whole system, the requests that
+run or wait, and the server's log, with the terminal UI's figures:
 
 - GPU busy: the share of the models' decoding time in which the GPU was busy;
   and SSD read: the GB per second that the server read from the SSD. Each tile
@@ -76,7 +79,19 @@ that run or wait, with the terminal UI's figures:
   layer or the step of all), its speed and its amount. Every status has the
   same width, so the progress bars line up. The progress takes the room that
   the other columns leave, so that every column shows in the narrowest window.
-  The list scrolls.
+  Five rows show, and the list scrolls past them.
+- Log: the server's log lines, the newest at the bottom, each with its time,
+  what it is about (a model's id in a shade of its color, or "server") and its
+  text, which wraps onto more lines where it is longer than the row. Chips
+  choose whose lines show: all, one model's
+  or the server's own; when they do not all fit, their row scrolls sideways
+  with round arrows at its ends, as the Models tab's chips do. A search
+  field keeps the lines that contain its text,
+  in any case. The search field is round, filled gray until it edits, with a
+  magnifier at its left and, while it holds text, a button that clears it.
+  A click elsewhere in the window ends its editing.
+  While the list shows its newest line, it follows the new ones; after a
+  scroll up, it stays where it is.
 
 GPU busy and SSD read show the history window under their figures, as
 columns, one a sample, the newest at the right. The bars of GPU memory and

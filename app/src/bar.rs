@@ -163,3 +163,42 @@ pub fn render_bar(
     }
     .children(runs)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Context, Render, TestAppContext, Window};
+
+    /// The width of the tests' bar.
+    const BAR_WIDTH: f32 = 200.0;
+    /// The height of the tests' bar.
+    const BAR_HEIGHT: f32 = 24.0;
+
+    /// A view of one bar with one part of the share that it holds.
+    struct OneBar(f64);
+
+    impl Render for OneBar {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let part = BarPart {
+                share: self.0,
+                color: theme::ACCENT,
+                tip: None,
+            };
+            let bar = render_bar("bar", vec![part], None, px(BAR_HEIGHT));
+            div().w(px(BAR_WIDTH)).child(bar)
+        }
+    }
+
+    /// A part keeps its round left end however small its share: what draws it
+    /// is never narrower than the bar is tall.
+    #[gpui::test]
+    fn a_small_part_keeps_its_round_end(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| OneBar(0.005));
+        let part = cx.debug_bounds("bar-part-0").expect("the part showed");
+        assert!(
+            part.size.width >= px(BAR_HEIGHT),
+            "the part is drawn {:?} wide",
+            part.size.width
+        );
+    }
+}

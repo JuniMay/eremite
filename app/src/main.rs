@@ -3,9 +3,11 @@
 
 mod bar;
 mod chart;
+mod chip_row;
 mod feed;
 mod history;
 mod jobs;
+mod log_view;
 mod memory;
 mod models;
 mod motion;
@@ -60,8 +62,8 @@ fn open_main_window(cx: &mut App) {
         }),
         ..Default::default()
     };
-    cx.open_window(options, |_, cx| {
-        cx.new(|cx| MainWindow::new(settings, path, cx))
+    cx.open_window(options, |window, cx| {
+        cx.new(|cx| MainWindow::new(settings, path, window, cx))
     })
     .expect("the window opens");
     cx.activate(true);
