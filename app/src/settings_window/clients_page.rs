@@ -57,11 +57,9 @@ const PROFILE_BEGIN: &str =
     "# Begin eremite: Codex with eremite's Codex home, as eremite's app writes it.";
 /// The line that ends eremite's block in a shell profile.
 const PROFILE_END: &str = "# End eremite";
-/// The height of the command's box: a little more than a field's, for its
-/// copy button.
-const COMMAND_HEIGHT: f32 = 26.0;
-/// The border of the command's box: a text field's.
-const COMMAND_BORDER: u32 = 0x00000029;
+/// The room between the launch function's box and its copy button, at the
+/// box's top right corner.
+const COPY_INSET: f32 = 4.0;
 /// The environment variable from which Codex reads the server's API key.
 const KEY_VARIABLE: &str = "EREMITE_API_KEY";
 /// The width of the field of the new home's folder.
@@ -487,18 +485,19 @@ fn quote_shell(path: &str) -> String {
     format!("{home}'{}'", rest.replace('\'', "'\\''"))
 }
 
-/// Returns the command that starts Codex with the new home at `home`. With
-/// `key_file`, the server's API key file, the command reads the key from it,
-/// so that the command holds no key.
-pub(super) fn write_launch_line(home: &str, key_file: Option<&str>) -> String {
-    let home = quote_shell(home);
-    match key_file {
-        Some(file) => format!(
-            "{KEY_VARIABLE}=\"$(cat {})\" CODEX_HOME={home} codex",
-            quote_shell(file)
-        ),
-        None => format!("CODEX_HOME={home} codex"),
+/// Returns the shell function that starts Codex with the new home at `home`,
+/// with the function's own arguments for Codex: one setting to a line, as
+/// the page shows it and the shell profile takes it. With `key_file`, the
+/// server's API key file, the function reads the key from it, so that it
+/// holds no key.
+pub(super) fn write_launch_function(home: &str, key_file: Option<&str>) -> String {
+    let mut lines = Vec::new();
+    if let Some(file) = key_file {
+        lines.push(format!("{KEY_VARIABLE}=\"$(cat {})\"", quote_shell(file)));
     }
+    lines.push(format!("CODEX_HOME={}", quote_shell(home)));
+    lines.push("codex \"$@\"".to_string());
+    format!("{LAUNCH_FUNCTION}() {{\n  {}\n}}", lines.join(" \\\n  "))
 }
 
 /// Returns the ids of the chat models among `served`: the models that Codex
@@ -578,12 +577,6 @@ pub(super) fn find_shell_profile(shell: &str, home: &Path) -> Option<PathBuf> {
         "bash" => Some(home.join(".bash_profile")),
         _ => None,
     }
-}
-
-/// Returns the shell function that runs `line`, the command that starts
-/// Codex with the new home, with the function's own arguments for Codex.
-pub(super) fn write_launch_function(line: &str) -> String {
-    format!("{LAUNCH_FUNCTION}() {{ {line} \"$@\"; }}")
 }
 
 /// Returns `profile`, a shell profile's text, with eremite's block holding
@@ -902,13 +895,13 @@ impl SettingsWindow {
         let Some(codex) = &mut self.codex else {
             return;
         };
-        let line = write_launch_line(codex.home_text.trim(), codex.key_file.as_deref());
+        let function = write_launch_function(codex.home_text.trim(), codex.key_file.as_deref());
         let name = profile
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         codex.outcome = Some(
-            add_to_profile(profile, &write_launch_function(&line))
+            add_to_profile(profile, &function)
                 .map(|()| format!("Added {LAUNCH_FUNCTION} to ~/{name}: a new shell has it"))
                 .map_err(|why| format!("Shell profile: {why}")),
         );
@@ -1086,37 +1079,22 @@ impl SettingsWindow {
                 search.into_any_element(),
             ],
         );
-        let line = write_launch_line(codex.home_text.trim(), codex.key_file.as_deref());
-        let copied = line.clone();
+        let function = write_launch_function(codex.home_text.trim(), codex.key_file.as_deref());
+        let copied = function.clone();
         let copy = render_icon_button("codex-copy", "icons/copy.svg")
             .on_hover(show_on_hover("Copy"))
             .on_click(move |_: &ClickEvent, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
             });
-        // The command reads as a field does, with its copy button inside.
-        let command = div()
-            .flex_1()
-            .min_w_0()
-            .h(px(COMMAND_HEIGHT))
-            .pl_2p5()
-            .pr_0p5()
-            .flex()
-            .items_center()
-            .gap_1()
-            .rounded(px(CODE_RADIUS))
-            .bg(rgb(theme::GROUND))
-            .border_1()
-            .border_color(rgba(COMMAND_BORDER))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(theme::CODE_FONT)
-                    .text_size(theme::SMALL_TEXT_SIZE)
-                    .child(SharedString::from(line)),
-            )
-            .child(copy);
+        // The function, whole, in a box as large as it takes, with its copy
+        // button at the box's top right.
+        let command = div().relative().child(render_code(function)).child(
+            div()
+                .absolute()
+                .top(px(COPY_INSET))
+                .right(px(COPY_INSET))
+                .child(copy),
+        );
         let shell = std::env::var("SHELL").unwrap_or_default();
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let profile = home.and_then(|home| find_shell_profile(&shell, &home));
@@ -1140,18 +1118,19 @@ impl SettingsWindow {
             .child(
                 div()
                     .px_2p5()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::INK_SECONDARY))
-                    .child("Start Codex with"),
-            )
-            .child(
-                div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_2()
-                    .child(command)
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::INK_SECONDARY))
+                            .child(format!("Start Codex with {LAUNCH_FUNCTION}")),
+                    )
                     .children(add.map(|add| div().flex_none().child(add))),
-            );
+            )
+            .child(command);
         let outcome = codex.outcome.as_ref().map(|outcome| {
             let (text, ink) = match outcome {
                 Ok(done) => (done.clone(), theme::INK_SECONDARY),
@@ -1511,10 +1490,10 @@ trust_level = "trusted"
             Some(home.join(".bash_profile"))
         );
         assert_eq!(find_shell_profile("/bin/fish", home), None);
-        let function = write_launch_function("CODEX_HOME=~/.codex-eremite codex");
+        let function = write_launch_function("~/.codex-eremite", None);
         assert_eq!(
             function,
-            "codex-eremite() { CODEX_HOME=~/.codex-eremite codex \"$@\"; }"
+            "codex-eremite() {\n  CODEX_HOME=~/.codex-eremite \\\n  codex \"$@\"\n}"
         );
         let first = write_profile_block("export A=1", &function);
         assert!(first.starts_with("export A=1\n\n# Begin eremite"));
@@ -1542,14 +1521,11 @@ trust_level = "trusted"
     }
 
     #[test]
-    fn the_launch_line_reads_the_key_from_its_file() {
+    fn the_launch_function_reads_the_key_from_its_file() {
         assert_eq!(
-            write_launch_line("~/.codex-eremite", None),
-            "CODEX_HOME=~/.codex-eremite codex"
-        );
-        assert_eq!(
-            write_launch_line("~/My Home", Some("~/.config/eremite/api-key")),
-            "EREMITE_API_KEY=\"$(cat ~/.config/eremite/api-key)\" CODEX_HOME=~/'My Home' codex"
+            write_launch_function("~/My Home", Some("~/.config/eremite/api-key")),
+            "codex-eremite() {\n  EREMITE_API_KEY=\"$(cat ~/.config/eremite/api-key)\" \\\n  \
+             CODEX_HOME=~/'My Home' \\\n  codex \"$@\"\n}"
         );
         let model = |id: &str, kind| ServedModel {
             id: id.into(),

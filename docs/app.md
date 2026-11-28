@@ -355,19 +355,19 @@ only eremite's lines into its config.toml.
   Codex offers the image tool while the provider sends the
   `x-openai-actor-authorization` header, unless `image_generation` is
   false.
-- Start Codex with: the command that starts Codex with the home, in a
-  box that reads as a field, with a copy button inside it. The command
-  reads the API key from the server's key file, when the settings file
-  names one; the config.toml names only the key's variable,
-  `EREMITE_API_KEY`. Add to shell profile writes the shell function
-  `codex-eremite`, which runs the command with Codex's own arguments, into
-  the profile of the shell that `SHELL` names: `~/.zshrc` for zsh, or
-  `~/.bash_profile` for bash, which a Mac's terminals start as a login
-  shell. The function sits in a block between two marked lines, which the
-  button writes again in its place; the profile's other lines stay as they
-  are. A line over the page says what Set up or the button did, or why
-  the page cannot write the home's config.toml: a choice that failed, or a
-  file without eremite's provider.
+- Start Codex with codex-eremite: the shell function `codex-eremite`, which
+  starts Codex with the home and Codex's own arguments, whole, one
+  setting to a line, on a light shade with a copy button at its top right.
+  The function reads the API key from the server's key file, when the
+  settings file names one; the config.toml names only the key's variable,
+  `EREMITE_API_KEY`. Add to shell profile, beside the title, writes the
+  same function into the profile of the shell that `SHELL` names:
+  `~/.zshrc` for zsh, or `~/.bash_profile` for bash, which a Mac's
+  terminals start as a login shell. The function sits in a block between
+  two marked lines, which the button writes again in its place; the
+  profile's other lines stay as they are. A line over the page says what
+  Set up or the button did, or why the page cannot write the home's
+  config.toml: a choice that failed, or a file without eremite's provider.
 - config.toml: the file as Set up leaves it, on a light shade: the home's
   file with eremite's lines, or a new home's file.
 
