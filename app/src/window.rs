@@ -3,7 +3,7 @@
 //! address and the buttons that act on the server.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -13,9 +13,8 @@ use eremite_status_view::status::Activity;
 use futures::StreamExt;
 use gpui::{
     AnyElement, ClickEvent, Context, DispatchPhase, Div, FocusHandle, FontWeight, IntoElement,
-    MouseDownEvent, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, Render, ScrollHandle,
-    SharedString, Size, Stateful, Styled, Subscription, Task, Window, WindowHandle, canvas, div,
-    prelude::*, rgb, rgba,
+    MouseDownEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString, Size, Stateful,
+    Styled, Subscription, Task, Window, WindowHandle, canvas, div, prelude::*, rgb, rgba,
 };
 
 use crate::feed::{
@@ -38,7 +37,7 @@ use crate::settings_window::{SettingsWindow, open_settings_window};
 use crate::text::{render_message, section_label};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme;
-use crate::tooltip::{hide_tooltip, note_pointer_move, render_tooltips};
+use crate::tooltip::{hide_tooltip, render_pointer_watch, render_tooltips};
 use eremite_status_view::session::SessionText;
 
 /// What the log's search field shows while it is empty.
@@ -403,6 +402,12 @@ impl MainWindow {
         }
     }
 
+    /// Returns the folder under which the catalog's models lie, as the
+    /// Library found it, if it found one.
+    pub fn find_models_folder(&self) -> Option<PathBuf> {
+        self.library.folder().map(Path::to_path_buf)
+    }
+
     /// Returns the models that the server serves, as its latest status gives
     /// them; none before the server answered.
     pub fn list_served_models(&self) -> &[ServedModel] {
@@ -604,11 +609,7 @@ impl MainWindow {
         // The Library reads the catalog and the disk, so it shows whether or
         // not the server runs.
         if self.tab == Tab::Library {
-            return library::render_library(
-                &self.library,
-                (find_library, restart_from_library),
-                cx,
-            );
+            return library::render_library(&self.library, find_library, cx);
         }
         if let (None, Some(status), Some(samples)) = (&self.trouble, &self.status, &self.samples) {
             match self.tab {
@@ -866,30 +867,6 @@ fn render_press_watch(focus: FocusHandle) -> impl IntoElement {
     .size_full()
 }
 
-/// Returns an element that hears every move of the pointer in the window,
-/// and the pointer leaving it, for the tooltips. It listens to the window
-/// itself, so the elements that block the pointer cannot hide a move from it.
-fn render_pointer_watch() -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        |_, _, window, _| {
-            window.on_mouse_event(|_: &MouseMoveEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble {
-                    note_pointer_move(window, cx);
-                }
-            });
-            window.on_mouse_event(|_: &MouseExitEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble {
-                    hide_tooltip(cx);
-                    window.refresh();
-                }
-            });
-        },
-    )
-    .absolute()
-    .size_full()
-}
-
 /// Returns what the Models tab chose, in `window`.
 fn find_models_choice(window: &mut MainWindow) -> &mut ModelsChoice {
     &mut window.models
@@ -903,12 +880,6 @@ fn find_log(window: &mut MainWindow) -> &mut LogView {
 /// Returns the Library tab's state in `window`, which its clicks change.
 fn find_library(window: &mut MainWindow) -> &mut LibraryView {
     &mut window.library
-}
-
-/// Starts the server of `window` again, as the Library's Restart server
-/// asks after Serve changed the settings file.
-fn restart_from_library(window: &mut MainWindow, cx: &mut Context<MainWindow>) {
-    window.restart_server(cx);
 }
 
 /// Returns a footer button named `id`, with `label` in `ink` inside an
@@ -961,7 +932,7 @@ impl Render for MainWindow {
             .child(self.render_footer(cx))
             .child(render_press_watch(self.focus.clone()))
             .child(render_pointer_watch())
-            .children(render_tooltips(cx))
+            .children(render_tooltips(window, cx))
     }
 }
 

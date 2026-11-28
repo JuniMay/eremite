@@ -55,7 +55,8 @@ when the pointer moves again. The pointer has stopped once it stays still
 for longer than the longest gap between its moves since it last stopped, or,
 until two moves tell a gap, for a tooltip's fade: a slow hand's moves come
 further apart than the frames, so a frame without a move does not end a move.
-Each view's first row sits a gap below the tabs.
+A tooltip shows in the window that the pointer stopped in, the Settings
+window too, and in no other. Each view's first row sits a gap below the tabs.
 
 Changes fade rather than jump, over 150 ms: a view fades in when its tab is
 chosen, and a session's text when it arrives. A tab, a chip, a session's
@@ -269,10 +270,18 @@ the window's title name it. The Server page holds four groups:
   seconds, and the most requests that wait for one model.
 
 The Models page lists the settings file's models at its left: each one's dot
-in its color, its name and, while the server answers, what it does, or "not
-served" for an entry that the server does not serve. A click on a model
-shows its settings at the right, under its name and its checkpoint's folder,
-in up to five groups:
+in its color, its name and, while the server answers, what it does, or
+"served at the next start" for an entry that the server does not serve yet.
+After them come the catalog's models whose parts lie in the models folder
+(Library) and that the file does not serve: each with a ring and "not
+served". A click on a model shows its name and its checkpoint's folder at
+the right, with its Serve switch. The switch is on, in the accent, while an
+entry of the file names the model's folder. Turning it on adds the catalog's
+entry, its paths under the models folder; turning it off removes the entry.
+An entry that holds settings that the catalog's does not, or that names no
+model of the catalog, turns the switch red at a first click and goes at a
+second. The knob slides over 150 ms. A served model's settings show under
+its heading, in up to five groups:
 
 - Model: the name that requests give, and the file of experts that replace
   the checkpoint's;
@@ -399,16 +408,7 @@ checkpoint's index among them names; with only some of them, the row gives
 the bytes found. The Library reads the disk when the app starts and each
 time its tab is chosen.
 
-The catalog also gives, for each model that the server can serve from a
-family's parts, the parts that it needs and its entry in the settings file;
-a server test reads each entry as a model's entry. The model's Serve switch
-sits on the family's row, or on the row of the part that the catalog names
-for it. It is on, in the accent, while an entry of the settings file's
-models list names the model's checkpoint folder. Turning it on adds the
-catalog's entry to the list, its paths under the models folder; the switch
-is dimmed while a part that the model needs is not on disk. Turning it off
-removes the entry: an entry that holds settings that the catalog's does not,
-such as those that the Models page of Settings sets, turns the switch red at
-a first click and goes at a second. The knob slides over 150 ms. After a
-change, Restart server shows at the folder line's right, since the server
-reads the file when it starts.
+The catalog also names each model that the server can serve from a family's
+parts, with the parts that it needs and its entry in the settings file; a
+server test reads each entry as a model's entry. Settings serves them (The
+Models page).

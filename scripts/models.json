@@ -38,13 +38,12 @@
       ],
       "models": [
         {
+          "name": "DeepSeek V4.1 Flash",
           "needs": [
-            "checkpoint",
-            "experts-ud-iq2-xxs"
+            "checkpoint"
           ],
           "entry": {
-            "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "experts": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/*-00001-of-*.gguf"
+            "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017"
           }
         }
       ]
@@ -105,7 +104,7 @@
       ],
       "models": [
         {
-          "part": "image",
+          "name": "MiniMax-H3-Image",
           "needs": [
             "text-encoder",
             "image",
@@ -119,7 +118,7 @@
           }
         },
         {
-          "part": "video",
+          "name": "MiniMax-H3 Video",
           "needs": [
             "text-encoder",
             "video",
@@ -154,6 +153,7 @@
       ],
       "models": [
         {
+          "name": "Inkling-2-Mini",
           "needs": [
             "checkpoint"
           ],
@@ -181,6 +181,7 @@
       ],
       "models": [
         {
+          "name": "d1-2B",
           "needs": [
             "checkpoint"
           ],

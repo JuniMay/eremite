@@ -9,8 +9,9 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Global, IntoElement, ParentElement, Pixels, Point,
-    SharedString, Styled, Window, anchored, deferred, div, point, px, rgb,
+    Animation, AnimationExt, AnyElement, AnyWindowHandle, App, DispatchPhase, Global, IntoElement,
+    MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, Point, SharedString, Styled, Window,
+    anchored, canvas, deferred, div, point, px, rgb,
 };
 
 use crate::motion::fade_in;
@@ -21,9 +22,11 @@ const POINTER_GAP: f32 = 12.0;
 /// The space that a tooltip keeps from the window's edges.
 const WINDOW_MARGIN: f32 = 8.0;
 
-/// A tooltip on screen: its text and where the pointer stopped.
+/// A tooltip on screen: its window, its text and where the pointer stopped.
 #[derive(Clone)]
 struct Shown {
+    /// The window that it shows in: the one that the pointer stopped in.
+    window: AnyWindowHandle,
     /// What it says.
     text: SharedString,
     /// Where the pointer stopped.
@@ -35,8 +38,9 @@ struct Shown {
 /// The tooltips' state: what the pointer rests on, and what shows.
 #[derive(Default)]
 pub struct Tooltips {
-    /// The text of the element under the pointer, if it has a tooltip.
-    hovered: Option<SharedString>,
+    /// The element under the pointer, if it has a tooltip: its window, and
+    /// its text.
+    hovered: Option<(AnyWindowHandle, SharedString)>,
     /// The tooltip that shows, while the pointer stays still.
     shown: Option<Shown>,
     /// The tooltip that fades out, after the pointer moved.
@@ -103,10 +107,11 @@ pub fn show_on_hover(
 ) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     let text = text.into();
     move |hovered, window, cx| {
+        let element = (window.window_handle(), text.clone());
         let tooltips = cx.default_global::<Tooltips>();
         if *hovered {
-            tooltips.hovered = Some(text.clone());
-        } else if tooltips.hovered.as_ref() == Some(&text) {
+            tooltips.hovered = Some(element);
+        } else if tooltips.hovered.as_ref() == Some(&element) {
             tooltips.hovered = None;
         }
         watch_pointer(window, cx);
@@ -154,10 +159,12 @@ fn check_pointer(window: &mut Window, cx: &mut App) {
     }
     tooltips.waiting = false;
     if tooltips.shown.is_none()
-        && let Some(text) = tooltips.hovered.clone()
+        && let Some((hovered_in, text)) = tooltips.hovered.clone()
+        && hovered_in == window.window_handle()
     {
         tooltips.count += 1;
         tooltips.shown = Some(Shown {
+            window: hovered_in,
             text,
             at: window.mouse_position(),
             number: tooltips.count,
@@ -166,14 +173,15 @@ fn check_pointer(window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Returns the tooltips to draw over everything: the one that shows, and the
-/// one that fades out.
-pub fn render_tooltips(cx: &App) -> Vec<AnyElement> {
+/// Returns the tooltips to draw over everything in `window`: the one that
+/// shows, and the one that fades out.
+pub fn render_tooltips(window: &Window, cx: &App) -> Vec<AnyElement> {
     let Some(tooltips) = cx.try_global::<Tooltips>() else {
         return Vec::new();
     };
+    let here = |tip: &&Shown| tip.window == window.window_handle();
     let mut drawn = Vec::new();
-    if let Some(fading) = &tooltips.fading {
+    if let Some(fading) = tooltips.fading.as_ref().filter(here) {
         let tip = render_tip(fading).with_animation(
             ("tooltip-fade", fading.number),
             Animation::new(theme::TOOLTIP_FADE),
@@ -181,7 +189,7 @@ pub fn render_tooltips(cx: &App) -> Vec<AnyElement> {
         );
         drawn.push(place_tip(fading.at, tip.into_any_element()));
     }
-    if let Some(shown) = &tooltips.shown {
+    if let Some(shown) = tooltips.shown.as_ref().filter(here) {
         let tip = fade_in(render_tip(shown), ("tooltip-show", shown.number));
         drawn.push(place_tip(shown.at, tip));
     }
@@ -211,9 +219,65 @@ fn place_tip(at: Point<Pixels>, tip: AnyElement) -> AnyElement {
     deferred(placed).into_any_element()
 }
 
+/// Returns an element that hears every move of the pointer in its window,
+/// and the pointer leaving it, for the tooltips. It listens to the window
+/// itself, so the elements that block the pointer cannot hide a move from it.
+pub fn render_pointer_watch() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |_, _, window, _| {
+            window.on_mouse_event(|_: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble {
+                    note_pointer_move(window, cx);
+                }
+            });
+            window.on_mouse_event(|_: &MouseExitEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble {
+                    hide_tooltip(cx);
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::AppContext as _;
+
+    /// A view with nothing in it, for the tests' windows.
+    struct Blank;
+
+    impl gpui::Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// A tooltip shows in the window that the pointer stopped in, and in no
+    /// other, such as the Settings window beside the main one.
+    #[gpui::test]
+    fn a_tooltip_shows_in_its_own_window_alone(cx: &mut gpui::TestAppContext) {
+        let first: AnyWindowHandle = cx.add_window(|_, _| Blank).into();
+        let second: AnyWindowHandle = cx.add_window(|_, _| Blank).into();
+        cx.update(|cx| {
+            cx.default_global::<Tooltips>().shown = Some(Shown {
+                window: first,
+                text: "tip".into(),
+                at: Point::default(),
+                number: 1,
+            });
+        });
+        let mut count_drawn = |window| {
+            let drawn = |_, window: &mut Window, cx: &mut App| render_tooltips(window, cx).len();
+            cx.update_window(window, drawn).expect("the window is open")
+        };
+        assert_eq!(count_drawn(first), 1);
+        assert_eq!(count_drawn(second), 0);
+    }
 
     /// The time between two moves of the tests' pointer: three frames of 8 ms,
     /// as a slow hand moves on a display of 120 frames a second.

@@ -24,12 +24,17 @@ use gpui::{
 use serde_json::{Map, Value};
 
 use crate::feed::{Kind, ServedModel};
+use crate::library::read_catalog;
 use crate::models::describe_model;
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
 use crate::server_card::render_card_button;
+use crate::serving::{self, Servable};
+use crate::settings::expand_home;
+use crate::switch::{SwitchLook, render_switch};
 use crate::text::render_message;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme;
+use crate::tooltip::{render_pointer_watch, render_tooltips, show_on_hover};
 use crate::window::{MainWindow, list_toggle_looks};
 use clients_page::CodexChoice;
 use models_page::ModelEntry;
@@ -675,6 +680,15 @@ pub struct SettingsWindow {
     _main_changes: Option<Subscription>,
     /// The Clients page's choices for a new Codex home, once it showed.
     codex: Option<CodexChoice>,
+    /// The catalog's models whose parts lie in the models folder, as last
+    /// read.
+    servable: Vec<Servable>,
+    /// The checkpoint's folder of the model whose Serve switch a first click
+    /// armed: its entry holds settings of its own.
+    serve_armed: Option<PathBuf>,
+    /// The checkpoint's folder of the model whose Serve switch moved last:
+    /// its knob slides.
+    serve_moved: Option<PathBuf>,
 }
 
 impl SettingsWindow {
@@ -692,7 +706,7 @@ impl SettingsWindow {
                 view.follow_served_models(window, cx);
             })
         });
-        let mut view = SettingsWindow {
+        let view = SettingsWindow {
             path,
             page: PAGES[0],
             rows: Vec::new(),
@@ -705,8 +719,13 @@ impl SettingsWindow {
             fields: Vec::new(),
             _main_changes: main_changes,
             codex: None,
+            servable: Vec::new(),
+            serve_armed: None,
+            serve_moved: None,
         };
-        view.build_rows(window, cx);
+        // The rows read the main window, which may be opening this one and
+        // cannot be read until it is done: build them once it is.
+        cx.defer_in(window, |view, window, cx| view.build_rows(window, cx));
         view
     }
 
@@ -716,6 +735,94 @@ impl SettingsWindow {
         let main = self.main.upgrade()?;
         let served = main.read(cx).list_served_models();
         models_page::find_served_model(served, folder).cloned()
+    }
+
+    /// Returns the catalog's models whose parts lie in the models folder that
+    /// the main window found.
+    fn list_servable(&self, cx: &App) -> Vec<Servable> {
+        let folder = self
+            .main
+            .upgrade()
+            .and_then(|main| main.read(cx).find_models_folder());
+        match (read_catalog(), folder) {
+            (Ok(catalog), Some(folder)) => serving::list_servable(&catalog, &folder),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Returns the catalog's models on disk that the settings file does not
+    /// serve: the Models page lists them after the file's entries.
+    fn list_unserved(&self) -> Vec<&Servable> {
+        self.servable
+            .iter()
+            .filter(|model| {
+                let served = |entry: &ModelEntry| expand_home(&entry.folder) == model.folder;
+                !self.models.iter().any(served)
+            })
+            .collect()
+    }
+
+    /// Returns the place, in the Models page's list, of the model whose
+    /// checkpoint's folder is `folder`.
+    fn find_model_place(&self, folder: &Path) -> Option<usize> {
+        let entry = self
+            .models
+            .iter()
+            .position(|entry| expand_home(&entry.folder) == folder);
+        let unserved = || {
+            let unserved = self.list_unserved();
+            let at = unserved.iter().position(|model| model.folder == folder)?;
+            Some(self.models.len() + at)
+        };
+        entry.or_else(unserved)
+    }
+
+    /// Serves the chosen model, or stops serving it, as its Serve switch
+    /// asks: adds the catalog's entry of a model that the file does not
+    /// serve, or removes the chosen entry. An entry that holds settings of its
+    /// own goes only at a second click; the first arms the switch.
+    fn switch_serve(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
+        let changed = match self.models.get(self.chosen_model) {
+            Some(entry) => {
+                let folder = expand_home(&entry.folder);
+                let settings = read_settings_file(&self.path).unwrap_or_default();
+                let servable = self.servable.iter().find(|model| model.folder == folder);
+                let own = serving::find_entry(&settings, &folder).is_none_or(|index| {
+                    serving::holds_own_settings(&settings["models"][index], servable)
+                });
+                if own && self.serve_armed.as_ref() != Some(&folder) {
+                    self.serve_armed = Some(folder);
+                    cx.notify();
+                    return;
+                }
+                serving::remove_entry(&self.path, &folder).map(|()| folder)
+            }
+            None => {
+                let unserved = self.list_unserved();
+                let Some(model) = unserved.get(self.chosen_model - self.models.len()) else {
+                    return;
+                };
+                let folder = model.folder.clone();
+                let entry = model.entry.clone();
+                entry.and_then(|entry| serving::add_entry(&self.path, entry).map(|()| folder))
+            }
+        };
+        self.serve_armed = None;
+        match changed {
+            Ok(folder) => {
+                // The model keeps its place in the eyes: choose it again in
+                // the list as it is now.
+                let settings = read_settings_file(&self.path).unwrap_or_default();
+                self.models = models_page::list_model_entries(&settings);
+                if let Some(place) = self.find_model_place(&folder) {
+                    self.chosen_model = place;
+                }
+                self.serve_moved = Some(folder);
+                self.build_rows(window, cx);
+            }
+            Err(why) => self.trouble = Some(format!("Serve: {why}")),
+        }
+        cx.notify();
     }
 
     /// Builds the rows of the page that shows, from the settings file as it
@@ -735,6 +842,7 @@ impl SettingsWindow {
         self.rows.clear();
         self.fields.clear();
         self.models = models_page::list_model_entries(&settings);
+        self.servable = self.list_servable(cx);
         self.served_keys = None;
         if self.page == SettingsPage::Clients {
             let codex = self
@@ -744,12 +852,17 @@ impl SettingsWindow {
         }
         let (place, values, shown) = match self.page {
             SettingsPage::Models => {
-                let Some(last) = self.models.len().checked_sub(1) else {
+                let count = self.models.len() + self.list_unserved().len();
+                let Some(last) = count.checked_sub(1) else {
                     return;
                 };
-                let index = self.chosen_model.min(last);
-                self.chosen_model = index;
-                let folder = self.models[index].folder.clone();
+                self.chosen_model = self.chosen_model.min(last);
+                // A model that the file does not serve has no settings yet.
+                let index = self.chosen_model;
+                let Some(entry) = self.models.get(index) else {
+                    return;
+                };
+                let folder = entry.folder.clone();
                 let entry = settings
                     .get("models")
                     .and_then(|models| models.get(index))
@@ -856,6 +969,8 @@ impl SettingsWindow {
             return;
         }
         self.page = page;
+        self.serve_armed = None;
+        self.serve_moved = None;
         window.set_window_title(page.name());
         self.build_rows(window, cx);
         cx.notify();
@@ -872,6 +987,8 @@ impl SettingsWindow {
             return;
         }
         self.chosen_model = index;
+        self.serve_armed = None;
+        self.serve_moved = None;
         self.build_rows(window, cx);
         cx.notify();
     }
@@ -1043,9 +1160,10 @@ impl SettingsWindow {
             .collect()
     }
 
-    /// Returns the Models page's list of the settings file's models: each
-    /// one's dot in its color, its name and what it does, the chosen one in
-    /// the accent.
+    /// Returns the Models page's list: the settings file's models, each with
+    /// its dot in its color, its name and what it does; then the catalog's
+    /// models on disk that the file does not serve, each with a ring and "not
+    /// served". The chosen one is in the accent.
     fn render_model_list(&self, cx: &mut Context<SettingsWindow>) -> impl IntoElement {
         let served: Vec<ServedModel> = self
             .main
@@ -1067,59 +1185,66 @@ impl SettingsWindow {
                 ink: theme::ACCENT,
             },
         );
-        let rows = self.models.iter().enumerate().map(|(index, entry)| {
+        // Each model's name, what it does, and its dot's color; none for a
+        // ring.
+        let mut items: Vec<(SharedString, &'static str, Option<u32>)> = Vec::new();
+        for (index, entry) in self.models.iter().enumerate() {
             let model = models_page::find_served_model(&served, &entry.folder);
             let note = match model {
                 Some(model) => describe_model(&model.status),
-                None if answered => "not served",
+                None if answered => "served at the next start",
                 None => "",
             };
-            let row = div()
-                .id(("settings-model", index))
-                .h(px(MODEL_ROW_HEIGHT))
-                .px_2p5()
-                .flex()
-                .items_center()
-                .gap_2()
-                .rounded(px(MODEL_ROW_RADIUS))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(theme::DOT_SIZE)
-                        .rounded_full()
-                        .bg(rgb(theme::model_color(index))),
+            let color = theme::model_color(index);
+            items.push((entry.name(model).into(), note, Some(color)));
+        }
+        for model in self.list_unserved() {
+            items.push((model.name.clone().into(), "not served", None));
+        }
+        let rows = items
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, note, color))| {
+                let dot = div().flex_none().size(theme::DOT_SIZE).rounded_full();
+                let dot = match color {
+                    Some(color) => dot.bg(rgb(color)),
+                    None => dot.border_1().border_color(rgb(theme::INK_TERTIARY)),
+                };
+                let row = div()
+                    .id(("settings-model", index))
+                    .h(px(MODEL_ROW_HEIGHT))
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(MODEL_ROW_RADIUS))
+                    .child(dot)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
+                            .when(!note.is_empty(), |text| {
+                                text.child(
+                                    div()
+                                        .text_size(theme::SMALL_TEXT_SIZE)
+                                        .text_color(rgb(theme::INK_TERTIARY))
+                                        .child(note),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                        view.choose_model(index, window, cx);
+                    }));
+                show_choice(
+                    row,
+                    ("chosen-settings-model", index),
+                    index == self.chosen_model,
+                    looks,
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(SharedString::from(entry.name(model))),
-                        )
-                        .when(!note.is_empty(), |text| {
-                            text.child(
-                                div()
-                                    .text_size(theme::SMALL_TEXT_SIZE)
-                                    .text_color(rgb(theme::INK_TERTIARY))
-                                    .child(note),
-                            )
-                        }),
-                )
-                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
-                    view.choose_model(index, window, cx);
-                }));
-            show_choice(
-                row,
-                ("chosen-settings-model", index),
-                index == self.chosen_model,
-                looks,
-            )
-        });
+            });
         div()
             .id("settings-models")
             .flex_none()
@@ -1132,29 +1257,78 @@ impl SettingsWindow {
     }
 
     /// Returns the chosen model's heading: its name over its checkpoint's
-    /// folder.
-    fn render_model_heading(&self, cx: &App) -> Option<impl IntoElement> {
-        let entry = self.models.get(self.chosen_model)?;
-        let served = self.find_served(&entry.folder, cx);
+    /// folder, and its Serve switch, on while the settings file serves it.
+    fn render_model_heading(&self, cx: &mut Context<SettingsWindow>) -> Option<impl IntoElement> {
+        let (name, folder, on) = match self.models.get(self.chosen_model) {
+            Some(entry) => {
+                let served = self.find_served(&entry.folder, cx);
+                (entry.name(served.as_ref()), entry.folder.clone(), true)
+            }
+            None => {
+                let unserved = self.list_unserved();
+                let model = unserved.get(self.chosen_model - self.models.len())?;
+                (
+                    model.name.clone(),
+                    model.folder.display().to_string(),
+                    false,
+                )
+            }
+        };
+        let full = expand_home(&folder);
+        let armed = self.serve_armed.as_ref() == Some(&full);
+        let slides = self.serve_moved.as_ref() == Some(&full);
+        let tip = match (armed, on) {
+            (true, _) => "Click again to remove its entry, with its own settings",
+            (false, true) => "Stop serving it: its entry leaves the settings file",
+            (false, false) => "Serve it: its entry joins the settings file",
+        };
+        let switch = render_switch("settings-serve", SwitchLook { on, armed, slides })
+            .on_hover(show_on_hover(tip))
+            .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
+                view.switch_serve(window, cx);
+            }));
+        let label = if armed { theme::DANGER } else { theme::INK };
         Some(
             div()
                 .px_2p5()
                 .flex()
-                .flex_col()
-                .gap_0p5()
+                .items_center()
+                .gap_3()
                 .child(
                     div()
-                        .text_size(theme::NAME_SIZE)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(SharedString::from(entry.name(served.as_ref()))),
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(theme::NAME_SIZE)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(SharedString::from(name)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(theme::CODE_FONT)
+                                .text_size(theme::SMALL_TEXT_SIZE)
+                                .text_color(rgb(theme::INK_TERTIARY))
+                                .child(SharedString::from(folder)),
+                        ),
                 )
                 .child(
                     div()
-                        .truncate()
-                        .font_family(theme::CODE_FONT)
-                        .text_size(theme::SMALL_TEXT_SIZE)
-                        .text_color(rgb(theme::INK_TERTIARY))
-                        .child(SharedString::from(entry.folder.clone())),
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(theme::SMALL_TEXT_SIZE)
+                                .text_color(rgb(label))
+                                .child("Serve"),
+                        )
+                        .child(switch),
                 ),
         )
     }
@@ -1241,7 +1415,11 @@ impl SettingsWindow {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<SettingsWindow>) -> impl IntoElement {
+    fn render(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> impl IntoElement {
         let shown = PAGES
             .iter()
             .position(|&page| page == self.page)
@@ -1257,7 +1435,7 @@ impl Render for SettingsWindow {
             .gap(theme::GAP)
             .p(theme::MARGIN);
         let page: AnyElement = match self.page {
-            SettingsPage::Models if self.models.is_empty() => fade_in(
+            SettingsPage::Models if self.models.is_empty() && self.servable.is_empty() => fade_in(
                 column.child(render_message("No models".into())),
                 ("settings-page-fade", shown),
             ),
@@ -1322,6 +1500,8 @@ impl Render for SettingsWindow {
                     .bg(rgb(theme::GROUND))
                     .child(restart),
             )
+            .child(render_pointer_watch())
+            .children(render_tooltips(window, cx))
     }
 }
 
@@ -1485,5 +1665,32 @@ mod tests {
         assert_eq!(saved["models"][1]["id"], "b");
         assert_eq!(saved["models"][0], serde_json::json!({"model": "/m/a"}));
         assert_eq!(saved["port"], 8010);
+    }
+
+    /// The main window opens the Settings window on its first page, with
+    /// that page's rows.
+    #[gpui::test]
+    fn the_main_window_opens_settings_with_its_rows(cx: &mut gpui::TestAppContext) {
+        let folder =
+            std::env::temp_dir().join(format!("eremite-open-settings-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("server.json");
+        std::fs::write(&path, "{}").unwrap();
+        let (main, cx) = cx.add_window_view(|window, cx| {
+            let settings = Err(String::from("the test runs no server"));
+            MainWindow::new(settings, (Some(path.clone()), None, None), window, cx)
+        });
+        main.update(cx, |main, cx| main.open_settings(cx));
+        cx.run_until_parked();
+        let windows = cx.update(|_, cx| cx.windows());
+        let settings = windows
+            .into_iter()
+            .find_map(|window| window.downcast::<SettingsWindow>());
+        let rows = settings.map(|settings| settings.read_with(cx, |view, _| view.rows.len()));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(
+            matches!(rows, Some(Ok(count)) if count > 0),
+            "the Settings window did not open with rows"
+        );
     }
 }
