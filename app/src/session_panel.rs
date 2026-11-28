@@ -1,5 +1,6 @@
 //! The session panel of the Models tab: the chosen session's number and GiB,
-//! how full its context window is, its text as its state holds it, and the
+//! how full its context window is, with a mark at each of its snapshots, its
+//! text as its state holds it, and the
 //! buttons that copy its text and delete its state. A switch shows the text
 //! formatted or raw, in a monospaced font. Formatted, each message shows its
 //! role and its token positions, then its text as it reads, with every other
@@ -11,15 +12,15 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use eremite_status_view::session::{Message, Part, SessionText};
-use eremite_status_view::status::ModelStatus;
+use eremite_status_view::status::{ModelStatus, Session, Snapshot};
 use gpui::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, FontWeight, HighlightStyle,
     IntoElement, ParentElement, ScrollHandle, SharedString, Styled, StyledText, Window, canvas,
-    div, fill, point, prelude::*, px, rgb, rgba, size, transparent_black,
+    div, fill, point, prelude::*, px, relative, rgb, rgba, size, transparent_black,
 };
 
 use crate::bar::{BarPart, render_bar};
-use crate::models::ModelsChoice;
+use crate::models::{ModelsChoice, TICK_HALO, TICK_HOVER_WIDTH, TICK_SIZE, describe_snapshot};
 use crate::motion::fade_in;
 use crate::segmented::{SegmentPick, SegmentedLook, render_segmented};
 use crate::smooth::{SmoothLook, render_smooth_ground};
@@ -140,24 +141,7 @@ pub fn render_session_panel<V: 'static>(
             (window, cx),
         ))
         .child(close);
-    let context = text.map(|text| {
-        let tip = format!(
-            "{} of {} tokens of the context window",
-            format_count(text.tokens as f64),
-            format_count(text.context_length as f64)
-        );
-        let part = BarPart {
-            share: text.tokens as f64 / text.context_length.max(1) as f64,
-            color: theme::ACCENT,
-            tip: Some(tip.clone()),
-        };
-        render_bar(
-            ("context", number),
-            vec![part],
-            Some(tip),
-            theme::BAR_HEIGHT,
-        )
-    });
+    let context = text.map(|text| render_context_bar(session, text));
     let (body, plain): (Vec<AnyElement>, String) = match (text, choice.text_mode) {
         (None, _) => (Vec::new(), String::new()),
         (Some(text), TextMode::Formatted) => (
@@ -299,6 +283,77 @@ fn render_button(
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(ink))
         .child(label)
+}
+
+/// Returns the bar of how much of the model's context window the tokens of
+/// `session`, whose text is `text`, fill, with a mark at each of its
+/// snapshots.
+fn render_context_bar(session: &Session, text: &SessionText) -> AnyElement {
+    let tip = format!(
+        "{} of {} tokens of the context window",
+        format_count(text.tokens as f64),
+        format_count(text.context_length as f64)
+    );
+    let length = text.context_length.max(1);
+    let part = BarPart {
+        share: text.tokens as f64 / length as f64,
+        color: theme::ACCENT,
+        tip: Some(tip.clone()),
+    };
+    let bar = render_bar(
+        ("context", session.number),
+        vec![part],
+        Some(tip),
+        theme::BAR_HEIGHT,
+    );
+    let marks = session
+        .snapshots
+        .iter()
+        .filter(|snapshot| snapshot.position > 0)
+        .enumerate()
+        .map(|(index, snapshot)| render_snapshot_mark(index, snapshot, length));
+    div()
+        .relative()
+        .child(bar)
+        .children(marks)
+        .into_any_element()
+}
+
+/// Returns the mark of `snapshot`, the snapshot at `index`, on the context
+/// bar of a window of `length` tokens: a dark tick in a white halo, as the
+/// tree's, centered on the bar at the snapshot's position. Resting the
+/// pointer on it tells the snapshot's kind and position.
+fn render_snapshot_mark(index: usize, snapshot: &Snapshot, length: u64) -> impl IntoElement {
+    let share = snapshot.position.min(length) as f32 / length as f32;
+    let tick = div()
+        .w(px(TICK_SIZE.0))
+        .h_full()
+        .rounded_full()
+        .bg(rgb(theme::INK));
+    let halo = div()
+        .h_full()
+        .p(px(TICK_HALO))
+        .rounded_full()
+        .bg(rgb(theme::GROUND))
+        .child(tick);
+    let overhang = (TICK_SIZE.1 - f32::from(theme::BAR_HEIGHT)) / 2.0 + TICK_HALO;
+    div()
+        .id(("context-snapshot", index))
+        .debug_selector(move || format!("context-snapshot-{index}"))
+        .absolute()
+        .left(relative(share))
+        .ml(px(-TICK_HOVER_WIDTH / 2.0))
+        .top(px(-overhang))
+        .bottom(px(-overhang))
+        .w(px(TICK_HOVER_WIDTH))
+        .flex()
+        .justify_center()
+        .child(halo)
+        .block_mouse_except_scroll()
+        .on_hover(show_on_hover(describe_snapshot(
+            snapshot.kind,
+            snapshot.position,
+        )))
 }
 
 /// Returns a card of the session's text: white, inside a hairline.
@@ -496,6 +551,46 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, _| MessageCard(message));
         let card = cx.debug_bounds("card").expect("the card showed");
         card.size.height
+    }
+
+    /// A view of a session's context bar, for the tests.
+    struct ContextBar(Session, SessionText);
+
+    impl Render for ContextBar {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(CARD_WIDTH))
+                .child(render_context_bar(&self.0, &self.1))
+        }
+    }
+
+    /// The context bar marks each snapshot of the session where its position
+    /// lies in the context window.
+    #[gpui::test]
+    fn the_context_bar_marks_each_snapshot_at_its_position(cx: &mut TestAppContext) {
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "session": 3, "tokens": 48,
+            "snapshots": [{"position": 16, "kind": "branch"},
+                          {"position": 48, "kind": "prompt_end"}]
+        }))
+        .unwrap();
+        let length = 64;
+        let text = SessionText {
+            session: 3,
+            tokens: 48,
+            context_length: length,
+            messages: Vec::new(),
+        };
+        let (_, cx) = cx.add_window_view(|_, _| ContextBar(session, text));
+        for (selector, position) in [("context-snapshot-0", 16), ("context-snapshot-1", 48)] {
+            let mark = cx.debug_bounds(selector).expect("the mark showed");
+            let middle = f32::from(mark.origin.x + mark.size.width / 2.0);
+            let wanted = CARD_WIDTH * position as f32 / length as f32;
+            assert!(
+                (middle - wanted).abs() < 1.0,
+                "{selector} at {middle}, not {wanted}"
+            );
+        }
     }
 
     /// A message's parts join into one text, without the line breaks at its
