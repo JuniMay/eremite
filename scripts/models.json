@@ -350,6 +350,29 @@
           }
         }
       ]
+    },
+    {
+      "name": "Nemotron-Labs-Image",
+      "use": "images from text",
+      "parts": [
+        {
+          "id": "checkpoint",
+          "name": "Checkpoint",
+          "note": "not served by eremite",
+          "folder": "nvidia/Nemotron-Labs-Image-30B-A3B",
+          "files": [
+            "nvidia/Nemotron-Labs-Image-30B-A3B/config.json",
+            "nvidia/Nemotron-Labs-Image-30B-A3B/model.safetensors.index.json"
+          ],
+          "download": [
+            {
+              "repository": "nvidia/Nemotron-Labs-Image-30B-A3B"
+            }
+          ],
+          "bytes": 133193361770
+        }
+      ],
+      "models": []
     }
   ]
 }
