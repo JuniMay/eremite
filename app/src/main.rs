@@ -48,6 +48,7 @@ fn open_main_window(cx: &mut App) {
     let arguments: Vec<String> = std::env::args().collect();
     let path = settings::find_settings_path(&arguments);
     let log_path = server_run::find_log_path(&arguments);
+    let models_folder = library::find_models_argument(&arguments);
     let settings = path
         .as_deref()
         .ok_or_else(|| "no settings file: HOME is not set".to_string())
@@ -67,7 +68,7 @@ fn open_main_window(cx: &mut App) {
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
-        cx.new(|cx| MainWindow::new(settings, (path, log_path), window, cx))
+        cx.new(|cx| MainWindow::new(settings, (path, log_path, models_folder), window, cx))
     })
     .expect("the window opens");
     cx.activate(true);

@@ -380,7 +380,17 @@ the script fetches, with the sizes that the script gives, so a change to the
 script changes the catalog too. Library reads no status, so it shows whether
 or not the server runs.
 
+The models folder is the one that `build/eremite-app --models FOLDER` names,
+else the folder under which an entry of the settings file keeps a part of
+the catalog, else `~/.local/share/eremite/models`, eremite's own. A line over
+the cards gives the folder and the bytes of the parts that lie in it.
+
 Each family has a card: a toggle, the family's name and what its models do,
-the repositories that its parts come from, and the size of all its parts. The
-toggle shows or hides the family's parts, the first family's shown at the
-start: each part's name, what it is for, and its size.
+the repositories that its parts come from, and the bytes of its parts on
+disk, or "not on disk". The toggle shows or hides the family's parts, the
+first family's shown at the start: each part's name, what it is for, its
+size, and what of it lies on disk. A part is on disk, with a check, when
+every file that the catalog names for it is there, and every shard that a
+checkpoint's index among them names; with only some of them, the row gives
+the bytes found. The Library reads the disk when the app starts and each
+time its tab is chosen.
