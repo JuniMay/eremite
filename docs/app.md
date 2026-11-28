@@ -354,7 +354,7 @@ a server that the app started and that has not answered yet ends at once,
 and the run is Stopped.
 
 While nothing listens at the server's address, a card in the middle of the
-window stands for the views:
+window stands for the views, all but Library:
 
 - Ready to start: the checks of what a start needs, each passed or not: the
   server's program, the settings file with the address it gives, the API key,
@@ -371,4 +371,16 @@ window stands for the views:
 
 Log shows the log file's last 200 lines in the card, or hides them again.
 
-Library is not built yet: it says so.
+## Library
+
+Library lists the families of models that `scripts/download-models.sh`
+fetches, from the catalog in `scripts/models.json`, which the app holds from
+its build: the catalog, not the app's code, names the models. It lists what
+the script fetches, with the sizes that the script gives, so a change to the
+script changes the catalog too. Library reads no status, so it shows whether
+or not the server runs.
+
+Each family has a card: a toggle, the family's name and what its models do,
+the repositories that its parts come from, and the size of all its parts. The
+toggle shows or hides the family's parts, the first family's shown at the
+start: each part's name, what it is for, and its size.

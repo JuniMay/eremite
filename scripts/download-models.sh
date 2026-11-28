@@ -7,7 +7,9 @@
 # eremite reads from the checkpoint, so the script leaves that shard out. It
 # installs Hugging Face's download command, hf, in a Python environment of its
 # own, and deletes that environment at the end. Running the script again goes
-# on where an interrupted download stopped.
+# on where an interrupted download stopped. scripts/models.json lists the same
+# repositories, files and sizes for the desktop app's Library: a change here
+# changes it too.
 #
 # usage: scripts/download-models.sh [--dry-run] FOLDER [QUANT...]
 #   FOLDER/deepseek-ai/DeepSeek-V4.1-Flash-1017 gets the checkpoint (510 GB).
