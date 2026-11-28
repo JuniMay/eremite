@@ -1,6 +1,6 @@
 //! eremite's desktop app: a window that shows what the server does, with the
-//! same views as the server's terminal UI. The app runs on while its window
-//! is closed.
+//! same views as the server's terminal UI, and an item in the menu bar. The
+//! app runs on while its window is closed.
 
 mod app_menu;
 #[cfg(target_os = "macos")]
@@ -18,6 +18,8 @@ mod jobs;
 mod library;
 mod log_view;
 mod memory;
+#[cfg(target_os = "macos")]
+mod menu_bar;
 mod models;
 mod motion;
 mod overview;
