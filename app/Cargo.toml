@@ -15,11 +15,20 @@ futures = "0.3"
 # file keeps its keys in their order when the app saves a change.
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+# The patterns of a part's download, matched against a repository's paths as
+# hf-hub matches them.
+globset = "0.4"
+# The Library's downloads: Hugging Face's own client, which fetches a
+# repository's files into a folder, by Xet where the Hub stores them so, and
+# tells each file's progress.
+hf-hub = "1.0.0"
 # A Codex home's config.toml: read, and eremite's lines written into it while
 # its other lines, comments and spacing stay as they are.
 toml_edit = "0.22"
 # The characters of a text field: whole graphemes, as the system counts them.
 unicode-segmentation = "1"
+# The runtime of a download's process, on which Hugging Face's client runs.
+tokio = { version = "1", features = ["rt-multi-thread"] }
 # The requests to the server: plain HTTP to the server's own address, so no
 # TLS.
 ureq = { version = "3", default-features = false }
