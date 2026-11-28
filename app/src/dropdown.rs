@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use crate::icon::render_icon;
+use crate::motion::fade_in;
 use crate::theme;
 
 /// The size of the chevron at the button's right.
@@ -19,21 +20,33 @@ const CHEVRON_SIZE: f32 = 12.0;
 const LIST_GAP: f32 = 4.0;
 /// The least width of the open list, under a narrow button: room for a
 /// model's id.
-const LIST_LEAST_WIDTH: f32 = 132.0;
+const LIST_LEAST_WIDTH: f32 = 180.0;
 /// The radius of the open list's corners.
-const LIST_RADIUS: f32 = 8.0;
+const LIST_RADIUS: f32 = 10.0;
+/// The room between the open list's border and its rows.
+const LIST_PAD: f32 = 5.0;
 /// The shadow under the open list: black at a low alpha.
-const LIST_SHADOW: u32 = 0x00000033;
-/// How far the open list's shadow blurs.
-const LIST_SHADOW_BLUR: f32 = 12.0;
+const LIST_SHADOW: u32 = 0x0000002E;
+/// How far the open list's shadow blurs: wide and soft.
+const LIST_SHADOW_BLUR: f32 = 24.0;
+/// How far the open list's shadow drops.
+const LIST_SHADOW_DROP: f32 = 8.0;
 /// The space between the open list and the window's edges.
 const LIST_MARGIN: f32 = 8.0;
+/// The most choices that show at once in the open list; more scroll.
+const LIST_ROWS: usize = 8;
+/// The height of the open list's title, which names what it chooses.
+const TITLE_HEIGHT: f32 = 24.0;
 /// The height of a choice in the open list.
-const CHOICE_HEIGHT: f32 = 22.0;
-/// The radius of a choice's corners, under the pointer.
-const CHOICE_RADIUS: f32 = 5.0;
+const CHOICE_HEIGHT: f32 = 26.0;
+/// The radius of a choice's corners, under the pointer: the list's, less
+/// the room inside it, so that both round about the same centers.
+const CHOICE_RADIUS: f32 = LIST_RADIUS - LIST_PAD;
+/// The room at a row's ends: before the check mark's room, and after the
+/// text. The title keeps the same room, so that it lines up with the marks.
+const ROW_PAD: f32 = 9.0;
 /// The width of the room of the check mark before each choice.
-const CHECK_WIDTH: f32 = 14.0;
+const CHECK_WIDTH: f32 = 20.0;
 /// The mark before the chosen choice.
 const CHECK_MARK: &str = "✓";
 /// The order in which a dropdown's open list paints: over the views.
@@ -57,12 +70,12 @@ pub struct DropdownActions<V> {
 }
 
 /// Returns the dropdown named `key`, `width` wide, which shows
-/// `choices[chosen]`, and the list of `choices` under it while `open`, the
-/// chosen one checked. The list is at least as wide as the button, so that
-/// nothing behind the button shows beside it. Its clicks do as `actions`
-/// says.
+/// `choices[chosen]`, and the list of `choices` under it while `open`:
+/// under `title`, which names what it chooses, the chosen one checked. The
+/// list is at least as wide as the button, so that nothing behind the
+/// button shows beside it, and fades in. Its clicks do as `actions` says.
 pub fn render_dropdown<V: 'static>(
-    key: &str,
+    (key, title): (&str, &str),
     (choices, chosen): (&[SharedString], usize),
     width: f32,
     open: bool,
@@ -107,55 +120,74 @@ pub fn render_dropdown<V: 'static>(
             let pick = actions.pick.clone();
             div()
                 .id(ElementId::Name(format!("{key}-choice-{place}").into()))
+                .flex_none()
                 .h(px(CHOICE_HEIGHT))
-                .pr_2p5()
+                .px(px(ROW_PAD))
                 .flex()
                 .items_center()
                 .rounded(px(CHOICE_RADIUS))
-                .hover(|row| row.bg(rgb(theme::ACCENT)).text_color(rgb(theme::GROUND)))
+                .hover(|row| row.bg(rgba(theme::TRACK)))
                 .child(
                     div()
                         .flex_none()
                         .w(px(CHECK_WIDTH))
-                        .flex()
-                        .justify_center()
+                        .font_weight(FontWeight::SEMIBOLD)
                         .when(place == chosen, |check| check.child(CHECK_MARK)),
                 )
-                .child(choice.clone())
+                .child(div().min_w_0().truncate().child(choice.clone()))
                 .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| pick(view, place, cx)))
         });
+        let title = div()
+            .flex_none()
+            .h(px(TITLE_HEIGHT))
+            .px(px(ROW_PAD))
+            .flex()
+            .items_center()
+            .text_size(theme::SMALL_TEXT_SIZE)
+            .text_color(rgb(theme::INK_TERTIARY))
+            .child(SharedString::from(title.to_string()));
+        // Past LIST_ROWS choices, the rows scroll under the title.
+        let rows = div()
+            .id(ElementId::Name(format!("{key}-rows").into()))
+            .max_h(px(LIST_ROWS as f32 * CHOICE_HEIGHT))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .children(rows);
         let shadow = BoxShadow {
             color: rgba(LIST_SHADOW).into(),
-            offset: point(px(0.0), px(LIST_GAP)),
+            offset: point(px(0.0), px(LIST_SHADOW_DROP)),
             blur_radius: px(LIST_SHADOW_BLUR),
             spread_radius: px(0.0),
         };
+        let panel = div()
+            .id(ElementId::Name(format!("{key}-list").into()))
+            .debug_selector(|| format!("{key}-list"))
+            .occlude()
+            .min_w(px(width.max(LIST_LEAST_WIDTH)))
+            .p(px(LIST_PAD))
+            .flex()
+            .flex_col()
+            .rounded(px(LIST_RADIUS))
+            .bg(rgb(theme::GROUND))
+            .border_1()
+            .border_color(rgba(theme::HAIRLINE))
+            .shadow(vec![shadow])
+            .text_size(theme::TEXT_SIZE)
+            .font_weight(FontWeight::NORMAL)
+            .text_color(rgb(theme::INK))
+            .child(title)
+            .child(rows)
+            .on_mouse_down_out(cx.listener(move |view, _: &MouseDownEvent, _, cx| close(view, cx)));
         let list = deferred(
             anchored()
                 .position_mode(AnchoredPositionMode::Local)
                 .position(point(px(0.0), theme::WELL_HEIGHT + px(LIST_GAP)))
                 .snap_to_window_with_margin(px(LIST_MARGIN))
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("{key}-list").into()))
-                        .debug_selector(|| format!("{key}-list"))
-                        .occlude()
-                        .min_w(px(width.max(LIST_LEAST_WIDTH)))
-                        .p_1()
-                        .flex()
-                        .flex_col()
-                        .rounded(px(LIST_RADIUS))
-                        .bg(rgb(theme::GROUND))
-                        .border_1()
-                        .border_color(rgba(theme::HAIRLINE))
-                        .shadow(vec![shadow])
-                        .text_size(theme::TEXT_SIZE)
-                        .font_weight(FontWeight::NORMAL)
-                        .children(rows)
-                        .on_mouse_down_out(
-                            cx.listener(move |view, _: &MouseDownEvent, _, cx| close(view, cx)),
-                        ),
-                ),
+                .child(fade_in(
+                    panel,
+                    ElementId::Name(format!("{key}-list-fade").into()),
+                )),
         )
         .with_priority(LIST_PRIORITY);
         // The list's place counts from where it is laid out: at the
@@ -211,7 +243,8 @@ mod tests {
                     },
                 ),
             };
-            let dropdown = render_dropdown("test", (&choices, 1), WIDTH, self.open, actions, cx);
+            let named = ("test", "Test");
+            let dropdown = render_dropdown(named, (&choices, 1), WIDTH, self.open, actions, cx);
             let placed = div()
                 .absolute()
                 .top(px(PLACE))
@@ -243,7 +276,8 @@ mod tests {
     }
 
     /// The open list lies right under its button: a click just under the
-    /// button, past the gap, takes the first choice.
+    /// button, past the gap, the list's room and its title, takes the first
+    /// choice.
     #[gpui::test]
     fn the_open_list_lies_right_under_its_button(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| OneDropdown {
@@ -252,7 +286,9 @@ mod tests {
         });
         let first = point(
             px(PLACE + INTO_CHOICE),
-            px(PLACE) + theme::WELL_HEIGHT + px(LIST_GAP + CHOICE_HEIGHT / 2.0),
+            px(PLACE)
+                + theme::WELL_HEIGHT
+                + px(LIST_GAP + LIST_PAD + TITLE_HEIGHT + CHOICE_HEIGHT / 2.0),
         );
         cx.simulate_click(first, Modifiers::none());
         assert_eq!(view.read_with(cx, |view, _| view.picked), Some(0));

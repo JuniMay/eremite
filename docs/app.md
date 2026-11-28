@@ -385,9 +385,11 @@ and off, is a segmented control, as a Mac's: a gray track with a segment for
 each choice, the chosen one raised on white, which slides to a new choice.
 Both move over 150 ms, and neither moves as it first shows. A dropdown is a
 light gray well, as a field is, with a chevron, which shows its choice; a
-click opens its list under it, at least as wide as the button, the choice
-checked, and a click outside the list closes it, as a Mac's pop-up button
-does. Models are chosen from dropdowns, as more of them may come. The file
+click opens its list under it, at least as wide as the button, and a click
+outside the list closes it, as a Mac's pop-up button does. The list fades
+in. Its title names what it chooses; its rows, under it, check the choice in
+a room at their left, shade the row under the pointer, and scroll past eight
+rows. Models are chosen from dropdowns, as more of them may come. The file
 keeps its other keys in their order. An empty field removes its key, so that
 the server's default holds, and shows "default"; a port cannot be empty. A
 text that does not read as its setting, such as a number past the server's

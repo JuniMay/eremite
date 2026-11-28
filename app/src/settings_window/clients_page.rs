@@ -70,8 +70,12 @@ const HOME_FIELD_WIDTH: f32 = 240.0;
 const CHOICE_WIDTH: f32 = 240.0;
 /// The name of the dropdown of the default model.
 const MODEL_DROPDOWN: &str = "codex-model";
+/// What the default model's row and its list say.
+const MODEL_LABEL: &str = "Default model";
 /// The name of the dropdown of the image tool.
 const IMAGE_DROPDOWN: &str = "codex-image";
+/// What the image tool's row and its list say.
+const IMAGE_LABEL: &str = "Image tool";
 /// The image tool's choice that turns it off.
 const IMAGE_OFF: &str = "off";
 /// The image tool's choice that turns it on while the server serves no
@@ -1018,17 +1022,10 @@ impl SettingsWindow {
                 }),
             };
             let open = self.open_dropdown.as_deref() == Some(MODEL_DROPDOWN);
-            render_dropdown(
-                MODEL_DROPDOWN,
-                (&labels, place),
-                CHOICE_WIDTH,
-                open,
-                actions,
-                cx,
-            )
+            let named = (MODEL_DROPDOWN, MODEL_LABEL);
+            render_dropdown(named, (&labels, place), CHOICE_WIDTH, open, actions, cx)
         };
-        let models =
-            render_setting_line("Default model", (model_control, CHOICE_WIDTH), (None, ""));
+        let models = render_setting_line(MODEL_LABEL, (model_control, CHOICE_WIDTH), (None, ""));
         // The image tool is off, or on: with the one image model served, by
         // its name.
         let image_tool = codex.find_image_tool(&served);
@@ -1050,14 +1047,14 @@ impl SettingsWindow {
         };
         let open = self.open_dropdown.as_deref() == Some(IMAGE_DROPDOWN);
         let image_control = render_dropdown(
-            IMAGE_DROPDOWN,
+            (IMAGE_DROPDOWN, IMAGE_LABEL),
             (&labels, usize::from(image_tool)),
             CHOICE_WIDTH,
             open,
             actions,
             cx,
         );
-        let images = render_setting_line("Image tool", (image_control, CHOICE_WIDTH), (None, ""));
+        let images = render_setting_line(IMAGE_LABEL, (image_control, CHOICE_WIDTH), (None, ""));
         let look = SwitchLook {
             on: codex.web_search,
             armed: false,
