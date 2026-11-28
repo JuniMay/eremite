@@ -1,18 +1,21 @@
 //! The Models tab: one model at a time. A row of chips names each model, in
 //! its color, with what it does; arrows slide the row when it holds more
 //! chips than fit. A model that makes images, videos or transcripts shows its
-//! jobs (jobs.rs). Another shows its states' memory at the row's right, and
-//! under it the tree of its sessions along the token positions, the terminal
-//! UI's tree. A run that several sessions share is dark, and thicker for more
-//! sessions, up to a ceiling. A session's own run is in the accent while a
-//! request runs in it, and gray while it is idle. A ring marks where runs
-//! part, and a tick each of a session's snapshots. A label at each
-//! session's end chooses the session, and opens its panel beside the tree.
-//! Resting the pointer on a run, a tick or a label tells its details.
+//! jobs (jobs.rs). A model with routed experts has a switch of its States and
+//! its Experts (experts.rs) at the row's right. Its States show its states'
+//! memory on the row, and under it the tree of its sessions along the token
+//! positions, the terminal UI's tree. A run that several sessions share is
+//! dark, and thicker for more sessions, up to a ceiling. A session's own run
+//! is in the accent while a request runs in it, and gray while it is idle. A
+//! ring marks where runs part, and a tick each of a session's snapshots. A
+//! label at each session's end chooses the session, and opens its panel
+//! beside the tree. Resting the pointer on a run, a tick or a label tells its
+//! details.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use eremite_status_view::samples::Samples;
 use eremite_status_view::session::SessionText;
 use eremite_status_view::status::{Activity, ModelStatus, Phase, Place, Session, SnapshotKind};
 use eremite_status_view::tree::build_session_tree;
@@ -24,9 +27,11 @@ use gpui::{
 };
 
 use crate::chip_row::render_chip_row;
+use crate::experts::{has_experts, render_experts};
 use crate::feed::{ServedModel, ServerStatus};
 use crate::jobs::render_jobs;
 use crate::motion::{ChoiceLook, lay_over, show_choice};
+use crate::segmented::{SegmentPick, SegmentedLook, render_segmented};
 use crate::session_panel::{TextMode, render_session_panel};
 use crate::text::{format_count, format_duration, render_message};
 use crate::theme;
@@ -124,11 +129,39 @@ pub enum StateChange {
     Unload,
 }
 
+/// What the Models tab shows of a model with routed experts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelView {
+    /// Its sessions' states.
+    #[default]
+    States,
+    /// Where the experts were that its decoding requests' tokens chose.
+    Experts,
+}
+
+impl ModelView {
+    /// The views, in the switch's order.
+    const ALL: [ModelView; 2] = [ModelView::States, ModelView::Experts];
+
+    /// Returns the view's name on the switch.
+    fn name(self) -> &'static str {
+        match self {
+            ModelView::States => "States",
+            ModelView::Experts => "Experts",
+        }
+    }
+}
+
 /// What the Models tab chose.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ModelsChoice {
     /// The chosen model's index in the server's models.
     pub model: usize,
+    /// What the tab shows of a model with routed experts.
+    pub view: ModelView,
+    /// The number of the decoding request whose experts the Experts view
+    /// shows. None, or a request that no longer decodes, shows the first.
+    pub request: Option<u64>,
     /// The number of the chosen session. None chooses the session used last.
     pub session: Option<u64>,
     /// Whether the session panel is closed.
@@ -159,10 +192,11 @@ impl ModelsChoice {
 
 /// Returns the Models tab of `status`, with what `choice` chose. `text` is the
 /// chosen model's session text, once the server answered, and `scroll` keeps
-/// its messages' scroll; `chips` keeps the chip row's scroll. A click changes
-/// the choice that `choice_of` finds in the window's view `V`.
+/// its messages' scroll; `chips` keeps the chip row's scroll. `samples` give
+/// the Experts view's figures. A click changes the choice that `choice_of`
+/// finds in the window's view `V`.
 pub fn render_models<V: 'static>(
-    status: &ServerStatus,
+    (status, samples): (&ServerStatus, &Samples),
     (choice, choice_of): (ModelsChoice, fn(&mut V) -> &mut ModelsChoice),
     (text, scroll): (Option<&SessionText>, &ScrollHandle),
     chips: &ScrollHandle,
@@ -172,6 +206,50 @@ pub fn render_models<V: 'static>(
         return render_message("The server serves no models".into());
     };
     let model = choice.model.min(last);
+    let served = &status.models[model];
+    // A model without routed experts shows its states.
+    let has_experts = !served.kind.makes_jobs() && has_experts(&served.status.engine_counters);
+    let view = if has_experts {
+        choice.view
+    } else {
+        ModelView::States
+    };
+    // The view switch sits at the row's right end, so that the memory of the
+    // states, which only the States view shows, moves nothing else.
+    let row = div()
+        .flex()
+        .items_center()
+        .gap(theme::GAP)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(render_chips(status, choice, (choice_of, chips), cx)),
+        )
+        .when(
+            !served.kind.makes_jobs() && view == ModelView::States,
+            |row| row.child(render_states_memory(&served.status)),
+        )
+        .when(has_experts, |row| {
+            row.child(render_view_switch(view, choice_of, (window, cx)))
+        });
+    let body = if served.kind.makes_jobs() {
+        render_jobs(served, model)
+    } else if view == ModelView::Experts {
+        render_experts(
+            &served.status,
+            (samples, model),
+            (choice, choice_of),
+            (window, cx),
+        )
+    } else {
+        render_states(
+            &served.status,
+            (choice, choice_of),
+            (text, scroll),
+            (window, cx),
+        )
+    };
     div()
         .flex_1()
         .min_h_0()
@@ -180,32 +258,31 @@ pub fn render_models<V: 'static>(
         .gap(theme::GAP)
         .px(theme::MARGIN)
         .pb(theme::MARGIN)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(theme::GAP)
-                .child(div().flex_1().min_w_0().child(render_chips(
-                    status,
-                    choice,
-                    (choice_of, chips),
-                    cx,
-                )))
-                .when(!status.models[model].kind.makes_jobs(), |row| {
-                    row.child(render_states_memory(&status.models[model].status))
-                }),
-        )
-        .child(if status.models[model].kind.makes_jobs() {
-            render_jobs(&status.models[model], model)
-        } else {
-            render_states(
-                &status.models[model].status,
-                (choice, choice_of),
-                (text, scroll),
-                (window, cx),
-            )
-        })
+        .child(row)
+        .child(body)
         .into_any_element()
+}
+
+/// Returns the switch of a model's views, with `view` chosen. A click on a
+/// view changes the choice that `choice_of` finds in the window's view `V`. A
+/// view keeps its size when it is chosen.
+fn render_view_switch<V: 'static>(
+    view: ModelView,
+    choice_of: fn(&mut V) -> &mut ModelsChoice,
+    (window, cx): (&mut Window, &mut Context<V>),
+) -> impl IntoElement {
+    let labels = ModelView::ALL.map(|choice| SharedString::from(choice.name()));
+    let look = SegmentedLook {
+        chosen: ModelView::ALL.iter().position(|&choice| choice == view),
+        armed: None,
+    };
+    let pick: SegmentPick<V> = Rc::new(move |window_view, place, _, cx| {
+        if let Some(&choice) = ModelView::ALL.get(place) {
+            choice_of(window_view).view = choice;
+            cx.notify();
+        }
+    });
+    render_segmented("model-view", &labels, look, pick, (window, cx))
 }
 
 /// Returns the row of the models' chips, which scrolls sideways when they do

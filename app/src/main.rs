@@ -11,6 +11,7 @@ mod chart;
 mod chip_row;
 mod download;
 mod dropdown;
+mod experts;
 mod feed;
 mod history;
 mod icon;
