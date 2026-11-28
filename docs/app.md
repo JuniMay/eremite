@@ -469,16 +469,28 @@ the catalog, else `~/.local/share/eremite/models`, eremite's own. A line over
 the cards gives the folder and the bytes of the parts that lie in it.
 
 Each family has a card: a toggle, the family's name and what its models do,
-the repositories that its parts come from, and the bytes of its parts on
-disk, or "not on disk". The toggle shows or hides the family's parts, the
-first family's shown at the start: each part's name, what it is for, its
-size, and what of it lies on disk. As the toggle shows or hides them, its
-chevron turns between right and down, and the card grows or shrinks while
-the parts fade in or out. A part is on disk, with a check, when
-every file that the catalog names for it is there, and every shard that a
-checkpoint's index among them names; with only some of them, the row gives
+and the bytes of its parts on disk, or "not on disk". The toggle shows or
+hides the family's parts, the first family's shown at the start. Each part,
+a download of its own, shows its name and what it is for; under them, on one
+line, its place on this Mac, then a link to each Hugging Face repository
+that it comes from, which opens the repository's page. The place is the
+part's own folder under the models folder, or else the folder that holds the
+folders of its repositories. The link of one repository says Hugging Face;
+the links of several name their repositories, past the folders that they
+share, and each link's tooltip gives its repository's whole name. A place
+too long for its line shortens, and the links stay whole. At the row's right
+are the part's size and what of it lies on disk. As the toggle shows or
+hides them, its chevron turns between right and down, and the card grows or
+shrinks while the parts fade in or out. A part is on disk, with a check,
+when every file that the catalog names for it is there, and every shard that
+a checkpoint's index among them names; with only some of them, the row gives
 the bytes found. The Library reads the disk when the app starts and each
 time its tab is chosen.
+
+A part's text keeps the same room from its row's four edges: less above and
+below it than at the sides, by the room that a line keeps above its
+capitals and below its baseline, so that the four margins look the same.
+Its two lines stand closer together than that, so that they read together.
 
 The catalog also names each model that the server can serve from a family's
 parts, with the parts that it needs, the parts that it may also use (its

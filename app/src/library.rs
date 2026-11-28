@@ -17,6 +17,7 @@ use crate::settings::expand_home;
 use crate::settings_window::read_settings_file;
 use crate::text::{render_message, section_label};
 use crate::theme;
+use crate::tooltip::show_on_hover;
 
 /// The catalog, built into the app from the repository's scripts folder.
 const CATALOG: &str = include_str!("../../scripts/models.json");
@@ -38,9 +39,32 @@ const INDEX_SUFFIX: &str = ".safetensors.index.json";
 /// The width of a part's state on disk.
 const STATE_WIDTH: f32 = 110.0;
 /// The height of a family's row.
-const FAMILY_ROW_HEIGHT: f32 = 54.0;
-/// The height of a part's row.
-const PART_ROW_HEIGHT: f32 = 30.0;
+const FAMILY_ROW_HEIGHT: f32 = 42.0;
+/// The room between a part's box and its text at the sides.
+const PART_PAD: f32 = 12.0;
+/// The room that a line of a part's text keeps above its capitals and below
+/// its baseline, at the line heights below. The room above and below the
+/// text is less than at the sides by it, so that the four margins look the
+/// same.
+const LINE_ROOM: f32 = 3.0;
+/// The height of a part's first line, its name in 12-point text, with
+/// little room around the letters.
+const NAME_LINE_HEIGHT: f32 = 15.0;
+/// The height of a part's second line, in 11.5-point text, with little room
+/// around the letters.
+const DETAIL_LINE_HEIGHT: f32 = 14.0;
+/// The space between a part's two lines: less than its margins, so that the
+/// lines read together.
+const LINE_GAP: f32 = 3.0;
+/// The height of a part's row: its name over its repositories and places,
+/// and the room above and below them.
+const PART_ROW_HEIGHT: f32 =
+    2.0 * (PART_PAD - LINE_ROOM) + NAME_LINE_HEIGHT + LINE_GAP + DETAIL_LINE_HEIGHT;
+/// The address of a repository's page on Hugging Face, before its name.
+const HUB_PAGE: &str = "https://huggingface.co/";
+/// The name of the site of the repositories, which the link of a part from
+/// one repository gives.
+const HUB_NAME: &str = "Hugging Face";
 /// The size of the button that shows or hides a family's parts.
 const TOGGLE_SIZE: f32 = 22.0;
 /// The size of the chevron in that button.
@@ -153,11 +177,11 @@ pub fn read_catalog() -> Result<Catalog, String> {
     serde_json::from_str(CATALOG).map_err(|error| format!("cannot read the catalog: {error}"))
 }
 
-/// Returns the repositories that `family`'s parts come from, each once: the
-/// first two folders of their files' paths, the maker's and the model's.
-pub fn list_repositories(family: &Family) -> Vec<String> {
+/// Returns the repositories that `part` comes from, each once: the first
+/// two folders of its files' paths, the maker's and the model's.
+pub fn list_repositories(part: &Part) -> Vec<String> {
     let mut repositories: Vec<String> = Vec::new();
-    for file in family.parts.iter().flat_map(|part| &part.files) {
+    for file in &part.files {
         let mut folders = file.splitn(3, '/');
         if let (Some(maker), Some(model), Some(_)) =
             (folders.next(), folders.next(), folders.next())
@@ -588,12 +612,95 @@ fn render_part_state(disk: PartDisk) -> impl IntoElement {
     }
 }
 
-/// Returns the row of `part`: its name and what it is for, its size, and
-/// what of it lies on disk, as `disk` says.
-fn render_part(part: &Part, disk: PartDisk) -> impl IntoElement {
+/// Returns the folders, from the start of their names, that all of
+/// `repositories` share: the whole name of one repository, the maker's
+/// folder of several of one maker, or none.
+fn find_shared_folders(repositories: &[String]) -> Vec<&str> {
+    let Some((first, rest)) = repositories.split_first() else {
+        return Vec::new();
+    };
+    let mut shared: Vec<&str> = first.split('/').collect();
+    for repository in rest {
+        let same = shared
+            .iter()
+            .zip(repository.split('/'))
+            .take_while(|(folder, other)| *folder == other)
+            .count();
+        shared.truncate(same);
+    }
+    shared
+}
+
+/// Returns the place of `part` under `models`, the models folder: its own
+/// folder, when it fills one; else the folder that holds the folders of all
+/// the repositories that it comes from.
+fn find_part_place(part: &Part, models: &Path) -> PathBuf {
+    let mut place = models.to_path_buf();
+    match &part.folder {
+        Some(folder) => place.push(folder),
+        None => place.extend(find_shared_folders(&list_repositories(part))),
+    }
+    place
+}
+
+/// Returns the row of `part`, the part at `place` of the family at `index`:
+/// its name and what it is for, over one line of its place under `models`,
+/// the models folder, and a link to each repository that it comes from;
+/// then its size, and what of it lies on disk, as `disk` says.
+fn render_part(
+    (index, place, part): (usize, usize, &Part),
+    disk: PartDisk,
+    models: Option<&Path>,
+) -> impl IntoElement {
+    let repositories = list_repositories(part);
+    let shared = find_shared_folders(&repositories).join("/");
+    // The link of one repository names the site; the links of several each
+    // name their repository, past the folders that they share. A link's
+    // tooltip gives its repository's whole name.
+    let links = repositories.iter().enumerate().map(|(source, repository)| {
+        let page = format!("{HUB_PAGE}{repository}");
+        let name = if repositories.len() == 1 {
+            HUB_NAME
+        } else {
+            let rest = repository
+                .strip_prefix(shared.as_str())
+                .unwrap_or(repository);
+            rest.trim_start_matches('/')
+        };
+        div()
+            .id(ElementId::Name(
+                format!("library-link-{index}-{place}-{source}").into(),
+            ))
+            .debug_selector(|| format!("library-link-{index}-{place}-{source}"))
+            .flex_none()
+            .text_color(rgb(theme::ACCENT))
+            .cursor_pointer()
+            .hover(|link| link.underline())
+            .on_hover(show_on_hover(repository.clone()))
+            .child(format!("{name} ↗"))
+            .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&page))
+            .into_any_element()
+    });
+    let place_line = models.map(|models| {
+        let folder = write_home_path(&find_part_place(part, models));
+        div()
+            .debug_selector(|| format!("library-place-{index}-{place}"))
+            .min_w_0()
+            .truncate()
+            .child(SharedString::from(folder))
+            .into_any_element()
+    });
+    // A dot stands between two pieces of the line.
+    let mut line: Vec<AnyElement> = Vec::new();
+    for piece in place_line.into_iter().chain(links) {
+        if !line.is_empty() {
+            line.push(div().flex_none().child("·").into_any_element());
+        }
+        line.push(piece);
+    }
     div()
         .h(px(PART_ROW_HEIGHT))
-        .px_3()
+        .px(px(PART_PAD))
         .flex()
         .items_center()
         .gap_2p5()
@@ -601,20 +708,48 @@ fn render_part(part: &Part, disk: PartDisk) -> impl IntoElement {
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
-                .items_baseline()
-                .gap_2()
-                .child(SharedString::from(part.name.clone()))
+                .flex_col()
+                .gap(px(LINE_GAP))
                 .child(
                     div()
-                        .truncate()
+                        .h(px(NAME_LINE_HEIGHT))
+                        .line_height(px(NAME_LINE_HEIGHT))
+                        .min_w_0()
+                        .flex()
+                        .items_baseline()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(SharedString::from(part.name.clone())),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::SMALL_TEXT_SIZE)
+                                .text_color(rgb(theme::INK_TERTIARY))
+                                .child(SharedString::from(part.note.clone())),
+                        ),
+                )
+                .child(
+                    div()
+                        .h(px(DETAIL_LINE_HEIGHT))
+                        .line_height(px(DETAIL_LINE_HEIGHT))
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
                         .text_size(theme::SMALL_TEXT_SIZE)
                         .text_color(rgb(theme::INK_TERTIARY))
-                        .child(SharedString::from(part.note.clone())),
+                        .children(line),
                 ),
         )
         .child(
             div()
+                .debug_selector(|| format!("library-size-{index}-{place}"))
                 .flex_none()
                 .w(px(SIZE_WIDTH))
                 .flex()
@@ -627,8 +762,8 @@ fn render_part(part: &Part, disk: PartDisk) -> impl IntoElement {
 }
 
 /// Returns the card of `family`, the family at `index`: its toggle, its name
-/// and what its models do, its repositories, and its bytes on disk; with its
-/// parts under them when `expanded`. A click on the toggle shows or hides
+/// and what its models do, and its bytes on disk; with its parts under them
+/// when `expanded`. A click on the toggle shows or hides
 /// the parts, through `library_of`, the tab's state in `V`. The card that
 /// opened or closed last turns its chevron and grows or shrinks over
 /// FADE_IN.
@@ -690,37 +825,24 @@ fn render_family<V: 'static>(
         .gap_2p5()
         .child(toggle)
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(FAMILY_NAME_SIZE))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(SharedString::from(family.name.clone())),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::SMALL_TEXT_SIZE)
-                                .text_color(rgb(theme::INK_SECONDARY))
-                                .child(SharedString::from(family.purpose.clone())),
-                        ),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(theme::SMALL_TEXT_SIZE)
-                        .text_color(rgb(theme::INK_TERTIARY))
-                        .child(SharedString::from(list_repositories(family).join(" · "))),
-                ),
+            div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(FAMILY_NAME_SIZE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(SharedString::from(family.name.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::SMALL_TEXT_SIZE)
+                            .text_color(rgb(theme::INK_SECONDARY))
+                            .child(SharedString::from(family.purpose.clone())),
+                    ),
+            ),
         )
         .child(
             div()
@@ -741,7 +863,11 @@ fn render_family<V: 'static>(
                     row.border_b(px(PARTS_LINE))
                         .border_color(rgba(theme::HAIRLINE))
                 })
-                .child(render_part(part, library.find_disk(index, place)))
+                .child(render_part(
+                    (index, place, part),
+                    library.find_disk(index, place),
+                    library.folder.as_deref(),
+                ))
         });
         let parts = div().pb(px(CARD_INSET)).child(
             div()
@@ -866,6 +992,93 @@ pub fn render_library<V: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Render, TestAppContext};
+
+    /// The width of the tests' part row: room for its size, its state and
+    /// its two short links, but not for its long place.
+    const ROW_WIDTH: f32 = 520.0;
+
+    /// A window with the row of one part, ROW_WIDTH wide.
+    struct OnePart {
+        /// The part.
+        part: Part,
+        /// The models folder.
+        models: PathBuf,
+    }
+
+    impl Render for OnePart {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let disk = PartDisk {
+                state: PartState::OnDisk,
+                bytes: self.part.bytes,
+            };
+            let row = render_part((0, 0, &self.part), disk, Some(&self.models));
+            div().size_full().child(div().w(px(ROW_WIDTH)).child(row))
+        }
+    }
+
+    /// A part's line keeps its links whole and apart, and ends before the
+    /// part's size: a place too long for the line shortens, rather than
+    /// running into the links.
+    #[gpui::test]
+    fn a_part_line_shortens_its_place_before_its_links(cx: &mut TestAppContext) {
+        let part = Part {
+            id: "part".into(),
+            name: "Part".into(),
+            note: "what it is for".into(),
+            folder: None,
+            files: vec!["maker/one/a.json".into(), "maker/two/b.json".into()],
+            fills: Vec::new(),
+            bytes: 1,
+        };
+        let models = PathBuf::from("/a/models/folder/whose/name/runs/on/and/on");
+        let (_, cx) = cx.add_window_view(|_, _| OnePart { part, models });
+        let found = |cx: &mut gpui::VisualTestContext, name: &'static str| {
+            cx.debug_bounds(name)
+                .unwrap_or_else(|| panic!("the row showed no {name}"))
+        };
+        let place = found(cx, "library-place-0-0");
+        let first = found(cx, "library-link-0-0-0");
+        let second = found(cx, "library-link-0-0-1");
+        let size = found(cx, "library-size-0-0");
+        assert!(
+            place.right() <= first.left(),
+            "the place runs into the first link"
+        );
+        assert!(
+            first.right() <= second.left(),
+            "the links run into each other"
+        );
+        assert!(second.right() <= size.left(), "the links run into the size");
+    }
+
+    /// A part that fills a folder lies in that folder; a part of loose files
+    /// lies in its repository's folder, or under the folder that holds all
+    /// its repositories' folders.
+    #[test]
+    fn a_part_lies_in_its_folder_or_over_its_repositories() {
+        let part = |folder: Option<&str>, files: &[&str]| Part {
+            id: "part".into(),
+            name: "Part".into(),
+            note: String::new(),
+            folder: folder.map(String::from),
+            files: files.iter().map(|file| file.to_string()).collect(),
+            fills: Vec::new(),
+            bytes: 1,
+        };
+        let models = Path::new("/m");
+        let experts = part(Some("maker/set/Q4"), &["maker/set/Q4/a-1.gguf"]);
+        let one = part(None, &["maker/one/x/a.json"]);
+        let loose = part(None, &["maker/one/x/a.json", "maker/two/b.json"]);
+        let makers = part(None, &["first/one/a.json", "second/two/b.json"]);
+        assert_eq!(
+            find_part_place(&experts, models),
+            models.join("maker/set/Q4")
+        );
+        assert_eq!(find_part_place(&one, models), models.join("maker/one"));
+        assert_eq!(find_part_place(&loose, models), models.join("maker"));
+        assert_eq!(find_part_place(&makers, models), models);
+    }
 
     /// The chevron points right with no turn, and down after a quarter turn:
     /// its three points turned about its box's middle.
@@ -899,8 +1112,8 @@ mod tests {
                     .any(|other| other.name == part.name);
                 assert!(!again, "{}: {} twice", family.name, part.name);
                 assert!(!part.files.is_empty() && part.bytes > 0, "{}", part.name);
+                assert!(!list_repositories(part).is_empty(), "{}", part.name);
             }
-            assert!(!list_repositories(family).is_empty(), "{}", family.name);
         }
     }
 
