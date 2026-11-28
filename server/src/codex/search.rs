@@ -1121,7 +1121,10 @@ fn parse_searxng_results(
         serde_json::from_slice(body).map_err(|e| format!("SearXNG answered no JSON: {e}"))?;
     let mut results = Vec::new();
     for searxng_result in answer_json["results"].as_array().into_iter().flatten() {
-        let Some(url) = searxng_result["url"].as_str() else {
+        let Some(url) = searxng_result["url"]
+            .as_str()
+            .filter(|url| is_web_link(url))
+        else {
             continue;
         };
         if !domains.is_empty() {
@@ -1152,6 +1155,17 @@ fn parse_searxng_results(
         }
     }
     Ok(results)
+}
+
+/// Returns whether `url` is a web link: http or https, with a host between its
+/// // and its path. SearXNG gives an engine's relative link as http:///path,
+/// which names no host, though the URL parser takes the path's first part for
+/// one.
+fn is_web_link(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    rest.is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
 }
 
 // ---- ranking ----
@@ -2657,6 +2671,22 @@ mod tests {
         );
         let docs = parse_searxng_results(body.as_bytes(), &["docs.rs".into()], 5).unwrap();
         assert_eq!(docs.len(), 1);
+    }
+
+    /// SearXNG gives an engine's relative link, such as /go/v1/<token>, as
+    /// http:///go/v1/<token>: a link with no host, which no one can open. Such
+    /// a result is dropped, so that a page comes only by its own link, once.
+    #[test]
+    fn a_searxng_result_whose_link_has_no_host_is_dropped() {
+        let body = serde_json::json!({"results": [
+            {"url": "https://www.thehindu.com/news/top-news/", "title": "Top news", "content": ""},
+            {"url": "http:///go/v1/ASmysUWF19dQ", "title": "Top news", "content": ""},
+            {"url": "/go/v1/ASmysUWF19dQ", "title": "Morning Brief", "content": ""},
+        ]})
+        .to_string();
+        let results = parse_searxng_results(body.as_bytes(), &[], 5).unwrap();
+        let urls: Vec<&str> = results.iter().map(|result| result.url.as_str()).collect();
+        assert_eq!(urls, ["https://www.thehindu.com/news/top-news/"]);
     }
 
     #[test]
