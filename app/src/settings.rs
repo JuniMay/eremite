@@ -27,8 +27,8 @@ pub const KEY_VARIABLE: &str = "EREMITE_API_KEY";
 /// which it does not start.
 pub const KEY_CHARS: RangeInclusive<usize> = 16..=256;
 /// The settings file that the server reads without --config, under the home
-/// folder.
-const DEFAULT_SETTINGS_FILE: &str = ".config/eremite/server.json";
+/// folder: in eremite's own folder.
+const DEFAULT_SETTINGS_FILE: &str = ".eremite/server.json";
 
 /// The parts of the settings file that the app reads. The rest is the
 /// server's alone.

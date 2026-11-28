@@ -366,7 +366,7 @@ mod tests {
             {"session": 5, "tokens": 604, "idle_seconds": 0, "busy": true,
              "bytes": 53687091, "prompt_end": null, "shared_with_next": 0}],
         "state_cache_gib": 0.33, "state_cache_limit_gib": 8.0,
-        "state_disk": {"dir": "/home/me/.cache/eremite/states", "states": 0, "gib": 0.0,
+        "state_disk": {"dir": "/home/me/.eremite/states", "states": 0, "gib": 0.0,
                        "limit_gib": 32.0, "loads": 0, "saves": 0, "written_gib": 0.0},
         "reserve_gib": 10.0, "memory_gib": 64.0,
         "model_memory": [{"model": "deepseek-v4.1-flash", "weights": 7730941132,

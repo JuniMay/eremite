@@ -113,9 +113,9 @@ impl ServerRun {
 
 /// The name of the server's program, next to the app's.
 const SERVER_PROGRAM: &str = "eremite-server";
-/// The log file of a server that the app starts, under the home folder:
-/// eremite's own folder of state.
-const DEFAULT_LOG_FILE: &str = ".local/state/eremite/server.log";
+/// The log file of a server that the app starts, under the home folder: in
+/// eremite's own folder.
+const DEFAULT_LOG_FILE: &str = ".eremite/server.log";
 /// The process group that a started server takes: 0 makes a new group of
 /// its own, so that signals to the app's group leave the server running.
 const OWN_PROCESS_GROUP: i32 = 0;

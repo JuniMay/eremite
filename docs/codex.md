@@ -140,7 +140,7 @@ Codex's standalone web tool (`web.run`) sends each call to
 ### Setup and server settings
 
 Before searching, install eremite's local SearXNG instance into
-`~/.local/share/eremite/searxng` (the default `searxng_dir`):
+`~/.eremite/searxng` (the default `searxng_dir`):
 
 ```sh
 scripts/setup-searxng.sh
@@ -155,9 +155,9 @@ Settings):
 
 | Key | Purpose | Default |
 | --- | --- | --- |
-| `searxng_dir` | folder of eremite's SearXNG installation | `~/.local/share/eremite/searxng` |
+| `searxng_dir` | folder of eremite's SearXNG installation | `~/.eremite/searxng` |
 | `searxng_socket` | Unix socket path that SearXNG listens on | `eremite.sock` in `searxng_dir` |
-| `search_dir` | folder storing per-session turn counters (`turns.json`) | `~/.local/share/eremite/web-search` when `HOME` is set, else memory only |
+| `search_dir` | folder storing per-session turn counters (`turns.json`) | `~/.eremite/web-search` when `HOME` is set, else memory only |
 | `search_timeout` | seconds allowed for each fetch, search, health check, and SearXNG start | `30` |
 | `searxng_idle` | seconds without a search before SearXNG stops | `600` |
 | `search_session_idle` | seconds without a web call before dropping a session's cached references | `7200` |

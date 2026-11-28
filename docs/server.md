@@ -20,7 +20,7 @@ in its object:
 | `memory` | GiB of memory for all models together, their states included; 0: the memory that other programs leave, less `reserve` | 0 |
 | `reserve` | GiB of memory kept available to other programs, 2 to 1024 | 10 |
 | `state_disk` | GiB on the SSD for states evicted from memory or idle at quit; a prompt that starts like a saved state continues from it; 0: off | 32 |
-| `state_dir` | the folder of the saved states | `~/.cache/eremite/states` |
+| `state_dir` | the folder of the saved states | `~/.eremite/states` |
 | `state_disk_tokens` | a state is saved only when it holds at least this many tokens that no other kept state holds | 8192 |
 | `snapshot_interval` | positions between the snapshots of a long prompt, for a model that resumes only from snapshots | 2048 |
 | `idle_unload` | seconds without requests before a model's weights and experts unload; its states stay; 0: never | 600 |
@@ -29,10 +29,10 @@ in its object:
 | `progress_log` | seconds between a decoding request's progress lines in the log; 0: none | 10 |
 | `http_timeout` | seconds that a request's head, each part of its body and a stalled write may take | 60 |
 | `keepalive` | seconds between the comment lines of a streamed response that waits for its first token | 15 |
-| `searxng_dir` | the folder of eremite's SearXNG, for Codex's web tool | `~/.local/share/eremite/searxng` |
+| `searxng_dir` | the folder of eremite's SearXNG, for Codex's web tool | `~/.eremite/searxng` |
 | `searxng_socket` | the Unix socket that SearXNG runs on | `eremite.sock` in `searxng_dir` |
-| `search_dir` | the folder of the web tool's turn counters | `~/.local/share/eremite/web-search` when `HOME` is set, otherwise memory only |
-| `video_dir` | the folder where completed video MP4 clips are stored | `~/.local/share/eremite/videos` |
+| `search_dir` | the folder of the web tool's turn counters | `~/.eremite/web-search` when `HOME` is set, otherwise memory only |
+| `video_dir` | the folder where completed video MP4 clips are stored | `~/.eremite/videos` |
 | `search_timeout` | seconds that each fetch, search and health check of the web tool may take, and SearXNG's start | 30 |
 | `searxng_idle` | seconds without a search before SearXNG stops | 600 |
 | `search_session_idle` | seconds without a web call before the server discards the session's cached references | 7200 |
