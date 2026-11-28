@@ -13,6 +13,7 @@ use gpui::{
 
 use crate::icon::render_icon;
 use crate::motion::fade_in;
+use crate::scroll_bar::{BAR_GUTTER, keep_scroll_handle, render_scroll_bar};
 use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::theme;
 
@@ -118,6 +119,8 @@ pub fn render_dropdown<V: 'static>(
         }));
     let list = open.then(|| {
         let close = actions.close.clone();
+        let rows_key = SharedString::from(format!("{key}-rows"));
+        let scroll = keep_scroll_handle(rows_key.clone(), cx);
         let rows = choices.iter().enumerate().map(|(place, choice)| {
             let pick = actions.pick.clone();
             div()
@@ -148,14 +151,19 @@ pub fn render_dropdown<V: 'static>(
             .text_size(theme::SMALL_TEXT_SIZE)
             .text_color(rgb(theme::INK_TERTIARY))
             .child(SharedString::from(title.to_string()));
-        // Past LIST_ROWS choices, the rows scroll under the title.
+        // Past LIST_ROWS choices, the rows scroll under the title, with a
+        // scroll bar in a gutter that reaches into the list's padding.
+        let scrolls = choices.len() > LIST_ROWS;
         let rows = div()
-            .id(ElementId::Name(format!("{key}-rows").into()))
+            .id(ElementId::Name(rows_key.clone()))
             .max_h(px(LIST_ROWS as f32 * CHOICE_HEIGHT))
             .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .when(scrolls, |rows| rows.mr(px(-LIST_PAD)).pr(BAR_GUTTER))
             .flex()
             .flex_col()
-            .children(rows);
+            .children(rows)
+            .child(render_scroll_bar(rows_key, &scroll, BAR_GUTTER));
         let shadow = BoxShadow {
             color: rgba(LIST_SHADOW).into(),
             offset: point(px(0.0), px(LIST_SHADOW_DROP)),

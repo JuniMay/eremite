@@ -24,6 +24,7 @@ mod menu_bar;
 mod models;
 mod motion;
 mod overview;
+mod scroll_bar;
 mod segmented;
 mod server_card;
 mod server_run;

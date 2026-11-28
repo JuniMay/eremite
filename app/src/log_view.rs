@@ -9,13 +9,14 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, ListAlignment, ListState,
-    ParentElement, ScrollHandle, SharedString, Styled, div, list, prelude::*, px, rgb, rgba,
-    transparent_black,
+    ParentElement, Pixels, ScrollHandle, SharedString, Styled, div, list, prelude::*, px, rgb,
+    rgba, transparent_black,
 };
 
 use crate::chip_row::render_chip_row;
 use crate::feed::{LogLine, ServerStatus};
 use crate::motion::{ChoiceLook, lay_over, show_choice};
+use crate::scroll_bar::render_scroll_bar;
 use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::text::section_label;
 use crate::text_field::TextField;
@@ -23,6 +24,9 @@ use crate::theme;
 
 /// The height of a line of a log line's text: a line that wraps takes more.
 const LINE_HEIGHT: f32 = 19.0;
+/// The padding of the box around the list. At its right, it holds the list's
+/// scroll bar.
+const BOX_PAD: Pixels = px(12.0);
 /// How far past the box the list lays out lines, so that a scroll shows no
 /// line drawn late: about a box's height.
 const LIST_OVERDRAW: f32 = 200.0;
@@ -249,6 +253,18 @@ pub fn render_log<V: 'static>(
     })
     .flex_1()
     .min_h_0();
+    // The list draws only its rows on the screen, so the bar goes after it,
+    // in a box that does not scroll. The list reaches into the box's right
+    // padding, which holds the bar, and each row keeps clear of it.
+    let lines = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .mr(-BOX_PAD)
+        .flex()
+        .flex_col()
+        .child(lines)
+        .child(render_scroll_bar("log-lines", &log.list, BOX_PAD));
     div()
         .flex_1()
         .min_h_0()
@@ -281,7 +297,7 @@ pub fn render_log<V: 'static>(
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .px_3()
+                .px(BOX_PAD)
                 .py_1p5()
                 .border_1()
                 .border_color(transparent_black())
@@ -313,10 +329,12 @@ fn render_line(row: usize, line: &LogLine, ids: &[String]) -> AnyElement {
     };
     // The list lays each row out on its own, as wide as its content unless
     // the row takes the list's width, and only a row of that width wraps its
-    // text.
+    // text. The list sets its rows across its whole width, the box's right
+    // padding too, so the row keeps clear of the scroll bar there.
     div()
         .debug_selector(move || format!("log-line-{row}"))
         .w_full()
+        .pr(BOX_PAD)
         .flex()
         .items_start()
         .gap_2()
@@ -479,7 +497,8 @@ mod tests {
     }
 
     /// In the Overview log, a line longer than the log wraps within its row,
-    /// and every row's text ends within the log's box.
+    /// and every row's text ends before the box's padding at its right, which
+    /// holds the scroll bar's thumb.
     #[gpui::test]
     fn the_logs_long_lines_wrap_within_the_box(cx: &mut gpui::TestAppContext) {
         let status: ServerStatus =
@@ -519,6 +538,7 @@ mod tests {
             WholeLog(log, status)
         });
         let log_box = cx.debug_bounds("log-box").expect("the log showed");
+        let gutter_left = log_box.right() - BOX_PAD;
         let mut shown = 0;
         for text in texts {
             let Some(bounds) = cx.debug_bounds(text) else {
@@ -526,10 +546,10 @@ mod tests {
             };
             shown += 1;
             assert!(
-                bounds.right() <= log_box.right(),
-                "{text} ends at {:?}, past the box's edge at {:?}",
+                bounds.right() <= gutter_left,
+                "{text} ends at {:?}, past the gutter at {:?}",
                 bounds.right(),
-                log_box.right()
+                gutter_left
             );
         }
         assert!(shown > 0, "no row showed");

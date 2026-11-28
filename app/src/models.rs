@@ -31,6 +31,7 @@ use crate::experts::{has_experts, render_experts};
 use crate::feed::{ServedModel, ServerStatus};
 use crate::jobs::render_jobs;
 use crate::motion::{ChoiceLook, lay_over, show_choice};
+use crate::scroll_bar::{BAR_GUTTER, keep_scroll_handle, render_scroll_bar};
 use crate::segmented::{SegmentPick, SegmentedLook, render_segmented};
 use crate::session_panel::{TextMode, render_session_panel};
 use crate::text::{format_count, format_duration, render_message};
@@ -801,6 +802,7 @@ fn render_tree<V: 'static>(
 ) -> impl IntoElement + use<V> {
     let look = lay_out_tree(status);
     let chosen = find_chosen_session(&status.sessions, chosen);
+    let tree_scroll = keep_scroll_handle("session-tree", cx);
     let span = look.span as f32;
     let row_middle = |row: usize| TREE_PAD + (row as f32 + 0.5) * TREE_ROW_HEIGHT;
     let run_targets: Vec<Stateful<Div>> = look
@@ -923,7 +925,10 @@ fn render_tree<V: 'static>(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(div().relative().w_full().h(px(height)).child(positions)),
+                .track_scroll(&tree_scroll)
+                .pr(BAR_GUTTER)
+                .child(div().relative().w_full().h(px(height)).child(positions))
+                .child(render_scroll_bar("session-tree", &tree_scroll, BAR_GUTTER)),
         )
         .child(render_axis(marks, look.span))
 }
@@ -1089,7 +1094,9 @@ fn render_axis(marks: AxisMarks, span: u64) -> impl IntoElement {
         .top_0()
         .bottom_0()
         .left(px(TREE_LEFT))
-        .right(px(LABEL_ROOM)),
+        // As far from the right as the tree's positions, which leave the
+        // labels' room and the tree's scroll bar gutter.
+        .right(px(LABEL_ROOM) + BAR_GUTTER),
     )
 }
 
@@ -1261,6 +1268,8 @@ mod tests {
         .expect("the worker's form");
         let (_, cx) = cx.add_window_view(|_, _| Tree(status, ModelsChoice::default()));
         cx.run_until_parked();
+        let scroll = cx.update(|_, cx| keep_scroll_handle("session-tree", cx));
+        assert!(scroll.bounds().size.width > px(0.0), "the tree showed");
     }
 
     /// A session on the SSD only draws its own run dotted, and the run that it

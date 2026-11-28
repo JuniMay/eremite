@@ -30,6 +30,7 @@ use crate::icon::render_icon;
 use crate::library::read_catalog;
 use crate::models::describe_model;
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
+use crate::scroll_bar::{keep_scroll_handle, render_scroll_bar};
 use crate::segmented::{SegmentPick, SegmentedLook, render_segmented};
 use crate::server_card::render_card_button;
 use crate::serving::{self, FillChoice, Servable};
@@ -1391,6 +1392,7 @@ impl SettingsWindow {
         for model in self.list_unserved() {
             items.push((model.name.clone().into(), "not served", None));
         }
+        let scroll = keep_scroll_handle("settings-models", cx);
         let rows = items
             .into_iter()
             .enumerate()
@@ -1440,10 +1442,14 @@ impl SettingsWindow {
             .flex_none()
             .w(px(MODEL_LIST_WIDTH))
             .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .mr(-theme::GAP)
+            .pr(theme::GAP)
             .flex()
             .flex_col()
             .gap_0p5()
             .children(rows)
+            .child(render_scroll_bar("settings-models", &scroll, theme::GAP))
     }
 
     /// Returns the chosen model's heading: its name over its checkpoint's
@@ -1609,25 +1615,32 @@ impl Render for SettingsWindow {
             .iter()
             .position(|&page| page == self.page)
             .unwrap_or_default();
+        // Each page keeps its own scroll, under its own scroll bar.
+        let key = SharedString::from(format!("settings-view-{shown}"));
+        let scroll = keep_scroll_handle(key.clone(), cx);
         let column = div()
             .id(("settings-view", shown))
             .flex_1()
             .min_h_0()
             .min_w_0()
             .overflow_y_scroll()
+            .track_scroll(&scroll)
             .flex()
             .flex_col()
             .gap(theme::GAP)
             .p(theme::MARGIN);
+        // The bar goes last, so that it draws over the page.
+        let bar = render_scroll_bar(key, &scroll, theme::MARGIN);
         let page: AnyElement = match self.page {
             SettingsPage::Models if self.models.is_empty() && self.servable.is_empty() => fade_in(
-                column.child(render_message("No models".into())),
+                column.child(render_message("No models".into())).child(bar),
                 ("settings-page-fade", shown),
             ),
             SettingsPage::Models => {
                 let column = column
                     .children(self.render_model_heading(window, cx))
-                    .children(self.render_groups(window, cx));
+                    .children(self.render_groups(window, cx))
+                    .child(bar);
                 div()
                     .flex_1()
                     .min_h_0()
@@ -1646,13 +1659,14 @@ impl Render for SettingsWindow {
                     .into_any_element()
             }
             SettingsPage::Server | SettingsPage::Tools => fade_in(
-                column.children(self.render_groups(window, cx)),
+                column.children(self.render_groups(window, cx)).child(bar),
                 ("settings-page-fade", shown),
             ),
             SettingsPage::Clients => fade_in(
                 column
                     .children(self.render_groups(window, cx))
-                    .children(self.render_clients_page(window, cx)),
+                    .children(self.render_clients_page(window, cx))
+                    .child(bar),
                 ("settings-page-fade", shown),
             ),
         };
@@ -1887,6 +1901,32 @@ mod tests {
         assert_eq!(saved["models"][1]["id"], "b");
         assert_eq!(saved["models"][0], serde_json::json!({"model": "/m/a"}));
         assert_eq!(saved["port"], 8010);
+    }
+
+    /// A page that fits the window does not scroll, so it shows no scroll
+    /// bar: the Models page without models holds only its message.
+    #[gpui::test]
+    fn a_page_that_fits_does_not_scroll(cx: &mut gpui::TestAppContext) {
+        let folder =
+            std::env::temp_dir().join(format!("eremite-page-fits-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("server.json");
+        std::fs::write(&path, "{}").unwrap();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let main = gpui::WeakEntity::new_invalid();
+            let mut view = SettingsWindow::new(path.clone(), main, window, cx);
+            view.page = SettingsPage::Models;
+            view
+        });
+        let shown = PAGES
+            .iter()
+            .position(|&page| page == SettingsPage::Models)
+            .expect("the Models page");
+        let key = format!("settings-view-{shown}");
+        let scroll = cx.update(|_, cx| keep_scroll_handle(key, cx));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(scroll.bounds().size.height > px(0.0), "the page showed");
+        assert_eq!(scroll.max_offset().height, px(0.0));
     }
 
     /// The main window opens the Settings window on its first page, with

@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::download::{DownloadNews, DownloadState, PartDownload, describe_held, describe_pace};
+use crate::scroll_bar::{keep_scroll_handle, render_scroll_bar};
 use crate::settings::expand_home;
 use crate::settings_window::read_settings_file;
 use crate::smooth::{SmoothLook, render_smooth_ground};
@@ -1297,6 +1298,7 @@ pub fn render_library<V: 'static>(
         Ok(catalog) => catalog,
         Err(trouble) => return render_message(trouble.clone()),
     };
+    let scroll = keep_scroll_handle("library", cx);
     let cards: Vec<AnyElement> = catalog
         .families
         .iter()
@@ -1322,10 +1324,14 @@ pub fn render_library<V: 'static>(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .mr(-theme::MARGIN)
+                .pr(theme::MARGIN)
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .children(cards),
+                .children(cards)
+                .child(render_scroll_bar("library", &scroll, theme::MARGIN)),
         )
         .into_any_element()
 }

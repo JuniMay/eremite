@@ -6,11 +6,12 @@
 use std::path::Path;
 
 use gpui::{
-    AnyElement, Div, FontWeight, IntoElement, ParentElement, SharedString, Stateful, Styled, div,
-    prelude::*, px, rgb, rgba, transparent_black,
+    AnyElement, Div, FontWeight, IntoElement, ParentElement, Pixels, ScrollHandle, SharedString,
+    Stateful, Styled, div, prelude::*, px, rgb, rgba, transparent_black,
 };
 use serde_json::Value;
 
+use crate::scroll_bar::render_scroll_bar;
 use crate::settings::{KEY_CHARS, KEY_VARIABLE, expand_home, read_server_settings};
 use crate::settings_window::read_settings_file;
 use crate::smooth::{SmoothLook, render_smooth_ground};
@@ -29,6 +30,9 @@ const BOX_RADIUS: f32 = 12.0;
 const LOG_LINE_HEIGHT: f32 = 16.0;
 /// The tallest that the log's lines may stand before they scroll.
 const LOG_HEIGHT: f32 = 220.0;
+/// The log box's padding at its sides. At its right, it holds the box's
+/// scroll bar.
+const LOG_PAD: Pixels = px(12.0);
 
 /// A check of what a start of the server needs.
 #[derive(Clone, Debug, PartialEq)]
@@ -212,10 +216,11 @@ pub fn render_check(check: &Check) -> impl IntoElement {
 }
 
 /// Returns `lines`, the log's last lines, in the monospaced font in a box that
-/// scrolls past its tallest.
-pub fn render_log_lines(lines: &[String]) -> impl IntoElement {
+/// scrolls past its tallest with `scroll`, under a scroll bar.
+pub fn render_log_lines(lines: &[String], scroll: &ScrollHandle) -> impl IntoElement {
     // The box draws its ground, which stays as the lines scroll inside it.
     div()
+        .debug_selector(|| "start-log".into())
         .flex()
         .flex_col()
         .border_1()
@@ -230,17 +235,19 @@ pub fn render_log_lines(lines: &[String]) -> impl IntoElement {
                 .id("start-log")
                 .max_h(px(LOG_HEIGHT))
                 .overflow_y_scroll()
-                .px_3()
+                .track_scroll(scroll)
+                .px(LOG_PAD)
                 .py_2()
                 .font_family(theme::CODE_FONT)
                 .text_size(theme::LABEL_SIZE)
                 .line_height(px(LOG_LINE_HEIGHT))
                 .text_color(rgb(theme::INK_SECONDARY))
-                .children(
-                    lines
-                        .iter()
-                        .map(|line| div().child(SharedString::from(line.clone()))),
-                ),
+                .children(lines.iter().enumerate().map(|(index, line)| {
+                    div()
+                        .debug_selector(move || format!("start-log-line-{index}"))
+                        .child(SharedString::from(line.clone()))
+                }))
+                .child(render_scroll_bar("start-log", scroll, LOG_PAD)),
         )
 }
 
@@ -302,6 +309,45 @@ pub fn render_card_button(id: &'static str, label: &'static str, primary: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Context, Render, TestAppContext, Window};
+
+    /// A view of the log box with one long line.
+    struct LongLine(ScrollHandle);
+
+    impl Render for LongLine {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let line = "states: saved states in ~/.eremite/states: 4 (0.4 GiB of 32.0 GiB); \
+                        4 of them, 416183 tokens, for the models here"
+                .to_string();
+            div().size_full().flex().child(render_card(vec![
+                render_log_lines(&[line], &self.0).into_any_element(),
+            ]))
+        }
+    }
+
+    /// A line longer than the box is wide wraps before the box's padding at
+    /// its right, where the scroll bar's thumb sits, so that the thumb never
+    /// covers it.
+    #[gpui::test]
+    fn a_long_log_line_wraps_before_the_bar_gutter(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| LongLine(ScrollHandle::new()));
+        let lines = cx.debug_bounds("start-log").expect("the box showed");
+        let line = cx
+            .debug_bounds("start-log-line-0")
+            .expect("the line showed");
+        assert!(
+            line.right() <= lines.right() - LOG_PAD,
+            "the line ends at {:?}, the box at {:?}",
+            line.right(),
+            lines.right()
+        );
+        // One line of the label size stands 16 points or so: a wrapped line,
+        // twice that at least.
+        assert!(line.size.height >= px(30.0), "{:?} tall", line.size.height);
+        // the box's ground takes no room among the lines: one line fits
+        let scroll = view.read_with(cx, |view, _| view.0.clone());
+        assert_eq!(scroll.max_offset().height, px(0.0));
+    }
 
     #[test]
     fn the_checks_name_what_a_start_lacks() {

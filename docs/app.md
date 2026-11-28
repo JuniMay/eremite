@@ -93,6 +93,18 @@ Bars end round, and the parts of a bar meet in round joints; resting the
 pointer on a part shows what it is and its size. A chart's columns touch,
 with their edges on whole points, so that no seam shows between them.
 
+Each part that scrolls up and down has a scroll bar while its content is
+taller than it, and none while its content fits. The bar is a thin round
+thumb in a gutter at the part's right, the margin or padding there, so that
+it never covers the content: as long as the share that shows, at the place
+of what shows. Dragging the thumb scrolls the part;
+a press beside the thumb moves the thumb's middle there, and the drag goes
+on from there. While the pointer is on the bar, the thumb is wider and
+darker, on a light track. The parts are the session's text, the tree of
+sessions, the map of experts, the log, the requests in Overview and in
+History, the Library, the server's log on its card, the lists of dropdowns,
+and the Settings window's pages and list of models.
+
 ## The menu bar item
 
 The app keeps an item in the menu bar, with the lantern's glyph, while it runs,

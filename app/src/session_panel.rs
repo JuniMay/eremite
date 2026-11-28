@@ -16,8 +16,8 @@ use eremite_status_view::session::{Message, Part, SessionText};
 use eremite_status_view::status::{ModelStatus, Place, Session, Snapshot};
 use gpui::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, FontWeight, HighlightStyle,
-    IntoElement, ParentElement, ScrollHandle, SharedString, Styled, StyledText, Window, canvas,
-    div, fill, point, prelude::*, px, relative, rgb, rgba, size, transparent_black,
+    IntoElement, ParentElement, Pixels, ScrollHandle, SharedString, Styled, StyledText, Window,
+    canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size, transparent_black,
 };
 
 use crate::bar::{BarPart, render_bar};
@@ -25,6 +25,7 @@ use crate::models::{
     ModelsChoice, StateChange, TICK_HALO, TICK_HOVER_WIDTH, TICK_SIZE, describe_snapshot,
 };
 use crate::motion::fade_in;
+use crate::scroll_bar::render_scroll_bar;
 use crate::segmented::{SegmentPick, SegmentedLook, render_segmented};
 use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::text::format_count;
@@ -39,6 +40,9 @@ const PANEL_WIDTH: f32 = 360.0;
 const PANEL_RADIUS: f32 = 16.0;
 /// The radius of a message's card's corners.
 const MESSAGE_RADIUS: f32 = 8.0;
+/// The panel's padding. At the right of the text, it holds the text's scroll
+/// bar.
+const PANEL_PAD: Pixels = px(12.0);
 /// The width and height of the panel's close button.
 const CLOSE_SIZE: f32 = 22.0;
 /// The size of the session's text: a step under the app's text, as Menlo's
@@ -168,10 +172,13 @@ pub fn render_session_panel<V: 'static>(
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(scroll)
+        .mr(-PANEL_PAD)
+        .pr(PANEL_PAD)
         .flex()
         .flex_col()
         .gap_2()
-        .children(body);
+        .children(body)
+        .child(render_scroll_bar("session-text", scroll, PANEL_PAD));
     // The text fades in when it arrives, and again in the other mode.
     let messages = match text {
         Some(_) => fade_in(messages, (choice.text_mode.text_name(), number)),
@@ -258,7 +265,7 @@ pub fn render_session_panel<V: 'static>(
         .flex()
         .flex_col()
         .gap(theme::GAP)
-        .p_3()
+        .p(PANEL_PAD)
         .border_1()
         .border_color(transparent_black())
         .child(render_smooth_ground(SmoothLook {

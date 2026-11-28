@@ -30,6 +30,7 @@ use crate::menu_bar::{MenuBarItem, MenuCommand, MenuState};
 use crate::models::{self, ModelsChoice, StateChange, find_chosen_session};
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
 use crate::overview;
+use crate::scroll_bar::keep_scroll_handle;
 use crate::server_card::{
     list_checks, render_card, render_card_button, render_check, render_log_lines,
 };
@@ -786,7 +787,7 @@ impl MainWindow {
                     let view = cx.entity_id();
                     return memory::render_memory(status, &self.memory_map_size, view, window);
                 }
-                Tab::History => return history::render_history(status, samples),
+                Tab::History => return history::render_history(status, samples, cx),
                 Tab::Models => {
                     let model = status.models.get(self.models.model).map(|model| &model.id);
                     let text = self
@@ -889,10 +890,9 @@ impl MainWindow {
                         )))
                         .into_any_element(),
                 );
-                body.push(
-                    render_log_lines(&read_log(if self.card_log { LOG_TAIL } else { 1 }))
-                        .into_any_element(),
-                );
+                let scroll = keep_scroll_handle("start-log", cx);
+                let lines = read_log(if self.card_log { LOG_TAIL } else { 1 });
+                body.push(render_log_lines(&lines, &scroll).into_any_element());
                 let stop = render_card_button("card-stop", "Stop", false).on_click(
                     cx.listener(|view, _: &ClickEvent, _, cx| view.stop_server(false, cx)),
                 );
@@ -920,7 +920,8 @@ impl MainWindow {
                     Some(why) => vec![why.clone()],
                     None => read_log(if self.card_log { LOG_TAIL } else { 1 }),
                 };
-                body.push(render_log_lines(&lines).into_any_element());
+                let scroll = keep_scroll_handle("start-log", cx);
+                body.push(render_log_lines(&lines, &scroll).into_any_element());
                 let again = render_card_button("card-start", "Start again", true).on_click(
                     cx.listener(|view, _: &ClickEvent, _, cx| {
                         view.start_server(cx);
