@@ -49,6 +49,10 @@ each corner eases in from its straight edges, as the app's icon and a Mac's
 windows do, rather than bending at once as a circle's quarter does. Fields,
 segments and pills keep plain round corners, at their small radii.
 
+The app's icon, `app/icon/eremite.svg`, is a lantern in a fine line in the
+accent, on a white tile with smooth corners, with a gold flame inside its
+glass. `app/icon/make_icon.py` writes it.
+
 The app's menu in the menu bar holds Settings (⌘,), which opens the Settings
 window or brings it forward, Services, and Quit eremite (⌘Q). Its Edit menu
 holds Cut, Copy, Paste and Select All, for the text fields.
