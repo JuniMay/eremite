@@ -2,7 +2,7 @@
 //! client's agent. Web search is the first: the tool itself, and eremite's
 //! SearXNG, which the server starts when a search comes.
 
-use super::{SettingKind, SettingSpec};
+use super::{PathPick, SettingKind, SettingSpec};
 
 /// The page's settings, in their groups' order: each tool's group.
 pub(super) static TOOL_SETTINGS: [SettingSpec; 7] = [
@@ -34,21 +34,21 @@ pub(super) static TOOL_SETTINGS: [SettingSpec; 7] = [
         key: "search_dir",
         label: "Folder of the turn counters",
         unit: "",
-        kind: SettingKind::Path,
+        kind: SettingKind::Path(PathPick::Folder),
     },
     SettingSpec {
         group: "SearXNG",
         key: "searxng_dir",
         label: "Folder",
         unit: "",
-        kind: SettingKind::Path,
+        kind: SettingKind::Path(PathPick::Folder),
     },
     SettingSpec {
         group: "SearXNG",
         key: "searxng_socket",
         label: "Socket",
         unit: "",
-        kind: SettingKind::Path,
+        kind: SettingKind::Path(PathPick::Typed),
     },
     SettingSpec {
         group: "SearXNG",

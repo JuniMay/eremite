@@ -149,6 +149,11 @@ pub const SSD: u32 = 0xEE5A52;
 pub const DISABLED_OPACITY: f32 = 0.3;
 /// The track behind a bar or a column: black at 5%.
 pub const TRACK: u32 = 0x0000000D;
+/// The ground of a control that holds a value to change, such as a field: a
+/// light gray well, black at 7%, with no border.
+pub const WELL: u32 = 0x00000012;
+/// The ground of a well while the pointer is on it: black at 10%.
+pub const WELL_HOVER: u32 = 0x0000001A;
 
 /// The time that a tooltip takes to fade out once the pointer moves: short,
 /// so that the next one can show soon.
@@ -178,6 +183,13 @@ pub const MARGIN: Pixels = px(20.0);
 pub const CONTROL_HEIGHT: Pixels = px(26.0);
 /// The height of a footer button.
 pub const BUTTON_HEIGHT: Pixels = px(28.0);
+/// The height of a well that holds a line of text: roomy, as tall as a
+/// footer button.
+pub const WELL_HEIGHT: Pixels = BUTTON_HEIGHT;
+/// The room between a well's edge and its text.
+pub const WELL_PAD: Pixels = px(10.0);
+/// The radius of a well's corners: round, short of a pill's.
+pub const WELL_RADIUS: Pixels = px(8.0);
 /// The size of most text.
 pub const TEXT_SIZE: Pixels = px(12.0);
 /// The family of text that reads letter by letter, such as a session's text,

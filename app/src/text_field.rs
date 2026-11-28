@@ -54,14 +54,13 @@ actions!(
 
 /// The key context of a text field, where its keys apply.
 const KEY_CONTEXT: &str = "TextField";
-/// The height of a field.
-const FIELD_HEIGHT: f32 = 22.0;
-/// The room between a field's outline and its text.
-const FIELD_PAD: f32 = 7.0;
-/// The radius of a field's corners.
-const FIELD_RADIUS: f32 = 6.0;
-/// The width of the caret.
-const CARET_WIDTH: f32 = 1.5;
+/// The height of a search field, which fits a toolbar's row.
+const SEARCH_HEIGHT: f32 = 22.0;
+/// The width of the ring around a field that edits, or whose text is wrong:
+/// a solid line, crisp against the field's white.
+const RING_WIDTH: f32 = 2.0;
+/// The width of the caret, whose ends are round, as a Mac's insertion point.
+const CARET_WIDTH: f32 = 2.0;
 /// The room at a search field's left, where its magnifier sits.
 const SEARCH_TEXT_LEFT: f32 = 24.0;
 /// The room at a search field's right, where its clear button sits.
@@ -267,7 +266,7 @@ pub struct TextField {
     /// Whether it searches: round and filled, with a magnifier at its left
     /// and, while it holds text, a button that clears it.
     search: bool,
-    /// Whether its text is wrong, which its outline shows in red.
+    /// Whether its text is wrong, which a red ring around it shows.
     wrong: bool,
     /// The layout of its line in the last frame, which places the caret and
     /// finds the character under the pointer.
@@ -339,10 +338,22 @@ impl TextField {
         self.show_change(cx);
     }
 
+    /// Returns the field's text.
+    pub fn text(&self) -> &str {
+        &self.edit.text
+    }
+
     /// Returns where the field's line lay in the last frame, once it showed.
     #[cfg(test)]
     pub fn find_line_bounds(&self) -> Option<Bounds<Pixels>> {
         self.bounds
+    }
+
+    /// Puts `text` in the field in place of its text, with the caret at its
+    /// end, as a chooser or a reset does.
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<TextField>) {
+        self.edit = TextEdit::new(text);
+        self.show_change(cx);
     }
 
     /// Marks the field's text as wrong, or right again.
@@ -679,20 +690,39 @@ fn paint_clear_cross(bounds: Bounds<Pixels>, window: &mut Window) {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<TextField>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let outline = if self.wrong {
-            rgb(theme::DANGER)
-        } else if focused {
-            rgb(theme::ACCENT)
-        } else if self.search {
-            rgba(theme::CLEAR_GROUND)
+        // A field is a gray well at rest, which darkens under the pointer, and
+        // white while it edits; a search field is round. A field that edits,
+        // or whose text is wrong, wears a solid ring outside its edge: the
+        // accent's, or red. The ring's corners round about the same centers as
+        // the field's.
+        let (height, radius) = if self.search {
+            (px(SEARCH_HEIGHT), px(SEARCH_HEIGHT / 2.0))
         } else {
-            rgba(theme::HAIRLINE)
+            (theme::WELL_HEIGHT, theme::WELL_RADIUS)
         };
-        // A search field is filled while it waits, and white while it edits.
-        let ground = if self.search && !focused {
+        let ring = (focused || self.wrong).then(|| {
+            let ring = if self.wrong {
+                theme::DANGER
+            } else {
+                theme::ACCENT
+            };
+            div()
+                .absolute()
+                .top(px(-RING_WIDTH))
+                .left(px(-RING_WIDTH))
+                .right(px(-RING_WIDTH))
+                .bottom(px(-RING_WIDTH))
+                .rounded(radius + px(RING_WIDTH))
+                .border(px(RING_WIDTH))
+                .border_color(rgb(ring))
+        });
+        let hovers = !focused && !self.search;
+        let ground = if focused {
+            rgb(theme::GROUND)
+        } else if self.search {
             rgba(theme::TRACK)
         } else {
-            rgb(theme::GROUND)
+            rgba(theme::WELL)
         };
         let clear = (self.search && !self.edit.text.is_empty()).then(|| {
             div()
@@ -723,7 +753,7 @@ impl Render for TextField {
             .bottom_0()
             .w(px(SEARCH_TEXT_LEFT))
         });
-        div()
+        let field = div()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
@@ -746,16 +776,16 @@ impl Render for TextField {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_pointer))
             .on_mouse_move(cx.listener(Self::drag_pointer))
             .relative()
-            .h(px(FIELD_HEIGHT))
-            .w_full()
-            .px(px(FIELD_PAD))
+            .size_full()
+            .px(theme::WELL_PAD)
             .flex()
             .items_center()
             .overflow_hidden()
-            .rounded(px(FIELD_RADIUS))
+            .rounded(radius)
             .bg(ground)
-            .border_1()
-            .border_color(outline)
+            .when(hovers, |field| {
+                field.hover(|field| field.bg(rgba(theme::WELL_HOVER)))
+            })
             .text_size(theme::TEXT_SIZE)
             .when(self.monospaced, |field| {
                 field
@@ -763,14 +793,18 @@ impl Render for TextField {
                     .text_size(theme::SMALL_TEXT_SIZE)
             })
             .when(self.search, |field| {
-                field
-                    .rounded_full()
-                    .pl(px(SEARCH_TEXT_LEFT))
-                    .pr(px(SEARCH_TEXT_RIGHT))
+                field.pl(px(SEARCH_TEXT_LEFT)).pr(px(SEARCH_TEXT_RIGHT))
             })
             .children(magnifier)
             .child(TextLine { field: cx.entity() })
-            .children(clear)
+            .children(clear);
+        // The ring lies outside the field, which clips what it holds.
+        div()
+            .relative()
+            .h(height)
+            .w_full()
+            .child(field)
+            .children(ring)
     }
 }
 
@@ -906,7 +940,8 @@ impl Element for TextLine {
                     size(px(CARET_WIDTH), bounds.size.height),
                 ),
                 rgb(theme::ACCENT),
-            );
+            )
+            .corner_radii(px(CARET_WIDTH / 2.0));
             (Some(caret), None)
         } else {
             let selection = fill(

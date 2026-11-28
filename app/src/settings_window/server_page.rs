@@ -3,7 +3,7 @@
 
 use super::{
     LEAST_RESERVE_GIB, MOST_COUNT, MOST_MEMORY_GIB, MOST_SECONDS, MOST_STATE_DISK_GIB, MOST_TOKENS,
-    SettingKind, SettingSpec,
+    PathPick, SettingKind, SettingSpec,
 };
 
 /// The page's settings, in their groups' order.
@@ -27,7 +27,7 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 12] = [
         key: "api_key_file",
         label: "API key file",
         unit: "",
-        kind: SettingKind::Path,
+        kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
         group: "Memory",
@@ -67,7 +67,7 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 12] = [
         key: "state_dir",
         label: "Folder",
         unit: "",
-        kind: SettingKind::Path,
+        kind: SettingKind::Path(PathPick::Folder),
     },
     SettingSpec {
         group: "Saved states",

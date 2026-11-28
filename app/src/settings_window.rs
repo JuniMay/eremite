@@ -17,13 +17,14 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
-    Focusable, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
-    TitlebarOptions, TransformationMatrix, WeakEntity, Window, WindowBounds, WindowHandle,
-    WindowOptions, canvas, div, point, prelude::*, px, rgb, rgba, size,
+    Focusable, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
+    Styled, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle,
+    WindowOptions, div, point, prelude::*, px, rgb, rgba, size,
 };
 use serde_json::{Map, Value};
 
 use crate::feed::{Kind, ServedModel};
+use crate::icon::{render_icon, render_icon_button};
 use crate::library::read_catalog;
 use crate::models::describe_model;
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
@@ -72,12 +73,15 @@ const PAGE_LABEL_GAP: f32 = 3.0;
 const CHOSEN_PAGE_SHADE: u32 = 0x0000000F;
 /// The size of a page's icon, which its shapes' points measure.
 const ICON_SIZE: f32 = 20.0;
-/// The height of a setting's row.
-const ROW_HEIGHT: f32 = 32.0;
+/// The height of a setting's row: room for a field, with the ring around
+/// it while it edits, and space above and below.
+const ROW_HEIGHT: f32 = 40.0;
 /// The radius of a group's corners.
 const GROUP_RADIUS: f32 = 10.0;
 /// The width of the label of a field's unit.
 const UNIT_WIDTH: f32 = 30.0;
+/// The width of the room of a line's reset button: an icon button's.
+const RESET_WIDTH: f32 = 22.0;
 /// The height of a choice's chip.
 const CHIP_HEIGHT: f32 = 22.0;
 /// The width of the Models page's list of models.
@@ -117,8 +121,9 @@ enum SettingKind {
     Text,
     /// An IPv4 address, or localhost.
     Host,
-    /// A path, in the monospaced font.
-    Path,
+    /// A path, in the monospaced font, and what the Mac's chooser picks for
+    /// it.
+    Path(PathPick),
     /// A port, from 1 to 65535. The server needs one.
     Port,
     /// A number from `least` to `most`; `whole` asks for a whole number.
@@ -172,9 +177,9 @@ impl SettingKind {
         const SIZE_WIDTH: f32 = 100.0;
         match self {
             SettingKind::Text | SettingKind::Host => TEXT_WIDTH,
-            SettingKind::Path | SettingKind::Choice { .. } | SettingKind::DecisionModel { .. } => {
-                PATH_WIDTH
-            }
+            SettingKind::Path(_)
+            | SettingKind::Choice { .. }
+            | SettingKind::DecisionModel { .. } => PATH_WIDTH,
             SettingKind::Port => PORT_WIDTH,
             SettingKind::Number { .. }
             | SettingKind::CountOrOff { .. }
@@ -192,6 +197,23 @@ impl SettingKind {
             SettingKind::Choice { .. } | SettingKind::DecisionModel { .. }
         )
     }
+
+    /// Returns whether a setting of the kind can go back to the server's
+    /// default: any but a port, which the server needs.
+    fn takes_default(self) -> bool {
+        !matches!(self, SettingKind::Port)
+    }
+}
+
+/// What the Mac's chooser picks for a path setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathPick {
+    /// A file that exists.
+    File,
+    /// A folder.
+    Folder,
+    /// Nothing: the path is typed, as of a socket that the server makes.
+    Typed,
 }
 
 /// A setting on a page.
@@ -399,7 +421,7 @@ fn read_setting_text(kind: SettingKind, text: &str) -> Result<Option<Value>, Str
         },
         _ if text.is_empty() => Ok(None),
         SettingKind::Text
-        | SettingKind::Path
+        | SettingKind::Path(_)
         | SettingKind::Choice { .. }
         | SettingKind::DecisionModel { .. } => Ok(Some(Value::String(text.to_string()))),
         SettingKind::Host => {
@@ -505,11 +527,12 @@ fn describe_value(value: &Value) -> SharedString {
 }
 
 /// Returns a setting's line in a group: `label` at its left, then `control`,
-/// `width` wide, and `unit`.
+/// `width` wide, the room of `reset`, its reset button if it has one, and
+/// `unit`.
 fn render_setting_line(
     label: impl Into<SharedString>,
     (control, width): (AnyElement, f32),
-    unit: &'static str,
+    (reset, unit): (Option<AnyElement>, &'static str),
 ) -> Div {
     div()
         .h(px(ROW_HEIGHT))
@@ -519,6 +542,7 @@ fn render_setting_line(
         .gap_2()
         .child(div().flex_1().min_w_0().truncate().child(label.into()))
         .child(div().flex_none().w(px(width)).child(control))
+        .child(div().flex_none().w(px(RESET_WIDTH)).children(reset))
         .child(
             div()
                 .flex_none()
@@ -846,7 +870,7 @@ impl SettingsWindow {
         let field = cx.new(|cx| {
             let field = TextField::new(&text, DEFAULT_PLACEHOLDER, window, cx);
             match spec.kind {
-                SettingKind::Path => field.monospaced(),
+                SettingKind::Path(_) => field.monospaced(),
                 SettingKind::Port
                 | SettingKind::Number { .. }
                 | SettingKind::CountOrOff { .. }
@@ -862,8 +886,10 @@ impl SettingsWindow {
         let index = self.rows.len();
         self.fields
             .push(cx.subscribe(&field, move |view, field, event, cx| {
-                if let TextFieldEvent::Committed(text) = event {
-                    view.save_field(index, &field, text, cx);
+                match event {
+                    TextFieldEvent::Committed(text) => view.save_field(index, &field, text, cx),
+                    // The row's reset button shows while the field holds text.
+                    TextFieldEvent::Changed(_) => cx.notify(),
                 }
             }));
         field
@@ -1049,22 +1075,105 @@ impl SettingsWindow {
         let indexes: Vec<usize> = (0..self.rows.len())
             .filter(|&index| self.rows[index].spec.group == group)
             .collect();
-        let lines: Vec<AnyElement> = indexes
-            .iter()
-            .map(|&index| {
-                let row = &self.rows[index];
-                let control: AnyElement = match &row.control {
-                    Control::Field(field) => field.clone().into_any_element(),
-                    Control::Chips(chosen) => self
-                        .render_choices(index, (row.spec.kind, chosen), cx)
+        let mut lines: Vec<AnyElement> = Vec::new();
+        for &index in &indexes {
+            let row = &self.rows[index];
+            let (control, reset): (AnyElement, Option<AnyElement>) = match &row.control {
+                Control::Field(field) => {
+                    // A set field can go back to the server's default.
+                    let set = !field.read(cx).text().is_empty();
+                    let reset = (set && row.spec.kind.takes_default()).then(|| {
+                        render_icon_button(("settings-reset", index), "icons/rotate-ccw.svg")
+                            .on_hover(show_on_hover("Back to the server's default"))
+                            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                                view.reset_row(index, cx);
+                            }))
+                            .into_any_element()
+                    });
+                    let control =
+                        match row.spec.kind {
+                            SettingKind::Path(pick) if pick != PathPick::Typed => {
+                                let choose = render_icon_button(
+                                    ("settings-choose", index),
+                                    "icons/folder-open.svg",
+                                )
+                                .on_hover(show_on_hover(match pick {
+                                    PathPick::Folder => "Choose a folder",
+                                    _ => "Choose a file",
+                                }))
+                                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                                    view.choose_path(index, pick, cx);
+                                }));
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().flex_1().min_w_0().child(field.clone()))
+                                    .child(choose)
+                                    .into_any_element()
+                            }
+                            _ => field.clone().into_any_element(),
+                        };
+                    (control, reset)
+                }
+                Control::Chips(chosen) => (
+                    self.render_choices(index, (row.spec.kind, chosen), cx)
                         .into_any_element(),
-                };
-                let width = row.spec.kind.find_control_width();
-                render_setting_line(row.spec.label, (control, width), row.spec.unit)
-                    .into_any_element()
-            })
-            .collect();
+                    None,
+                ),
+            };
+            let width = row.spec.kind.find_control_width();
+            lines.push(
+                render_setting_line(row.spec.label, (control, width), (reset, row.spec.unit))
+                    .into_any_element(),
+            );
+        }
         render_group_box(group, lines)
+    }
+
+    /// Asks for what the row at `index`'s path setting takes, `pick`, in the
+    /// Mac's own chooser, and saves the path that it gives.
+    fn choose_path(&mut self, index: usize, pick: PathPick, cx: &mut Context<SettingsWindow>) {
+        let options = PathPromptOptions {
+            files: pick == PathPick::File,
+            directories: pick == PathPick::Folder,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn(async move |view, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = view.update(cx, |view, cx| view.take_chosen_path(index, &path, cx));
+        })
+        .detach();
+    }
+
+    /// Puts `path`, which the chooser gave, in the field of the row at
+    /// `index`, and saves it.
+    fn take_chosen_path(&mut self, index: usize, path: &Path, cx: &mut Context<SettingsWindow>) {
+        let Some(Control::Field(field)) = self.rows.get(index).map(|row| &row.control) else {
+            return;
+        };
+        let field = field.clone();
+        let text = path.display().to_string();
+        field.update(cx, |field, cx| field.set_text(&text, cx));
+        self.save_field(index, &field, &text, cx);
+    }
+
+    /// Sets the row at `index` back to the server's default: empties its
+    /// field and removes its key from the settings file.
+    fn reset_row(&mut self, index: usize, cx: &mut Context<SettingsWindow>) {
+        let Some(Control::Field(field)) = self.rows.get(index).map(|row| &row.control) else {
+            return;
+        };
+        let field = field.clone();
+        field.update(cx, |field, cx| field.set_text("", cx));
+        self.save_field(index, &field, "", cx);
     }
 
     /// Returns the groups of the page's rows, in their order, with the
@@ -1285,18 +1394,8 @@ impl SettingsWindow {
             },
         );
         let buttons = PAGES.iter().enumerate().map(|(index, &page)| {
-            let icon_path = SharedString::from(page.find_icon());
             // The icon takes the button's ink, which fades when it is chosen.
-            // An icon that cannot paint leaves its room empty.
-            let icon = canvas(
-                |_, _, _| (),
-                move |bounds, (), window, cx| {
-                    let color = window.text_style().color;
-                    let unit = TransformationMatrix::unit();
-                    let _ = window.paint_svg(bounds, icon_path, unit, color, cx);
-                },
-            )
-            .size(px(ICON_SIZE));
+            let icon = render_icon(page.find_icon(), ICON_SIZE);
             let button = div()
                 .id(("settings-page", index))
                 .w(px(PAGE_BUTTON_WIDTH))
@@ -1482,7 +1581,10 @@ mod tests {
             Ok(Some(Value::from("localhost")))
         );
         assert!(read_setting_text(SettingKind::Host, "my-mac").is_err());
-        assert_eq!(read_setting_text(SettingKind::Path, "  "), Ok(None));
+        assert_eq!(
+            read_setting_text(SettingKind::Path(PathPick::Folder), "  "),
+            Ok(None)
+        );
         assert_eq!(write_setting_text(&Value::from("~/states")), "~/states");
         assert_eq!(write_setting_text(&Value::from(32)), "32");
     }

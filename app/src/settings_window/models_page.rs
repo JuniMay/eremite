@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 use super::{
     LEAST_CED_TOKENS, MOST_COUNT, MOST_MEMORY_GIB, MOST_PROPOSALS, MOST_SECONDS, MOST_TOKENS,
-    SettingKind, SettingSpec,
+    PathPick, SettingKind, SettingSpec,
 };
 use crate::feed::ServedModel;
 
@@ -30,7 +30,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 21] = [
         key: "experts",
         label: "Experts file",
         unit: "",
-        kind: SettingKind::Path,
+        kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
         group: "Memory",
@@ -121,28 +121,28 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 21] = [
         key: "text_encoder",
         label: "Text and vision encoder",
         unit: "",
-        kind: SettingKind::Path,
+        kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
         group: "Images and videos",
         key: "dit",
         label: "Diffusion transformer",
         unit: "",
-        kind: SettingKind::Path,
+        kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
         group: "Images and videos",
         key: "vae",
         label: "Decoder",
         unit: "",
-        kind: SettingKind::Path,
+        kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
         group: "Images and videos",
         key: "audio_vae",
         label: "Audio decoder",
         unit: "",
-        kind: SettingKind::Path,
+        kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
         group: "Images and videos",
@@ -190,7 +190,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 21] = [
         key: "lora",
         label: "Adapter file",
         unit: "",
-        kind: SettingKind::Path,
+        kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
         group: "Adapter",

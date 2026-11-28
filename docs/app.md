@@ -345,7 +345,7 @@ click. A chip saves its choice when clicked. The file keeps its other keys
 in their order. An empty field removes its key, so that the server's default
 holds, and shows "default"; a port cannot be empty. A text that does not
 read as its setting, such as a number past the server's range or an address
-that is not IPv4 or localhost, turns its field's outline red, says at the
+that is not IPv4 or localhost, rings its field in red, says at the
 page's top what it must be, and saves nothing. The server reads the file
 when it starts: Restart server, at the window's foot, stops the server and
 starts it again, or starts it when it does not run, and the window follows the
@@ -354,7 +354,18 @@ address and key that the settings file gives then.
 A text field edits one line. The arrows move the caret, and with Shift they
 select; Command with the arrows, Home and End go to the ends; Command A, C,
 X and V select all, copy, cut and paste. Input methods compose text, and
-Control Command Space opens the character palette.
+Control Command Space opens the character palette. A field is a light gray
+well, 28 points high with no border, which darkens under the pointer; while
+it edits, it turns white inside a solid ring of the accent, two points wide.
+A field whose text is wrong wears a red ring. The ring lies outside the
+field, and its corners round about the same centers as the field's. The
+caret is the accent's, two points wide with round ends.
+
+A path's field has a folder button at its right, which opens the Mac's own
+chooser, for a file or a folder as the setting takes, and saves the path
+chosen; a socket's path, which the server makes, is typed. A field that
+holds a setting has a reset button after it, which empties the field and
+removes the key, so that the server's default holds; a port has none.
 
 ## Running the server
 
