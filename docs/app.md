@@ -461,16 +461,14 @@ Log shows the log file's last 200 lines in the card, or hides them again.
 
 ## Library
 
-Library lists the families of models that `scripts/download-models.sh`
-fetches, from the catalog in `scripts/models.json`, which the app holds from
-its build: the catalog, not the app's code, names the models. It lists what
-the script fetches, with the sizes that the script gives, so a change to the
-script changes the catalog too. For each part, it also gives what the script
-downloads: from each of the part's repositories on Hugging Face, the files
-whose paths its include patterns match, or every file, less those that its
-exclude patterns match, such as the last shard of a GGUF set, whose Engram
-tables eremite reads from the checkpoint. Library reads no status, so it
-shows whether or not the server runs.
+Library lists the families of models of the catalog, `scripts/models.json`,
+which the app holds from its build: the catalog, not the app's code, names
+the models. For each part, the catalog gives its size and what it downloads:
+from each of the part's repositories on Hugging Face, the files whose paths
+its include patterns match, or every file, less those that its exclude
+patterns match, such as the last shard of a GGUF set, whose Engram tables
+eremite reads from the checkpoint. Library reads no status, so it shows
+whether or not the server runs.
 
 The models folder is the one that `build/eremite-app --models FOLDER` names,
 else the folder under which an entry of the settings file keeps a part of

@@ -1,7 +1,7 @@
-//! The Library tab: the families of models that scripts/download-models.sh
-//! fetches, from the catalog in scripts/models.json, each with its parts:
-//! the checkpoints and files that its models need, and what of each lies in
-//! the models folder. The catalog, not the app's code, names the models.
+//! The Library tab: the families of models of the catalog in
+//! scripts/models.json, each with its parts: the checkpoints and files that
+//! its models need, what of each lies in the models folder, and their
+//! downloads. The catalog, not the app's code, names the models.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -190,18 +190,17 @@ pub struct Part {
     /// The files that it holds, under the models folder; a * in a name
     /// stands for any text.
     pub files: Vec<String>,
-    /// What it downloads, as the download script fetches it; nothing for a
-    /// part that is not downloaded.
+    /// What it downloads; nothing for a part that is not downloaded.
     #[serde(default)]
     pub download: Vec<Fetch>,
     /// The settings of a model's entry that its files can fill.
     #[serde(default)]
     pub fills: Vec<Fill>,
-    /// Its size, as the download script gives it.
+    /// Its size: about the bytes that it downloads.
     pub bytes: u64,
 }
 
-/// The catalog of the models that the download script fetches.
+/// The catalog of the models that the Library downloads.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Catalog {
     /// The families, in the order that they show.
