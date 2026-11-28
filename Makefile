@@ -168,10 +168,11 @@ server-test: $(LIB) $(TIME_LIMIT) $(BUILD)/eremite-server
 # The desktop app, in Rust with GPUI. It reads the server over HTTP and links
 # no engine code, so it needs neither build/liberemite.a nor the server. It
 # shares build/cargo with the server. It holds the models' catalog and the
-# icons in app/icons from its build, so a change to them rebuilds it.
+# icons in app/icons and app/icon from its build, so a change to them
+# rebuilds it.
 APP := $(wildcard app/Cargo.toml)
 APP_INPUTS := $(if $(APP),app/Cargo.toml app/Cargo.lock $(shell find app/src -name '*.rs') \
-  scripts/models.json $(wildcard app/icons/*.svg)) $(STATUS_VIEW_INPUTS)
+  scripts/models.json $(wildcard app/icons/*.svg app/icon/*.svg)) $(STATUS_VIEW_INPUTS)
 
 $(BUILD)/eremite-app: $(APP_INPUTS)
 	$(CARGO) build --release --locked --manifest-path app/Cargo.toml --target-dir $(BUILD)/cargo

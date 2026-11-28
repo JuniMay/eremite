@@ -37,6 +37,22 @@ ureq = { version = "3", default-features = false }
 # engine's kernels do, so a build needs no Metal toolchain.
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The Dock's icon: AppKit's classes, which GPUI does not reach, called
+# through the same Objective-C crates that GPUI uses. Only the classes that
+# the app calls.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSData",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSImage",
+    "NSResponder",
+] }
+
 [dev-dependencies]
 # Windows, clicks and focus in the tests, without a screen.
 gpui = { version = "=0.2.2", features = ["runtime_shaders", "test-support"] }

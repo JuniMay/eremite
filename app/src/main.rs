@@ -2,6 +2,8 @@
 //! same views as the server's terminal UI.
 
 mod app_menu;
+#[cfg(target_os = "macos")]
+mod appkit;
 mod assets;
 mod bar;
 mod chart;
@@ -53,7 +55,7 @@ const WINDOW_MIN_HEIGHT: f32 = 560.0;
 
 /// Opens the app's window, centered on the main screen. The window reads the
 /// server of the settings file that the command line names after --config,
-/// else the server's default settings file.
+/// else the server's default settings file. The Dock shows the app's icon.
 fn open_main_window(cx: &mut App) {
     text_field::bind_text_field_keys(cx);
     let arguments: Vec<String> = std::env::args().collect();
@@ -85,6 +87,10 @@ fn open_main_window(cx: &mut App) {
         .expect("the window opens");
     if let Ok(main) = handle.update(cx, |_, _, cx| cx.entity().downgrade()) {
         app_menu::set_app_menus(main, cx);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(marker) = objc2::MainThreadMarker::new() {
+        appkit::show_app_icon(marker);
     }
     cx.activate(true);
 }
