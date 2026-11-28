@@ -304,6 +304,25 @@ The Search page holds two:
   which the tool forgets a session's pages; and the folder of its turn
   counters.
 
+The Clients page sets up a new Codex home, whose config.toml sends Codex's
+model, image and search calls to this server as `docs/codex.md` (Setup)
+gives it. Codex's own home stays as it is.
+
+- Codex: Set up, which writes the new home's config.toml, and the home's
+  folder, `~/.codex-eremite` until another is typed. Set up writes only into
+  a missing or empty folder, which it makes, or over a config.toml that the
+  page wrote, as its first line says: a folder that holds other files may be
+  a Codex home of its own. While the server serves no chat model, Set up is
+  dimmed.
+- What the new home gets: its default model, a chip for each chat model
+  that the server serves; its image tool, on with the image model when the
+  server serves one, else off; and its web search, on or off.
+- Start Codex with: the command that starts Codex with the new home, and
+  Copy, which copies it. The command reads the API key from the server's
+  key file, when the settings file names one; the config.toml names only
+  the key's variable, `EREMITE_API_KEY`.
+- config.toml: the file that Set up writes.
+
 Each field saves its setting to the file when its editing ends: at Return,
 or when the focus leaves it, as when another field or the page takes a
 click. A chip saves its choice when clicked. The file keeps its other keys

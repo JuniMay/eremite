@@ -2,10 +2,11 @@
 //! saved to the file when its control is done. A toolbar at the window's top
 //! chooses the page: Server holds where the server listens, its memory, its
 //! saved states and its waits; Models holds each model's entry; Search holds
-//! SearXNG and the web tool. A setting left empty leaves the server's own
-//! default. The server reads the file when it starts, which Restart server at
-//! the window's foot asks of the main window.
+//! SearXNG and the web tool; Clients sets up a new Codex home. A setting left
+//! empty leaves the server's own default. The server reads the file when it
+//! starts, which Restart server at the window's foot asks of the main window.
 
+mod clients_page;
 mod models_page;
 mod search_page;
 mod server_page;
@@ -30,6 +31,7 @@ use crate::text::render_message;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme;
 use crate::window::{MainWindow, list_toggle_looks};
+use clients_page::CodexChoice;
 use models_page::ModelEntry;
 
 /// The window's first width.
@@ -244,13 +246,16 @@ enum SettingsPage {
     Models,
     /// SearXNG and the web tool, which search the web for a client's agent.
     Search,
+    /// The clients that use the server: a new Codex home.
+    Clients,
 }
 
 /// The pages, in the toolbar's order.
-const PAGES: [SettingsPage; 3] = [
+const PAGES: [SettingsPage; 4] = [
     SettingsPage::Server,
     SettingsPage::Models,
     SettingsPage::Search,
+    SettingsPage::Clients,
 ];
 
 impl SettingsPage {
@@ -260,6 +265,7 @@ impl SettingsPage {
             SettingsPage::Server => "Server",
             SettingsPage::Models => "Models",
             SettingsPage::Search => "Search",
+            SettingsPage::Clients => "Clients",
         }
     }
 
@@ -269,6 +275,7 @@ impl SettingsPage {
             SettingsPage::Server => &server_page::SERVER_SETTINGS,
             SettingsPage::Models => &models_page::MODEL_SETTINGS,
             SettingsPage::Search => &search_page::SEARCH_SETTINGS,
+            SettingsPage::Clients => &[],
         }
     }
 
@@ -278,6 +285,7 @@ impl SettingsPage {
             SettingsPage::Server => &server_page::SERVER_ICON,
             SettingsPage::Models => &models_page::MODELS_ICON,
             SettingsPage::Search => &search_page::SEARCH_ICON,
+            SettingsPage::Clients => &clients_page::CLIENTS_ICON,
         }
     }
 }
@@ -658,6 +666,8 @@ pub struct SettingsWindow {
     /// The subscription to the main window's changes, which may change the
     /// served models.
     _main_changes: Option<Subscription>,
+    /// The Clients page's choices for a new Codex home, once it showed.
+    codex: Option<CodexChoice>,
 }
 
 impl SettingsWindow {
@@ -687,6 +697,7 @@ impl SettingsWindow {
             main,
             fields: Vec::new(),
             _main_changes: main_changes,
+            codex: None,
         };
         view.build_rows(window, cx);
         view
@@ -718,6 +729,12 @@ impl SettingsWindow {
         self.fields.clear();
         self.models = models_page::list_model_entries(&settings);
         self.served_keys = None;
+        if self.page == SettingsPage::Clients {
+            let codex = self
+                .codex
+                .get_or_insert_with(|| CodexChoice::new(window, cx));
+            codex.read_server(&self.path);
+        }
         let (place, values, shown) = match self.page {
             SettingsPage::Models => {
                 let Some(last) = self.models.len().checked_sub(1) else {
@@ -737,7 +754,9 @@ impl SettingsWindow {
                 let shown = models_page::list_shown_keys(&entry, served.as_ref());
                 (SettingPlace::Model { index, folder }, entry, Some(shown))
             }
-            SettingsPage::Server | SettingsPage::Search => (SettingPlace::Root, settings, None),
+            SettingsPage::Server | SettingsPage::Search | SettingsPage::Clients => {
+                (SettingPlace::Root, settings, None)
+            }
         };
         let specs = self.page.list_settings().iter().filter(|spec| {
             shown
@@ -1258,6 +1277,12 @@ impl Render for SettingsWindow {
             }
             SettingsPage::Server | SettingsPage::Search => fade_in(
                 column.children(self.render_groups(cx)),
+                ("settings-page-fade", shown),
+            ),
+            SettingsPage::Clients => fade_in(
+                column
+                    .children(self.render_groups(cx))
+                    .children(self.render_clients_page(cx)),
                 ("settings-page-fade", shown),
             ),
         };
