@@ -778,7 +778,7 @@ impl MainWindow {
     }
 
     /// Brings the Settings window forward, or opens it on the settings file.
-    fn open_settings(&mut self, cx: &mut Context<Self>) {
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.settings_window
             && handle
                 .update(cx, |_, window, _| window.activate_window())

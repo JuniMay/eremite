@@ -1,6 +1,7 @@
 //! eremite's desktop app: a window that shows what the server does, with the
 //! same views as the server's terminal UI.
 
+mod app_menu;
 mod bar;
 mod chart;
 mod chip_row;
@@ -67,10 +68,14 @@ fn open_main_window(cx: &mut App) {
         }),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
-        cx.new(|cx| MainWindow::new(settings, (path, log_path, models_folder), window, cx))
-    })
-    .expect("the window opens");
+    let handle = cx
+        .open_window(options, |window, cx| {
+            cx.new(|cx| MainWindow::new(settings, (path, log_path, models_folder), window, cx))
+        })
+        .expect("the window opens");
+    if let Ok(main) = handle.update(cx, |_, _, cx| cx.entity().downgrade()) {
+        app_menu::set_app_menus(main, cx);
+    }
     cx.activate(true);
 }
 
