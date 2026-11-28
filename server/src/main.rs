@@ -405,9 +405,7 @@ async fn list_codex_models(State(shared): App) -> Response {
                 model_id: &model.id,
                 display_name: &model.name,
                 context_window: model.ctx,
-                reasoning: codex::CatalogReasoning::DeepSeek(
-                    defaults.is_thinking_on.then_some(defaults.effort),
-                ),
+                reasoning: codex::CatalogReasoning::DeepSeek(defaults.is_thinking_on),
             }),
             Format::Inkling2(defaults) => Some(codex::CatalogModel {
                 model_id: &model.id,

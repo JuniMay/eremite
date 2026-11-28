@@ -1,9 +1,9 @@
 //! The DeepSeek V4.1 chat format for the Chat Completions and Responses APIs.
 //! The server first rewrites a request's JSON into forms that deepseek-recipe
 //! accepts.
-//! It reads the sampling settings, the token limit and the reasoning effort
-//! itself.
-//! deepseek-recipe then converts the request. It renders the V4.1 prompt.
+//! It reads the sampling settings and the token limit itself.
+//! deepseek-recipe then converts the request. It decides thinking and the
+//! reasoning effort. It renders the V4.1 prompt.
 //! The model's tokenizer turns the prompt into tokens.
 //! deepseek-recipe's stream processor turns the worker's events into the API's
 //! chunks.
@@ -57,22 +57,6 @@ pub const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
 /// With this name, deepseek-recipe converts the request for V4.1.
 /// It then renders a V4.1 prompt.
 const RECIPE_MODEL_NAME: &str = "DeepSeek-V4.1-Flash";
-/// The lowest effort. The V4.1 effort line gives the range 1 to 100.
-const EFFORT_MIN: u32 = 1;
-/// The effort that deepseek-recipe renders for the level low.
-pub const EFFORT_LOW: u32 = 50;
-/// The effort that deepseek-recipe renders for the level high.
-/// deepseek-recipe also renders it when a request gives no level.
-pub const EFFORT_HIGH: u32 = 75;
-/// The effort that deepseek-recipe renders for the level max.
-pub const EFFORT_MAX: u32 = 100;
-/// The efforts that deepseek-recipe renders itself.
-const RENDERED_EFFORTS: &[u32] = &[EFFORT_LOW, EFFORT_HIGH, EFFORT_MAX];
-/// The start of the effort line that deepseek-recipe renders for the level
-/// high.
-const RENDERED_EFFORT_LINE: &str = "Reasoning Effort: 75 (range 1-100";
-/// The text before the effort's number in that line.
-const EFFORT_LINE_PREFIX: &str = "Reasoning Effort: ";
 /// The tool types that deepseek-recipe keeps in a Responses request.
 const KEPT_TOOL_TYPES: &[&str] = &["function", "namespace", "custom", "tool_search"];
 
@@ -89,20 +73,18 @@ pub struct Defaults {
     /// The sampling settings for values that a request does not set.
     pub sampling: Sampling,
     /// Whether thinking is on when a request does not say.
+    /// deepseek-recipe then thinks at its default effort, high.
     pub is_thinking_on: bool,
-    /// The reasoning effort from 1 to 100 when a request gives no valid one.
-    pub effort: u32,
 }
 
 impl Defaults {
     /// Returns the defaults of the model `model_id` for what a request does not
-    /// set: OpenAI's sampling, and thinking on at the high effort.
+    /// set: OpenAI's sampling, and thinking on.
     pub fn new(model_id: String) -> Defaults {
         Defaults {
             model_id,
             sampling: Sampling::default(),
             is_thinking_on: true,
-            effort: EFFORT_HIGH,
         }
     }
 }
@@ -148,66 +130,13 @@ struct RequestSettings {
     max_tokens: i64,
     /// The model id that the response names.
     model_id: String,
-    /// The reasoning effort from 1 to 100, or None when thinking is off.
-    effort: Option<u32>,
-}
-
-/// Parses the integer at the start of `text`.
-/// Leading whitespace and one + or - sign may come before the digits.
-/// Parsing stops at the first character that is not a digit.
-/// Returns 0 when there are no digits.
-fn parse_leading_integer(text: &str) -> i64 {
-    let text = text.trim_start();
-    let (sign, digits) = match text.as_bytes().first() {
-        Some(b'-') => (-1, &text[1..]),
-        Some(b'+') => (1, &text[1..]),
-        _ => (1, text),
-    };
-    let number = digits
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .fold(0i64, |number, digit| {
-            // Each digit moves the number one decimal place.
-            number
-                .saturating_mul(10)
-                .saturating_add((digit - b'0') as i64)
-        });
-    sign * number
-}
-
-/// Reads a reasoning effort from 1 to 100 from a request's effort `value`.
-/// A number gives the effort without its fraction.
-/// A string is a level, or a number as text.
-/// The levels minimal and low give 50.
-/// The levels medium, high and xhigh give 75.
-/// The levels ultra and max give 100.
-/// deepseek-recipe renders these same efforts for these levels.
-/// Returns `default` for a missing value, an unknown level or a number outside
-/// 1 to 100.
-fn read_effort(value: Option<&Value>, default: u32) -> u32 {
-    // The effort 0 is outside 1 to 100. It gives the default.
-    let effort = match value {
-        Some(Value::Number(n)) => n.as_f64().map_or(0, |f| f.trunc() as i64),
-        Some(Value::String(s)) => match s.as_str() {
-            "minimal" | "low" => i64::from(EFFORT_LOW),
-            "medium" | "high" | "xhigh" => i64::from(EFFORT_HIGH),
-            "ultra" | "max" => i64::from(EFFORT_MAX),
-            s => parse_leading_integer(s),
-        },
-        _ => 0,
-    };
-    if (i64::from(EFFORT_MIN)..=i64::from(EFFORT_MAX)).contains(&effort) {
-        effort as u32
-    } else {
-        default
-    }
 }
 
 /// Rewrites a Chat Completions request's JSON object `root` for
 /// deepseek-recipe.
 /// Removes the settings that the server reads itself. Returns those settings.
-/// Writes the model name, thinking and the effort level in deepseek-recipe's
-/// forms.
+/// Writes the model name in deepseek-recipe's form.
+/// Turns a `thinking` flag into deepseek-recipe's thinking object.
 /// Turns developer messages into system messages.
 /// Gives each tool call an id, the type "function" and its arguments as JSON
 /// text.
@@ -233,41 +162,17 @@ fn rewrite_chat_request(
         .to_string();
     root.insert("model".into(), RECIPE_MODEL_NAME.into());
 
-    // A `thinking` value decides whether thinking is on.
-    // Without one, the effort "none" turns thinking off.
-    // Any other effort turns it on.
-    // Without either, the model's default decides.
-    let thinking_field = root.remove("thinking");
-    let effort_field = root.remove("reasoning_effort");
-    let is_thinking_on = match &thinking_field {
-        Some(Value::Bool(on)) => *on,
-        Some(Value::Object(object)) => {
-            object.get("type").and_then(Value::as_str) != Some("disabled")
-        }
-        Some(Value::Null) | None => match &effort_field {
-            Some(Value::String(s)) if s == "none" => false,
-            Some(Value::Null) | None => defaults.is_thinking_on,
-            Some(_) => true,
-        },
-        Some(_) => true,
-    };
-    let effort = read_effort(effort_field.as_ref(), defaults.effort);
-    root.insert(
-        "thinking".into(),
-        json!({"type": if is_thinking_on { "enabled" } else { "disabled" }}),
-    );
-    if is_thinking_on {
-        // deepseek-recipe renders the efforts 50, 75 and 100 for the levels
-        // low, high and max.
-        // Another effort renders as high.
-        // The server writes the effort's number into the prompt after
-        // rendering.
-        let level = match effort {
-            EFFORT_LOW => "low",
-            EFFORT_MAX => "max",
-            _ => "high",
+    // deepseek-recipe takes `thinking` only as an object with a type.
+    // A request may also set it to true or false, as for Inkling-2-Mini.
+    // deepseek-recipe reads the rest: a thinking object, `reasoning_effort`,
+    // and the model's default when the request sets neither.
+    if let Some(&Value::Bool(is_thinking_on)) = root.get("thinking") {
+        let thinking_type = if is_thinking_on {
+            "enabled"
+        } else {
+            "disabled"
         };
-        root.insert("reasoning_effort".into(), level.into());
+        root.insert("thinking".into(), json!({ "type": thinking_type }));
     }
     if root.get("stream") != Some(&Value::Bool(true)) {
         root.remove("stream_options");
@@ -331,16 +236,14 @@ fn rewrite_chat_request(
         sampling,
         max_tokens,
         model_id,
-        effort: is_thinking_on.then_some(effort),
     })
 }
 
 /// Rewrites a Responses request's JSON object `root` for deepseek-recipe.
-/// Reads the settings that the server handles itself: sampling,
-/// `max_output_tokens` and the reasoning effort.
+/// Reads the settings that the server handles itself: sampling and
+/// `max_output_tokens`.
 /// Writes the model name for deepseek-recipe.
-/// When thinking is on, writes the effort back as the level that
-/// deepseek-recipe renders.
+/// deepseek-recipe reads the reasoning effort.
 /// Returns an error for a request with `previous_response_id` or
 /// `conversation`.
 /// The server stores no responses. It cannot continue one.
@@ -368,41 +271,10 @@ fn rewrite_responses_request(
         .unwrap_or(&defaults.model_id)
         .to_string();
     root.insert("model".into(), RECIPE_MODEL_NAME.into());
-
-    // The effort "none" turns thinking off.
-    // Any other effort turns it on: a level, or a number from 1 to 100.
-    // Without an effort, the model's default decides.
-    let effort_field = root
-        .get("reasoning")
-        .and_then(|r| r.get("effort"))
-        .filter(|e| !e.is_null())
-        .cloned();
-    let is_thinking_on = match &effort_field {
-        None => defaults.is_thinking_on,
-        Some(Value::String(s)) => s != "none",
-        Some(_) => true,
-    };
-    let effort = read_effort(effort_field.as_ref(), defaults.effort);
-    if is_thinking_on {
-        let level = match effort {
-            EFFORT_LOW => "low",
-            EFFORT_MAX => "max",
-            _ => "high",
-        };
-        match root.get_mut("reasoning") {
-            Some(Value::Object(reasoning)) => {
-                reasoning.insert("effort".into(), level.into());
-            }
-            _ => {
-                root.insert("reasoning".into(), json!({"effort": level}));
-            }
-        }
-    }
     Ok(RequestSettings {
         sampling,
         max_tokens,
         model_id,
-        effort: is_thinking_on.then_some(effort),
     })
 }
 
@@ -456,35 +328,6 @@ impl From<ConversionError> for Error {
     }
 }
 
-/// Writes `effort` into the effort line of a prompt that deepseek-recipe
-/// rendered with 75.
-/// The effort line follows the begin and System tokens at the prompt's start.
-/// Shifts the special token ranges after the number by the change in length.
-/// Leaves the prompt unchanged when it does not start with that line.
-fn write_effort_into_prompt(prompt: &mut String, special_ranges: &mut [Range<usize>], effort: u32) {
-    let tokens = build_special_tokens();
-    let at = tokens.token(SpecialToken::Bos).len() + tokens.token(SpecialToken::System).len();
-    if !prompt
-        .get(at..)
-        .is_some_and(|rest| rest.starts_with(RENDERED_EFFORT_LINE))
-    {
-        return;
-    }
-    let from = at + EFFORT_LINE_PREFIX.len();
-    // The length of the rendered 75.
-    let rendered_effort_length = EFFORT_HIGH.to_string().len();
-    let number = effort.to_string();
-    prompt.replace_range(from..from + rendered_effort_length, &number);
-    let shift =
-        |i: usize| (i as isize + number.len() as isize - rendered_effort_length as isize) as usize;
-    for range in special_ranges
-        .iter_mut()
-        .filter(|r| r.start >= from + rendered_effort_length)
-    {
-        *range = shift(range.start)..shift(range.end);
-    }
-}
-
 /// Renders a request's JSON object `root` as a V4.1 prompt.
 /// It first rewrites the request for deepseek-recipe.
 /// deepseek-recipe then converts the request. It renders the prompt.
@@ -509,7 +352,6 @@ fn render_request(
 /// Renders the rewritten JSON object `root` of an `ApiRequest` request.
 /// It parses the JSON as `ApiRequest`.
 /// deepseek-recipe then converts the request. It renders the V4.1 prompt.
-/// An effort other than 50, 75 or 100 is then written into the prompt.
 fn render_as<ApiRequest: ProtocolRequest + DeserializeOwned>(
     root: Map<String, Value>,
     settings: RequestSettings,
@@ -522,14 +364,10 @@ fn render_as<ApiRequest: ProtocolRequest + DeserializeOwned>(
         .with_default_thinking_mode(defaults.is_thinking_on);
     let converted_request = request.convert(options)?;
     let rendered = get_encoding().render_conversation(&converted_request.conversation);
-    let (mut prompt, mut special_ranges) = (rendered.prompt, rendered.special_ranges);
-    if let Some(effort) = settings.effort.filter(|e| !RENDERED_EFFORTS.contains(e)) {
-        write_effort_into_prompt(&mut prompt, &mut special_ranges, effort);
-    }
     Ok(RenderedRequest {
         converted_request,
-        prompt,
-        special_ranges,
+        prompt: rendered.prompt,
+        special_ranges: rendered.special_ranges,
         image_sources: rendered.image_sources,
         settings,
     })
@@ -595,12 +433,19 @@ impl PreparedRequest {
         })
     }
 
-    /// Describes the thinking setting for the log: "thinking effort N" or
-    /// "thinking off".
+    /// Describes the thinking setting that deepseek-recipe chose, for the log:
+    /// "thinking effort" and the effort's name, or "thinking off".
     pub fn describe_thinking(&self) -> String {
-        self.settings
-            .effort
-            .map_or("thinking off".into(), |e| format!("thinking effort {e}"))
+        let conversation = &self.converted_request.conversation;
+        match conversation.reasoning_effort {
+            Some(effort) if conversation.thinking_mode => {
+                format!(
+                    "thinking effort {}",
+                    json!(effort).as_str().unwrap_or_default()
+                )
+            }
+            _ => "thinking off".into(),
+        }
     }
 }
 
@@ -1207,7 +1052,6 @@ pub fn render_test_case(case: &Value) -> Result<String, Error> {
             seed: None,
         },
         is_thinking_on: false,
-        effort: EFFORT_HIGH,
     };
     let rendered = render_request(root, &defaults, Api::ChatCompletions)?;
     let mut prompt = rendered.prompt;
@@ -1225,6 +1069,8 @@ pub fn render_test_case(case: &Value) -> Result<String, Error> {
 
 #[cfg(test)]
 mod tests {
+    use deepseek_recipe_core::conversation::ReasoningEffort;
+
     use super::*;
 
     /// The id of `</think>` in the DeepSeek V4.1 tokenizer.
@@ -1239,7 +1085,7 @@ mod tests {
         assert_eq!(find_role_of_token("<｜end▁of▁sentence｜>"), None);
     }
 
-    /// Builds the defaults that the tests use: thinking on at effort 75.
+    /// Builds the defaults that the tests use: thinking on.
     fn build_test_defaults() -> Defaults {
         Defaults {
             model_id: DEFAULT_MODEL_ID.into(),
@@ -1250,7 +1096,6 @@ mod tests {
                 seed: None,
             },
             is_thinking_on: true,
-            effort: EFFORT_HIGH,
         }
     }
 
@@ -1286,22 +1131,18 @@ mod tests {
                 {"role": "assistant", "content": "ok", "tool_calls": []},
                 {"role": "user", "content": "more"},
             ],
-            "thinking": true, "reasoning_effort": 62, "temperature": 0, "top_p": 0, "seed": 7,
+            "thinking": true, "reasoning_effort": "low", "temperature": 0, "top_p": 0, "seed": 7,
         }));
         assert_eq!(
-            (
-                s.sampling.temperature,
-                s.sampling.top_p,
-                s.sampling.seed,
-                s.effort
-            ),
-            (0.0, 0.0, Some(7), Some(62))
+            (s.sampling.temperature, s.sampling.top_p, s.sampling.seed),
+            (0.0, 0.0, Some(7))
         );
         assert_eq!(s.max_tokens, DEFAULT_MAX_TOKENS);
         assert_eq!(s.model_id, DEFAULT_MODEL_ID);
         assert_eq!(root["model"], RECIPE_MODEL_NAME);
         assert_eq!(root["thinking"], json!({"type": "enabled"}));
-        assert_eq!(root["reasoning_effort"], "high");
+        // deepseek-recipe reads the effort as the request gives it.
+        assert_eq!(root["reasoning_effort"], "low");
         assert!(
             !root.contains_key("temperature")
                 && !root.contains_key("top_p")
@@ -1314,67 +1155,134 @@ mod tests {
         assert_eq!(m[2]["tool_calls"][0]["function"]["arguments"], r#"{"a":1}"#);
         assert_eq!(m[3]["tool_call_id"], "call_0");
         assert!(m[4].get("tool_calls").is_none());
+        let (_, s) = rewrite_chat_json(json!({"messages": [], "max_tokens": 5}));
+        assert_eq!(s.max_tokens, 5);
     }
 
-    #[test]
-    fn effort_none_turns_thinking_off() {
-        let (root, s) = rewrite_chat_json(
-            json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"}),
-        );
-        assert_eq!(s.effort, None);
-        assert_eq!(root["thinking"], json!({"type": "disabled"}));
-        let (_, s) =
-            rewrite_chat_json(json!({"messages": [], "reasoning_effort": "max", "max_tokens": 5}));
-        assert_eq!((s.effort, s.max_tokens), (Some(100), 5));
-    }
-
-    #[test]
-    fn an_effort_is_a_level_a_number_or_a_number_in_text() {
-        // The effort that a missing or invalid value gives.
-        let default = 30;
-        let read = |value: Value| read_effort(Some(&value), default);
-        assert_eq!(read(json!("minimal")), EFFORT_LOW);
-        assert_eq!(read(json!("medium")), EFFORT_HIGH);
-        assert_eq!(read(json!("ultra")), EFFORT_MAX);
-        assert_eq!(read(json!(62.9)), 62);
-        assert_eq!(read(json!(" +42 steps")), 42);
-        for invalid in [
-            json!("-3"),
-            json!("101"),
-            json!("much"),
-            json!(0),
-            json!(true),
-        ] {
-            assert_eq!(read(invalid.clone()), default, "{invalid}");
-        }
-        assert_eq!(read_effort(None, default), default);
-        assert_eq!(parse_leading_integer("99999999999999999999"), i64::MAX);
-    }
-
-    #[test]
-    fn a_numeric_effort_is_written_into_the_prompt() {
-        let request =
-            json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": 62});
+    /// Renders the JSON request `request` of `api` with `defaults`.
+    fn render_json(
+        request: Value,
+        defaults: &Defaults,
+        api: Api,
+    ) -> Result<RenderedRequest, Error> {
         let Value::Object(root) = request else {
-            unreachable!()
+            panic!("an object")
         };
-        let r =
-            render_request(root, &build_test_defaults(), Api::ChatCompletions).expect("rendered");
-        assert!(
-            r.prompt.starts_with(
-                "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 62 (range 1-100"
+        render_request(root, defaults, api)
+    }
+
+    /// Builds a request of `api` with one user message and the reasoning
+    /// effort `effort`, or with no effort when `effort` is None.
+    fn build_effort_request(api: Api, effort: Option<Value>) -> Value {
+        match (api, effort) {
+            (Api::ChatCompletions, None) => {
+                json!({"messages": [{"role": "user", "content": "hi"}]})
+            }
+            (Api::ChatCompletions, Some(effort)) => {
+                json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": effort})
+            }
+            (Api::Responses, None) => json!({"input": "hi"}),
+            (Api::Responses, Some(effort)) => {
+                json!({"input": "hi", "reasoning": {"effort": effort}})
+            }
+        }
+    }
+
+    #[test]
+    fn deepseek_recipe_reads_each_effort_level() {
+        // A prompt that thinks starts with this text and the effort's number.
+        let effort_line = "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: ";
+        for api in [Api::ChatCompletions, Api::Responses] {
+            for (effort, expected_effort, expected_number) in [
+                (Some("minimal"), ReasoningEffort::Low, "50"),
+                (Some("low"), ReasoningEffort::Low, "50"),
+                (Some("medium"), ReasoningEffort::High, "75"),
+                (Some("high"), ReasoningEffort::High, "75"),
+                (Some("xhigh"), ReasoningEffort::Xhigh, "75"),
+                (Some("ultra"), ReasoningEffort::Max, "100"),
+                (Some("max"), ReasoningEffort::Max, "100"),
+                // Without an effort, the model's default turns thinking on at
+                // high effort.
+                (None, ReasoningEffort::High, "75"),
+            ] {
+                let request = build_effort_request(api, effort.map(Value::from));
+                let r = render_json(request, &build_test_defaults(), api).expect("rendered");
+                let conversation = &r.converted_request.conversation;
+                assert!(conversation.thinking_mode, "{api:?} {effort:?}");
+                assert_eq!(
+                    conversation.reasoning_effort,
+                    Some(expected_effort),
+                    "{api:?} {effort:?}"
+                );
+                assert!(
+                    r.prompt
+                        .starts_with(&format!("{effort_line}{expected_number} (range 1-100")),
+                    "{api:?} {effort:?}: {}",
+                    r.prompt
+                );
+            }
+            let request = build_effort_request(api, Some("none".into()));
+            let r = render_json(request, &build_test_defaults(), api).expect("rendered");
+            assert!(!r.converted_request.conversation.thinking_mode, "{api:?}");
+            assert!(!r.prompt.contains("Reasoning Effort"), "{}", r.prompt);
+        }
+    }
+
+    #[test]
+    fn deepseek_recipe_refuses_efforts_and_thinking_that_it_does_not_know() {
+        for api in [Api::ChatCompletions, Api::Responses] {
+            for effort in [json!(62), json!("62"), json!("much")] {
+                let request = build_effort_request(api, Some(effort.clone()));
+                let error = render_json(request, &build_test_defaults(), api)
+                    .err()
+                    .expect("refused");
+                assert_eq!(error.status, StatusCode::BAD_REQUEST, "{api:?} {effort}");
+            }
+        }
+        for thinking in [json!({}), json!({"type": "much"}), json!("yes")] {
+            let request =
+                json!({"messages": [{"role": "user", "content": "hi"}], "thinking": thinking});
+            let error = render_json(request, &build_test_defaults(), Api::ChatCompletions)
+                .err()
+                .expect("refused");
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{thinking}");
+        }
+    }
+
+    #[test]
+    fn a_thinking_setting_decides_over_the_effort() {
+        let messages = json!([{"role": "user", "content": "hi"}]);
+        for (thinking, effort, is_thinking_on) in [
+            (json!(false), "max", false),
+            (json!({"type": "disabled"}), "max", false),
+            (json!(true), "none", true),
+            (
+                json!({"type": "adaptive", "budget_tokens": 1024}),
+                "none",
+                true,
             ),
-            "{}",
-            r.prompt
-        );
-        for s in &r.special_ranges {
-            assert!(
-                r.prompt[s.clone()].starts_with('<'),
-                "{:?} in {}",
-                s,
-                r.prompt
+        ] {
+            let request =
+                json!({"messages": messages, "thinking": thinking, "reasoning_effort": effort});
+            let r = render_json(request, &build_test_defaults(), Api::ChatCompletions)
+                .expect("rendered");
+            assert_eq!(
+                r.converted_request.conversation.thinking_mode, is_thinking_on,
+                "{thinking}"
             );
         }
+        // Without thinking or an effort, the model's default decides.
+        let defaults = Defaults {
+            is_thinking_on: false,
+            ..build_test_defaults()
+        };
+        let r = render_json(
+            json!({"messages": messages}),
+            &defaults,
+            Api::ChatCompletions,
+        )
+        .expect("rendered");
+        assert!(!r.converted_request.conversation.thinking_mode);
     }
 
     #[test]
@@ -1536,43 +1444,22 @@ mod tests {
         .expect("settings");
         assert_eq!(root["model"], RECIPE_MODEL_NAME);
         assert_eq!(s.model_id, "deepseek-v4.1-flash");
+        // deepseek-recipe reads the reasoning settings as the request gives
+        // them.
         assert_eq!(
-            (s.effort, &root["reasoning"]["effort"]),
-            (Some(75), &json!("high"))
+            root["reasoning"],
+            json!({"effort": "xhigh", "summary": "auto"})
         );
-        assert_eq!(root["reasoning"]["summary"], "auto");
         assert_eq!(s.max_tokens, 300);
         assert_eq!(s.sampling.temperature, 0.5);
-
-        let effort = |v: Value| {
-            let (root, s) = rewrite_responses_json(v).expect("settings");
-            (s.effort, root.get("reasoning").map(|r| r["effort"].clone()))
-        };
+        // Null reasoning settings give the model's default: thinking at high
+        // effort.
+        let request = json!({"input": "hi", "reasoning": null});
+        let r = render_json(request, &build_test_defaults(), Api::Responses).expect("rendered");
+        let conversation = &r.converted_request.conversation;
         assert_eq!(
-            effort(json!({"input": "hi", "reasoning": {"effort": "none"}})),
-            (None, Some(json!("none")))
-        );
-        assert_eq!(
-            effort(json!({"input": "hi", "reasoning": {"effort": "low"}})),
-            (Some(50), Some(json!("low")))
-        );
-        assert_eq!(
-            effort(json!({"input": "hi", "reasoning": {"effort": "max"}})),
-            (Some(100), Some(json!("max")))
-        );
-        assert_eq!(
-            effort(json!({"input": "hi", "reasoning": {"effort": 62}})),
-            (Some(62), Some(json!("high")))
-        );
-        // Without an effort, the model's default applies: thinking at effort
-        // 75.
-        assert_eq!(
-            effort(json!({"input": "hi"})),
-            (Some(75), Some(json!("high")))
-        );
-        assert_eq!(
-            effort(json!({"input": "hi", "reasoning": null})),
-            (Some(75), Some(json!("high")))
+            (conversation.thinking_mode, conversation.reasoning_effort),
+            (true, Some(ReasoningEffort::High))
         );
 
         let (_, s) = rewrite_responses_json(json!({"input": "hi"})).expect("settings");
@@ -1717,7 +1604,7 @@ mod tests {
             assert!(prepared.is_err(), "{request}");
         }
         let request = json!({
-            "messages": [user], "reasoning_effort": 62, "stream": true,
+            "messages": [user], "reasoning_effort": "xhigh", "stream": true,
             "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
         });
         let prepared =
@@ -1729,7 +1616,7 @@ mod tests {
         );
         assert_eq!(counts, (1, 1, 0));
         assert!(prepared.is_streamed);
-        assert_eq!(prepared.describe_thinking(), "thinking effort 62");
+        assert_eq!(prepared.describe_thinking(), "thinking effort xhigh");
         let request = json!({
             "input": "hi", "reasoning": {"effort": "none"}, "tools": [{"type": "web_search"}],
         });

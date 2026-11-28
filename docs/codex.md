@@ -59,10 +59,10 @@ DeepSeek and Inkling-2-Mini models answer `POST /v1/responses`:
   400. Prompt prefix reuse happens automatically through eremite's state cache
   (`docs/server.md`, Memory).
 - `reasoning.effort` sets the model's thinking effort:
-  - DeepSeek: `"none"` turns thinking off; `"minimal"` and `"low"` give effort
-    50; `"medium"`, `"high"` and `"xhigh"` give 75; `"ultra"` and `"max"` give
-    100; and a number from 1 to 100 sets that effort directly. Without an
-    effort, the model thinks at high effort (75).
+  - DeepSeek: deepseek-recipe reads the level. `"none"` turns thinking off;
+    `"minimal"` and `"low"` give effort 50; `"medium"`, `"high"` and `"xhigh"`
+    give 75; `"ultra"` and `"max"` give 100. Any other value gets HTTP 400.
+    Without an effort, the model thinks at high effort (75).
   - Inkling-2-Mini: `"none"` gives 0 (thinking off), `"minimal"` gives 0.1,
     `"low"` gives 0.2, `"medium"` gives 0.7, `"high"` gives 0.9, `"xhigh"` and
     `"max"` give 0.99, and a number from 0.0 to 0.99 sets that effort directly.

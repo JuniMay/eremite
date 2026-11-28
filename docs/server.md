@@ -85,7 +85,11 @@ request to the audio transcription model.
 
 Each request sets its own sampling and thinking effort. A request that sets
 none samples with temperature 1, top_p 1 and every token, and thinks at high
-effort (75 for DeepSeek; 0.9 for Inkling-2-Mini).
+effort (75 for DeepSeek; 0.9 for Inkling-2-Mini). DeepSeek takes the effort as
+one of OpenAI's level names (`docs/codex.md`). A Chat Completions request may
+also set `thinking`: `true` or `false`, or deepseek-recipe's
+`{"type": "enabled"}` or `{"type": "disabled"}`. It turns thinking on or off,
+whatever the effort says.
 
 Inkling-2-Mini checkpoints (`model_type` `inkling2_loop` or
 `inkling2_loop_text`) serve `POST /v1/chat/completions`, `POST /v1/responses`,
