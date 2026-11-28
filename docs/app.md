@@ -59,6 +59,10 @@ The app's menu in the menu bar holds Settings (⌘,), which opens the Settings
 window or brings it forward, Services, and Quit eremite (⌘Q). Its Edit menu
 holds Cut, Copy, Paste and Select All, for the text fields.
 
+The window's close button hides the window rather than closing it, so that the
+app runs on, with its views and its downloads. A click on the Dock's icon while
+no window shows brings the window back. Quit eremite ends the app.
+
 The views show rather than explain: they have no keys and no notes about
 themselves. When the pointer stops on a tile, a part of a bar, a run or a
 mark, a tooltip by the pointer tells what it is; it fades in, and fades out
