@@ -15,6 +15,9 @@ futures = "0.3"
 # file keeps its keys in their order when the app saves a change.
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+# A Codex home's config.toml: read, and eremite's lines written into it while
+# its other lines, comments and spacing stay as they are.
+toml_edit = "0.22"
 # The characters of a text field: whole graphemes, as the system counts them.
 unicode-segmentation = "1"
 # The requests to the server: plain HTTP to the server's own address, so no

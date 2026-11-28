@@ -13,7 +13,9 @@ Start `build/eremite-server` with a configuration file that lists your models
 `EREMITE_API_KEY` in the shell that starts Codex to the key from `api_key_file`
 (or the server's `EREMITE_API_KEY`).
 
-Configure eremite as a model provider in `~/.codex/config.toml`:
+Configure eremite as a model provider in `~/.codex/config.toml`, or in the
+config.toml of another Codex home. The desktop app's Settings window writes
+these lines into a Codex home on its Clients page (`docs/app.md`).
 
 ```toml
 model_provider = "eremite"

@@ -320,25 +320,60 @@ in its groups. Web search is the first:
 - SearXNG: its folder, its socket, and the seconds without a search after
   which it stops.
 
-The Clients page sets up a new Codex home, whose config.toml sends Codex's
-model, image and search calls to this server as `docs/codex.md` (Setup)
-gives it. Codex's own home stays as it is.
+The Clients page sets up the Codex home whose config.toml sends Codex's
+model, image and search calls to this server, as `docs/codex.md` (Setup)
+gives it. It shows a home that already has eremite's provider, and writes
+only eremite's lines into its config.toml.
 
-- Codex: Set up, which writes the new home's config.toml, and the home's
-  folder, `~/.codex-eremite` until another is typed. Set up writes only into
-  a missing or empty folder, which it makes, or over a config.toml that the
-  page wrote, as its first line says: a folder that holds other files may be
-  a Codex home of its own. While the server serves no chat model, Set up is
-  dimmed.
-- What the new home gets: its default model, from a dropdown of the chat
-  models that the server serves; its image tool, from a dropdown of off and
-  the image model when the server serves one; and its web search, from a
-  switch.
-- Start Codex with: the command that starts Codex with the new home, and
-  Copy, which copies it. The command reads the API key from the server's
-  key file, when the settings file names one; the config.toml names only
-  the key's variable, `EREMITE_API_KEY`.
-- config.toml: the file that Set up writes.
+- Codex: Set up, and the home's folder: the folder that `clients.json`
+  keeps, else the hidden folder in the home folder whose config.toml has a
+  `[model_providers.eremite]` table and changed last, else
+  `~/.codex-eremite`, until another is typed or chosen with the folder
+  button. The page looks only in hidden folders, as Codex keeps its homes
+  there: reading the others could make macOS ask for access to Desktop,
+  Documents or Downloads. Set up writes eremite's lines into a config.toml
+  that has eremite's provider: `model_provider`, the model, the web search
+  mode, the provider's address and model catalog, and the lines that the
+  image tool and the web search need while they are on. It adds the
+  provider's name, key variable and API while the file gives none, and
+  keeps the file's other lines, comments, spacing and permissions, and a
+  link that the file is. Into a missing or empty folder, which it makes, it
+  writes the Setup's file. It refuses a config.toml without eremite's
+  provider, and a folder that holds other files: either may be a Codex
+  home of its own. Set up is dimmed while it has nothing to write, or while
+  it has no model to name or no server address from the settings file.
+- What the home gets: its default model, from a dropdown of the chat
+  models that the server serves, after the model that the home's file
+  names when the server does not serve it; its image tool, from a dropdown
+  of off and on, which takes the image model's name when the server serves
+  one; and its web search, from a switch. They show what the home's
+  config.toml says, read again each time the page shows; a new home's image
+  tool is on while the server serves one image model. While the file has
+  eremite's provider, a choice writes its own line into it at once, as the
+  other settings do: the model, `image_generation`, or the web search mode,
+  with the lines that turn the tool or the search on when they are missing.
+  Codex offers the image tool while the provider sends the
+  `x-openai-actor-authorization` header, unless `image_generation` is
+  false.
+- Start Codex with: the command that starts Codex with the home, in a
+  box that reads as a field, with a copy button inside it. The command
+  reads the API key from the server's key file, when the settings file
+  names one; the config.toml names only the key's variable,
+  `EREMITE_API_KEY`. Add to shell profile writes the shell function
+  `codex-eremite`, which runs the command with Codex's own arguments, into
+  the profile of the shell that `SHELL` names: `~/.zshrc` for zsh, or
+  `~/.bash_profile` for bash, which a Mac's terminals start as a login
+  shell. The function sits in a block between two marked lines, which the
+  button writes again in its place; the profile's other lines stay as they
+  are. A line over the page says what Set up or the button did, or why
+  the page cannot write the home's config.toml: a choice that failed, or a
+  file without eremite's provider.
+- config.toml: the file as Set up leaves it, on a light shade: the home's
+  file with eremite's lines, or a new home's file.
+
+The home's folder is the app's own choice, not the server's: `clients.json`,
+beside the settings file that the app reads, keeps it once it is typed or
+chosen. The home's config.toml keeps the other choices.
 
 Each field saves its setting to the file when its editing ends: at Return,
 or when the focus leaves it, as when another field or the page takes a
