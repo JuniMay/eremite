@@ -149,7 +149,7 @@ mod tests {
         std::fs::write(&key_file, "the-key-of-this-test\n").unwrap();
         let settings_file = folder.join("server.json");
         let text = format!(
-            r#"{{"port": 8123, "host": "0.0.0.0", "api_key_file": "{}", "models": []}}"#,
+            r#"{{"port": 8123, "host": "0.0.0.0", "api_key_file": "{}"}}"#,
             key_file.display()
         );
         std::fs::write(&settings_file, text).unwrap();

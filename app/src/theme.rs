@@ -39,7 +39,7 @@ pub const DANGER_OUTLINE: u32 = 0xC2362F80;
 /// the last color takes the colors again from the first.
 pub const MODEL_COLORS: [u32; 5] = [0x2F6FED, 0xE8833A, 0x1E9E8F, 0xA57EF2, 0xD9488F];
 
-/// Returns the color of the model at `index` in the settings file.
+/// Returns the color of the model at `index` in the models file.
 pub fn model_color(index: usize) -> u32 {
     MODEL_COLORS[index % MODEL_COLORS.len()]
 }

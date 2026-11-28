@@ -210,7 +210,7 @@ impl SettingKind {
 struct SettingSpec {
     /// The group that holds it.
     group: &'static str,
-    /// Its key in the settings file.
+    /// Its key, in the settings file or in a model's entry.
     key: &'static str,
     /// What its row says.
     label: &'static str,
@@ -220,12 +220,14 @@ struct SettingSpec {
     kind: SettingKind,
 }
 
-/// Where a setting lies in the settings file.
+/// Where a setting lies: in the settings file, or in a model's entry in the
+/// models file.
 #[derive(Clone, Debug, PartialEq)]
 enum SettingPlace {
-    /// At the file's root: a setting of the whole server.
+    /// At the settings file's root: a setting of the whole server.
     Root,
-    /// In the entry of the models list at `index`, whose model is `folder`.
+    /// In the entry at `index` of the models file's list, whose model is
+    /// `folder`.
     Model {
         /// The entry's place in the list.
         index: usize,
@@ -311,8 +313,15 @@ pub fn open_settings_window(
     .ok()
 }
 
-/// Returns the settings file at `path` as its object of settings.
-pub fn read_settings_file(path: &Path) -> Result<Map<String, Value>, String> {
+/// The name of the models file, beside the settings file: the models that the
+/// server serves, in a list under MODELS_KEY, as the server reads it.
+pub const MODELS_FILE: &str = "models.json";
+/// The key of the models' list, in the models file and in the settings that
+/// read_settings_file returns.
+const MODELS_KEY: &str = "models";
+
+/// Returns the JSON object in the file at `path`.
+fn read_object_file(path: &Path) -> Result<Map<String, Value>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     match serde_json::from_str(&text) {
@@ -320,6 +329,34 @@ pub fn read_settings_file(path: &Path) -> Result<Map<String, Value>, String> {
         Ok(_) => Err(format!("{} holds no object of settings", path.display())),
         Err(error) => Err(format!("cannot read {}: {error}", path.display())),
     }
+}
+
+/// Returns the settings of the settings file at `path`, with the models of
+/// the models file beside it under MODELS_KEY: one object, as the app reads
+/// and saves them. A missing models file lists no models; a models file that
+/// cannot be read is an error, so that no save takes its place. A list of
+/// models in the settings file, and another key in the models file, are
+/// refused, as the server refuses them.
+pub fn read_settings_file(path: &Path) -> Result<Map<String, Value>, String> {
+    let mut settings = read_object_file(path)?;
+    if settings.contains_key(MODELS_KEY) {
+        let name = path.display();
+        return Err(format!("{name}: the models go in {MODELS_FILE} beside it"));
+    }
+    let models_path = path.with_file_name(MODELS_FILE);
+    let mut models = match models_path.exists() {
+        true => read_object_file(&models_path)?,
+        false => Map::new(),
+    };
+    if let Some(key) = models.keys().find(|key| *key != MODELS_KEY) {
+        let name = models_path.display();
+        return Err(format!("{name}: no models setting {key}"));
+    }
+    let models = models
+        .shift_remove(MODELS_KEY)
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    settings.insert(MODELS_KEY.into(), models);
+    Ok(settings)
 }
 
 /// Returns the entry of the models list at `index` in `settings`, when it is
@@ -333,14 +370,14 @@ fn find_model_entry<'a>(
         .and_then(|models| models.get_mut(index))
         .and_then(Value::as_object_mut)
         .filter(|entry| entry.get("model").and_then(Value::as_str) == Some(folder));
-    entry.ok_or_else(|| format!("the settings file no longer lists {folder} there"))
+    entry.ok_or_else(|| format!("the models file no longer lists {folder} there"))
 }
 
-/// Saves `value` as the setting `key` at `place` in the settings file at
-/// `path`, or removes the key when `value` is None. A model's entry must
-/// still name the same folder. The file keeps its other keys, in their
-/// order. A new file takes the place of the old one at once, so that a
-/// reader never sees half of it.
+/// Saves `value` as the setting `key` at `place`, in the settings file at
+/// `path` or the models file beside it, or removes the key when `value` is
+/// None. A model's entry must still name the same folder. Each file keeps
+/// its other keys, in their order. A new file takes the place of the old
+/// one at once, so that a reader never sees half of it.
 fn save_setting(
     path: &Path,
     place: &SettingPlace,
@@ -363,17 +400,44 @@ fn save_setting(
     write_settings_file(path, settings)
 }
 
-/// Writes `settings` as the settings file at `path`, with its keys in their
-/// order. A new file takes the place of the old one at once, so that a
-/// reader never sees half of it.
-pub fn write_settings_file(path: &Path, settings: Map<String, Value>) -> Result<(), String> {
-    let mut text = serde_json::to_string_pretty(&Value::Object(settings))
+/// Writes `object` as the JSON file at `path`, with its keys in their order,
+/// unless the file already holds it. A new file takes the place of the old
+/// one at once, so that a reader never sees half of it.
+fn write_object_file(path: &Path, object: Map<String, Value>) -> Result<(), String> {
+    let object = Value::Object(object);
+    let held = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    if held.as_ref() == Some(&object) {
+        return Ok(());
+    }
+    let mut text = serde_json::to_string_pretty(&object)
         .map_err(|error| format!("cannot write the settings: {error}"))?;
     text.push('\n');
     let new = path.with_extension("json.new");
     std::fs::write(&new, text)
         .and_then(|()| std::fs::rename(&new, path))
         .map_err(|error| format!("cannot save {}: {error}", path.display()))
+}
+
+/// Writes `settings`, as read_settings_file returns them, back to their
+/// files: the list under MODELS_KEY to the models file beside the settings
+/// file at `path`, and the rest to the settings file, each with its keys in
+/// their order. Only a file whose settings change is written: no models
+/// file is made for an empty list, which a missing one already lists.
+pub fn write_settings_file(path: &Path, mut settings: Map<String, Value>) -> Result<(), String> {
+    let models = settings.shift_remove(MODELS_KEY);
+    write_object_file(path, settings)?;
+    let models_path = path.with_file_name(MODELS_FILE);
+    let empty = Value::Array(Vec::new());
+    match models {
+        Some(models) if models_path.exists() || models != empty => {
+            let mut file = Map::new();
+            file.insert(MODELS_KEY.into(), models);
+            write_object_file(&models_path, file)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Returns the text that a field shows for `value`, a setting's value in the
@@ -597,7 +661,7 @@ enum Control {
 struct SettingRow {
     /// The setting.
     spec: &'static SettingSpec,
-    /// Where it lies in the settings file.
+    /// Where it lies: in the settings file or in a model's entry.
     place: SettingPlace,
     /// What edits it.
     control: Control,
@@ -605,13 +669,13 @@ struct SettingRow {
 
 /// The Settings window's view.
 pub struct SettingsWindow {
-    /// The settings file.
+    /// The settings file, with the models file beside it.
     path: PathBuf,
     /// The page that shows.
     page: SettingsPage,
     /// The rows of the page; on the Models page, those of the chosen model.
     rows: Vec<SettingRow>,
-    /// The entries of the settings file's models list, as last read.
+    /// The entries of the models file's list, as last read.
     models: Vec<ModelEntry>,
     /// The entry that the Models page shows, by its place in the list.
     chosen_model: usize,
@@ -1286,7 +1350,7 @@ impl SettingsWindow {
         shown
     }
 
-    /// Returns the Models page's list: the settings file's models, each with
+    /// Returns the Models page's list: the models file's models, each with
     /// its dot in its color, its name and what it does; then the catalog's
     /// models on disk that the file does not serve, each with a ring and "not
     /// served". The chosen one is in the accent.
@@ -1383,7 +1447,7 @@ impl SettingsWindow {
     }
 
     /// Returns the chosen model's heading: its name over its checkpoint's
-    /// folder, and its Serve switch, on while the settings file serves it.
+    /// folder, and its Serve switch, on while the models file serves it.
     fn render_model_heading(
         &self,
         window: &mut Window,
@@ -1408,8 +1472,8 @@ impl SettingsWindow {
         let armed = self.serve_armed.as_ref() == Some(&full);
         let tip = match (armed, on) {
             (true, _) => "Click again to remove its entry, with its own settings",
-            (false, true) => "Stop serving it: its entry leaves the settings file",
-            (false, false) => "Serve it: its entry joins the settings file",
+            (false, true) => "Stop serving it: its entry leaves the models file",
+            (false, false) => "Serve it: its entry joins the models file",
         };
         let switch = render_switch("settings-serve", SwitchLook { on, armed }, window, cx)
             .on_hover(show_on_hover(tip))
@@ -1743,21 +1807,54 @@ mod tests {
             std::env::temp_dir().join(format!("eremite-settings-test-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("server.json");
-        std::fs::write(
-            &path,
-            r#"{"port": 8010, "models": [{"model": "a"}], "reserve": 10, "tui": true}"#,
-        )
-        .unwrap();
+        std::fs::write(&path, r#"{"port": 8010, "reserve": 10, "tui": true}"#).unwrap();
+        let models = folder.join(MODELS_FILE);
+        std::fs::write(&models, r#"{"models": [{"model": "a"}]}"#).unwrap();
         let root = SettingPlace::Root;
         save_setting(&path, &root, "reserve", Some(Value::from(12))).unwrap();
         save_setting(&path, &root, "tui", None).unwrap();
         save_setting(&path, &root, "state_disk", Some(Value::from(64))).unwrap();
-        let saved = read_settings_file(&path).unwrap();
+        let settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let models_text = std::fs::read_to_string(&models).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
-        let keys: Vec<&str> = saved.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["port", "models", "reserve", "state_disk"]);
-        assert_eq!(saved["reserve"], Value::from(12));
-        assert_eq!(saved["models"][0]["model"], "a");
+        let keys: Vec<&str> = settings
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["port", "reserve", "state_disk"]);
+        assert_eq!(settings["reserve"], Value::from(12));
+        // The models file, which no save changed, keeps its own text.
+        assert_eq!(models_text, r#"{"models": [{"model": "a"}]}"#);
+    }
+
+    /// The app reads the models from the models file beside the settings file;
+    /// a missing models file lists none, and a list of models in the settings
+    /// file, another key in the models file, or a models file that cannot be
+    /// read, is refused, so that no save takes its place.
+    #[test]
+    fn the_models_live_in_their_own_file_beside_the_settings() {
+        let folder =
+            std::env::temp_dir().join(format!("eremite-models-file-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("server.json");
+        let models = folder.join(MODELS_FILE);
+        std::fs::write(&path, r#"{"port": 8010}"#).unwrap();
+        let missing = read_settings_file(&path).map(|settings| settings[MODELS_KEY].clone());
+        std::fs::write(&models, "not json").unwrap();
+        let unreadable = save_setting(&path, &SettingPlace::Root, "reserve", Some(Value::from(12)));
+        let kept = std::fs::read_to_string(&models).unwrap();
+        std::fs::write(&models, r#"{"models": [], "port": 8011}"#).unwrap();
+        let other_key = read_settings_file(&path);
+        std::fs::write(&path, r#"{"port": 8010, "models": []}"#).unwrap();
+        let in_settings = read_settings_file(&path);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(missing, Ok(serde_json::json!([])));
+        assert!(unreadable.is_err());
+        assert_eq!(kept, "not json");
+        assert!(other_key.is_err());
+        assert!(in_settings.is_err());
     }
 
     #[test]
@@ -1766,9 +1863,10 @@ mod tests {
             std::env::temp_dir().join(format!("eremite-model-entry-test-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("server.json");
+        std::fs::write(&path, r#"{"port": 8010}"#).unwrap();
         std::fs::write(
-            &path,
-            r#"{"port": 8010, "models": [{"model": "/m/a", "ctx": 4096}, {"model": "/m/b"}]}"#,
+            folder.join(MODELS_FILE),
+            r#"{"models": [{"model": "/m/a", "ctx": 4096}, {"model": "/m/b"}]}"#,
         )
         .unwrap();
         let second = |folder: &str| SettingPlace::Model {

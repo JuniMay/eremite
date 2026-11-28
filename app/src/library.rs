@@ -32,7 +32,7 @@ const CATALOG: &str = include_str!("../../scripts/models.json");
 const DEFAULT_MODELS_FOLDER: &str = ".local/share/eremite/models";
 /// The argument before the models folder.
 pub const MODELS_ARGUMENT: &str = "--models";
-/// The keys of a model's entry in the settings file that name a part's
+/// The keys of a model's entry in the models file that name a part's
 /// folder or file.
 pub const PATH_KEYS: [&str; 6] = [
     "model",
@@ -127,7 +127,7 @@ pub struct Family {
 }
 
 /// A model that the server can serve from a family's parts: the entry that
-/// serves it in the settings file.
+/// serves it in the models file.
 #[derive(Clone, Debug, Deserialize)]
 pub struct CatalogModel {
     /// Its name.
@@ -138,7 +138,7 @@ pub struct CatalogModel {
     /// from, such as other quantizations of its experts.
     #[serde(default)]
     pub options: Vec<String>,
-    /// Its entry in the settings file's models list. A path, under one of
+    /// Its entry in the models file's list. A path, under one of
     /// PATH_KEYS, lies under the models folder; a * in it stands for any
     /// text.
     pub entry: Map<String, Value>,

@@ -108,10 +108,11 @@ pub struct Server {
     log: Arc<(Mutex<Log>, Condvar)>,
 }
 
-/// Returns the configuration of a test server with one model: port `port` and
-/// the server-wide settings `server`, then the checkpoint `checkpoint`, with
-/// the GGUF `experts` if given, and the model's own settings `model`. `server`
-/// and `model` are JSON objects of a configuration file's keys.
+/// Returns the configuration of a test server with one model, in one object:
+/// the settings file's keys, with the models file's list under `models`. It
+/// holds port `port` and the server-wide settings `server`, then the
+/// checkpoint `checkpoint`, with the GGUF `experts` if given, and the model's
+/// own settings `model`. `server` and `model` are JSON objects of keys.
 pub fn build_config(
     port: u16,
     server: Value,
@@ -138,27 +139,39 @@ pub fn add_keys(to: &mut Value, from: Value) {
     }
 }
 
-/// A configuration file for one server's start. It is removed when dropped.
-struct ConfigFile(PathBuf);
+/// The folder of one server's configuration: its settings file and, beside
+/// it, its models file. It is removed when dropped.
+struct ConfigFolder(PathBuf);
 
-impl Drop for ConfigFile {
+impl Drop for ConfigFolder {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
 impl Server {
     /// Starts `program` with the configuration `config`, whose port is `port`,
     /// and the API key `key`, and returns once its log shows where it serves.
-    /// Panics if it exits first. The configuration's file is removed then.
+    /// The configuration's list under `models` goes into the models file, its
+    /// other keys into the settings file. Panics if it exits first. The
+    /// configuration's folder is removed then.
     pub fn start(program: &Path, config: &Value, key: &str, port: u16) -> Server {
-        let file = ConfigFile(
-            std::env::temp_dir().join(format!("eremite-test-{}-{port}.json", std::process::id())),
+        let folder = ConfigFolder(
+            std::env::temp_dir().join(format!("eremite-test-{}-{port}", std::process::id())),
         );
-        std::fs::write(&file.0, config.to_string()).expect("write the configuration");
+        std::fs::create_dir_all(&folder.0).expect("make the configuration's folder");
+        let mut settings = config.clone();
+        let models = settings
+            .as_object_mut()
+            .and_then(|settings| settings.remove("models"))
+            .expect("the configuration's models");
+        let settings_file = folder.0.join("server.json");
+        std::fs::write(&settings_file, settings.to_string()).expect("write the settings");
+        let models = serde_json::json!({ "models": models });
+        std::fs::write(folder.0.join("models.json"), models.to_string()).expect("write the models");
         let mut child = Command::new(program)
             .arg("--config")
-            .arg(&file.0)
+            .arg(&settings_file)
             // Keep test servers out of the user's default search folder.
             .env_remove("HOME")
             .env("EREMITE_API_KEY", key)

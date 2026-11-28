@@ -8,7 +8,7 @@ works without the `/v1` prefix.
 
 ## Setup
 
-Start `build/eremite-server` with a configuration file that lists your models
+Start `build/eremite-server` with a models file that lists your models
 (`README.md`, Serve; `docs/server.md`). Set the environment variable
 `EREMITE_API_KEY` in the shell that starts Codex to the key from `api_key_file`
 (or the server's `EREMITE_API_KEY`).

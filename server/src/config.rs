@@ -1,6 +1,6 @@
-//! The server's settings, from a JSON configuration file. The file's root holds
-//! the server-wide settings. Its models list holds the models that the server
-//! serves, each with its own options.
+//! The server's settings, from two JSON files. The settings file holds the
+//! server-wide settings. The models file beside it holds the list of the
+//! models that the server serves, each with its own options.
 
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -782,22 +782,52 @@ pub struct Config {
     pub models: Vec<ModelConfig>,
 }
 
-/// Returns $HOME/.config/eremite/server.json: the configuration file that the
+/// Returns $HOME/.config/eremite/server.json: the settings file that the
 /// server reads without --config. Returns an error when HOME is unset.
 pub fn default_path() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(|home| PathBuf::from(home).join(".config/eremite/server.json"))
-        .ok_or("HOME is unset; give the configuration file with --config FILE".into())
+        .ok_or("HOME is unset; give the settings file with --config FILE".into())
 }
 
-/// Reads the server settings and the models they serve from the JSON file at
-/// `path`.
-pub fn read(path: &Path) -> Result<Config, String> {
+/// The name of the models file, beside the settings file: the models that the
+/// server serves, in a list under `models`.
+pub const MODELS_FILE: &str = "models.json";
+
+/// Returns the JSON object in the file at `path`.
+fn read_object(path: &Path) -> Result<Map<String, Value>, String> {
     let name = path.display();
     let text = std::fs::read(path).map_err(|error| format!("cannot read {name}: {error}"))?;
-    let root: Value = serde_json::from_slice(&text).map_err(|error| format!("{name}: {error}"))?;
-    parse(&root).map_err(|error| format!("{name}: {error}"))
+    match serde_json::from_slice(&text).map_err(|error| format!("{name}: {error}"))? {
+        Value::Object(object) => Ok(object),
+        _ => Err(format!("{name}: not a JSON object")),
+    }
+}
+
+/// Reads the server settings from the JSON file at `path`, and the models
+/// that they serve from the models file beside it, whose object holds only
+/// their list under `models`. An error names the file that holds the mistake.
+pub fn read(path: &Path) -> Result<Config, String> {
+    let name = path.display();
+    let mut root = read_object(path)?;
+    if root.contains_key("models") {
+        return Err(format!("{name}: the models go in {MODELS_FILE} beside it"));
+    }
+    let models_path = path.with_file_name(MODELS_FILE);
+    let models_name = models_path.display();
+    let mut models = read_object(&models_path)?;
+    if let Some(key) = models.keys().find(|key| *key != "models") {
+        return Err(format!("{models_name}: no models setting {key}"));
+    }
+    if let Some(list) = models.shift_remove("models") {
+        root.insert("models".into(), list);
+    }
+    // The list of models, and each entry's settings, are the models file's.
+    parse(&Value::Object(root)).map_err(|error| match error.starts_with("models") {
+        true => format!("{models_name}: {error}"),
+        false => format!("{name}: {error}"),
+    })
 }
 
 /// Parses the server settings and the models they serve from the JSON object
@@ -944,6 +974,39 @@ mod tests {
         assert_eq!(
             settings.search_folder(Some(home.clone().into())),
             Some(home.join(".local/share/eremite/web-search"))
+        );
+    }
+
+    /// The server reads its models from the models file beside its settings
+    /// file, refuses a models list in the settings file, and names the file
+    /// that holds a mistake.
+    #[test]
+    fn the_models_come_from_the_models_file_beside_the_settings() {
+        let folder =
+            std::env::temp_dir().join(format!("eremite-models-file-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let settings = folder.join("server.json");
+        let models = folder.join(MODELS_FILE);
+        std::fs::write(&settings, r#"{"port": 8008}"#).unwrap();
+        std::fs::write(&models, r#"{"models": [{"model": "/m/a"}]}"#).unwrap();
+        let served = read(&settings).map(|config| config.models.len());
+        std::fs::write(
+            &models,
+            r#"{"models": [{"model": "/m/a", "no_such_key": 1}]}"#,
+        )
+        .unwrap();
+        let wrong_model = read(&settings).err().unwrap_or_default();
+        std::fs::write(&settings, r#"{"port": 8008, "models": []}"#).unwrap();
+        let models_in_settings = read(&settings).err().unwrap_or_default();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(served, Ok(1));
+        assert!(
+            wrong_model.starts_with(&models.display().to_string()),
+            "{wrong_model}"
+        );
+        assert!(
+            models_in_settings.contains("the models go in models.json beside it"),
+            "{models_in_settings}"
         );
     }
 

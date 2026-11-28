@@ -1,5 +1,5 @@
-//! Serving the catalog's models: the entry of each in the settings file's
-//! models list, made from the catalog's entry with its paths under the models
+//! Serving the catalog's models: the entry of each in the models file's
+//! list, made from the catalog's entry with its paths under the models
 //! folder. Settings adds a model's entry to serve it, and removes the entry to
 //! stop serving it.
 
@@ -99,8 +99,8 @@ pub fn holds_own_settings(entry: &Value, servable: Option<&Servable>) -> bool {
     }
 }
 
-/// Adds `entry` at the end of the models list of the settings file at
-/// `path`.
+/// Adds `entry` at the end of the list of the models file beside the
+/// settings file at `path`.
 pub fn add_entry(path: &Path, entry: Map<String, Value>) -> Result<(), String> {
     let mut settings = read_settings_file(path)?;
     match settings.get_mut("models") {
@@ -158,12 +158,12 @@ pub fn list_fill_choices(
         .collect()
 }
 
-/// Removes the entry whose model is `folder` from the models list of the
-/// settings file at `path`.
+/// Removes the entry whose model is `folder` from the list of the models
+/// file beside the settings file at `path`.
 pub fn remove_entry(path: &Path, folder: &Path) -> Result<(), String> {
     let mut settings = read_settings_file(path)?;
     let index = find_entry(&settings, folder)
-        .ok_or_else(|| format!("the settings file serves no model in {}", folder.display()))?;
+        .ok_or_else(|| format!("the models file serves no model in {}", folder.display()))?;
     if let Some(Value::Array(models)) = settings.get_mut("models") {
         models.remove(index);
     }
@@ -176,10 +176,11 @@ mod tests {
     use crate::library::read_catalog;
 
     /// A model whose parts lie on disk can be served: its entry joins the
-    /// settings file, and leaves it again; an entry that gains a setting of
-    /// its own holds settings that the catalog's does not.
+    /// models file, which its first entry makes, and leaves it again; an
+    /// entry that gains a setting of its own holds settings that the
+    /// catalog's does not.
     #[test]
-    fn a_servable_model_joins_and_leaves_the_settings_file() {
+    fn a_servable_model_joins_and_leaves_the_models_file() {
         let folder =
             std::env::temp_dir().join(format!("eremite-serve-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
@@ -199,7 +200,7 @@ mod tests {
             std::fs::write(&file, r#"{"weight_map": {}}"#).unwrap();
         }
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(&path, r#"{"port": 8010, "models": []}"#).unwrap();
+        std::fs::write(&path, r#"{"port": 8010}"#).unwrap();
         let servable = list_servable(&catalog, &models);
         let model = servable
             .iter()
@@ -214,6 +215,7 @@ mod tests {
         set["memory"] = Value::from(4);
         remove_entry(&path, &model.folder).unwrap();
         let removed = read_settings_file(&path).unwrap();
+        let settings = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(at, Some(0));
         assert_eq!(entry["model"], model.folder.to_string_lossy().as_ref());
@@ -221,6 +223,8 @@ mod tests {
         assert!(holds_own_settings(&set, Some(&model)));
         assert!(holds_own_settings(&entry, None));
         assert_eq!(removed["models"], serde_json::json!([]));
+        // The settings file, which no serving changed, keeps its own text.
+        assert_eq!(settings, r#"{"port": 8010}"#);
     }
 
     #[test]

@@ -1,14 +1,16 @@
 # The server
 
-`build/eremite-server` serves the models that its configuration file lists
-(README.md, Serve). This document lists every setting, and explains how the
-server handles requests, memory, decision models, image models, video models
-and audio transcription models. `docs/codex.md` describes Codex configuration,
-the Codex model catalog, Codex's image tool and Codex's web search.
+`build/eremite-server` serves the models that its models file lists, with the
+settings of its settings file (README.md, Serve). This document lists every
+setting, and explains how the server handles requests, memory, decision
+models, image models, video models and audio transcription models.
+`docs/codex.md` describes Codex configuration, the Codex model catalog,
+Codex's image tool and Codex's web search.
 
 ## Settings
 
-The file's root holds the server-wide settings:
+The settings file, `server.json` by default, holds the server-wide settings
+in its object:
 
 | Key | Meaning | Default |
 | --- | --- | --- |
@@ -43,7 +45,10 @@ The file's root holds the server-wide settings:
 | `tui_history_window` | seconds that its history charts span, one sample a column | 60 |
 | `tui_expert_map_tokens` | the latest tokens of a decoding request whose experts its expert map shows | 12 |
 
-Each entry under `models` holds one model's settings:
+The models file, `models.json` beside the settings file, holds the models
+that the server serves, in a list under `models`, its only key; a list of
+models in the settings file is refused. An error in either file names it.
+Each entry of the list holds one model's settings:
 
 | Key | Meaning | Default |
 | --- | --- | --- |
