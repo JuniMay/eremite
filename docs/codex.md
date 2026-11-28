@@ -31,6 +31,7 @@ http_headers = { "x-openai-actor-authorization" = "eremite" }
 
 [features]
 image_generation = true
+standalone_web_search = true
 ```
 
 Adjust `model` and `base_url` to match the served model's `id` and the server's
@@ -39,8 +40,11 @@ Adjust `model` and `base_url` to match the served model's `id` and the server's
 - `model_catalog_url` tells Codex to read the model's context window, reasoning
   levels, instructions, and `apply_patch` support from eremite.
 - `supports_standalone_web_search` and `web_search = "live"` route Codex's
-  `web.run` tool to `POST /v1/alpha/search`. Set `web_search = "disabled"` and
-  omit `supports_standalone_web_search` when you do not use web search.
+  `web.run` tool to `POST /v1/alpha/search`. Codex offers `web.run` to the
+  model only with `[features] standalone_web_search = true`, a feature that it
+  marks as under development and warns about at start. Set
+  `web_search = "disabled"` and omit `supports_standalone_web_search` and the
+  feature when you do not use web search.
 - `http_headers` and `[features] image_generation = true` turn on Codex's
   `image_gen` tool. Omit them when the server serves no image model.
 
