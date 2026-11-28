@@ -272,7 +272,7 @@ fn render_chip(index: usize, model: &ServedModel) -> Stateful<Div> {
 
 /// Returns what a model does, for its chip: whether it loads, failed to load
 /// or is not loaded, else its phase.
-fn describe_model(status: &ModelStatus) -> &'static str {
+pub fn describe_model(status: &ModelStatus) -> &'static str {
     match (status.loaded, status.phase) {
         (_, Phase::Loading) => "loading",
         (false, _) if status.load_error.is_some() => "failed to load",

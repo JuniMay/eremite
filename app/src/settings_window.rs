@@ -1,11 +1,12 @@
 //! The Settings window: the server's settings from its settings file, each
 //! saved to the file when its control is done. A toolbar at the window's top
 //! chooses the page: Server holds where the server listens, its memory, its
-//! saved states and its waits; Search holds SearXNG and the web tool. A
-//! setting left empty leaves the server's own default. The server reads the
-//! file when it starts, which Restart server at the window's foot asks of the
-//! main window.
+//! saved states and its waits; Models holds each model's entry; Search holds
+//! SearXNG and the web tool. A setting left empty leaves the server's own
+//! default. The server reads the file when it starts, which Restart server at
+//! the window's foot asks of the main window.
 
+mod models_page;
 mod search_page;
 mod server_page;
 
@@ -21,12 +22,14 @@ use gpui::{
 use serde_json::{Map, Value};
 
 use crate::feed::{Kind, ServedModel};
+use crate::models::describe_model;
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
 use crate::server_card::render_card_button;
 use crate::text::render_message;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme;
 use crate::window::{MainWindow, list_toggle_looks};
+use models_page::ModelEntry;
 
 /// The window's first width.
 const WINDOW_WIDTH: f32 = 760.0;
@@ -71,6 +74,13 @@ const GROUP_RADIUS: f32 = 10.0;
 const UNIT_WIDTH: f32 = 30.0;
 /// The height of a choice's chip.
 const CHIP_HEIGHT: f32 = 22.0;
+/// The width of the Models page's list of models.
+const MODEL_LIST_WIDTH: f32 = 196.0;
+/// The height of a model's row in the list: room for its name over what it
+/// does.
+const MODEL_ROW_HEIGHT: f32 = 40.0;
+/// The radius of a model row's corners.
+const MODEL_ROW_RADIUS: f32 = 8.0;
 /// What an empty field shows: the server's own default holds.
 const DEFAULT_PLACEHOLDER: &str = "default";
 
@@ -82,7 +92,7 @@ const LEAST_RESERVE_GIB: f64 = 2.0;
 const MOST_STATE_DISK_GIB: f64 = 65536.0;
 /// The most tokens that a context holds, and so a setting of tokens.
 const MOST_TOKENS: f64 = 1048576.0;
-/// The most requests that the server takes for a count of them.
+/// The most requests or states that the server takes for a count of them.
 const MOST_COUNT: f64 = 65536.0;
 /// The most seconds that the server takes for a time.
 const MOST_SECONDS: f64 = 1e6;
@@ -133,6 +143,12 @@ impl SettingKind {
             SettingKind::Number { .. } | SettingKind::Seconds => NUMBER_WIDTH,
         }
     }
+
+    /// Returns whether a setting of the kind is chosen from chips rather than
+    /// typed.
+    fn takes_chips(self) -> bool {
+        matches!(self, SettingKind::DecisionModel { .. })
+    }
 }
 
 /// A setting on a page.
@@ -162,6 +178,8 @@ enum IconShape {
     Dot(f32, f32, f32),
     /// A line through these points.
     Line(&'static [(f32, f32)]),
+    /// The outline of the closed shape through these points.
+    Outline(&'static [(f32, f32)]),
 }
 
 /// A page of the Settings window.
@@ -169,18 +187,26 @@ enum IconShape {
 enum SettingsPage {
     /// Where the server listens, its memory, its saved states and its waits.
     Server,
+    /// Each model's entry: its name, its memory, its context and decoding,
+    /// and its checkpoint's files.
+    Models,
     /// SearXNG and the web tool, which search the web for a client's agent.
     Search,
 }
 
 /// The pages, in the toolbar's order.
-const PAGES: [SettingsPage; 2] = [SettingsPage::Server, SettingsPage::Search];
+const PAGES: [SettingsPage; 3] = [
+    SettingsPage::Server,
+    SettingsPage::Models,
+    SettingsPage::Search,
+];
 
 impl SettingsPage {
     /// Returns the page's name, which its button and the title row show.
     fn name(self) -> &'static str {
         match self {
             SettingsPage::Server => "Server",
+            SettingsPage::Models => "Models",
             SettingsPage::Search => "Search",
         }
     }
@@ -189,6 +215,7 @@ impl SettingsPage {
     fn list_settings(self) -> &'static [SettingSpec] {
         match self {
             SettingsPage::Server => &server_page::SERVER_SETTINGS,
+            SettingsPage::Models => &[],
             SettingsPage::Search => &search_page::SEARCH_SETTINGS,
         }
     }
@@ -197,6 +224,7 @@ impl SettingsPage {
     fn list_icon_shapes(self) -> &'static [IconShape] {
         match self {
             SettingsPage::Server => &server_page::SERVER_ICON,
+            SettingsPage::Models => &models_page::MODELS_ICON,
             SettingsPage::Search => &search_page::SEARCH_ICON,
         }
     }
@@ -221,6 +249,14 @@ fn paint_icon(shapes: &[IconShape], bounds: Bounds<Pixels>, color: Hsla, window:
                 .border_color(color),
         );
     };
+    let paint_line = |window: &mut Window, points: &[(f32, f32)], closed: bool| {
+        let points: Vec<_> = points.iter().map(|&(left, top)| at(left, top)).collect();
+        let mut path = PathBuilder::stroke(px(ICON_STROKE));
+        path.add_polygon(&points, closed);
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    };
     for shape in shapes {
         match *shape {
             IconShape::Box(left, top, width, height, radius) => {
@@ -235,14 +271,8 @@ fn paint_icon(shapes: &[IconShape], bounds: Bounds<Pixels>, color: Hsla, window:
                 let dot = Bounds::new(at(left - radius, top - radius), size(width, width));
                 window.paint_quad(fill(dot, color).corner_radii(px(radius)));
             }
-            IconShape::Line(points) => {
-                let points: Vec<_> = points.iter().map(|&(left, top)| at(left, top)).collect();
-                let mut path = PathBuilder::stroke(px(ICON_STROKE));
-                path.add_polygon(&points, false);
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, color);
-                }
-            }
+            IconShape::Line(points) => paint_line(window, points, false),
+            IconShape::Outline(points) => paint_line(window, points, true),
         }
     }
 }
@@ -386,9 +416,9 @@ fn list_model_choices(served: &[ServedModel], chosen: &Option<String>) -> Vec<Op
 enum Control {
     /// A field of text.
     Field(Entity<TextField>),
-    /// A row of chips, one for each choice, with the choice that the file
+    /// A row of chips, one for each choice, with the value that the file
     /// gives, if it gives one.
-    Chips(Option<String>),
+    Chips(Option<Value>),
 }
 
 /// A setting's row on screen: its spec and what edits it.
@@ -407,6 +437,10 @@ pub struct SettingsWindow {
     page: SettingsPage,
     /// The rows of the page.
     rows: Vec<SettingRow>,
+    /// The entries of the settings file's models list, as last read.
+    models: Vec<ModelEntry>,
+    /// The entry that the Models page shows, by its place in the list.
+    chosen_model: usize,
     /// Why the file could not be read or a setting saved, if it could not.
     trouble: Option<String>,
     /// The window's own focus, which a click outside the fields takes, so
@@ -418,7 +452,7 @@ pub struct SettingsWindow {
     /// The subscriptions to the editing of the page's fields.
     fields: Vec<Subscription>,
     /// The subscription to the main window's changes, which may change the
-    /// served models that chips offer.
+    /// served models.
     _main_changes: Option<Subscription>,
 }
 
@@ -439,6 +473,8 @@ impl SettingsWindow {
             path,
             page: PAGES[0],
             rows: Vec::new(),
+            models: Vec::new(),
+            chosen_model: 0,
             trouble: None,
             focus: cx.focus_handle(),
             main,
@@ -449,8 +485,16 @@ impl SettingsWindow {
         view
     }
 
+    /// Returns the status of the served model whose folder is `folder`, if
+    /// the server serves it.
+    fn find_served(&self, folder: &str, cx: &App) -> Option<ServedModel> {
+        let main = self.main.upgrade()?;
+        let served = main.read(cx).list_served_models();
+        models_page::find_served_model(served, folder).cloned()
+    }
+
     /// Builds the rows of the page that shows, from the settings file as it
-    /// is now.
+    /// is now, and reads the models' entries.
     fn build_rows(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         let settings = match read_settings_file(&self.path) {
             Ok(settings) => {
@@ -464,37 +508,47 @@ impl SettingsWindow {
         };
         self.rows.clear();
         self.fields.clear();
+        self.models = models_page::list_model_entries(&settings);
+        self.chosen_model = self.chosen_model.min(self.models.len().saturating_sub(1));
         for spec in self.page.list_settings() {
-            let text = settings.get(spec.key).map(write_setting_text);
-            if let SettingKind::DecisionModel { .. } = spec.kind {
-                let control = Control::Chips(text);
-                self.rows.push(SettingRow { spec, control });
-                continue;
-            }
-            let field = cx.new(|cx| {
-                let field = TextField::new(
-                    text.as_deref().unwrap_or(""),
-                    DEFAULT_PLACEHOLDER,
-                    window,
-                    cx,
-                );
-                match spec.kind {
-                    SettingKind::Path => field.monospaced(),
-                    SettingKind::Port | SettingKind::Number { .. } | SettingKind::Seconds => {
-                        field.right_aligned()
-                    }
-                    SettingKind::Host | SettingKind::DecisionModel { .. } => field,
-                }
-            });
-            self.fields
-                .push(cx.subscribe(&field, move |view, field, event, cx| {
-                    if let TextFieldEvent::Committed(text) = event {
-                        view.save_field(spec, &field, text, cx);
-                    }
-                }));
-            let control = Control::Field(field);
+            let value = settings.get(spec.key);
+            let control = if spec.kind.takes_chips() {
+                Control::Chips(value.cloned())
+            } else {
+                Control::Field(self.make_field(spec, value, window, cx))
+            };
             self.rows.push(SettingRow { spec, control });
         }
+    }
+
+    /// Returns the field of the row at the end of the rows, which edits
+    /// `spec`'s setting, now `value`, and saves it when its editing ends.
+    fn make_field(
+        &mut self,
+        spec: &'static SettingSpec,
+        value: Option<&Value>,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> Entity<TextField> {
+        let text = value.map(write_setting_text).unwrap_or_default();
+        let field = cx.new(|cx| {
+            let field = TextField::new(&text, DEFAULT_PLACEHOLDER, window, cx);
+            match spec.kind {
+                SettingKind::Path => field.monospaced(),
+                SettingKind::Port | SettingKind::Number { .. } | SettingKind::Seconds => {
+                    field.right_aligned()
+                }
+                SettingKind::Host | SettingKind::DecisionModel { .. } => field,
+            }
+        });
+        let index = self.rows.len();
+        self.fields
+            .push(cx.subscribe(&field, move |view, field, event, cx| {
+                if let TextFieldEvent::Committed(text) = event {
+                    view.save_field(index, &field, text, cx);
+                }
+            }));
+        field
     }
 
     /// Shows `page`, with its rows from the settings file as it is now and its
@@ -514,17 +568,42 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// Saves the text of the field of `spec`, `text`, when it reads right,
-    /// and marks the field wrong when it does not.
+    /// Shows the settings of the model at `index` in the models list.
+    fn choose_model(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        if index == self.chosen_model {
+            return;
+        }
+        self.chosen_model = index;
+        self.build_rows(window, cx);
+        cx.notify();
+    }
+
+    /// Saves `value`, or removes the key when it is None, as the setting of
+    /// the row at `index`.
+    fn save_row(&self, index: usize, value: Option<Value>) -> Result<(), String> {
+        save_setting(&self.path, self.rows[index].spec.key, value)
+    }
+
+    /// Saves the text of the field of the row at `index`, `text`, when it
+    /// reads right, and marks the field wrong when it does not.
     fn save_field(
         &mut self,
-        spec: &SettingSpec,
+        index: usize,
         field: &Entity<TextField>,
         text: &str,
         cx: &mut Context<SettingsWindow>,
     ) {
-        let saved = read_setting_text(spec.kind, text)
-            .and_then(|value| save_setting(&self.path, spec.key, value));
+        let Some(row) = self.rows.get(index) else {
+            return;
+        };
+        let spec = row.spec;
+        let saved =
+            read_setting_text(spec.kind, text).and_then(|value| self.save_row(index, value));
         let wrong = match saved {
             Ok(()) => {
                 self.trouble = None;
@@ -540,15 +619,15 @@ impl SettingsWindow {
     }
 
     /// Saves `choice`, chosen from the chips of the row at `index`, as its
-    /// setting; None leaves the server's own choice.
+    /// setting; None leaves the server's default.
     fn save_choice(
         &mut self,
         index: usize,
-        choice: Option<String>,
+        choice: Option<Value>,
         cx: &mut Context<SettingsWindow>,
     ) {
         let spec = self.rows[index].spec;
-        match save_setting(&self.path, spec.key, choice.clone().map(Value::String)) {
+        match self.save_row(index, choice.clone()) {
             Ok(()) => {
                 self.trouble = None;
                 self.rows[index].control = Control::Chips(choice);
@@ -558,42 +637,55 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// Returns the chips of the row at `index`, which names a served decision
-    /// model: one for none, which says `none`, one for each decision model
-    /// that the server serves, and one for `chosen`, the file's choice, when
-    /// the server does not serve it now.
-    fn render_model_choices(
+    /// Returns the chips of the row at `index`, whose setting is of `kind`
+    /// and whose value in the file is `chosen`.
+    fn render_choices(
         &self,
         index: usize,
-        (none, chosen): (&'static str, &Option<String>),
+        (kind, chosen): (SettingKind, &Option<Value>),
         cx: &mut Context<SettingsWindow>,
     ) -> impl IntoElement {
-        let choices = match self.main.upgrade() {
-            Some(main) => list_model_choices(main.read(cx).list_served_models(), chosen),
-            None => list_model_choices(&[], chosen),
+        let choices = match kind {
+            SettingKind::DecisionModel { none } => {
+                let chosen = chosen.as_ref().and_then(Value::as_str).map(String::from);
+                let served = match self.main.upgrade() {
+                    Some(main) => list_model_choices(main.read(cx).list_served_models(), &chosen),
+                    None => list_model_choices(&[], &chosen),
+                };
+                served
+                    .into_iter()
+                    .map(|choice| match choice {
+                        Some(id) => (SharedString::from(id.clone()), Some(Value::String(id))),
+                        None => (SharedString::from(none), None),
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
         };
         let looks = list_toggle_looks();
-        let chips = choices.into_iter().enumerate().map(|(place, choice)| {
-            let picked = choice == *chosen;
-            let label = SharedString::from(choice.clone().unwrap_or_else(|| none.to_string()));
-            let chip = div()
-                .id(ElementId::Name(format!("choice-{index}-{place}").into()))
-                .flex_none()
-                .h(px(CHIP_HEIGHT))
-                .px_2p5()
-                .flex()
-                .items_center()
-                .rounded_full()
-                .border_1()
-                .text_size(theme::SMALL_TEXT_SIZE)
-                .font_weight(FontWeight::MEDIUM)
-                .child(label)
-                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                    view.save_choice(index, choice.clone(), cx);
-                }));
-            let id = ElementId::Name(format!("chosen-choice-{index}-{place}").into());
-            show_choice(chip, id, picked, looks)
-        });
+        let chips = choices
+            .into_iter()
+            .enumerate()
+            .map(|(place, (label, choice))| {
+                let picked = choice == *chosen;
+                let chip = div()
+                    .id(ElementId::Name(format!("choice-{index}-{place}").into()))
+                    .flex_none()
+                    .h(px(CHIP_HEIGHT))
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .text_size(theme::SMALL_TEXT_SIZE)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(label)
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                        view.save_choice(index, choice.clone(), cx);
+                    }));
+                let id = ElementId::Name(format!("chosen-choice-{index}-{place}").into());
+                show_choice(chip, id, picked, looks)
+            });
         div().flex().justify_end().gap_1p5().children(chips)
     }
 
@@ -610,12 +702,11 @@ impl SettingsWindow {
         let mut lines = Vec::new();
         for (place, &index) in indexes.iter().enumerate() {
             let row = &self.rows[index];
-            let control: AnyElement = match (&row.control, row.spec.kind) {
-                (Control::Field(field), _) => field.clone().into_any_element(),
-                (Control::Chips(chosen), SettingKind::DecisionModel { none }) => self
-                    .render_model_choices(index, (none, chosen), cx)
+            let control: AnyElement = match &row.control {
+                Control::Field(field) => field.clone().into_any_element(),
+                Control::Chips(chosen) => self
+                    .render_choices(index, (row.spec.kind, chosen), cx)
                     .into_any_element(),
-                (Control::Chips(_), _) => div().into_any_element(),
             };
             lines.push(
                 div()
@@ -666,6 +757,149 @@ impl SettingsWindow {
                     .border_color(rgba(theme::HAIRLINE))
                     .children(lines),
             )
+    }
+
+    /// Returns the groups of the page's rows, in their order, with the
+    /// trouble, if any, above them.
+    fn render_groups(&self, cx: &mut Context<SettingsWindow>) -> Vec<AnyElement> {
+        let mut groups: Vec<&'static str> = Vec::new();
+        for row in &self.rows {
+            if !groups.contains(&row.spec.group) {
+                groups.push(row.spec.group);
+            }
+        }
+        let trouble = self.trouble.as_ref().map(|trouble| {
+            div()
+                .px_2p5()
+                .text_size(theme::SMALL_TEXT_SIZE)
+                .text_color(rgb(theme::DANGER))
+                .child(SharedString::from(trouble.clone()))
+                .into_any_element()
+        });
+        trouble
+            .into_iter()
+            .chain(
+                groups
+                    .into_iter()
+                    .map(|group| self.render_group(group, cx).into_any_element()),
+            )
+            .collect()
+    }
+
+    /// Returns the Models page's list of the settings file's models: each
+    /// one's dot in its color, its name and what it does, the chosen one in
+    /// the accent.
+    fn render_model_list(&self, cx: &mut Context<SettingsWindow>) -> impl IntoElement {
+        let served: Vec<ServedModel> = self
+            .main
+            .upgrade()
+            .map(|main| main.read(cx).list_served_models().to_vec())
+            .unwrap_or_default();
+        let answered = !served.is_empty();
+        let ground = theme::PANEL;
+        let picked_ground = lay_over(theme::ACCENT_TINT, ground);
+        let looks = (
+            ChoiceLook {
+                ground,
+                outline: ground,
+                ink: theme::INK,
+            },
+            ChoiceLook {
+                ground: picked_ground,
+                outline: picked_ground,
+                ink: theme::ACCENT,
+            },
+        );
+        let rows = self.models.iter().enumerate().map(|(index, entry)| {
+            let model = models_page::find_served_model(&served, &entry.folder);
+            let note = match model {
+                Some(model) => describe_model(&model.status),
+                None if answered => "not served",
+                None => "",
+            };
+            let row = div()
+                .id(("settings-model", index))
+                .h(px(MODEL_ROW_HEIGHT))
+                .px_2p5()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(MODEL_ROW_RADIUS))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(theme::DOT_SIZE)
+                        .rounded_full()
+                        .bg(rgb(theme::model_color(index))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(SharedString::from(entry.name(model))),
+                        )
+                        .when(!note.is_empty(), |text| {
+                            text.child(
+                                div()
+                                    .text_size(theme::SMALL_TEXT_SIZE)
+                                    .text_color(rgb(theme::INK_TERTIARY))
+                                    .child(note),
+                            )
+                        }),
+                )
+                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                    view.choose_model(index, window, cx);
+                }));
+            show_choice(
+                row,
+                ("chosen-settings-model", index),
+                index == self.chosen_model,
+                looks,
+            )
+        });
+        div()
+            .id("settings-models")
+            .flex_none()
+            .w(px(MODEL_LIST_WIDTH))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .children(rows)
+    }
+
+    /// Returns the chosen model's heading: its name over its checkpoint's
+    /// folder.
+    fn render_model_heading(&self, cx: &App) -> Option<impl IntoElement> {
+        let entry = self.models.get(self.chosen_model)?;
+        let served = self.find_served(&entry.folder, cx);
+        Some(
+            div()
+                .px_2p5()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(theme::NAME_SIZE)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(SharedString::from(entry.name(served.as_ref()))),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .font_family(theme::CODE_FONT)
+                        .text_size(theme::SMALL_TEXT_SIZE)
+                        .text_color(rgb(theme::INK_TERTIARY))
+                        .child(SharedString::from(entry.folder.clone())),
+                ),
+        )
     }
 
     /// Returns the toolbar: the title row with the page's name, and a button
@@ -751,39 +985,51 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<SettingsWindow>) -> impl IntoElement {
-        let mut groups: Vec<&'static str> = Vec::new();
-        for spec in self.page.list_settings() {
-            if !groups.contains(&spec.group) {
-                groups.push(spec.group);
-            }
-        }
-        let trouble: Option<AnyElement> = self.trouble.as_ref().map(|trouble| {
-            div()
-                .px_2p5()
-                .text_size(theme::SMALL_TEXT_SIZE)
-                .text_color(rgb(theme::DANGER))
-                .child(SharedString::from(trouble.clone()))
-                .into_any_element()
-        });
-        let groups: Vec<AnyElement> = groups
-            .into_iter()
-            .map(|group| self.render_group(group, cx).into_any_element())
-            .collect();
-        let shown = PAGES.iter().position(|&page| page == self.page);
-        let page = div()
-            .id(("settings-view", shown.unwrap_or_default()))
+        let shown = PAGES
+            .iter()
+            .position(|&page| page == self.page)
+            .unwrap_or_default();
+        let column = div()
+            .id(("settings-view", shown))
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(theme::GAP)
-            .p(theme::MARGIN)
-            .children(trouble)
-            .children(groups)
-            .when(self.rows.is_empty(), |page| {
-                page.child(render_message("No settings".into()))
-            });
+            .p(theme::MARGIN);
+        let page: AnyElement = match self.page {
+            SettingsPage::Models if self.models.is_empty() => fade_in(
+                column.child(render_message("No models".into())),
+                ("settings-page-fade", shown),
+            ),
+            SettingsPage::Models => {
+                let column = column
+                    .children(self.render_model_heading(cx))
+                    .children(self.render_groups(cx));
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .p(theme::MARGIN)
+                            .pr(theme::GAP)
+                            .border_r_1()
+                            .border_color(rgba(theme::HAIRLINE))
+                            .child(self.render_model_list(cx)),
+                    )
+                    .child(fade_in(column, ("settings-model-fade", self.chosen_model)))
+                    .into_any_element()
+            }
+            SettingsPage::Server | SettingsPage::Search => fade_in(
+                column.children(self.render_groups(cx)),
+                ("settings-page-fade", shown),
+            ),
+        };
         let main = self.main.clone();
         let restart = render_card_button("restart", "Restart server", true).on_click(
             move |_: &ClickEvent, _, cx| {
@@ -799,10 +1045,7 @@ impl Render for SettingsWindow {
             .text_color(rgb(theme::INK))
             .text_size(theme::TEXT_SIZE)
             .child(self.render_toolbar(cx))
-            .child(fade_in(
-                page,
-                ("settings-page-fade", shown.unwrap_or_default()),
-            ))
+            .child(page)
             .child(
                 div()
                     .h(theme::FOOTER_HEIGHT)

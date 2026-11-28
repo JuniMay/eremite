@@ -264,6 +264,11 @@ the window's title name it. The Server page holds four groups:
 - Waits: the longest wait for the GPU and the longest step of a request, in
   seconds, and the most requests that wait for one model.
 
+The Models page lists the settings file's models at its left: each one's dot
+in its color, its name and, while the server answers, what it does, or "not
+served" for an entry that the server does not serve. A click on a model
+shows its name and its checkpoint's folder at the right.
+
 The Search page holds two:
 
 - SearXNG: its folder, its socket, and the seconds without a search after
