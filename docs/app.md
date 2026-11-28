@@ -285,18 +285,18 @@ model of the catalog, turns the switch red at a first click and goes at a
 second.
 A served model's settings show under its heading, in up to five groups:
 
-- Model: the name that requests give, and the file of experts that replace
-  the checkpoint's;
+- Model: the name that requests give, and the experts that replace the
+  checkpoint's, from the catalog's quantizations on disk;
 - Memory: its own memory in GiB, 0 for none; the most states that it keeps
   in memory; and the seconds idle after which it unloads, 0 for never;
 - Context and decoding: its context in tokens; the most draft proposals per
   pass; the context-copy proposals per pass, or off; the tokens that an
   approximate prefill replays, or off; and whether its state is approximate
   in FP8, from a segmented control;
-- Images and videos: the files of its text and vision encoder, its diffusion
-  transformer, its decoder and its audio decoder; the size of an image whose
-  size is auto; its denoising steps; its video and audio shifts; and its
-  task, from a segmented control;
+- Images and videos: its text and vision encoder, its diffusion transformer,
+  its decoder and its audio decoder, from the catalog's files on disk; the
+  size of an image whose size is auto; its denoising steps; its video and
+  audio shifts; and its task, from a segmented control;
 - Adapter: an adapter's file and its strength.
 
 A row shows only for a key that the model's entry takes: those that the
@@ -411,7 +411,13 @@ caret is the accent's, two points wide with round ends.
 
 A path's field has a folder button at its right, which opens the Mac's own
 chooser, for a file or a folder as the setting takes, and saves the path
-chosen; a socket's path, which the server makes, is typed. A field that
+chosen; a socket's path, which the server makes, is typed. A model's path
+that the catalog's parts can fill is a dropdown instead: the server's
+default first, then the parts' files that lie in the models folder, by
+their names; the file that the settings file gives, by its name, when it is
+none of them; and last Choose a file…, which opens the chooser. A model
+chooses only from the parts that it needs and its optional parts, so a
+family's image model never gets its video model's decoder. A field that
 holds a setting has a reset button after it, which empties the field and
 removes the key, so that the server's default holds; a port has none.
 
@@ -473,6 +479,9 @@ the bytes found. The Library reads the disk when the app starts and each
 time its tab is chosen.
 
 The catalog also names each model that the server can serve from a family's
-parts, with the parts that it needs and its entry in the settings file; a
-server test reads each entry as a model's entry. Settings serves them (The
-Models page).
+parts, with the parts that it needs, the parts that it may also use (its
+options, such as other quantizations of its experts), and its entry in the
+settings file; a server test reads each entry as a model's entry. Settings
+serves them (The Models page). A part lists the settings that its files can
+fill (its fills): for each, the entry's key, what its choice says, and the
+file. A new family's choices come from its catalog entry alone.

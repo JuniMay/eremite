@@ -23,6 +23,13 @@
           "files": [
             "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/*-00001-of-*.gguf"
           ],
+          "fills": [
+            {
+              "key": "experts",
+              "name": "UD-IQ2_XXS",
+              "path": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/*-00001-of-*.gguf"
+            }
+          ],
           "bytes": 165000000000
         },
         {
@@ -33,6 +40,13 @@
           "files": [
             "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ1_M/*-00001-of-*.gguf"
           ],
+          "fills": [
+            {
+              "key": "experts",
+              "name": "UD-IQ1_M",
+              "path": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ1_M/*-00001-of-*.gguf"
+            }
+          ],
           "bytes": 140000000000
         }
       ],
@@ -41,6 +55,10 @@
           "name": "DeepSeek V4.1 Flash",
           "needs": [
             "checkpoint"
+          ],
+          "options": [
+            "experts-ud-iq2-xxs",
+            "experts-ud-iq1-m"
           ],
           "entry": {
             "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017"
@@ -59,6 +77,13 @@
           "files": [
             "Comfy-Org/MiniMax-H3/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
           ],
+          "fills": [
+            {
+              "key": "text_encoder",
+              "name": "Qwen3-VL-32B, NVFP4",
+              "path": "Comfy-Org/MiniMax-H3/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+            }
+          ],
           "bytes": 15700000000
         },
         {
@@ -68,6 +93,18 @@
           "files": [
             "Comfy-Org/MiniMax-H3-Image/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
             "Comfy-Org/MiniMax-H3-Image/vae/minimax_h3_image_vae_fp16.safetensors"
+          ],
+          "fills": [
+            {
+              "key": "dit",
+              "name": "Image DiT, INT8",
+              "path": "Comfy-Org/MiniMax-H3-Image/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors"
+            },
+            {
+              "key": "vae",
+              "name": "Image VAE, FP16",
+              "path": "Comfy-Org/MiniMax-H3-Image/vae/minimax_h3_image_vae_fp16.safetensors"
+            }
           ],
           "bytes": 22200000000
         },
@@ -80,6 +117,28 @@
             "Comfy-Org/MiniMax-H3/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
             "Comfy-Org/MiniMax-H3/vae/minimax_h3_video_vae_int8_convrot.safetensors",
             "Comfy-Org/MiniMax-H3/vae/minimax_h3_audio_vae_fp32.safetensors"
+          ],
+          "fills": [
+            {
+              "key": "dit",
+              "name": "FL2VA DiT, INT8",
+              "path": "Comfy-Org/MiniMax-H3/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+            },
+            {
+              "key": "dit",
+              "name": "Ref2VA DiT, INT8",
+              "path": "Comfy-Org/MiniMax-H3/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+            },
+            {
+              "key": "vae",
+              "name": "Video VAE, INT8",
+              "path": "Comfy-Org/MiniMax-H3/vae/minimax_h3_video_vae_int8_convrot.safetensors"
+            },
+            {
+              "key": "audio_vae",
+              "name": "Audio VAE, FP32",
+              "path": "Comfy-Org/MiniMax-H3/vae/minimax_h3_audio_vae_fp32.safetensors"
+            }
           ],
           "bytes": 45400000000
         },

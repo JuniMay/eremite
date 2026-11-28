@@ -95,10 +95,26 @@ pub struct CatalogModel {
     pub name: String,
     /// The ids of the parts that must lie on disk to serve it.
     pub needs: Vec<String>,
+    /// The ids of the parts that it may also use, which its settings choose
+    /// from, such as other quantizations of its experts.
+    #[serde(default)]
+    pub options: Vec<String>,
     /// Its entry in the settings file's models list. A path, under one of
     /// PATH_KEYS, lies under the models folder; a * in it stands for any
     /// text.
     pub entry: Map<String, Value>,
+}
+
+/// A file of a part that can fill a setting of a model's entry.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Fill {
+    /// The setting's key in the entry.
+    pub key: String,
+    /// What its choice says.
+    pub name: String,
+    /// The file's path under the models folder; a * in it stands for any
+    /// text.
+    pub path: String,
 }
 
 /// A part of a family: a checkpoint or files that its models need.
@@ -118,6 +134,9 @@ pub struct Part {
     /// The files that it holds, under the models folder; a * in a name
     /// stands for any text.
     pub files: Vec<String>,
+    /// The settings of a model's entry that its files can fill.
+    #[serde(default)]
+    pub fills: Vec<Fill>,
     /// Its size, as the download script gives it.
     pub bytes: u64,
 }
@@ -967,6 +986,7 @@ mod tests {
                 "maker/model/config.json".into(),
                 "maker/model/model.safetensors.index.json".into(),
             ],
+            fills: Vec::new(),
             bytes: 1,
         };
         let missing = read_part_disk(&folder, &part);

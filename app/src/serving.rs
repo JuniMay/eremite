@@ -112,6 +112,52 @@ pub fn add_entry(path: &Path, entry: Map<String, Value>) -> Result<(), String> {
     write_settings_file(path, settings)
 }
 
+/// A file on disk that can fill a setting of a model's entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FillChoice {
+    /// What its choice says.
+    pub name: String,
+    /// The file's path, under the models folder.
+    pub path: PathBuf,
+}
+
+/// Returns the files under `models`, the models folder, that can fill `key`
+/// in the entry of the catalog's model named `name`: the fills of the parts
+/// that the model needs and of its optional parts, in its family's order,
+/// for the files that lie on disk. A * in a fill's path stands for the first
+/// name on disk that matches it.
+pub fn list_fill_choices(
+    catalog: &Catalog,
+    models: &Path,
+    (name, key): (&str, &str),
+) -> Vec<FillChoice> {
+    let found = catalog.families.iter().find_map(|family| {
+        let model = family.models.iter().find(|model| model.name == name)?;
+        Some((family, model))
+    });
+    let Some((family, model)) = found else {
+        return Vec::new();
+    };
+    family
+        .parts
+        .iter()
+        .filter(|part| model.needs.contains(&part.id) || model.options.contains(&part.id))
+        .flat_map(|part| &part.fills)
+        .filter(|fill| fill.key == key)
+        .filter_map(|fill| {
+            let path = if fill.path.contains('*') {
+                find_files(models, &fill.path).into_iter().next()?
+            } else {
+                models.join(&fill.path)
+            };
+            path.exists().then(|| FillChoice {
+                name: fill.name.clone(),
+                path,
+            })
+        })
+        .collect()
+}
+
 /// Removes the entry whose model is `folder` from the models list of the
 /// settings file at `path`.
 pub fn remove_entry(path: &Path, folder: &Path) -> Result<(), String> {
@@ -200,5 +246,69 @@ mod tests {
         // a key that names no path keeps its value
         assert_eq!(entry["variant"], "fl2va/a");
         assert!(none.is_err());
+    }
+
+    /// A model's setting chooses from the files of the parts that it needs
+    /// and of its optional parts, only those on disk, and never from another
+    /// model's parts in its family.
+    #[test]
+    fn a_setting_chooses_from_its_models_parts_on_disk() {
+        let catalog: Catalog = serde_json::from_str(
+            r#"{"families": [{"name": "F", "use": "", "parts": [
+                {"id": "base", "name": "Base", "files": ["f/base"], "bytes": 1},
+                {"id": "q4", "name": "Q4", "files": ["f/q4/*-1.bin"], "bytes": 1,
+                 "fills": [{"key": "experts", "name": "Q4", "path": "f/q4/*-1.bin"}]},
+                {"id": "q2", "name": "Q2", "files": ["f/q2/*-1.bin"], "bytes": 1,
+                 "fills": [{"key": "experts", "name": "Q2", "path": "f/q2/*-1.bin"}]},
+                {"id": "image", "name": "Image", "files": ["f/image-vae"], "bytes": 1,
+                 "fills": [{"key": "vae", "name": "Image VAE", "path": "f/image-vae"}]},
+                {"id": "video", "name": "Video", "files": ["f/video-vae"], "bytes": 1,
+                 "fills": [{"key": "vae", "name": "Video VAE", "path": "f/video-vae"}]}
+            ], "models": [
+                {"name": "chat", "needs": ["base"], "options": ["q4", "q2"],
+                 "entry": {"model": "f"}},
+                {"name": "image", "needs": ["image"], "entry": {"model": "f"}}
+            ]}]}"#,
+        )
+        .unwrap();
+        let folder = std::env::temp_dir().join(format!("eremite-fill-test-{}", std::process::id()));
+        let q4 = folder.join("f/q4/set-1.bin");
+        let image_vae = folder.join("f/image-vae");
+        for file in [&q4, &image_vae, &folder.join("f/video-vae")] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let experts = list_fill_choices(&catalog, &folder, ("chat", "experts"));
+        let vaes = list_fill_choices(&catalog, &folder, ("image", "vae"));
+        let none = list_fill_choices(&catalog, &folder, ("chat", "vae"));
+        std::fs::remove_dir_all(&folder).unwrap();
+        let choice = |name: &str, path: &Path| FillChoice {
+            name: name.into(),
+            path: path.to_path_buf(),
+        };
+        // Q2 is not on disk; the video's VAE is not the image model's
+        assert_eq!(experts, [choice("Q4", &q4)]);
+        assert_eq!(vaes, [choice("Image VAE", &image_vae)]);
+        assert_eq!(none, []);
+    }
+
+    /// The catalog's fills name their parts' own files under keys that name
+    /// paths, and each model's optional parts are parts of its family.
+    #[test]
+    fn the_catalogs_fills_and_options_name_its_own_parts() {
+        let catalog = read_catalog().unwrap();
+        for family in &catalog.families {
+            for part in &family.parts {
+                for fill in &part.fills {
+                    assert!(part.files.contains(&fill.path), "{}", fill.path);
+                    assert!(PATH_KEYS.contains(&fill.key.as_str()), "{}", fill.key);
+                }
+            }
+            for model in &family.models {
+                for option in &model.options {
+                    assert!(family.parts.iter().any(|part| &part.id == option));
+                }
+            }
+        }
     }
 }
