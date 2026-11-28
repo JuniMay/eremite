@@ -77,7 +77,9 @@ describes both ways. Each part goes into its repository's folder under FOLDER:
   Comfy-Org's quantized checkpoints into `FOLDER/Comfy-Org/MiniMax-H3` (15.7 GB
   text and vision encoder, 21.0 GB FL2VA and REF2VA video DiTs, 2.8 GB Video
   VAE, and 0.6 GB Audio VAE) and `FOLDER/Comfy-Org/MiniMax-H3-Image` (21.0 GB
-  image DiT and 1.2 GB image VAE).
+  image DiT and 1.2 GB image VAE);
+- NVIDIA's Nemotron-Labs-Image-30B-A3B checkpoint (133 GB), which eremite does
+  not serve, into `FOLDER/nvidia/Nemotron-Labs-Image-30B-A3B`.
 
 A download goes on where a stopped one ended: it keeps the files that are
 whole, and fetches the rest.
