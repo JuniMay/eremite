@@ -408,7 +408,7 @@ impl SettingsWindow {
         let home = render_setting_line(
             "New Codex home",
             (codex.home.clone().into_any_element(), HOME_FIELD_WIDTH),
-            "",
+            (None, ""),
         );
         let codex_group = render_group_box(
             "Codex",
@@ -438,7 +438,7 @@ impl SettingsWindow {
         let models = render_setting_line(
             "Default model",
             (render_chip_row(model_chips), CHIPS_WIDTH),
-            "",
+            (None, ""),
         );
         let image_tool = plan.as_ref().is_some_and(|plan| plan.image_tool);
         let mut image_chips = Vec::new();
@@ -469,7 +469,7 @@ impl SettingsWindow {
         let images = render_setting_line(
             "Image tool",
             (render_chip_row(image_chips), CHIPS_WIDTH),
-            "",
+            (None, ""),
         );
         let search_chips = [("on", true), ("off", false)]
             .into_iter()
@@ -490,7 +490,7 @@ impl SettingsWindow {
         let search = render_setting_line(
             "Web search",
             (render_chip_row(search_chips), CHIPS_WIDTH),
-            "",
+            (None, ""),
         );
         let gets = render_group_box(
             "What the new home gets",

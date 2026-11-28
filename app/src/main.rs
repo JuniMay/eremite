@@ -8,6 +8,7 @@ mod chart;
 mod chip_row;
 mod feed;
 mod history;
+mod icon;
 mod jobs;
 mod library;
 mod log_view;
