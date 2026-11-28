@@ -1109,7 +1109,8 @@ impl SettingsWindow {
                 view.save_choice(index, values[place].clone(), cx);
             }),
         };
-        render_dropdown(&key, (&labels, place), width, open, actions, cx)
+        let title = self.rows.get(index).map_or("", |row| row.spec.label);
+        render_dropdown((&key, title), (&labels, place), width, open, actions, cx)
     }
 
     /// Returns the rows of `group`, in a white group of rows.
