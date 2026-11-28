@@ -17,10 +17,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
-    Focusable, FontWeight, IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
-    Styled, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle,
-    WindowOptions, div, point, prelude::*, px, rgb, rgba, size,
+    AnyElement, App, AppContext, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Focusable,
+    FontWeight, IntoElement, ParentElement, PathPromptOptions, Render, SharedString, Styled,
+    Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
+    div, point, prelude::*, px, rgb, rgba, size,
 };
 use serde_json::{Map, Value};
 
@@ -30,6 +30,7 @@ use crate::icon::{render_icon, render_icon_button};
 use crate::library::read_catalog;
 use crate::models::describe_model;
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
+use crate::segmented::{SegmentPick, SegmentedLook, render_segmented};
 use crate::server_card::render_card_button;
 use crate::serving::{self, Servable};
 use crate::settings::expand_home;
@@ -38,7 +39,7 @@ use crate::text::render_message;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme;
 use crate::tooltip::{render_pointer_watch, render_tooltips, show_on_hover};
-use crate::window::{MainWindow, list_toggle_looks};
+use crate::window::MainWindow;
 use clients_page::CodexChoice;
 use models_page::ModelEntry;
 
@@ -84,8 +85,6 @@ const GROUP_RADIUS: f32 = 10.0;
 const UNIT_WIDTH: f32 = 30.0;
 /// The width of the room of a line's reset button: an icon button's.
 const RESET_WIDTH: f32 = 22.0;
-/// The height of a choice's chip.
-const CHIP_HEIGHT: f32 = 22.0;
 /// The width of the Models page's list of models.
 const MODEL_LIST_WIDTH: f32 = 196.0;
 /// The height of a model's row in the list: room for its name over what it
@@ -646,9 +645,6 @@ pub struct SettingsWindow {
     /// The checkpoint's folder of the model whose Serve switch a first click
     /// armed: its entry holds settings of its own.
     serve_armed: Option<PathBuf>,
-    /// The checkpoint's folder of the model whose Serve switch moved last:
-    /// its knob slides.
-    serve_moved: Option<PathBuf>,
     /// The name of the dropdown whose list is open, if one is.
     open_dropdown: Option<String>,
 }
@@ -700,7 +696,6 @@ impl SettingsWindow {
             codex: None,
             servable: Vec::new(),
             serve_armed: None,
-            serve_moved: None,
             open_dropdown: None,
         };
         // The rows read the main window, which may be opening this one and
@@ -797,7 +792,6 @@ impl SettingsWindow {
                 if let Some(place) = self.find_model_place(&folder) {
                     self.chosen_model = place;
                 }
-                self.serve_moved = Some(folder);
                 self.build_rows(window, cx);
             }
             Err(why) => self.trouble = Some(format!("Serve: {why}")),
@@ -956,7 +950,6 @@ impl SettingsWindow {
         }
         self.page = page;
         self.serve_armed = None;
-        self.serve_moved = None;
         self.open_dropdown = None;
         window.set_window_title(page.name());
         self.build_rows(window, cx);
@@ -975,7 +968,6 @@ impl SettingsWindow {
         }
         self.chosen_model = index;
         self.serve_armed = None;
-        self.serve_moved = None;
         self.build_rows(window, cx);
         cx.notify();
     }
@@ -1047,6 +1039,7 @@ impl SettingsWindow {
         &self,
         index: usize,
         (kind, chosen): (SettingKind, &Option<Value>),
+        window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) -> AnyElement {
         let choices = match kind {
@@ -1072,35 +1065,22 @@ impl SettingsWindow {
             let width = kind.find_control_width();
             return self.render_model_dropdown(index, (choices, chosen), width, cx);
         }
-        let looks = list_toggle_looks();
-        let chips = choices
-            .into_iter()
-            .enumerate()
-            .map(|(place, (label, choice))| {
-                let picked = choice == *chosen;
-                let chip = div()
-                    .id(ElementId::Name(format!("choice-{index}-{place}").into()))
-                    .flex_none()
-                    .h(px(CHIP_HEIGHT))
-                    .px_2p5()
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .border_1()
-                    .text_size(theme::SMALL_TEXT_SIZE)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(label)
-                    .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                        view.save_choice(index, choice.clone(), cx);
-                    }));
-                let id = ElementId::Name(format!("chosen-choice-{index}-{place}").into());
-                show_choice(chip, id, picked, looks)
-            });
+        let look = SegmentedLook {
+            chosen: choices.iter().position(|(_, choice)| choice == chosen),
+            armed: None,
+        };
+        let labels: Vec<SharedString> = choices.iter().map(|(label, _)| label.clone()).collect();
+        let values: Vec<Option<Value>> = choices.into_iter().map(|(_, choice)| choice).collect();
+        let pick: SegmentPick<SettingsWindow> = Rc::new(move |view, place, _, cx| {
+            if let Some(choice) = values.get(place) {
+                view.save_choice(index, choice.clone(), cx);
+            }
+        });
+        let key = format!("choice-{index}");
         div()
             .flex()
             .justify_end()
-            .gap_1p5()
-            .children(chips)
+            .child(render_segmented(&key, &labels, look, pick, (window, cx)))
             .into_any_element()
     }
 
@@ -1136,6 +1116,7 @@ impl SettingsWindow {
     fn render_group(
         &self,
         group: &'static str,
+        window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) -> impl IntoElement {
         let indexes: Vec<usize> = (0..self.rows.len())
@@ -1183,7 +1164,7 @@ impl SettingsWindow {
                     (control, reset)
                 }
                 Control::Chips(chosen) => (
-                    self.render_choices(index, (row.spec.kind, chosen), cx)
+                    self.render_choices(index, (row.spec.kind, chosen), window, cx)
                         .into_any_element(),
                     None,
                 ),
@@ -1244,7 +1225,11 @@ impl SettingsWindow {
 
     /// Returns the groups of the page's rows, in their order, with the
     /// trouble, if any, above them.
-    fn render_groups(&self, cx: &mut Context<SettingsWindow>) -> Vec<AnyElement> {
+    fn render_groups(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> Vec<AnyElement> {
         let mut groups: Vec<&'static str> = Vec::new();
         for row in &self.rows {
             if !groups.contains(&row.spec.group) {
@@ -1259,14 +1244,11 @@ impl SettingsWindow {
                 .child(SharedString::from(trouble.clone()))
                 .into_any_element()
         });
-        trouble
-            .into_iter()
-            .chain(
-                groups
-                    .into_iter()
-                    .map(|group| self.render_group(group, cx).into_any_element()),
-            )
-            .collect()
+        let mut shown: Vec<AnyElement> = trouble.into_iter().collect();
+        for group in groups {
+            shown.push(self.render_group(group, window, cx).into_any_element());
+        }
+        shown
     }
 
     /// Returns the Models page's list: the settings file's models, each with
@@ -1367,7 +1349,11 @@ impl SettingsWindow {
 
     /// Returns the chosen model's heading: its name over its checkpoint's
     /// folder, and its Serve switch, on while the settings file serves it.
-    fn render_model_heading(&self, cx: &mut Context<SettingsWindow>) -> Option<impl IntoElement> {
+    fn render_model_heading(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> Option<impl IntoElement> {
         let (name, folder, on) = match self.models.get(self.chosen_model) {
             Some(entry) => {
                 let served = self.find_served(&entry.folder, cx);
@@ -1385,13 +1371,12 @@ impl SettingsWindow {
         };
         let full = expand_home(&folder);
         let armed = self.serve_armed.as_ref() == Some(&full);
-        let slides = self.serve_moved.as_ref() == Some(&full);
         let tip = match (armed, on) {
             (true, _) => "Click again to remove its entry, with its own settings",
             (false, true) => "Stop serving it: its entry leaves the settings file",
             (false, false) => "Serve it: its entry joins the settings file",
         };
-        let switch = render_switch("settings-serve", SwitchLook { on, armed, slides })
+        let switch = render_switch("settings-serve", SwitchLook { on, armed }, window, cx)
             .on_hover(show_on_hover(tip))
             .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
                 view.switch_serve(window, cx);
@@ -1542,8 +1527,8 @@ impl Render for SettingsWindow {
             ),
             SettingsPage::Models => {
                 let column = column
-                    .children(self.render_model_heading(cx))
-                    .children(self.render_groups(cx));
+                    .children(self.render_model_heading(window, cx))
+                    .children(self.render_groups(window, cx));
                 div()
                     .flex_1()
                     .min_h_0()
@@ -1562,13 +1547,13 @@ impl Render for SettingsWindow {
                     .into_any_element()
             }
             SettingsPage::Server | SettingsPage::Tools => fade_in(
-                column.children(self.render_groups(cx)),
+                column.children(self.render_groups(window, cx)),
                 ("settings-page-fade", shown),
             ),
             SettingsPage::Clients => fade_in(
                 column
-                    .children(self.render_groups(cx))
-                    .children(self.render_clients_page(cx)),
+                    .children(self.render_groups(window, cx))
+                    .children(self.render_clients_page(window, cx)),
                 ("settings-page-fade", shown),
             ),
         };

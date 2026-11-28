@@ -7,16 +7,19 @@
 //! do, with every special token in place. The newest text shows first;
 //! earlier text scrolls above.
 
+use std::rc::Rc;
+
 use eremite_status_view::session::{Message, Part, SessionText};
 use eremite_status_view::status::ModelStatus;
 use gpui::{
     AnyElement, ClickEvent, ClipboardItem, Context, FontWeight, IntoElement, ParentElement,
-    ScrollHandle, SharedString, Styled, div, prelude::*, px, rgb, rgba,
+    ScrollHandle, SharedString, Styled, Window, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::bar::{BarPart, render_bar};
 use crate::models::ModelsChoice;
-use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
+use crate::motion::fade_in;
+use crate::segmented::{SegmentPick, SegmentedLook, render_segmented};
 use crate::text::format_count;
 use crate::theme;
 use crate::tooltip::show_on_hover;
@@ -29,8 +32,6 @@ const PANEL_WIDTH: f32 = 360.0;
 const PANEL_RADIUS: f32 = 16.0;
 /// The width and height of the panel's close button.
 const CLOSE_SIZE: f32 = 22.0;
-/// The height of a choice on the switch of the text's mode.
-const SWITCH_HEIGHT: f32 = 22.0;
 /// The size of the session's text: a step under the app's text, as Menlo's
 /// letters are wider than those of the app's font.
 const TEXT_SIZE: f32 = 11.0;
@@ -75,10 +76,9 @@ impl TextMode {
 pub fn render_session_panel<V: 'static>(
     status: &ModelStatus,
     index: usize,
-    text: Option<&SessionText>,
-    scroll: &ScrollHandle,
+    (text, scroll): (Option<&SessionText>, &ScrollHandle),
     (choice, choice_of): (ModelsChoice, fn(&mut V) -> &mut ModelsChoice),
-    cx: &mut Context<V>,
+    (window, cx): (&mut Window, &mut Context<V>),
 ) -> impl IntoElement {
     let session = &status.sessions[index];
     let number = session.number;
@@ -121,7 +121,11 @@ pub fn render_session_panel<V: 'static>(
                     session.bytes as f64 / GIB
                 ))),
         )
-        .child(render_switch(choice.text_mode, choice_of, scroll, cx))
+        .child(render_switch(
+            choice.text_mode,
+            (choice_of, scroll),
+            (window, cx),
+        ))
         .child(close);
     let context = text.map(|text| {
         let tip = format!(
@@ -238,54 +242,23 @@ pub fn render_session_panel<V: 'static>(
 /// chosen.
 fn render_switch<V: 'static>(
     mode: TextMode,
-    choice_of: fn(&mut V) -> &mut ModelsChoice,
-    scroll: &ScrollHandle,
-    cx: &mut Context<V>,
+    (choice_of, scroll): (fn(&mut V) -> &mut ModelsChoice, &ScrollHandle),
+    (window, cx): (&mut Window, &mut Context<V>),
 ) -> impl IntoElement {
-    let plain = ChoiceLook {
-        ground: theme::GROUND,
-        outline: theme::GROUND,
-        ink: theme::INK,
+    let labels = TextMode::ALL.map(|choice| SharedString::from(choice.name()));
+    let look = SegmentedLook {
+        chosen: TextMode::ALL.iter().position(|&choice| choice == mode),
+        armed: None,
     };
-    let picked_ground = lay_over(theme::ACCENT_TINT, theme::GROUND);
-    let picked = ChoiceLook {
-        ground: picked_ground,
-        outline: picked_ground,
-        ink: theme::ACCENT,
-    };
-    div()
-        .flex_none()
-        .flex()
-        .gap_0p5()
-        .p_0p5()
-        .rounded_full()
-        .bg(rgb(theme::GROUND))
-        .border_1()
-        .border_color(rgba(theme::HAIRLINE))
-        .children(TextMode::ALL.map(|choice| {
-            let scroll = scroll.clone();
-            let button = div()
-                .id(choice.name())
-                .h(px(SWITCH_HEIGHT))
-                .px_2p5()
-                .flex()
-                .items_center()
-                .rounded_full()
-                .text_size(theme::SMALL_TEXT_SIZE)
-                .font_weight(FontWeight::MEDIUM)
-                .child(choice.name())
-                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                    choice_of(view).text_mode = choice;
-                    scroll.scroll_to_bottom();
-                    cx.notify();
-                }));
-            show_choice(
-                button,
-                ("chosen-text-mode", choice as usize),
-                choice == mode,
-                (plain, picked),
-            )
-        }))
+    let scroll = scroll.clone();
+    let pick: SegmentPick<V> = Rc::new(move |view, place, _, cx| {
+        if let Some(&choice) = TextMode::ALL.get(place) {
+            choice_of(view).text_mode = choice;
+            scroll.scroll_to_bottom();
+            cx.notify();
+        }
+    });
+    render_segmented("text-mode", &labels, look, pick, (window, cx))
 }
 
 /// Returns a button named `id` of the panel, with `label` in `ink` inside an

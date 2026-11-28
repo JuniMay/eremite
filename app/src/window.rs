@@ -608,7 +608,7 @@ impl MainWindow {
 
     /// Returns the chosen tab's view, or why the server gives no status.
     /// `window` measures the views' labels.
-    fn render_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // The Library reads the catalog and the disk, so it shows whether or
         // not the server runs.
         if self.tab == Tab::Library {
@@ -636,7 +636,7 @@ impl MainWindow {
                         (self.models, find_models_choice),
                         (text, &self.session_scroll),
                         &self.chips_scroll,
-                        cx,
+                        (window, cx),
                     );
                 }
                 Tab::Library => {}

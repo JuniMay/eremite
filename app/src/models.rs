@@ -147,7 +147,7 @@ pub fn render_models<V: 'static>(
     (choice, choice_of): (ModelsChoice, fn(&mut V) -> &mut ModelsChoice),
     (text, scroll): (Option<&SessionText>, &ScrollHandle),
     chips: &ScrollHandle,
-    cx: &mut Context<V>,
+    (window, cx): (&mut Window, &mut Context<V>),
 ) -> AnyElement {
     let Some(last) = status.models.len().checked_sub(1) else {
         return render_message("The server serves no models".into());
@@ -183,7 +183,7 @@ pub fn render_models<V: 'static>(
                 &status.models[model].status,
                 (choice, choice_of),
                 (text, scroll),
-                cx,
+                (window, cx),
             )
         })
         .into_any_element()
@@ -324,7 +324,7 @@ fn render_states<V: 'static>(
     status: &ModelStatus,
     (choice, choice_of): (ModelsChoice, fn(&mut V) -> &mut ModelsChoice),
     (text, scroll): (Option<&SessionText>, &ScrollHandle),
-    cx: &mut Context<V>,
+    (window, cx): (&mut Window, &mut Context<V>),
 ) -> AnyElement {
     if status.sessions.is_empty() {
         return render_message("No sessions yet".into());
@@ -335,10 +335,9 @@ fn render_states<V: 'static>(
         Some(index) => Some(render_session_panel(
             status,
             index,
-            text,
-            scroll,
+            (text, scroll),
             (choice, choice_of),
-            cx,
+            (window, cx),
         )),
         None => None,
     };

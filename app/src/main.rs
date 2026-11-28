@@ -17,6 +17,7 @@ mod memory;
 mod models;
 mod motion;
 mod overview;
+mod segmented;
 mod server_card;
 mod server_run;
 mod serving;

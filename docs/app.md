@@ -232,8 +232,8 @@ Beside the tree, a panel shows the chosen session, as its state holds it
 (`GET /v1/models/{id}/sessions/{session}`, in `docs/server.md`). The app asks
 for it again when the session's tokens change:
 
-- its number and GiB, a switch between Formatted and Raw, and a bar of how
-  much of the model's context window its tokens fill;
+- its number and GiB, a segmented control of Formatted and Raw, and a bar
+  of how much of the model's context window its tokens fill;
 - its text in a monospaced font, the newest first and earlier text above.
   Formatted, each message has its role and its token positions, its runs of
   text as they read, and every other special token as a pill, such as the
@@ -282,8 +282,8 @@ entry of the file names the model's folder. Turning it on adds the catalog's
 entry, its paths under the models folder; turning it off removes the entry.
 An entry that holds settings that the catalog's does not, or that names no
 model of the catalog, turns the switch red at a first click and goes at a
-second. The knob slides over 150 ms. A served model's settings show under
-its heading, in up to five groups:
+second.
+A served model's settings show under its heading, in up to five groups:
 
 - Model: the name that requests give, and the file of experts that replace
   the checkpoint's;
@@ -292,11 +292,11 @@ its heading, in up to five groups:
 - Context and decoding: its context in tokens; the most draft proposals per
   pass; the context-copy proposals per pass, or off; the tokens that an
   approximate prefill replays, or off; and whether its state is approximate
-  in FP8, from chips;
+  in FP8, from a segmented control;
 - Images and videos: the files of its text and vision encoder, its diffusion
   transformer, its decoder and its audio decoder; the size of an image whose
   size is auto; its denoising steps; its video and audio shifts; and its
-  task, from chips;
+  task, from a segmented control;
 - Adapter: an adapter's file and its strength.
 
 A row shows only for a key that the model's entry takes: those that the
@@ -377,20 +377,25 @@ chosen. The home's config.toml keeps the other choices.
 
 Each field saves its setting to the file when its editing ends: at Return,
 or when the focus leaves it, as when another field or the page takes a
-click. A chip, or a choice in a dropdown, saves its choice when clicked. A
-dropdown is a light gray well, as a field is, with a chevron, which shows
-its choice; a click opens its list under it, at least as wide as the button,
-the choice checked, and a click outside the list closes it, as a Mac's
-pop-up button does. Models are chosen from dropdowns, as more of them may
-come. The file keeps its other keys in their order. An empty field removes
-its key, so that the server's default holds, and shows "default"; a port
-cannot be empty. A text that does not read as its setting, such as a number
-past the server's range or an address that is not IPv4 or localhost, rings
-its field in red, says at the page's top what it must be, and saves nothing.
-The server reads the file when it starts: Restart server, at the window's
-foot, stops the server and starts it again, or starts it when it does not
-run, and the window follows the address and key that the settings file gives
-then.
+click. A switch, a segment, or a choice in a dropdown, saves its choice when
+clicked. A setting that is on or off has a switch: a round track, in the
+accent while on, with a white knob, which slides as the track takes its new
+color. A choice among more than on and off, such as a setting's default, on
+and off, is a segmented control, as a Mac's: a gray track with a segment for
+each choice, the chosen one raised on white, which slides to a new choice.
+Both move over 150 ms, and neither moves as it first shows. A dropdown is a
+light gray well, as a field is, with a chevron, which shows its choice; a
+click opens its list under it, at least as wide as the button, the choice
+checked, and a click outside the list closes it, as a Mac's pop-up button
+does. Models are chosen from dropdowns, as more of them may come. The file
+keeps its other keys in their order. An empty field removes its key, so that
+the server's default holds, and shows "default"; a port cannot be empty. A
+text that does not read as its setting, such as a number past the server's
+range or an address that is not IPv4 or localhost, rings its field in red,
+says at the page's top what it must be, and saves nothing. The server reads
+the file when it starts: Restart server, at the window's foot, stops the
+server and starts it again, or starts it when it does not run, and the window
+follows the address and key that the settings file gives then.
 
 A text field edits one line. The arrows move the caret, and with Shift they
 select; Command with the arrows, Home and End go to the ends; Command A, C,
