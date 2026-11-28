@@ -6,6 +6,7 @@ mod assets;
 mod bar;
 mod chart;
 mod chip_row;
+mod dropdown;
 mod feed;
 mod history;
 mod icon;
