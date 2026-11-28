@@ -2,22 +2,28 @@
 //! from Hugging Face, which of them lie whole on disk, and the fetch itself,
 //! with Hugging Face's own client. A download runs in a process of its own,
 //! the app's program with --download, so that a stop ends every transfer at
-//! once. The process tells its news on its output, a line of JSON each.
+//! once. The process tells its news on its output, a line of JSON each,
+//! which the app reads to show the download in the Library.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use futures::channel::mpsc::UnboundedSender;
 use globset::Glob;
 use hf_hub::HFClient;
 use hf_hub::progress::{DownloadEvent, ProgressEvent, ProgressHandler};
 use hf_hub::repository::RepoTreeEntry;
 use serde::{Deserialize, Serialize};
 
-use crate::library::{Fetch, Part, find_models_argument, read_catalog};
+use crate::library::{
+    Fetch, MODELS_ARGUMENT, Part, find_models_argument, format_disk_bytes, read_catalog,
+};
+use crate::text::format_duration;
 
 /// The argument before the family's name and the part's id of the part to
 /// download.
@@ -210,6 +216,199 @@ impl ProgressHandler for Reporter {
     }
 }
 
+/// Returns the news of `line`, a line of a download's output, if it is news.
+pub fn read_news(line: &str) -> Option<DownloadNews> {
+    serde_json::from_str(line).ok()
+}
+
+/// What a part's download does, as the Library shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DownloadState {
+    /// It checks the part's files on disk against the Hub's.
+    Checking,
+    /// It fetches files.
+    Fetching {
+        /// The bytes of all the part's files, those on disk among them.
+        total: u64,
+        /// The bytes to fetch.
+        bytes: u64,
+        /// The bytes fetched so far.
+        done: u64,
+        /// When it began to fetch.
+        since: Instant,
+    },
+    /// It stopped before its end.
+    Failed(String),
+}
+
+/// A part's download in the app: what it does, and its process while it
+/// runs. Its process ends when it is dropped, as when the app quits.
+pub struct PartDownload {
+    /// What it does.
+    pub state: DownloadState,
+    /// Its process, while it runs.
+    process: Option<Child>,
+    /// Whether the user stopped it.
+    stopped: bool,
+}
+
+impl PartDownload {
+    /// Starts downloading the part `id` of the family named `family` into
+    /// `models`, the models folder, in a process of its own: the app's
+    /// program with --download. A thread reads the process's output and
+    /// sends each piece of news to `news`, then None once the output ends.
+    /// A download that cannot start shows why.
+    pub fn start(
+        (family, id): (&str, &str),
+        models: &Path,
+        news: UnboundedSender<Option<DownloadNews>>,
+    ) -> PartDownload {
+        match start_download_process((family, id), models, news) {
+            Ok(process) => PartDownload {
+                state: DownloadState::Checking,
+                process: Some(process),
+                stopped: false,
+            },
+            Err(why) => PartDownload {
+                state: DownloadState::Failed(why),
+                process: None,
+                stopped: false,
+            },
+        }
+    }
+
+    /// Returns a download in `state` with no process, as the tests follow
+    /// one.
+    #[cfg(test)]
+    pub fn with_state(state: DownloadState) -> PartDownload {
+        PartDownload {
+            state,
+            process: None,
+            stopped: false,
+        }
+    }
+
+    /// Stops the download: ends its process, whose output then ends.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+        if let Some(process) = &mut self.process {
+            let _ = process.kill();
+        }
+    }
+
+    /// Takes `news` from the download's process, None once its output
+    /// ended. Returns whether the download is over and its part shows what
+    /// lies on disk again: it finished, or the user stopped it.
+    pub fn take_news(&mut self, news: Option<DownloadNews>) -> bool {
+        match news {
+            Some(DownloadNews::Started { total, bytes, .. }) => {
+                self.state = DownloadState::Fetching {
+                    total,
+                    bytes,
+                    done: 0,
+                    since: Instant::now(),
+                };
+                false
+            }
+            Some(DownloadNews::Progress { done }) => {
+                if let DownloadState::Fetching { done: shown, .. } = &mut self.state {
+                    *shown = done;
+                }
+                false
+            }
+            Some(DownloadNews::Finished { .. }) => true,
+            Some(DownloadNews::Failed { why }) => {
+                self.state = DownloadState::Failed(why);
+                false
+            }
+            None => {
+                if let Some(mut process) = self.process.take() {
+                    let _ = process.wait();
+                }
+                if self.stopped {
+                    return true;
+                }
+                if !matches!(self.state, DownloadState::Failed(_)) {
+                    let why = "the download ended before its files were fetched".to_string();
+                    self.state = DownloadState::Failed(why);
+                }
+                false
+            }
+        }
+    }
+}
+
+impl Drop for PartDownload {
+    fn drop(&mut self) {
+        if let Some(process) = &mut self.process {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+    }
+}
+
+/// Starts the process that downloads the part `id` of the family named
+/// `family` into `models`, and the thread that sends its news to `news`.
+fn start_download_process(
+    (family, id): (&str, &str),
+    models: &Path,
+    news: UnboundedSender<Option<DownloadNews>>,
+) -> Result<Child, String> {
+    let program = std::env::current_exe()
+        .map_err(|error| format!("cannot find the app's program: {error}"))?;
+    let mut process = Command::new(program)
+        .arg(DOWNLOAD_ARGUMENT)
+        .args([family, id])
+        .arg(MODELS_ARGUMENT)
+        .arg(models)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("cannot start the download: {error}"))?;
+    let Some(output) = process.stdout.take() else {
+        let _ = process.kill();
+        return Err("the download has no output".to_string());
+    };
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if let Some(piece) = read_news(&line)
+                && news.unbounded_send(Some(piece)).is_err()
+            {
+                return;
+            }
+        }
+        let _ = news.unbounded_send(None);
+    });
+    Ok(process)
+}
+
+/// Returns the bytes of a part on disk, `held`, of all its bytes, `total`.
+pub fn describe_held(held: u64, total: u64) -> String {
+    format!(
+        "{} of {}",
+        format_disk_bytes(held),
+        format_disk_bytes(total)
+    )
+}
+
+/// Returns the pace of a fetch of `bytes`, `done` of them fetched over
+/// `elapsed`: the speed so far, and the time left at that speed; none
+/// before any came.
+pub fn describe_pace(bytes: u64, done: u64, elapsed: Duration) -> Option<String> {
+    let seconds = elapsed.as_secs_f64();
+    if done == 0 || seconds <= 0.0 {
+        return None;
+    }
+    let speed = done as f64 / seconds;
+    let left = bytes.saturating_sub(done) as f64 / speed;
+    Some(format!(
+        "{}/s · {} left",
+        format_disk_bytes(speed as u64),
+        format_duration(left as u64)
+    ))
+}
+
 /// Returns the family's name and the part's id that `arguments` name after
 /// --download.
 pub fn find_download_argument(arguments: &[String]) -> Option<(String, String)> {
@@ -335,7 +534,7 @@ fn find_part_to_download(arguments: &[String]) -> Result<(Part, PathBuf), String
     let (family, id) = find_download_argument(arguments)
         .ok_or_else(|| format!("{DOWNLOAD_ARGUMENT} takes a family's name and a part's id"))?;
     let models = find_models_argument(arguments)
-        .ok_or_else(|| "--models names no folder to download into".to_string())?;
+        .ok_or_else(|| format!("{MODELS_ARGUMENT} names no folder to download into"))?;
     let catalog = read_catalog()?;
     let part = catalog
         .families
@@ -437,6 +636,61 @@ mod tests {
         assert_eq!(left, [true, false, true, false]);
     }
 
+    /// A download follows its news: it fetches once started, counts what
+    /// came, and is over when it finishes, or when the user stopped it and
+    /// its output ended. An output that ends early shows a failure, and a
+    /// failure keeps its reason.
+    #[test]
+    fn a_download_follows_its_news() {
+        let fresh = || PartDownload::with_state(DownloadState::Checking);
+        let mut download = fresh();
+        let started = DownloadNews::Started {
+            total: 12,
+            bytes: 8,
+            files: 2,
+        };
+        assert!(!download.take_news(Some(started)));
+        assert!(!download.take_news(Some(DownloadNews::Progress { done: 3 })));
+        assert!(matches!(
+            download.state,
+            DownloadState::Fetching {
+                total: 12,
+                bytes: 8,
+                done: 3,
+                ..
+            }
+        ));
+        assert!(download.take_news(Some(DownloadNews::Finished { differ: Vec::new() })));
+        let mut ended = fresh();
+        assert!(!ended.take_news(None));
+        assert!(matches!(ended.state, DownloadState::Failed(_)));
+        let mut failed = fresh();
+        failed.take_news(Some(DownloadNews::Failed {
+            why: "no network".into(),
+        }));
+        assert!(!failed.take_news(None));
+        assert_eq!(failed.state, DownloadState::Failed("no network".into()));
+        let mut stopped = fresh();
+        stopped.stop();
+        assert!(stopped.take_news(None));
+    }
+
+    /// A part shows its bytes on disk of all its bytes; a fetch shows, once
+    /// some came, its speed so far and the time left at that speed.
+    #[test]
+    fn a_fetch_shows_its_bytes_speed_and_time_left() {
+        let elapsed = Duration::from_secs(10);
+        assert_eq!(
+            describe_held(1_000_000_000, 4_000_000_000),
+            "1.0 GB of 4.0 GB"
+        );
+        assert_eq!(describe_pace(4_000_000_000, 0, elapsed), None);
+        assert_eq!(
+            describe_pace(4_000_000_000, 1_000_000_000, elapsed).as_deref(),
+            Some("100 MB/s · 30 s left")
+        );
+    }
+
     /// Each piece of news reads back from its line as it was written.
     #[test]
     fn news_reads_back_from_its_line() {
@@ -456,9 +710,9 @@ mod tests {
         ];
         for piece in news {
             let line = serde_json::to_string(&piece).unwrap();
-            let read: DownloadNews = serde_json::from_str(&line).unwrap();
-            assert_eq!(read, piece);
+            assert_eq!(read_news(&line), Some(piece));
         }
+        assert_eq!(read_news("a line of hf-hub's own"), None);
     }
 
     /// The arguments name the part to download by its family's name and its

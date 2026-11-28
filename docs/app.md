@@ -488,13 +488,24 @@ folders of its repositories. The link of one repository says Hugging Face;
 the links of several name their repositories, past the folders that they
 share, and each link's tooltip gives its repository's whole name. A place
 too long for its line shortens, and the links stay whole. At the row's right
-are the part's size and what of it lies on disk. As the toggle shows or
-hides them, its chevron turns between right and down, and the card grows or
-shrinks while the parts fade in or out. A part is on disk, with a check,
+are the part's size, or for a part partly on disk its bytes on disk of its
+size, and then, for a part on disk, a check and "on disk"; for a part not on
+disk, Download; and for a part partly on disk, Resume. A click starts the
+part's download, as Downloads below tells: the line under the part's name
+says "Checking the files on disk", then becomes a bar of the part's bytes on
+disk, whose fill keeps the bar's round left end however little it is. The
+sizes give those bytes of all the part's bytes, over the speed so far and
+the time left at that speed, in figures that are all as wide, so that they
+keep their width as they change; and the button turns to Stop, which ends
+the download at once. A download that fails shows why in red, whole in its
+tooltip, with Try again. Once a download ends, the Library reads the disk
+again; a download still running ends when the app quits. As the toggle shows
+or hides them, its chevron turns between right and down, and the card grows
+or shrinks while the parts fade in or out. A part is on disk, with a check,
 when every file that the catalog names for it is there, and every shard that
-a checkpoint's index among them names; with only some of them, the row gives
-the bytes found. The Library reads the disk when the app starts and each
-time its tab is chosen.
+a checkpoint's index among them names; with only some of them, it is partly
+on disk. The Library reads the disk when the app starts and each time its
+tab is chosen.
 
 A part's text keeps the same room from its row's four edges: less above and
 below it than at the sides, by the room that a line keeps above its
@@ -511,11 +522,13 @@ file. A new family's choices come from its catalog entry alone.
 
 ## Downloads
 
-`build/eremite-app --download FAMILY PART --models FOLDER` downloads one part
-of the catalog into the models folder, FOLDER: FAMILY is a family's name and
-PART a part's id, as `scripts/models.json` gives them. It opens no window. It
-runs Hugging Face's own Rust client, hf-hub, in a process of its own, so that
-a stop, which ends the process, ends every transfer at once.
+`build/eremite-app --download FAMILY PART --models FOLDER` downloads one
+part of the catalog into the models folder, FOLDER: FAMILY is a family's
+name and PART a part's id, as `scripts/models.json` gives them. It opens no
+window. The Library's Download starts the same download, with the Library's
+models folder, and reads its news. It runs Hugging Face's own Rust client,
+hf-hub, in a process of its own, so that a stop, which ends the process,
+ends every transfer at once.
 
 First it lists each of the part's repositories on the Hub, and checks the
 files that the part's download takes against the repository's folder under
