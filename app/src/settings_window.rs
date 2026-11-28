@@ -825,10 +825,14 @@ impl SettingsWindow {
         self.servable = self.list_servable(cx);
         self.served_keys = None;
         if self.page == SettingsPage::Clients {
+            let file = clients_page::find_clients_file(&self.path);
+            let user_home = std::env::var_os("HOME").map(PathBuf::from);
             let codex = self
                 .codex
-                .get_or_insert_with(|| CodexChoice::new(window, cx));
+                .get_or_insert_with(|| CodexChoice::new(file, user_home, window, cx));
             codex.read_server(&self.path);
+            // The home's config.toml may have changed outside the app.
+            codex.read_home();
         }
         let (place, values, shown) = match self.page {
             SettingsPage::Models => {

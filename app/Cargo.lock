@@ -1559,6 +1559,7 @@ dependencies = [
  "gpui",
  "serde",
  "serde_json",
+ "toml_edit 0.22.27",
  "unicode-segmentation",
  "ureq",
 ]
