@@ -1,5 +1,6 @@
 //! eremite's desktop app: a window that shows what the server does, with the
-//! same views as the server's terminal UI.
+//! same views as the server's terminal UI. The app runs on while its window
+//! is closed.
 
 mod app_menu;
 #[cfg(target_os = "macos")]
@@ -55,7 +56,8 @@ const WINDOW_MIN_HEIGHT: f32 = 560.0;
 
 /// Opens the app's window, centered on the main screen. The window reads the
 /// server of the settings file that the command line names after --config,
-/// else the server's default settings file. The Dock shows the app's icon.
+/// else the server's default settings file. Its close button hides it, and
+/// the Dock shows the app's icon.
 fn open_main_window(cx: &mut App) {
     text_field::bind_text_field_keys(cx);
     let arguments: Vec<String> = std::env::args().collect();
@@ -85,12 +87,32 @@ fn open_main_window(cx: &mut App) {
             cx.new(|cx| MainWindow::new(settings, (path, log_path, models_folder), window, cx))
         })
         .expect("the window opens");
-    if let Ok(main) = handle.update(cx, |_, _, cx| cx.entity().downgrade()) {
+    let main = handle.update(cx, |_, window, cx| {
+        // The close button hides the window, so that the app runs on.
+        #[cfg(target_os = "macos")]
+        window.on_window_should_close(cx, |window, cx| {
+            appkit::hide_window(window, cx);
+            false
+        });
+        cx.entity().downgrade()
+    });
+    if let Ok(main) = main {
         app_menu::set_app_menus(main, cx);
     }
     #[cfg(target_os = "macos")]
     if let Some(marker) = objc2::MainThreadMarker::new() {
         appkit::show_app_icon(marker);
+    }
+    cx.activate(true);
+}
+
+/// Shows the main window in front, which its close button may have hidden:
+/// a click on the Dock's icon while no window shows asks for it.
+fn show_main_window(cx: &mut App) {
+    for handle in cx.windows() {
+        if let Some(main) = handle.downcast::<MainWindow>() {
+            let _ = main.update(cx, |_, window, _| window.activate_window());
+        }
     }
     cx.activate(true);
 }
@@ -103,8 +125,8 @@ fn main() -> ExitCode {
     if download::find_download_argument(&arguments).is_some() {
         return download::run_download(&arguments);
     }
-    Application::new()
-        .with_assets(assets::Assets)
-        .run(open_main_window);
+    let app = Application::new().with_assets(assets::Assets);
+    app.on_reopen(show_main_window);
+    app.run(open_main_window);
     ExitCode::SUCCESS
 }
