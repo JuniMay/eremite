@@ -267,8 +267,12 @@ fn take_samples(
         runtime.block_on(worker::refresh_status());
         let statuses = (0..model_count)
             .map(|model_index| {
-                serde_json::from_value(worker::build_model_status_json(model_index))
-                    .unwrap_or_default()
+                let mut status: ModelStatus =
+                    serde_json::from_value(worker::build_model_status_json(model_index))
+                        .unwrap_or_default();
+                // The terminal UI shows the sessions in memory.
+                status.keep_sessions_in_memory();
+                status
             })
             .collect();
         let at = view_started.elapsed().as_secs_f64();

@@ -81,6 +81,7 @@
 //! the parent's prefix part files and writes only the new suffix.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::SystemTime;
 
 /// How many tokens one slice comparison takes. Slices compare faster than
 /// single tokens.
@@ -279,6 +280,14 @@ pub struct SavedState {
     /// The saved state's version: 1 after its first save, and one more after
     /// each append.
     pub version: u64,
+    /// The number of the session whose tokens it holds: the number of the
+    /// state that it was last saved from, or a number of its own for a saved
+    /// state found at the start. Only memory keeps it.
+    pub session: u64,
+    /// When a request last used its session: at the state's last use before
+    /// its save, or at its last load. Its index's modification time keeps it
+    /// on the SSD.
+    pub last_used_time: SystemTime,
 }
 
 impl SavedState {
@@ -565,6 +574,10 @@ pub struct Cache {
     clock: u64,
     /// The id that the next new state gets.
     next_id: StateId,
+    /// Counts the times that a prefill added prompt tokens to a state. The
+    /// status orders the sessions again when it changes: prompt tokens may
+    /// share more with the other states than the state shared before.
+    pub prompt_additions: u64,
 }
 
 impl Cache {
@@ -583,6 +596,7 @@ impl Cache {
             // Ids start at 1. They are the state numbers that the log and the
             // status show.
             next_id: 1,
+            prompt_additions: 0,
         }
     }
 
@@ -932,6 +946,7 @@ impl Cache {
             .tokens
             .extend_from_slice(&prompt[entry.tokens.len()..]);
         entry.stale_rows = stale_rows;
+        self.prompt_additions += 1;
     }
 
     /// Records that a request reuses state `id`. The state is used now.
@@ -1297,12 +1312,22 @@ impl Cache {
         self.saved_states.insert(id, saved_state);
     }
 
-    /// Marks saved state `id` as used now.
-    pub fn mark_saved_state_used(&mut self, id: SavedStateId) {
+    /// Marks saved state `id` as used now, which is the time `when`.
+    pub fn mark_saved_state_used(&mut self, id: SavedStateId, when: SystemTime) {
         let now = self.advance_clock();
         if let Some(saved_state) = self.saved_states.get_mut(&id) {
             saved_state.last_used = now;
+            saved_state.last_used_time = when;
         }
+    }
+
+    /// Takes a new number for the session of a saved state found at the
+    /// start. No other session has it: states take their numbers from the
+    /// same count.
+    pub fn take_session_number(&mut self) -> u64 {
+        let number = self.next_id;
+        self.next_id += 1;
+        number
     }
 
     /// Links state `id` to saved state `saved_id`. State `id` loaded its rows
@@ -1493,14 +1518,23 @@ impl Cache {
     /// with a snapshot at their end. A prompt that goes on from `tokens` then
     /// loads that saved state and prefills none of `tokens`.
     pub fn has_saved_copy(&self, model: usize, tokens: &[i32]) -> bool {
-        self.saved_states.values().any(|saved_state| {
-            saved_state.model == Some(model)
-                && saved_state.tokens == tokens
-                && saved_state
-                    .snapshots
-                    .iter()
-                    .any(|saved_snapshot| saved_snapshot.snapshot.pos == tokens.len())
-        })
+        self.find_saved_copy(model, tokens).is_some()
+    }
+
+    /// Finds the saved state of model `model` that holds exactly `tokens`,
+    /// with a snapshot at their end. Returns its id, or None without one.
+    pub fn find_saved_copy(&self, model: usize, tokens: &[i32]) -> Option<SavedStateId> {
+        self.saved_states
+            .iter()
+            .find(|(_, saved_state)| {
+                saved_state.model == Some(model)
+                    && saved_state.tokens == tokens
+                    && saved_state
+                        .snapshots
+                        .iter()
+                        .any(|saved_snapshot| saved_snapshot.snapshot.pos == tokens.len())
+            })
+            .map(|(&saved_id, _)| saved_id)
     }
 
     /// Counts the tokens of the longest prefix of `tokens` that a saved state
@@ -2688,6 +2722,8 @@ mod tests {
                 replaced_positions: 0,
                 last_used: 0,
                 version: 1,
+                session: 0,
+                last_used_time: SystemTime::UNIX_EPOCH,
             },
         );
     }
@@ -3160,6 +3196,8 @@ mod tests {
                 replaced_positions: 0,
                 last_used: 0,
                 version: 1,
+                session: 0,
+                last_used_time: SystemTime::UNIX_EPOCH,
             },
         );
         let mut branch_tokens = collect_tokens(0..800);
@@ -3181,6 +3219,8 @@ mod tests {
                 replaced_positions: 200,
                 last_used: 0,
                 version: 1,
+                session: 0,
+                last_used_time: SystemTime::UNIX_EPOCH,
             },
         );
         // the shared part is counted once across both saved states
@@ -3331,7 +3371,7 @@ mod tests {
         let mut cache = make_saving_cache();
         add_saved_state_in_one_part(&mut cache, 1, &collect_tokens(0..10), &[]);
         add_saved_state_in_one_part(&mut cache, 2, &collect_tokens(20..30), &[]);
-        cache.mark_saved_state_used(1);
+        cache.mark_saved_state_used(1, SystemTime::UNIX_EPOCH);
         cache.saved_byte_limit = cache.count_saved_bytes();
         assert_eq!(
             cache.find_saved_states_to_delete(1, None, None),

@@ -125,20 +125,24 @@ pub struct Route {
     pub sources: Vec<u8>,
 }
 
-/// A session of a model: a state that the state cache keeps.
+/// A session of a model: a state that the state cache keeps, or a saved state
+/// on the SSD that no state in memory holds.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Session {
     /// The session's number in the log.
     #[serde(rename = "session")]
     pub number: u64,
+    /// Where its state is.
+    pub place: Place,
     /// The tokens whose rows its state holds.
     pub tokens: u64,
     /// The seconds since a request last used it.
     pub idle_seconds: f64,
     /// Whether a request runs in it.
     pub busy: bool,
-    /// The bytes that the state cache counts for it.
+    /// The bytes of its state: those that the state cache counts, or those
+    /// of its files on the SSD.
     pub bytes: u64,
     /// The position of its latest prompt-end snapshot, if it has one.
     pub prompt_end: Option<u64>,
@@ -146,6 +150,20 @@ pub struct Session {
     pub snapshots: Vec<Snapshot>,
     /// The tokens that it shares from position 0 with the next session.
     pub shared_with_next: u64,
+}
+
+/// Where a session's state is.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    /// In memory: a state that the state cache keeps.
+    #[default]
+    Memory,
+    /// On the SSD only: a saved state that no state in memory holds in full.
+    Ssd,
+    /// A place that this reader does not know.
+    #[serde(other)]
+    Other,
 }
 
 /// A snapshot of a session's state: where a prompt can resume.
@@ -370,6 +388,32 @@ impl ModelStatus {
             .count();
         (self.requests.len() - waiting, waiting)
     }
+
+    /// Keeps only the sessions whose states are in memory. Each one kept then
+    /// shares with the next one kept the fewest tokens that it and the
+    /// sessions between them share with their next ones: in the order of
+    /// their tokens, that is the prefix that the two share.
+    pub fn keep_sessions_in_memory(&mut self) {
+        let mut kept: Vec<Session> = Vec::new();
+        // The fewest tokens shared with their next ones by the sessions from
+        // the last one kept on.
+        let mut fewest_shared = 0;
+        for session in std::mem::take(&mut self.sessions) {
+            if session.place == Place::Memory {
+                if let Some(last) = kept.last_mut() {
+                    last.shared_with_next = fewest_shared;
+                }
+                fewest_shared = session.shared_with_next;
+                kept.push(session);
+            } else {
+                fewest_shared = fewest_shared.min(session.shared_with_next);
+            }
+        }
+        if let Some(last) = kept.last_mut() {
+            last.shared_with_next = 0;
+        }
+        self.sessions = kept;
+    }
 }
 
 #[cfg(test)]
@@ -446,9 +490,31 @@ mod tests {
             ]
         );
         assert!(status.sessions[1].snapshots.is_empty());
+        assert_eq!(status.sessions[0].place, Place::Memory);
         assert_eq!(status.plans["forked"], 4);
         assert_eq!(status.engine_counters.memory.gpu_limit, Some(115427033088));
         assert_eq!(status.state_disk.map(|disk| disk.limit_gib), Some(32.0));
+    }
+
+    /// Keeping the sessions in memory drops those on the SSD only. Each one
+    /// kept shares with the next one kept what the two share.
+    #[test]
+    fn the_sessions_in_memory_keep_the_prefixes_that_they_share() {
+        let mut status: ModelStatus = serde_json::from_str(
+            r#"{"sessions": [
+                {"session": 1, "place": "memory", "shared_with_next": 5},
+                {"session": 2, "place": "ssd", "shared_with_next": 3},
+                {"session": 3, "place": "memory", "shared_with_next": 7},
+                {"session": 4, "place": "ssd", "shared_with_next": 0}]}"#,
+        )
+        .unwrap();
+        status.keep_sessions_in_memory();
+        let kept: Vec<(u64, u64)> = status
+            .sessions
+            .iter()
+            .map(|session| (session.number, session.shared_with_next))
+            .collect();
+        assert_eq!(kept, [(1, 3), (3, 0)]);
     }
 
     #[test]

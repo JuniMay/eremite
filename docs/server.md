@@ -144,6 +144,15 @@ terminal UI, each line also goes to stderr.
 202 at once: the server saves its idle states on the SSD when `state_disk` is
 on, and ends. The desktop app's Stop server sends it.
 
+A model's status lists its `sessions` in the order of their tokens, each with
+its `session` number, its `place`, its `tokens`, its `idle_seconds`, its
+`bytes`, its `snapshots`, and the tokens that it shares `shared_with_next`
+with the next one. A session's `place` is `memory` for a state that the state
+cache keeps, and `ssd` for a saved state that no state in memory holds in full,
+with the bytes of its files. A saved state keeps the number of the state that
+it was saved from; one found at the start takes a new number. The terminal UI
+shows the sessions in memory.
+
 `GET /v1/models/{id}/sessions/{session}` answers with a session's text, as its
 state holds it, for the desktop app's session panel: `session`, the `tokens`
 that its state holds, the model's `context_length`, and its `messages`. A
@@ -154,8 +163,8 @@ positions from `start` to before `end`, and holds its `parts` in order:
 `{"text": ...}` for a run of text, and `{"tag": ...}` for every other special
 token, such as the start of thinking or of a tool's result. Each message's
 `role_token` and parts, in order, read as the session's tokens do. Each answer
-first asks the worker for the session's tokens.
-It answers 404 for a session that the state cache no longer keeps.
+first asks the worker for the session's tokens, in memory or on the SSD.
+It answers 404 for a session that neither keeps.
 
 `DELETE /v1/models/{id}/sessions/{session}` asks the worker to delete the
 session's state from memory, without saving it on the SSD, and answers 202.

@@ -315,12 +315,16 @@ fn an_unloaded_state_continues_from_the_ssd_as_from_memory() {
             || line.contains(&format!("session {session} not unloaded"))
     });
     assert!(line.contains("unloaded to the SSD"), "{line}");
+    // The unloaded session stays in the status, on the SSD only.
     let after_unload = server.status();
-    assert!(
-        !after_unload["sessions"]
-            .as_array()
-            .is_some_and(|sessions| sessions.iter().any(|s| s["session"] == session)),
-        "the unloaded session is still in memory"
+    let place = after_unload["sessions"]
+        .as_array()
+        .and_then(|sessions| sessions.iter().find(|s| s["session"] == session))
+        .map(|unloaded| unloaded["place"].clone());
+    assert_eq!(
+        place,
+        Some(json!("ssd")),
+        "the unloaded session is not on the SSD only: {after_unload}"
     );
     let then_again = chat(&server, &next, 24);
     let end = server.settled(2);
