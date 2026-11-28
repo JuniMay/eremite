@@ -13,13 +13,14 @@ use eremite_status_view::session::{Message, Part, SessionText};
 use eremite_status_view::status::ModelStatus;
 use gpui::{
     AnyElement, ClickEvent, ClipboardItem, Context, FontWeight, IntoElement, ParentElement,
-    ScrollHandle, SharedString, Styled, Window, div, prelude::*, px, rgb, rgba,
+    ScrollHandle, SharedString, Styled, Window, div, prelude::*, px, rgb, rgba, transparent_black,
 };
 
 use crate::bar::{BarPart, render_bar};
 use crate::models::ModelsChoice;
 use crate::motion::fade_in;
 use crate::segmented::{SegmentPick, SegmentedLook, render_segmented};
+use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::text::format_count;
 use crate::theme;
 use crate::tooltip::show_on_hover;
@@ -30,6 +31,8 @@ const GIB: f64 = (1u64 << 30) as f64;
 const PANEL_WIDTH: f32 = 360.0;
 /// The radius of the panel's corners.
 const PANEL_RADIUS: f32 = 16.0;
+/// The radius of a message's card's corners.
+const MESSAGE_RADIUS: f32 = 8.0;
 /// The width and height of the panel's close button.
 const CLOSE_SIZE: f32 = 22.0;
 /// The size of the session's text: a step under the app's text, as Menlo's
@@ -226,10 +229,13 @@ pub fn render_session_panel<V: 'static>(
         .flex_col()
         .gap(theme::GAP)
         .p_3()
-        .rounded(px(PANEL_RADIUS))
-        .bg(rgb(theme::PANEL))
         .border_1()
-        .border_color(rgba(theme::HAIRLINE))
+        .border_color(transparent_black())
+        .child(render_smooth_ground(SmoothLook {
+            radius: px(PANEL_RADIUS),
+            fill: Some(rgb(theme::PANEL)),
+            border: Some((px(1.0), rgba(theme::HAIRLINE))),
+        }))
         .child(header)
         .children(context)
         .child(messages)
@@ -293,10 +299,13 @@ fn render_card() -> gpui::Div {
         .flex_col()
         .gap_1()
         .p_2()
-        .rounded_lg()
-        .bg(rgb(theme::GROUND))
         .border_1()
-        .border_color(rgba(theme::HAIRLINE))
+        .border_color(transparent_black())
+        .child(render_smooth_ground(SmoothLook {
+            radius: px(MESSAGE_RADIUS),
+            fill: Some(rgb(theme::GROUND)),
+            border: Some((px(1.0), rgba(theme::HAIRLINE))),
+        }))
 }
 
 /// Returns `text` as it reads, in the monospaced font.

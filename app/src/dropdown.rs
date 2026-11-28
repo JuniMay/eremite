@@ -8,10 +8,12 @@ use gpui::{
     AnchoredPositionMode, AnyElement, BoxShadow, ClickEvent, Context, ElementId, FontWeight,
     InteractiveElement, IntoElement, MouseDownEvent, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, anchored, deferred, div, point, prelude::*, px, rgb, rgba,
+    transparent_black,
 };
 
 use crate::icon::render_icon;
 use crate::motion::fade_in;
+use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::theme;
 
 /// The size of the chevron at the button's right.
@@ -169,10 +171,14 @@ pub fn render_dropdown<V: 'static>(
             .flex()
             .flex_col()
             .rounded(px(LIST_RADIUS))
-            .bg(rgb(theme::GROUND))
             .border_1()
-            .border_color(rgba(theme::HAIRLINE))
+            .border_color(transparent_black())
             .shadow(vec![shadow])
+            .child(render_smooth_ground(SmoothLook {
+                radius: px(LIST_RADIUS),
+                fill: Some(rgb(theme::GROUND)),
+                border: Some((px(1.0), rgba(theme::HAIRLINE))),
+            }))
             .text_size(theme::TEXT_SIZE)
             .font_weight(FontWeight::NORMAL)
             .text_color(rgb(theme::INK))

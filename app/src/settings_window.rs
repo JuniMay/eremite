@@ -20,7 +20,7 @@ use gpui::{
     AnyElement, App, AppContext, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Focusable,
     FontWeight, IntoElement, ParentElement, PathPromptOptions, Render, SharedString, Styled,
     Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
-    div, point, prelude::*, px, rgb, rgba, size,
+    div, point, prelude::*, px, rgb, rgba, size, transparent_black,
 };
 use serde_json::{Map, Value};
 
@@ -34,6 +34,7 @@ use crate::segmented::{SegmentPick, SegmentedLook, render_segmented};
 use crate::server_card::render_card_button;
 use crate::serving::{self, FillChoice, Servable};
 use crate::settings::expand_home;
+use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::switch::{SwitchLook, render_switch};
 use crate::text::render_message;
 use crate::text_field::{PathPick, TextField, TextFieldEvent};
@@ -563,10 +564,13 @@ fn render_group_box(group: &'static str, lines: Vec<AnyElement>) -> impl IntoEle
             div()
                 .flex()
                 .flex_col()
-                .rounded(px(GROUP_RADIUS))
-                .bg(rgb(theme::GROUND))
                 .border_1()
-                .border_color(rgba(theme::HAIRLINE))
+                .border_color(transparent_black())
+                .child(render_smooth_ground(SmoothLook {
+                    radius: px(GROUP_RADIUS),
+                    fill: Some(rgb(theme::GROUND)),
+                    border: Some((px(1.0), rgba(theme::HAIRLINE))),
+                }))
                 .children(lines),
         )
 }

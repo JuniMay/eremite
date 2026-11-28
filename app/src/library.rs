@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, Canvas, ClickEvent, Context, ElementId,
     FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, SharedString, Styled,
-    Window, canvas, div, ease_out_quint, point, prelude::*, px, rgb, rgba,
+    Window, canvas, div, ease_out_quint, point, prelude::*, px, rgb, rgba, transparent_black,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::settings::expand_home;
 use crate::settings_window::read_settings_file;
+use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::text::{render_message, section_label};
 use crate::theme;
 use crate::tooltip::show_on_hover;
@@ -873,12 +874,15 @@ fn render_family<V: 'static>(
             div()
                 .ml(px(PARTS_INDENT))
                 .mr(px(CARD_INSET))
-                .rounded(px(PARTS_RADIUS))
-                .bg(rgb(theme::GROUND))
                 .border(px(PARTS_LINE))
-                .border_color(rgba(theme::HAIRLINE))
+                .border_color(transparent_black())
                 .flex()
                 .flex_col()
+                .child(render_smooth_ground(SmoothLook {
+                    radius: px(PARTS_RADIUS),
+                    fill: Some(rgb(theme::GROUND)),
+                    border: Some((px(PARTS_LINE), rgba(theme::HAIRLINE))),
+                }))
                 .children(rows),
         );
         if !turning {
@@ -907,10 +911,13 @@ fn render_family<V: 'static>(
     });
     div()
         .flex_none()
-        .rounded(theme::TILE_RADIUS)
-        .bg(rgb(theme::PANEL))
         .flex()
         .flex_col()
+        .child(render_smooth_ground(SmoothLook {
+            radius: theme::TILE_RADIUS,
+            fill: Some(rgb(theme::PANEL)),
+            border: None,
+        }))
         .child(row)
         .children(parts)
         .into_any_element()

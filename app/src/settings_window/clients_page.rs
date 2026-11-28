@@ -24,6 +24,7 @@ use crate::feed::{Kind, ServedModel};
 use crate::icon::render_icon_button;
 use crate::server_card::render_card_button;
 use crate::settings::read_server_settings;
+use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::switch::{SwitchLook, render_switch};
 use crate::text_field::{PathPick, TextField, TextFieldEvent};
 use crate::theme;
@@ -827,10 +828,13 @@ impl CodexChoice {
 fn render_code(text: String) -> impl IntoElement {
     div()
         .p_2p5()
-        .rounded(px(CODE_RADIUS))
-        .bg(rgba(theme::TRACK))
         .font_family(theme::CODE_FONT)
         .text_size(theme::SMALL_TEXT_SIZE)
+        .child(render_smooth_ground(SmoothLook {
+            radius: px(CODE_RADIUS),
+            fill: Some(rgba(theme::TRACK)),
+            border: None,
+        }))
         .child(SharedString::from(text))
 }
 
