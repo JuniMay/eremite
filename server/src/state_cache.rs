@@ -121,6 +121,18 @@ pub enum SnapshotKind {
     Branch = 2,
 }
 
+impl SnapshotKind {
+    /// Returns the kind's name in the server's status: prompt_end,
+    /// generation_end or branch.
+    pub fn name(self) -> &'static str {
+        match self {
+            SnapshotKind::PromptEnd => "prompt_end",
+            SnapshotKind::GenerationEnd => "generation_end",
+            SnapshotKind::Branch => "branch",
+        }
+    }
+}
+
 /// A snapshot as the cache sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Snapshot {

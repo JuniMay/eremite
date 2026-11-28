@@ -142,8 +142,35 @@ pub struct Session {
     pub bytes: u64,
     /// The position of its latest prompt-end snapshot, if it has one.
     pub prompt_end: Option<u64>,
+    /// Its snapshots, in position order.
+    pub snapshots: Vec<Snapshot>,
     /// The tokens that it shares from position 0 with the next session.
     pub shared_with_next: u64,
+}
+
+/// A snapshot of a session's state: where a prompt can resume.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Snapshot {
+    /// The position whose rows it holds.
+    pub position: u64,
+    /// Where it was taken.
+    pub kind: SnapshotKind,
+}
+
+/// Where a snapshot was taken.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotKind {
+    /// At a prompt's end, with the logits that its next token comes from.
+    PromptEnd,
+    /// At a generation's end.
+    GenerationEnd,
+    /// At a branch point: where a prompt parts from what it shares with a
+    /// state, or where a replay starts.
+    Branch,
+    /// A kind that this reader does not know.
+    #[serde(other)]
+    Other,
 }
 
 /// The states saved on the SSD.
@@ -362,7 +389,10 @@ mod tests {
              "reused_tokens": 0, "generated_tokens": 0, "routes": []}],
         "sessions": [
             {"session": 2, "tokens": 550, "idle_seconds": 23, "busy": false,
-             "bytes": 53687091, "prompt_end": 518, "shared_with_next": 7},
+             "bytes": 53687091, "prompt_end": 518, "shared_with_next": 7,
+             "snapshots": [{"position": 7, "kind": "branch"},
+                           {"position": 518, "kind": "prompt_end"},
+                           {"position": 550, "kind": "something new"}]},
             {"session": 5, "tokens": 604, "idle_seconds": 0, "busy": true,
              "bytes": 53687091, "prompt_end": null, "shared_with_next": 0}],
         "state_cache_gib": 0.33, "state_cache_limit_gib": 8.0,
@@ -402,6 +432,20 @@ mod tests {
         let rows = 1926.0 + 430.0 * 31.0 / 43.0;
         assert!((status.count_prompt_rows() - rows).abs() < 1e-9);
         assert_eq!(status.sessions[0].prompt_end, Some(518));
+        let snapshots: Vec<(u64, SnapshotKind)> = status.sessions[0]
+            .snapshots
+            .iter()
+            .map(|snapshot| (snapshot.position, snapshot.kind))
+            .collect();
+        assert_eq!(
+            snapshots,
+            [
+                (7, SnapshotKind::Branch),
+                (518, SnapshotKind::PromptEnd),
+                (550, SnapshotKind::Other)
+            ]
+        );
+        assert!(status.sessions[1].snapshots.is_empty());
         assert_eq!(status.plans["forked"], 4);
         assert_eq!(status.engine_counters.memory.gpu_limit, Some(115427033088));
         assert_eq!(status.state_disk.map(|disk| disk.limit_gib), Some(32.0));

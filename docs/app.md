@@ -249,17 +249,18 @@ the terminal UI's tree (`status-view/`):
   up to a ceiling. A session's own run is in the accent while a request runs
   in it, and gray while it is idle.
 - A run that parts from its parent's row leaves it on a curve, and a ring
-  marks where runs part. A tick marks each session's latest prompt-end
-  snapshot, where a prompt can resume.
+  marks where runs part. A tick marks each snapshot of a session's state,
+  where a prompt can resume: at each prompt's end, at each generation's end,
+  and at each branch point, on the run that holds its position.
 - A label at each session's end gives its number and its GiB. It sits on the
   line where the row ends. Where the row goes on past the session's end, it
   sits above the line, or under it after a label above, so that no label
   covers the next. A click on a label chooses the session; without a choice,
   the session used last is chosen.
 - Resting the pointer on a run tells how many sessions share it, or whose it
-  is, and its token positions; on a tick, the snapshot's position; on a label,
-  what the session's request does or how long it has been idle, and its
-  tokens.
+  is, and its token positions; on a tick, the snapshot's kind and position; on
+  a label, what the session's request does or how long it has been idle, and
+  its tokens.
 - The positions' axis takes the smallest step of 1, 2 or 5 times a power of
   ten that leaves at most five steps and room for each mark's number before
   the next mark, as the app measures the numbers' text. The tree scrolls when
@@ -270,7 +271,9 @@ Beside the tree, a panel shows the chosen session, as its state holds it
 for it again when the session's tokens change:
 
 - its number and GiB, a segmented control of Formatted and Raw, and a bar
-  of how much of the model's context window its tokens fill;
+  of how much of the model's context window its tokens fill, with a mark at
+  each of its snapshots, as the tree's ticks, which tells the snapshot's
+  kind and position under the pointer;
 - its text in a monospaced font, the newest first and earlier text above.
   Formatted, each message has its role and its token positions, then its
   text as it reads, with every other special token in line, such as the

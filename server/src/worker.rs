@@ -50,6 +50,17 @@ use crate::state_cache::{
     self, Cache, Entry, Evicted, ModelLimits, Plan, PlanLimits, Snapshot, SnapshotKind,
 };
 
+/// Returns the positions and kinds of `snapshots`, in position order, as a
+/// session's status lists them.
+fn list_snapshots(snapshots: &[Snapshot]) -> Vec<(usize, SnapshotKind)> {
+    let mut listed: Vec<(usize, SnapshotKind)> = snapshots
+        .iter()
+        .map(|snapshot| (snapshot.pos, snapshot.kind))
+        .collect();
+    listed.sort_by_key(|&(position, kind)| (position, kind as u8));
+    listed
+}
+
 /// The engine needs a stack of at least 16 MiB on its thread.
 const ENGINE_STACK_BYTES: usize = 16 << 20;
 /// The bytes in one GB, for expert reads.
@@ -660,6 +671,8 @@ struct SessionStatus {
     bytes: u64,
     /// The position of the state's latest prompt-end snapshot, if it has one.
     prompt_end: Option<usize>,
+    /// The state's snapshots, each its position and kind, in position order.
+    snapshots: Vec<(usize, SnapshotKind)>,
     /// The number of tokens that the session shares from position 0 with the
     /// next session in the order of their tokens. It is 0 for the last one.
     shared_with_next: usize,
@@ -1373,6 +1386,11 @@ pub fn build_model_status_json(model_index: usize) -> Value {
                 "busy": session.busy,
                 "bytes": session.bytes,
                 "prompt_end": session.prompt_end,
+                "snapshots": session
+                    .snapshots
+                    .iter()
+                    .map(|&(position, kind)| json!({"position": position, "kind": kind.name()}))
+                    .collect::<Vec<Value>>(),
                 "shared_with_next": session.shared_with_next,
             })
         })
@@ -2216,6 +2234,7 @@ impl States {
                             .filter(|snapshot| snapshot.kind == SnapshotKind::PromptEnd)
                             .map(|snapshot| snapshot.pos)
                             .max(),
+                        snapshots: list_snapshots(&entry.snapshots),
                         shared_with_next,
                     }
                 })
@@ -5946,6 +5965,31 @@ fn check_decision_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session's status lists its snapshots in position order, each with
+    /// its kind's name.
+    #[test]
+    fn a_sessions_snapshots_list_in_position_order() {
+        let snapshot = |pos, kind| Snapshot {
+            pos,
+            kind,
+            bytes: 1,
+            stale_rows: 0,
+        };
+        let snapshots = [
+            snapshot(40, SnapshotKind::PromptEnd),
+            snapshot(12, SnapshotKind::Branch),
+            snapshot(52, SnapshotKind::GenerationEnd),
+        ];
+        let named: Vec<(usize, &str)> = list_snapshots(&snapshots)
+            .into_iter()
+            .map(|(position, kind)| (position, kind.name()))
+            .collect();
+        assert_eq!(
+            named,
+            [(12, "branch"), (40, "prompt_end"), (52, "generation_end")]
+        );
+    }
 
     /// The lines that the test's hook for model lines received.
     static MODEL_LINES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());

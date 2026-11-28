@@ -6,7 +6,7 @@
 //! UI's tree. A run that several sessions share is dark, and thicker for more
 //! sessions, up to a ceiling. A session's own run is in the accent while a
 //! request runs in it, and gray while it is idle. A ring marks where runs
-//! part, and a tick each session's latest prompt-end snapshot. A label at each
+//! part, and a tick each of a session's snapshots. A label at each
 //! session's end chooses the session, and opens its panel beside the tree.
 //! Resting the pointer on a run, a tick or a label tells its details.
 
@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use eremite_status_view::session::SessionText;
-use eremite_status_view::status::{Activity, ModelStatus, Phase, Session};
+use eremite_status_view::status::{Activity, ModelStatus, Phase, Session, SnapshotKind};
 use eremite_status_view::tree::build_session_tree;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, DragMoveEvent, EmptyView, FontWeight,
@@ -76,9 +76,9 @@ const FORK_RADIUS: f32 = 4.0;
 /// The width of a fork dot's outline.
 const FORK_OUTLINE: f32 = 1.5;
 /// A snapshot's tick: its width and its height.
-const TICK_SIZE: (f32, f32) = (2.0, 17.0);
+pub const TICK_SIZE: (f32, f32) = (2.0, 17.0);
 /// The white around a snapshot's tick, so that it stands off its run.
-const TICK_HALO: f32 = 1.5;
+pub const TICK_HALO: f32 = 1.5;
 /// The width of a line of the positions' grid.
 const GRID_WIDTH: f32 = 1.0;
 /// The height of a session's label.
@@ -91,7 +91,7 @@ const LABEL_TIER_GAP: f32 = 2.0;
 /// The height of the band around a run's line that shows the run's tooltip.
 const HOVER_BAND: f32 = 16.0;
 /// The width around a snapshot's tick that shows the tick's tooltip.
-const TICK_HOVER_WIDTH: f32 = 8.0;
+pub const TICK_HOVER_WIDTH: f32 = 8.0;
 /// The height of the positions' axis.
 const AXIS_HEIGHT: f32 = 16.0;
 /// The most marks of the positions' axis.
@@ -270,6 +270,17 @@ fn render_chip(index: usize, model: &ServedModel) -> Stateful<Div> {
         )
 }
 
+/// Returns what a snapshot's tick or mark says: its kind and its position.
+pub fn describe_snapshot(kind: SnapshotKind, position: u64) -> String {
+    let kind = match kind {
+        SnapshotKind::PromptEnd => "Prompt-end snapshot",
+        SnapshotKind::GenerationEnd => "Generation-end snapshot",
+        SnapshotKind::Branch => "Branch snapshot",
+        SnapshotKind::Other => "Snapshot",
+    };
+    format!("{kind} at token {}", format_count(position as f64))
+}
+
 /// Returns what a model does, for its chip: whether it loads, failed to load
 /// or is not loaded, else its phase.
 pub fn describe_model(status: &ModelStatus) -> &'static str {
@@ -422,9 +433,9 @@ struct TreeLook {
     runs: Vec<Run>,
     /// The forks, where runs part: each a position and a row.
     forks: Vec<(u64, usize)>,
-    /// The ticks of the sessions' prompt-end snapshots: each a position and
-    /// a row.
-    ticks: Vec<(u64, usize)>,
+    /// The ticks of the sessions' snapshots: each a position, a row and the
+    /// snapshot's kind.
+    ticks: Vec<(u64, usize, SnapshotKind)>,
     /// The sessions' labels: each the position where the session ends, its
     /// row, where the label sits against the row's line, and the session's
     /// index.
@@ -490,19 +501,25 @@ fn lay_out_tree(status: &ModelStatus) -> TreeLook {
             labels.push((node.end, node.row, place, session));
         }
     }
-    // A session's tick sits on the run of its path that holds its prompt's
-    // end.
-    let ticks = sessions
-        .iter()
-        .enumerate()
-        .filter_map(|(i, session)| {
-            let end = session.prompt_end.filter(|&end| end > 0)?;
-            nodes
-                .iter()
-                .find(|node| node.sessions.contains(&i) && node.start < end && end <= node.end)
-                .map(|node| (end, node.row))
-        })
-        .collect();
+    // A snapshot's tick sits on the run of its session's path that holds its
+    // position. Sessions that share a run share its ticks.
+    let mut ticks = Vec::new();
+    for (i, session) in sessions.iter().enumerate() {
+        for snapshot in session
+            .snapshots
+            .iter()
+            .filter(|snapshot| snapshot.position > 0)
+        {
+            let position = snapshot.position;
+            let node = nodes.iter().find(|node| {
+                node.sessions.contains(&i) && node.start < position && position <= node.end
+            });
+            let tick = node.map(|node| (position, node.row, snapshot.kind));
+            if let Some(tick) = tick.filter(|tick| !ticks.contains(tick)) {
+                ticks.push(tick);
+            }
+        }
+    }
     own.extend(shared);
     TreeLook {
         runs: own,
@@ -697,7 +714,7 @@ fn render_tree<V: 'static>(
         .ticks
         .iter()
         .enumerate()
-        .map(|(index, &(position, row))| {
+        .map(|(index, &(position, row, kind))| {
             div()
                 .id(("tick", index))
                 .absolute()
@@ -707,10 +724,7 @@ fn render_tree<V: 'static>(
                 .w(px(TICK_HOVER_WIDTH))
                 .h(px(TICK_SIZE.1))
                 .block_mouse_except_scroll()
-                .on_hover(show_on_hover(format!(
-                    "Prompt-end snapshot at token {}",
-                    format_count(position as f64)
-                )))
+                .on_hover(show_on_hover(describe_snapshot(kind, position)))
         });
     let picked_ground = lay_over(theme::ACCENT_TINT, theme::GROUND);
     let label_looks = (
@@ -861,7 +875,7 @@ fn paint_tree(look: &TreeLook, marks: &AxisMarks, bounds: Bounds<Pixels>, window
     }
     let (width, height) = (px(TICK_SIZE.0), px(TICK_SIZE.1));
     let halo = px(TICK_HALO);
-    for &(position, row) in &look.ticks {
+    for &(position, row, _) in &look.ticks {
         let corner = point(x(position) - width / 2.0, y(row) - height / 2.0);
         let around = Bounds::new(
             point(corner.x - halo, corner.y - halo),
@@ -915,22 +929,31 @@ mod tests {
 
     /// deepseek-v4.1-flash's status as the worker builds it: five sessions in
     /// the order of their tokens. Session 5 decodes request 5. Sessions 2, 3,
-    /// 4 and 1 share their first 7 tokens, and all share 2.
+    /// 4 and 1 share their first 7 tokens, and all share 2. Each session has
+    /// a prompt-end snapshot; session 2 also has a branch snapshot at 7 and
+    /// a generation-end one at its end.
     const STATUS: &str = r#"{
         "loaded": true, "phase": "decode", "state_cache_gib": 0.33,
         "requests": [{"request": 5, "status": "decoding", "session": 5,
                       "prompt_tokens": 23, "generated_tokens": 581}],
         "sessions": [
             {"session": 5, "tokens": 604, "idle_seconds": 0, "busy": true,
-             "bytes": 53687091, "prompt_end": 23, "shared_with_next": 2},
+             "bytes": 53687091, "prompt_end": 23, "shared_with_next": 2,
+             "snapshots": [{"position": 23, "kind": "prompt_end"}]},
             {"session": 2, "tokens": 550, "idle_seconds": 23, "busy": false,
-             "bytes": 53687091, "prompt_end": 518, "shared_with_next": 7},
+             "bytes": 53687091, "prompt_end": 518, "shared_with_next": 7,
+             "snapshots": [{"position": 7, "kind": "branch"},
+                           {"position": 518, "kind": "prompt_end"},
+                           {"position": 550, "kind": "generation_end"}]},
             {"session": 3, "tokens": 469, "idle_seconds": 30, "busy": false,
-             "bytes": 53687091, "prompt_end": 437, "shared_with_next": 7},
+             "bytes": 53687091, "prompt_end": 437, "shared_with_next": 7,
+             "snapshots": [{"position": 437, "kind": "prompt_end"}]},
             {"session": 4, "tokens": 434, "idle_seconds": 23, "busy": false,
-             "bytes": 53687091, "prompt_end": 402, "shared_with_next": 7},
+             "bytes": 53687091, "prompt_end": 402, "shared_with_next": 7,
+             "snapshots": [{"position": 402, "kind": "prompt_end"}]},
             {"session": 1, "tokens": 673, "idle_seconds": 44, "busy": false,
-             "bytes": 53687091, "prompt_end": 625, "shared_with_next": 0}],
+             "bytes": 53687091, "prompt_end": 625, "shared_with_next": 0,
+             "snapshots": [{"position": 625, "kind": "prompt_end"}]}],
         "totals": {"requests": 4, "prompt_tokens": 1938, "reused_tokens": 12},
         "plans": {"cold": 1, "forked": 4}
     }"#;
@@ -991,9 +1014,16 @@ mod tests {
         assert!(find_thickness(1000) <= THICKNESS_CEILING);
         // the runs part at 2 and at 7
         assert_eq!(look.forks, [(2, 0), (7, 1)]);
-        // each session's prompt end, on its own run
-        assert_eq!(look.ticks.len(), 5);
-        assert!(look.ticks.contains(&(23, 0)));
+        // every snapshot of every session, on the run that holds it
+        assert_eq!(look.ticks.len(), 7);
+        assert!(look.ticks.contains(&(23, 0, SnapshotKind::PromptEnd)));
+        let kinds = |wanted| look.ticks.iter().filter(|tick| tick.2 == wanted).count();
+        assert_eq!(kinds(SnapshotKind::Branch), 1);
+        assert_eq!(kinds(SnapshotKind::GenerationEnd), 1);
+        assert_eq!(
+            describe_snapshot(SnapshotKind::Branch, 7),
+            "Branch snapshot at token 7"
+        );
         // every session has a label at its end
         assert_eq!(look.labels.len(), 5);
         // a shared run tells how many share it; an own run, whose it is
