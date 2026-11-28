@@ -457,7 +457,9 @@ Each family has a card: a toggle, the family's name and what its models do,
 the repositories that its parts come from, and the bytes of its parts on
 disk, or "not on disk". The toggle shows or hides the family's parts, the
 first family's shown at the start: each part's name, what it is for, its
-size, and what of it lies on disk. A part is on disk, with a check, when
+size, and what of it lies on disk. As the toggle shows or hides them, its
+chevron turns between right and down, and the card grows or shrinks while
+the parts fade in or out. A part is on disk, with a check, when
 every file that the catalog names for it is there, and every shard that a
 checkpoint's index among them names; with only some of them, the row gives
 the bytes found. The Library reads the disk when the app starts and each

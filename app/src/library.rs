@@ -6,14 +6,13 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, FontWeight, Hsla, IntoElement, ParentElement,
-    PathBuilder, Pixels, SharedString, Styled, Window, canvas, div, point, prelude::*, px, rgb,
-    rgba,
+    Animation, AnimationExt, AnyElement, Bounds, Canvas, ClickEvent, Context, ElementId,
+    FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, SharedString, Styled,
+    Window, canvas, div, ease_out_quint, point, prelude::*, px, rgb, rgba,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::motion::fade_in;
 use crate::settings::expand_home;
 use crate::settings_window::read_settings_file;
 use crate::text::{render_message, section_label};
@@ -48,6 +47,9 @@ const TOGGLE_SIZE: f32 = 22.0;
 const CHEVRON_SIZE: f32 = 10.0;
 /// The width of the chevron's line.
 const CHEVRON_STROKE: f32 = 1.5;
+/// The chevron's three points, pointing right, in a box CHEVRON_SIZE wide: a
+/// right angle whose tip is at the box's middle.
+const CHEVRON_POINTS: [(f32, f32); 3] = [(3.5, 2.0), (6.5, 5.0), (3.5, 8.0)];
 /// The width of a family's summary at its row's right.
 const SUMMARY_WIDTH: f32 = 170.0;
 /// The width of a part's size.
@@ -61,6 +63,9 @@ const PARTS_INDENT: f32 = 42.0;
 const CARD_INSET: f32 = 14.0;
 /// The radius of the corners of a family's parts.
 const PARTS_RADIUS: f32 = 10.0;
+/// The width of the lines of a family's parts: their box's border, and the
+/// line between two parts.
+const PARTS_LINE: f32 = 1.0;
 /// The size of a family's name.
 const FAMILY_NAME_SIZE: f32 = 13.0;
 /// The bytes in a kilobyte, as disks count them.
@@ -389,6 +394,10 @@ pub struct LibraryView {
     catalog: Result<Catalog, String>,
     /// Whether each family, by its place in the catalog, shows its parts.
     expanded: Vec<bool>,
+    /// The family whose card opened or closed last, by its place in the
+    /// catalog: its chevron turns, and its parts grow or shrink. None once
+    /// the tab hides, so that no card turns again when it shows.
+    turned: Option<usize>,
     /// The folder under which the parts' files lie, if one is known.
     folder: Option<PathBuf>,
     /// What of each part lies on disk, by its family and its place.
@@ -412,6 +421,7 @@ impl LibraryView {
         let mut library = LibraryView {
             catalog,
             expanded,
+            turned: None,
             folder,
             disk: Vec::new(),
         };
@@ -422,6 +432,12 @@ impl LibraryView {
     /// Returns the models folder, if one is known.
     pub fn folder(&self) -> Option<&Path> {
         self.folder.as_deref()
+    }
+
+    /// Settles the cards: none turns, so that the card that opened or closed
+    /// last does not turn again when the tab shows again.
+    pub fn settle_cards(&mut self) {
+        self.turned = None;
     }
 
     /// Reads again what of each part lies in the models folder.
@@ -456,16 +472,42 @@ impl LibraryView {
     }
 }
 
-/// Paints a chevron in `bounds`, in `color`: pointing right, or down when
-/// `open`.
-fn paint_chevron(bounds: Bounds<Pixels>, open: bool, color: Hsla, window: &mut Window) {
-    // The chevron's three points in a box CHEVRON_SIZE wide: a right angle
-    // whose tip is at the box's middle.
-    let points: [(f32, f32); 3] = if open {
-        [(2.0, 3.5), (5.0, 6.5), (8.0, 3.5)]
-    } else {
-        [(3.5, 2.0), (6.5, 5.0), (3.5, 8.0)]
-    };
+/// Returns the height of the box of a family's `count` parts: their rows, and
+/// the lines between and around them.
+fn find_parts_height(count: usize) -> f32 {
+    count as f32 * PART_ROW_HEIGHT + (count + 1) as f32 * PARTS_LINE
+}
+
+/// Returns the chevron's three points in its box, turned clockwise by `turn`
+/// of a quarter turn: at 0 it points right, at 1 down.
+fn list_chevron_points(turn: f32) -> [(f32, f32); 3] {
+    let (sin, cos) = (turn * std::f32::consts::FRAC_PI_2).sin_cos();
+    let middle = CHEVRON_SIZE / 2.0;
+    CHEVRON_POINTS.map(|(left, top)| {
+        let (right_of, below) = (left - middle, top - middle);
+        (
+            middle + right_of * cos - below * sin,
+            middle + right_of * sin + below * cos,
+        )
+    })
+}
+
+/// Returns a card's chevron, turned by `turn` of a quarter turn: at 0 it
+/// points right, at 1 down.
+fn render_chevron(turn: f32) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            paint_chevron(bounds, turn, rgb(theme::INK_SECONDARY).into(), window);
+        },
+    )
+    .size(px(CHEVRON_SIZE))
+}
+
+/// Paints a chevron in `bounds`, in `color`, turned by `turn` of a quarter
+/// turn: at 0 it points right, at 1 down.
+fn paint_chevron(bounds: Bounds<Pixels>, turn: f32, color: Hsla, window: &mut Window) {
+    let points = list_chevron_points(turn);
     let origin = bounds.center() - point(px(CHEVRON_SIZE / 2.0), px(CHEVRON_SIZE / 2.0));
     let mut path = PathBuilder::stroke(px(CHEVRON_STROKE));
     let points: Vec<_> = points
@@ -568,20 +610,33 @@ fn render_part(part: &Part, disk: PartDisk) -> impl IntoElement {
 /// Returns the card of `family`, the family at `index`: its toggle, its name
 /// and what its models do, its repositories, and its bytes on disk; with its
 /// parts under them when `expanded`. A click on the toggle shows or hides
-/// the parts, through `library_of`, the tab's state in `V`.
+/// the parts, through `library_of`, the tab's state in `V`. The card that
+/// opened or closed last turns its chevron and grows or shrinks over
+/// FADE_IN.
 fn render_family<V: 'static>(
     (index, family): (usize, &Family),
     (library, expanded): (&LibraryView, bool),
     library_of: fn(&mut V) -> &mut LibraryView,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    let chevron = canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            paint_chevron(bounds, expanded, rgb(theme::INK_SECONDARY).into(), window);
-        },
-    )
-    .size(px(CHEVRON_SIZE));
+    let turning = library.turned == Some(index);
+    // The chevron's turn when the card is still: 1 points down, open.
+    let still = if expanded { 1.0 } else { 0.0 };
+    let chevron = div().flex_none().size(px(CHEVRON_SIZE));
+    let chevron = if turning {
+        chevron
+            .with_animation(
+                ElementId::Name(format!("library-chevron-{index}-{expanded}").into()),
+                Animation::new(theme::FADE_IN).with_easing(ease_out_quint()),
+                move |frame, share| {
+                    let turn = (1.0 - still) + (2.0 * still - 1.0) * share;
+                    frame.child(render_chevron(turn))
+                },
+            )
+            .into_any_element()
+    } else {
+        chevron.child(render_chevron(still)).into_any_element()
+    };
     let toggle = div()
         .id(("library-toggle", index))
         .flex_none()
@@ -596,6 +651,7 @@ fn render_family<V: 'static>(
             let library = library_of(view);
             if let Some(shown) = library.expanded.get_mut(index) {
                 *shown = !*shown;
+                library.turned = Some(index);
             }
             cx.notify();
         }));
@@ -657,29 +713,52 @@ fn render_family<V: 'static>(
                 .text_color(rgb(theme::INK_SECONDARY))
                 .child(summary),
         );
-    let parts = expanded.then(|| {
+    // A closing card keeps its parts while they shrink.
+    let parts = (expanded || turning).then(|| {
         let last = family.parts.len().saturating_sub(1);
         let rows = family.parts.iter().enumerate().map(|(place, part)| {
             div()
                 .when(place < last, |row| {
-                    row.border_b_1().border_color(rgba(theme::HAIRLINE))
+                    row.border_b(px(PARTS_LINE))
+                        .border_color(rgba(theme::HAIRLINE))
                 })
                 .child(render_part(part, library.find_disk(index, place)))
         });
-        fade_in(
+        let parts = div().pb(px(CARD_INSET)).child(
             div()
                 .ml(px(PARTS_INDENT))
                 .mr(px(CARD_INSET))
-                .mb(px(CARD_INSET))
                 .rounded(px(PARTS_RADIUS))
                 .bg(rgb(theme::GROUND))
-                .border_1()
+                .border(px(PARTS_LINE))
                 .border_color(rgba(theme::HAIRLINE))
                 .flex()
                 .flex_col()
                 .children(rows),
-            ("library-parts", index),
-        )
+        );
+        if !turning {
+            return parts.into_any_element();
+        }
+        // The parts grow from nothing as the card opens, and shrink to
+        // nothing as it closes, fading as they go; open, they take their
+        // own height again.
+        let height = find_parts_height(family.parts.len()) + CARD_INSET;
+        div()
+            .overflow_hidden()
+            .child(parts)
+            .with_animation(
+                ElementId::Name(format!("library-parts-{index}-{expanded}").into()),
+                Animation::new(theme::FADE_IN).with_easing(ease_out_quint()),
+                move |frame, share| {
+                    let shown = if expanded { share } else { 1.0 - share };
+                    if shown >= 1.0 {
+                        frame
+                    } else {
+                        frame.h(px(height * shown)).opacity(shown)
+                    }
+                },
+            )
+            .into_any_element()
     });
     div()
         .flex_none()
@@ -768,6 +847,24 @@ pub fn render_library<V: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The chevron points right with no turn, and down after a quarter turn:
+    /// its three points turned about its box's middle.
+    #[test]
+    fn the_chevron_turns_from_right_to_down() {
+        /// How far a turned point may lie from where it should, for the
+        /// rounding of the sine and cosine.
+        const SLACK: f32 = 1e-5;
+        /// The chevron's three points when it points down.
+        const DOWN: [(f32, f32); 3] = [(8.0, 3.5), (5.0, 6.5), (2.0, 3.5)];
+        let near = |found: [(f32, f32); 3], wanted: [(f32, f32); 3]| {
+            found.iter().zip(&wanted).all(|(found, wanted)| {
+                (found.0 - wanted.0).abs() < SLACK && (found.1 - wanted.1).abs() < SLACK
+            })
+        };
+        assert!(near(list_chevron_points(0.0), CHEVRON_POINTS));
+        assert!(near(list_chevron_points(1.0), DOWN));
+    }
 
     /// The catalog reads, each family has parts, and a part's name is unique
     /// in its family.

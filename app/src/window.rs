@@ -564,6 +564,9 @@ impl MainWindow {
                     .font_weight(FontWeight::MEDIUM)
                     .child(tab.name())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if this.tab != tab {
+                            this.library.settle_cards();
+                        }
                         this.tab = tab;
                         // The Library reads the disk again each time it shows.
                         if tab == Tab::Library {
