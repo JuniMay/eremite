@@ -249,9 +249,11 @@ the pointer is on it.
 
 ## Settings
 
-The footer's Settings opens the Settings window, or brings it forward. Its
-Server page shows the server's settings from the settings file that the app
-reads (`docs/server.md`, Settings), in four groups:
+The footer's Settings opens the Settings window, or brings it forward. It
+edits the server's settings in the settings file that the app reads
+(`docs/server.md`, Settings). A toolbar at its top holds a button for each
+page, an icon over its name; a click shows the page, and the title row and
+the window's title name it. The Server page holds four groups:
 
 - Serving: the address, the port and the API key file;
 - Memory: the memory for all models and the reserve for other programs, in
@@ -262,17 +264,24 @@ reads (`docs/server.md`, Settings), in four groups:
 - Waits: the longest wait for the GPU and the longest step of a request, in
   seconds, and the most requests that wait for one model.
 
+The Search page holds two:
+
+- SearXNG: its folder, its socket, and the seconds without a search after
+  which it stops;
+- Web tool: the seconds that each fetch, search and check may take; the
+  seconds without a web call after which the tool forgets a session's pages;
+  and the folder of its turn counters.
+
 Each field saves its setting to the file when its editing ends: at Return,
 or when the focus leaves it, as when another field or the page takes a
-click. The file keeps its other keys in their order. An empty field removes
-its key, so that the server's default holds, and shows "default"; a port
-cannot be empty. A text that does not read as its setting, such as a number
-past the server's range or an address that is not IPv4 or localhost, turns
-its field's outline red, says at the page's top what it must be, and saves
-nothing. The server reads the file when it starts: Restart server, at the
-window's foot, stops the server and starts it again, or starts it when it
-does not run, and the window follows the address and key that the settings
-file gives then.
+click. The file keeps its other keys in their order. An empty field removes its key, so that the server's default
+holds, and shows "default"; a port cannot be empty. A text that does not
+read as its setting, such as a number past the server's range or an address
+that is not IPv4 or localhost, turns its field's outline red, says at the
+page's top what it must be, and saves nothing. The server reads the file
+when it starts: Restart server, at the window's foot, stops the server and
+starts it again, or starts it when it does not run, and the window follows the
+address and key that the settings file gives then.
 
 A text field edits one line. The arrows move the caret, and with Shift they
 select; Command with the arrows, Home and End go to the ends; Command A, C,

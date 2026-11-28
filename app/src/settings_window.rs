@@ -1,9 +1,12 @@
 //! The Settings window: the server's settings from its settings file, each
-//! saved to the file when its field is done. Its Server page holds where the
-//! server listens, its memory, its saved states and its waits. A setting left
-//! empty leaves the server's own default. The server reads the file when it
-//! starts, which Restart server at the window's foot asks of the main window.
+//! saved to the file when its control is done. A toolbar at the window's top
+//! chooses the page: Server holds where the server listens, its memory, its
+//! saved states and its waits; Search holds SearXNG and the web tool. A
+//! setting left empty leaves the server's own default. The server reads the
+//! file when it starts, which Restart server at the window's foot asks of the
+//! main window.
 
+mod search_page;
 mod server_page;
 
 use std::net::Ipv4Addr;
@@ -11,12 +14,13 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle, FontWeight,
-    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, rgb, rgba,
-    size,
+    Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Render, SharedString, Styled,
+    Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
+    canvas, div, fill, point, prelude::*, px, rgb, rgba, size, transparent_black,
 };
 use serde_json::{Map, Value};
 
+use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
 use crate::server_card::render_card_button;
 use crate::text::render_message;
 use crate::text_field::{TextField, TextFieldEvent};
@@ -24,9 +28,40 @@ use crate::theme;
 use crate::window::MainWindow;
 
 /// The window's first width.
-const WINDOW_WIDTH: f32 = 640.0;
+const WINDOW_WIDTH: f32 = 760.0;
 /// The window's first height: room for the Server page's groups.
-const WINDOW_HEIGHT: f32 = 620.0;
+const WINDOW_HEIGHT: f32 = 680.0;
+/// The height of the title row at the window's top, which holds the window's
+/// buttons and the page's name.
+const TITLE_ROW_HEIGHT: f32 = 28.0;
+/// The top of the window's buttons, which centers them in the title row.
+const WINDOW_BUTTONS_TOP: f32 = 7.0;
+/// The size of the page's name in the title row.
+const TITLE_SIZE: f32 = 13.0;
+/// The width of a page's button in the toolbar.
+const PAGE_BUTTON_WIDTH: f32 = 72.0;
+/// The height of a page's button.
+const PAGE_BUTTON_HEIGHT: f32 = 44.0;
+/// The radius of a page button's corners.
+const PAGE_BUTTON_RADIUS: f32 = 8.0;
+/// The gap between two page buttons.
+const PAGE_BUTTON_GAP: f32 = 4.0;
+/// The space under the page buttons, above the toolbar's foot.
+const TOOLBAR_FOOT: f32 = 4.0;
+/// The size of a page button's label.
+const PAGE_LABEL_SIZE: f32 = 11.0;
+/// The height of a page button's label line: about the label's size, so
+/// that the icon and the label keep even margins in the button.
+const PAGE_LABEL_LINE: f32 = 13.0;
+/// The gap between a page button's icon and its label.
+const PAGE_LABEL_GAP: f32 = 3.0;
+/// The black, at a low alpha, laid over the toolbar's ground behind the page
+/// that shows.
+const CHOSEN_PAGE_SHADE: u32 = 0x0000000F;
+/// The size of a page's icon, which its shapes' points measure.
+const ICON_SIZE: f32 = 20.0;
+/// The width of an icon's lines.
+const ICON_STROKE: f32 = 1.4;
 /// The height of a setting's row.
 const ROW_HEIGHT: f32 = 32.0;
 /// The radius of a group's corners.
@@ -35,6 +70,19 @@ const GROUP_RADIUS: f32 = 10.0;
 const UNIT_WIDTH: f32 = 30.0;
 /// What an empty field shows: the server's own default holds.
 const DEFAULT_PLACEHOLDER: &str = "default";
+
+/// The most GiB that the server takes for a memory setting.
+const MOST_MEMORY_GIB: f64 = 1024.0;
+/// The fewest GiB that the server takes for the reserve.
+const LEAST_RESERVE_GIB: f64 = 2.0;
+/// The most GiB of the SSD that the server takes for saved states.
+const MOST_STATE_DISK_GIB: f64 = 65536.0;
+/// The most tokens that a context holds, and so a setting of tokens.
+const MOST_TOKENS: f64 = 1048576.0;
+/// The most requests that the server takes for a count of them.
+const MOST_COUNT: f64 = 65536.0;
+/// The most seconds that the server takes for a time.
+const MOST_SECONDS: f64 = 1e6;
 
 /// What a setting holds, which says how its text reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,8 +107,8 @@ enum SettingKind {
 }
 
 impl SettingKind {
-    /// Returns the width of the field of a setting of the kind.
-    fn find_field_width(self) -> f32 {
+    /// Returns the width of the control of a setting of the kind.
+    fn find_control_width(self) -> f32 {
         /// The width of a field of text.
         const TEXT_WIDTH: f32 = 150.0;
         /// The width of a field of a path.
@@ -78,7 +126,7 @@ impl SettingKind {
     }
 }
 
-/// A setting on the Server page.
+/// A setting on a page.
 struct SettingSpec {
     /// The group that holds it.
     group: &'static str,
@@ -92,18 +140,103 @@ struct SettingSpec {
     kind: SettingKind,
 }
 
-/// The most GiB that the server takes for a memory setting.
-const MOST_MEMORY_GIB: f64 = 1024.0;
-/// The fewest GiB that the server takes for the reserve.
-const LEAST_RESERVE_GIB: f64 = 2.0;
-/// The most GiB of the SSD that the server takes for saved states.
-const MOST_STATE_DISK_GIB: f64 = 65536.0;
-/// The most tokens that a context holds, and so a setting of tokens.
-const MOST_TOKENS: f64 = 1048576.0;
-/// The most requests that the server takes for a count of them.
-const MOST_COUNT: f64 = 65536.0;
-/// The most seconds that the server takes for a time.
-const MOST_SECONDS: f64 = 1e6;
+/// A shape of a page's icon, in points of a box ICON_SIZE wide.
+#[derive(Clone, Copy, Debug)]
+enum IconShape {
+    /// The outline of a rounded box: its left, its top, its width, its height
+    /// and its corners' radius, at the middle of its line.
+    Box(f32, f32, f32, f32, f32),
+    /// The outline of a circle: its center's left and top, and its radius, at
+    /// the middle of its line.
+    Ring(f32, f32, f32),
+    /// A filled dot: its center's left and top, and its radius.
+    Dot(f32, f32, f32),
+    /// A line through these points.
+    Line(&'static [(f32, f32)]),
+}
+
+/// A page of the Settings window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsPage {
+    /// Where the server listens, its memory, its saved states and its waits.
+    Server,
+    /// SearXNG and the web tool, which search the web for a client's agent.
+    Search,
+}
+
+/// The pages, in the toolbar's order.
+const PAGES: [SettingsPage; 2] = [SettingsPage::Server, SettingsPage::Search];
+
+impl SettingsPage {
+    /// Returns the page's name, which its button and the title row show.
+    fn name(self) -> &'static str {
+        match self {
+            SettingsPage::Server => "Server",
+            SettingsPage::Search => "Search",
+        }
+    }
+
+    /// Returns the settings that the page edits, in their groups' order.
+    fn list_settings(self) -> &'static [SettingSpec] {
+        match self {
+            SettingsPage::Server => &server_page::SERVER_SETTINGS,
+            SettingsPage::Search => &search_page::SEARCH_SETTINGS,
+        }
+    }
+
+    /// Returns the shapes of the page's icon.
+    fn list_icon_shapes(self) -> &'static [IconShape] {
+        match self {
+            SettingsPage::Server => &server_page::SERVER_ICON,
+            SettingsPage::Search => &search_page::SEARCH_ICON,
+        }
+    }
+}
+
+/// Paints `shapes`, a page's icon, in `bounds`, a box ICON_SIZE wide, in
+/// `color`, with lines ICON_STROKE wide.
+fn paint_icon(shapes: &[IconShape], bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let at = |left: f32, top: f32| bounds.origin + point(px(left), px(top));
+    // A quad's border lies inside its bounds, so a box reaches half a line
+    // past the middle of its line.
+    let half = ICON_STROKE / 2.0;
+    let paint_box = |window: &mut Window, (left, top, width, height, radius)| {
+        let outer = Bounds::new(
+            at(left - half, top - half),
+            size(px(width + ICON_STROKE), px(height + ICON_STROKE)),
+        );
+        window.paint_quad(
+            fill(outer, transparent_black())
+                .corner_radii(px(radius + half))
+                .border_widths(px(ICON_STROKE))
+                .border_color(color),
+        );
+    };
+    for shape in shapes {
+        match *shape {
+            IconShape::Box(left, top, width, height, radius) => {
+                paint_box(window, (left, top, width, height, radius));
+            }
+            IconShape::Ring(left, top, radius) => {
+                let width = radius * 2.0;
+                paint_box(window, (left - radius, top - radius, width, width, radius));
+            }
+            IconShape::Dot(left, top, radius) => {
+                let width = px(radius * 2.0);
+                let dot = Bounds::new(at(left - radius, top - radius), size(width, width));
+                window.paint_quad(fill(dot, color).corner_radii(px(radius)));
+            }
+            IconShape::Line(points) => {
+                let points: Vec<_> = points.iter().map(|&(left, top)| at(left, top)).collect();
+                let mut path = PathBuilder::stroke(px(ICON_STROKE));
+                path.add_polygon(&points, false);
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        }
+    }
+}
 
 /// Opens the Settings window on the settings file at `path`, centered on the
 /// main screen, and returns it, or None when it cannot open.
@@ -116,8 +249,9 @@ pub fn open_settings_window(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some("Settings".into()),
-            ..TitlebarOptions::default()
+            title: Some(PAGES[0].name().into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(theme::TRAFFIC_LIGHT_LEFT, px(WINDOW_BUTTONS_TOP))),
         }),
         ..WindowOptions::default()
     };
@@ -232,7 +366,9 @@ struct SettingRow {
 pub struct SettingsWindow {
     /// The settings file.
     path: PathBuf,
-    /// The rows of the Server page.
+    /// The page that shows.
+    page: SettingsPage,
+    /// The rows of the page.
     rows: Vec<SettingRow>,
     /// Why the file could not be read or a setting saved, if it could not.
     trouble: Option<String>,
@@ -241,26 +377,49 @@ pub struct SettingsWindow {
     focus: FocusHandle,
     /// The app's main window, which restarts the server.
     main: WeakEntity<MainWindow>,
-    /// The subscriptions to the fields' editing.
-    _subscriptions: Vec<Subscription>,
+    /// The subscriptions to the editing of the page's fields.
+    fields: Vec<Subscription>,
 }
 
 impl SettingsWindow {
-    /// Returns the window's view of the settings file at `path`, in `window`.
-    /// Its Restart server asks `main`, the app's main window.
+    /// Returns the window's view of the settings file at `path`, in `window`,
+    /// on its first page. Its Restart server asks `main`, the app's main
+    /// window.
     pub fn new(
         path: PathBuf,
         main: WeakEntity<MainWindow>,
         window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) -> Self {
-        let (settings, trouble) = match read_settings_file(&path) {
-            Ok(settings) => (settings, None),
-            Err(trouble) => (Map::new(), Some(trouble)),
+        let mut view = SettingsWindow {
+            path,
+            page: PAGES[0],
+            rows: Vec::new(),
+            trouble: None,
+            focus: cx.focus_handle(),
+            main,
+            fields: Vec::new(),
         };
-        let mut rows = Vec::new();
-        let mut subscriptions = Vec::new();
-        for spec in &server_page::SERVER_SETTINGS {
+        view.build_rows(window, cx);
+        view
+    }
+
+    /// Builds the rows of the page that shows, from the settings file as it
+    /// is now.
+    fn build_rows(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
+        let settings = match read_settings_file(&self.path) {
+            Ok(settings) => {
+                self.trouble = None;
+                settings
+            }
+            Err(trouble) => {
+                self.trouble = Some(trouble);
+                Map::new()
+            }
+        };
+        self.rows.clear();
+        self.fields.clear();
+        for spec in self.page.list_settings() {
             let text = settings.get(spec.key).map(write_setting_text);
             let field = cx.new(|cx| {
                 let field = TextField::new(
@@ -277,21 +436,31 @@ impl SettingsWindow {
                     SettingKind::Host => field,
                 }
             });
-            subscriptions.push(cx.subscribe(&field, move |view, field, event, cx| {
-                if let TextFieldEvent::Committed(text) = event {
-                    view.save_field(spec, &field, text, cx);
-                }
-            }));
-            rows.push(SettingRow { spec, field });
+            self.fields
+                .push(cx.subscribe(&field, move |view, field, event, cx| {
+                    if let TextFieldEvent::Committed(text) = event {
+                        view.save_field(spec, &field, text, cx);
+                    }
+                }));
+            self.rows.push(SettingRow { spec, field });
         }
-        SettingsWindow {
-            path,
-            rows,
-            trouble,
-            focus: cx.focus_handle(),
-            main,
-            _subscriptions: subscriptions,
+    }
+
+    /// Shows `page`, with its rows from the settings file as it is now and its
+    /// name as the window's title.
+    fn show_page(
+        &mut self,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        if page == self.page {
+            return;
         }
+        self.page = page;
+        window.set_window_title(page.name());
+        self.build_rows(window, cx);
+        cx.notify();
     }
 
     /// Saves the text of the field of `spec`, `text`, when it reads right,
@@ -304,9 +473,9 @@ impl SettingsWindow {
         cx: &mut Context<SettingsWindow>,
     ) {
         let saved = read_setting_text(spec.kind, text)
-            .and_then(|value| save_setting(&self.path, spec.key, value).map(|()| true));
+            .and_then(|value| save_setting(&self.path, spec.key, value));
         let wrong = match saved {
-            Ok(_) => {
+            Ok(()) => {
                 self.trouble = None;
                 false
             }
@@ -321,12 +490,40 @@ impl SettingsWindow {
 
     /// Returns the rows of `group`, in a white group of rows.
     fn render_group(&self, group: &'static str) -> impl IntoElement {
-        let rows: Vec<&SettingRow> = self
-            .rows
-            .iter()
-            .filter(|row| row.spec.group == group)
+        let indexes: Vec<usize> = (0..self.rows.len())
+            .filter(|&index| self.rows[index].spec.group == group)
             .collect();
-        let last = rows.len().saturating_sub(1);
+        let last = indexes.len().saturating_sub(1);
+        let mut lines = Vec::new();
+        for (place, &index) in indexes.iter().enumerate() {
+            let row = &self.rows[index];
+            lines.push(
+                div()
+                    .h(px(ROW_HEIGHT))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(place < last, |line| {
+                        line.border_b_1().border_color(rgba(theme::HAIRLINE))
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(row.spec.label))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(row.spec.kind.find_control_width()))
+                            .child(row.field.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(UNIT_WIDTH))
+                            .text_size(theme::SMALL_TEXT_SIZE)
+                            .text_color(rgb(theme::INK_TERTIARY))
+                            .child(row.spec.unit),
+                    ),
+            );
+        }
         div()
             .flex()
             .flex_col()
@@ -347,40 +544,95 @@ impl SettingsWindow {
                     .bg(rgb(theme::GROUND))
                     .border_1()
                     .border_color(rgba(theme::HAIRLINE))
-                    .children(rows.into_iter().enumerate().map(|(index, row)| {
-                        div()
-                            .h(px(ROW_HEIGHT))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .when(index < last, |line| {
-                                line.border_b_1().border_color(rgba(theme::HAIRLINE))
-                            })
-                            .child(div().flex_1().min_w_0().truncate().child(row.spec.label))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(row.spec.kind.find_field_width()))
-                                    .child(row.field.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(UNIT_WIDTH))
-                                    .text_size(theme::SMALL_TEXT_SIZE)
-                                    .text_color(rgb(theme::INK_TERTIARY))
-                                    .child(row.spec.unit),
-                            )
-                    })),
+                    .children(lines),
+            )
+    }
+
+    /// Returns the toolbar: the title row with the page's name, and a button
+    /// for each page, the one that shows in the accent.
+    fn render_toolbar(&self, cx: &mut Context<SettingsWindow>) -> impl IntoElement {
+        let ground = theme::GROUND;
+        let shaded = lay_over(CHOSEN_PAGE_SHADE, ground);
+        let looks = (
+            ChoiceLook {
+                ground,
+                outline: ground,
+                ink: theme::INK_SECONDARY,
+            },
+            ChoiceLook {
+                ground: shaded,
+                outline: shaded,
+                ink: theme::ACCENT,
+            },
+        );
+        let buttons = PAGES.iter().enumerate().map(|(index, &page)| {
+            let shapes = page.list_icon_shapes();
+            // The icon takes the button's ink, which fades when it is chosen.
+            let icon = canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let color = window.text_style().color;
+                    paint_icon(shapes, bounds, color, window);
+                },
+            )
+            .size(px(ICON_SIZE));
+            let button = div()
+                .id(("settings-page", index))
+                .w(px(PAGE_BUTTON_WIDTH))
+                .h(px(PAGE_BUTTON_HEIGHT))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(PAGE_LABEL_GAP))
+                .rounded(px(PAGE_BUTTON_RADIUS))
+                .text_size(px(PAGE_LABEL_SIZE))
+                .line_height(px(PAGE_LABEL_LINE))
+                .font_weight(FontWeight::MEDIUM)
+                .child(icon)
+                .child(page.name())
+                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                    view.show_page(page, window, cx);
+                }));
+            show_choice(
+                button,
+                ("chosen-settings-page", index),
+                page == self.page,
+                looks,
+            )
+        });
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .pb(px(TOOLBAR_FOOT))
+            .bg(rgb(ground))
+            .border_b_1()
+            .border_color(rgba(theme::HAIRLINE))
+            .child(
+                div()
+                    .h(px(TITLE_ROW_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(TITLE_SIZE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.page.name()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .gap(px(PAGE_BUTTON_GAP))
+                    .children(buttons),
             )
     }
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _: &mut Window, _: &mut Context<SettingsWindow>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<SettingsWindow>) -> impl IntoElement {
         let mut groups: Vec<&'static str> = Vec::new();
-        for spec in &server_page::SERVER_SETTINGS {
+        for spec in self.page.list_settings() {
             if !groups.contains(&spec.group) {
                 groups.push(spec.group);
             }
@@ -393,8 +645,13 @@ impl Render for SettingsWindow {
                 .child(SharedString::from(trouble.clone()))
                 .into_any_element()
         });
+        let groups: Vec<AnyElement> = groups
+            .into_iter()
+            .map(|group| self.render_group(group).into_any_element())
+            .collect();
+        let shown = PAGES.iter().position(|&page| page == self.page);
         let page = div()
-            .id("settings")
+            .id(("settings-view", shown.unwrap_or_default()))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -403,7 +660,7 @@ impl Render for SettingsWindow {
             .gap(theme::GAP)
             .p(theme::MARGIN)
             .children(trouble)
-            .children(groups.into_iter().map(|group| self.render_group(group)))
+            .children(groups)
             .when(self.rows.is_empty(), |page| {
                 page.child(render_message("No settings".into()))
             });
@@ -421,7 +678,11 @@ impl Render for SettingsWindow {
             .bg(rgb(theme::PANEL))
             .text_color(rgb(theme::INK))
             .text_size(theme::TEXT_SIZE)
-            .child(page)
+            .child(self.render_toolbar(cx))
+            .child(fade_in(
+                page,
+                ("settings-page-fade", shown.unwrap_or_default()),
+            ))
             .child(
                 div()
                     .h(theme::FOOTER_HEIGHT)
