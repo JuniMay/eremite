@@ -13,19 +13,20 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle, FontWeight,
-    Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Render, SharedString, Styled,
-    Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
-    canvas, div, fill, point, prelude::*, px, rgb, rgba, size, transparent_black,
+    AnyElement, App, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, FocusHandle,
+    FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Render, SharedString,
+    Styled, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle,
+    WindowOptions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size, transparent_black,
 };
 use serde_json::{Map, Value};
 
+use crate::feed::{Kind, ServedModel};
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
 use crate::server_card::render_card_button;
 use crate::text::render_message;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme;
-use crate::window::MainWindow;
+use crate::window::{MainWindow, list_toggle_looks};
 
 /// The window's first width.
 const WINDOW_WIDTH: f32 = 760.0;
@@ -68,6 +69,8 @@ const ROW_HEIGHT: f32 = 32.0;
 const GROUP_RADIUS: f32 = 10.0;
 /// The width of the label of a field's unit.
 const UNIT_WIDTH: f32 = 30.0;
+/// The height of a choice's chip.
+const CHIP_HEIGHT: f32 = 22.0;
 /// What an empty field shows: the server's own default holds.
 const DEFAULT_PLACEHOLDER: &str = "default";
 
@@ -104,6 +107,12 @@ enum SettingKind {
     },
     /// A number of seconds: more than 0, and at most MOST_SECONDS.
     Seconds,
+    /// The id of a served decision model, chosen from chips; none leaves the
+    /// server's own choice.
+    DecisionModel {
+        /// What the chip of none says.
+        none: &'static str,
+    },
 }
 
 impl SettingKind {
@@ -111,7 +120,7 @@ impl SettingKind {
     fn find_control_width(self) -> f32 {
         /// The width of a field of text.
         const TEXT_WIDTH: f32 = 150.0;
-        /// The width of a field of a path.
+        /// The width of a field of a path, and of a row of chips.
         const PATH_WIDTH: f32 = 240.0;
         /// The width of a field of a port.
         const PORT_WIDTH: f32 = 80.0;
@@ -119,7 +128,7 @@ impl SettingKind {
         const NUMBER_WIDTH: f32 = 72.0;
         match self {
             SettingKind::Host => TEXT_WIDTH,
-            SettingKind::Path => PATH_WIDTH,
+            SettingKind::Path | SettingKind::DecisionModel { .. } => PATH_WIDTH,
             SettingKind::Port => PORT_WIDTH,
             SettingKind::Number { .. } | SettingKind::Seconds => NUMBER_WIDTH,
         }
@@ -329,7 +338,9 @@ fn read_setting_text(kind: SettingKind, text: &str) -> Result<Option<Value>, Str
             _ => Err("a port from 1 to 65535".into()),
         },
         _ if text.is_empty() => Ok(None),
-        SettingKind::Path => Ok(Some(Value::String(text.to_string()))),
+        SettingKind::Path | SettingKind::DecisionModel { .. } => {
+            Ok(Some(Value::String(text.to_string())))
+        }
         SettingKind::Host => {
             if text != "localhost" && text.parse::<Ipv4Addr>().is_err() {
                 return Err("an IPv4 address, or localhost".into());
@@ -354,12 +365,38 @@ fn read_setting_text(kind: SettingKind, text: &str) -> Result<Option<Value>, Str
     }
 }
 
-/// A setting's row on screen: its spec and its field.
+/// Returns the choices of a setting that names a served decision model: none
+/// first, then each decision model among `served`, then `chosen`, the file's
+/// choice, when `served` does not hold it.
+fn list_model_choices(served: &[ServedModel], chosen: &Option<String>) -> Vec<Option<String>> {
+    let mut choices: Vec<Option<String>> = vec![None];
+    choices.extend(
+        served
+            .iter()
+            .filter(|model| model.kind == Kind::Decision)
+            .map(|model| Some(model.id.clone())),
+    );
+    if !choices.contains(chosen) {
+        choices.push(chosen.clone());
+    }
+    choices
+}
+
+/// What edits a row's setting.
+enum Control {
+    /// A field of text.
+    Field(Entity<TextField>),
+    /// A row of chips, one for each choice, with the choice that the file
+    /// gives, if it gives one.
+    Chips(Option<String>),
+}
+
+/// A setting's row on screen: its spec and what edits it.
 struct SettingRow {
     /// The setting.
     spec: &'static SettingSpec,
-    /// Its field.
-    field: Entity<TextField>,
+    /// What edits it.
+    control: Control,
 }
 
 /// The Settings window's view.
@@ -375,10 +412,14 @@ pub struct SettingsWindow {
     /// The window's own focus, which a click outside the fields takes, so
     /// that a field's editing ends.
     focus: FocusHandle,
-    /// The app's main window, which restarts the server.
+    /// The app's main window, which restarts the server and knows the models
+    /// that it serves.
     main: WeakEntity<MainWindow>,
     /// The subscriptions to the editing of the page's fields.
     fields: Vec<Subscription>,
+    /// The subscription to the main window's changes, which may change the
+    /// served models that chips offer.
+    _main_changes: Option<Subscription>,
 }
 
 impl SettingsWindow {
@@ -391,6 +432,9 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) -> Self {
+        let main_changes = main
+            .upgrade()
+            .map(|main| cx.observe(&main, |_, _, cx| cx.notify()));
         let mut view = SettingsWindow {
             path,
             page: PAGES[0],
@@ -399,6 +443,7 @@ impl SettingsWindow {
             focus: cx.focus_handle(),
             main,
             fields: Vec::new(),
+            _main_changes: main_changes,
         };
         view.build_rows(window, cx);
         view
@@ -421,6 +466,11 @@ impl SettingsWindow {
         self.fields.clear();
         for spec in self.page.list_settings() {
             let text = settings.get(spec.key).map(write_setting_text);
+            if let SettingKind::DecisionModel { .. } = spec.kind {
+                let control = Control::Chips(text);
+                self.rows.push(SettingRow { spec, control });
+                continue;
+            }
             let field = cx.new(|cx| {
                 let field = TextField::new(
                     text.as_deref().unwrap_or(""),
@@ -433,7 +483,7 @@ impl SettingsWindow {
                     SettingKind::Port | SettingKind::Number { .. } | SettingKind::Seconds => {
                         field.right_aligned()
                     }
-                    SettingKind::Host => field,
+                    SettingKind::Host | SettingKind::DecisionModel { .. } => field,
                 }
             });
             self.fields
@@ -442,7 +492,8 @@ impl SettingsWindow {
                         view.save_field(spec, &field, text, cx);
                     }
                 }));
-            self.rows.push(SettingRow { spec, field });
+            let control = Control::Field(field);
+            self.rows.push(SettingRow { spec, control });
         }
     }
 
@@ -488,8 +539,70 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// Saves `choice`, chosen from the chips of the row at `index`, as its
+    /// setting; None leaves the server's own choice.
+    fn save_choice(
+        &mut self,
+        index: usize,
+        choice: Option<String>,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        let spec = self.rows[index].spec;
+        match save_setting(&self.path, spec.key, choice.clone().map(Value::String)) {
+            Ok(()) => {
+                self.trouble = None;
+                self.rows[index].control = Control::Chips(choice);
+            }
+            Err(why) => self.trouble = Some(format!("{}: {why}", spec.label)),
+        }
+        cx.notify();
+    }
+
+    /// Returns the chips of the row at `index`, which names a served decision
+    /// model: one for none, which says `none`, one for each decision model
+    /// that the server serves, and one for `chosen`, the file's choice, when
+    /// the server does not serve it now.
+    fn render_model_choices(
+        &self,
+        index: usize,
+        (none, chosen): (&'static str, &Option<String>),
+        cx: &mut Context<SettingsWindow>,
+    ) -> impl IntoElement {
+        let choices = match self.main.upgrade() {
+            Some(main) => list_model_choices(main.read(cx).list_served_models(), chosen),
+            None => list_model_choices(&[], chosen),
+        };
+        let looks = list_toggle_looks();
+        let chips = choices.into_iter().enumerate().map(|(place, choice)| {
+            let picked = choice == *chosen;
+            let label = SharedString::from(choice.clone().unwrap_or_else(|| none.to_string()));
+            let chip = div()
+                .id(ElementId::Name(format!("choice-{index}-{place}").into()))
+                .flex_none()
+                .h(px(CHIP_HEIGHT))
+                .px_2p5()
+                .flex()
+                .items_center()
+                .rounded_full()
+                .border_1()
+                .text_size(theme::SMALL_TEXT_SIZE)
+                .font_weight(FontWeight::MEDIUM)
+                .child(label)
+                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    view.save_choice(index, choice.clone(), cx);
+                }));
+            let id = ElementId::Name(format!("chosen-choice-{index}-{place}").into());
+            show_choice(chip, id, picked, looks)
+        });
+        div().flex().justify_end().gap_1p5().children(chips)
+    }
+
     /// Returns the rows of `group`, in a white group of rows.
-    fn render_group(&self, group: &'static str) -> impl IntoElement {
+    fn render_group(
+        &self,
+        group: &'static str,
+        cx: &mut Context<SettingsWindow>,
+    ) -> impl IntoElement {
         let indexes: Vec<usize> = (0..self.rows.len())
             .filter(|&index| self.rows[index].spec.group == group)
             .collect();
@@ -497,6 +610,13 @@ impl SettingsWindow {
         let mut lines = Vec::new();
         for (place, &index) in indexes.iter().enumerate() {
             let row = &self.rows[index];
+            let control: AnyElement = match (&row.control, row.spec.kind) {
+                (Control::Field(field), _) => field.clone().into_any_element(),
+                (Control::Chips(chosen), SettingKind::DecisionModel { none }) => self
+                    .render_model_choices(index, (none, chosen), cx)
+                    .into_any_element(),
+                (Control::Chips(_), _) => div().into_any_element(),
+            };
             lines.push(
                 div()
                     .h(px(ROW_HEIGHT))
@@ -512,7 +632,7 @@ impl SettingsWindow {
                         div()
                             .flex_none()
                             .w(px(row.spec.kind.find_control_width()))
-                            .child(row.field.clone()),
+                            .child(control),
                     )
                     .child(
                         div()
@@ -647,7 +767,7 @@ impl Render for SettingsWindow {
         });
         let groups: Vec<AnyElement> = groups
             .into_iter()
-            .map(|group| self.render_group(group).into_any_element())
+            .map(|group| self.render_group(group, cx).into_any_element())
             .collect();
         let shown = PAGES.iter().position(|&page| page == self.page);
         let page = div()
@@ -743,6 +863,31 @@ mod tests {
         assert_eq!(read_setting_text(SettingKind::Path, "  "), Ok(None));
         assert_eq!(write_setting_text(&Value::from("~/states")), "~/states");
         assert_eq!(write_setting_text(&Value::from(32)), "32");
+    }
+
+    #[test]
+    fn a_ranking_chip_stands_for_each_served_decision_model() {
+        let model = |id: &str, kind| ServedModel {
+            id: id.into(),
+            kind,
+            ..ServedModel::default()
+        };
+        let served = [
+            model("chat", Kind::Chat),
+            model("ranker", Kind::Decision),
+            model("image", Kind::Image),
+        ];
+        let none_and_ranker = [None, Some("ranker".to_string())];
+        assert_eq!(list_model_choices(&served, &None), none_and_ranker);
+        let ranker = Some("ranker".to_string());
+        assert_eq!(list_model_choices(&served, &ranker), none_and_ranker);
+        // a choice that the server does not serve now still shows, last
+        let gone = Some("gone".to_string());
+        assert_eq!(
+            list_model_choices(&served, &gone),
+            [None, ranker, gone.clone()]
+        );
+        assert_eq!(list_model_choices(&[], &gone), [None, gone]);
     }
 
     #[test]

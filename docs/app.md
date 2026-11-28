@@ -268,13 +268,16 @@ The Search page holds two:
 
 - SearXNG: its folder, its socket, and the seconds without a search after
   which it stops;
-- Web tool: the seconds that each fetch, search and check may take; the
-  seconds without a web call after which the tool forgets a session's pages;
-  and the folder of its turn counters.
+- Web tool: what ranks each query's results, a chip for SearXNG's order and
+  one for each decision model that the server serves; the seconds that each
+  fetch, search and check may take; the seconds without a web call after
+  which the tool forgets a session's pages; and the folder of its turn
+  counters.
 
 Each field saves its setting to the file when its editing ends: at Return,
 or when the focus leaves it, as when another field or the page takes a
-click. The file keeps its other keys in their order. An empty field removes its key, so that the server's default
+click. A chip saves its choice when clicked. The file keeps its other keys
+in their order. An empty field removes its key, so that the server's default
 holds, and shows "default"; a port cannot be empty. A text that does not
 read as its setting, such as a number past the server's range or an address
 that is not IPv4 or localhost, turns its field's outline red, says at the

@@ -19,7 +19,8 @@ use gpui::{
 };
 
 use crate::feed::{
-    Reading, ServerStatus, ask_session_text, ask_to_delete_session, ask_to_stop, start_feed,
+    Reading, ServedModel, ServerStatus, ask_session_text, ask_to_delete_session, ask_to_stop,
+    start_feed,
 };
 use crate::history;
 use crate::log_view::LogView;
@@ -47,7 +48,7 @@ const LOG_TAIL: usize = 200;
 
 /// Returns the colors of a button that toggles, plain and on: white inside a
 /// hairline, or in the accent's tint.
-fn list_toggle_looks() -> (ChoiceLook, ChoiceLook) {
+pub fn list_toggle_looks() -> (ChoiceLook, ChoiceLook) {
     let picked_ground = lay_over(theme::ACCENT_TINT, theme::GROUND);
     (
         ChoiceLook {
@@ -389,6 +390,14 @@ impl MainWindow {
             }
             ServerRun::Unknown | ServerRun::Starting { .. } | ServerRun::Stopping { .. } => {}
         }
+    }
+
+    /// Returns the models that the server serves, as its latest status gives
+    /// them; none before the server answered.
+    pub fn list_served_models(&self) -> &[ServedModel] {
+        self.status
+            .as_ref()
+            .map_or(&[], |status| status.models.as_slice())
     }
 
     /// Asks the server for the text of the session that the Models tab shows,
