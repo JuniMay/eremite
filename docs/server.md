@@ -130,6 +130,10 @@ the `logged` of its last answer gets only the new lines. A reader whose N is
 more than this run of the server logged gets every kept line. Without the
 terminal UI, each line also goes to stderr.
 
+`POST /v1/control/stop` asks the server to stop, as SIGINT does, and answers
+202 at once: the server saves its idle states on the SSD when `state_disk` is
+on, and ends. The desktop app's Stop server sends it.
+
 `GET /v1/models/{id}/sessions/{session}` answers with a session's text, as its
 state holds it, for the desktop app's session panel: `session`, the `tokens`
 that its state holds, the model's `context_length`, and its `messages`. A

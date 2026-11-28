@@ -337,6 +337,20 @@ async fn request_yield(body: axum::body::Bytes) -> Response {
     build_control_response(worker::start_yield(request))
 }
 
+/// Answers POST /v1/control/stop: asks the server to stop, as SIGINT does,
+/// and answers 202 at once. The server then saves its idle states and ends.
+async fn request_server_stop() -> Response {
+    engine::log("http: a client asked the server to stop");
+    worker::request_stop();
+    let answer = json!({"object": "server.stop"});
+    (
+        StatusCode::ACCEPTED,
+        [(header::CONTENT_TYPE, "application/json")],
+        answer.to_string(),
+    )
+        .into_response()
+}
+
 /// Answers POST /v1/control/resume: starts the resume that `body` names.
 async fn request_resume(body: axum::body::Bytes) -> Response {
     let request = match serde_json::from_slice::<control::ResumeRequest>(&body) {
@@ -2003,6 +2017,10 @@ fn main() {
         .route(
             "/v1/control/resume",
             post(request_resume).fallback(refuse_other_than_post),
+        )
+        .route(
+            "/v1/control/stop",
+            post(request_server_stop).fallback(refuse_other_than_post),
         )
         .route(
             "/v1/models",
