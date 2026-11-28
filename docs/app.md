@@ -121,7 +121,7 @@ History shows the speeds of the terminal UI's History, from the same samples:
 - Decoding and Prefill, in tokens per second: the mean over the "now" window,
   the recent mean and the mean since the start, of all models and, with
   several models that do not make jobs, of each one, by its dot in its color.
-- Jobs, under them when a model makes images or videos: for each such model,
+- Jobs, beside them when a model makes images or videos: for each such model,
   the images and videos that it finished in the "now" window, in the recent
   one and since the start, and its seconds per denoising step, as a mean over
   each window and since the start.
