@@ -6,25 +6,18 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, ElementId, FontWeight, Hsla,
-    IntoElement, ParentElement, PathBuilder, Pixels, SharedString, Styled, Window, canvas, div,
-    ease_out_quint, point, prelude::*, px, rgb, rgba,
+    AnyElement, Bounds, ClickEvent, Context, FontWeight, Hsla, IntoElement, ParentElement,
+    PathBuilder, Pixels, SharedString, Styled, Window, canvas, div, point, prelude::*, px, rgb,
+    rgba,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::motion::fade_in;
-use crate::server_card::render_card_button;
 use crate::settings::expand_home;
-use crate::settings_window::{read_settings_file, write_settings_file};
+use crate::settings_window::read_settings_file;
 use crate::text::{render_message, section_label};
 use crate::theme;
-use crate::tooltip::show_on_hover;
-
-/// How the Library's clicks reach the view `V` that holds it: the function
-/// that finds the tab's state in the view, and the one that starts the
-/// server again.
-pub type LibraryHooks<V> = (fn(&mut V) -> &mut LibraryView, fn(&mut V, &mut Context<V>));
 
 /// The catalog, built into the app from the repository's scripts folder.
 const CATALOG: &str = include_str!("../../scripts/models.json");
@@ -33,7 +26,7 @@ const CATALOG: &str = include_str!("../../scripts/models.json");
 const DEFAULT_MODELS_FOLDER: &str = ".local/share/eremite/models";
 /// The keys of a model's entry in the settings file that name a part's
 /// folder or file.
-const PATH_KEYS: [&str; 6] = [
+pub const PATH_KEYS: [&str; 6] = [
     "model",
     "experts",
     "text_encoder",
@@ -45,18 +38,6 @@ const PATH_KEYS: [&str; 6] = [
 const INDEX_SUFFIX: &str = ".safetensors.index.json";
 /// The width of a part's state on disk.
 const STATE_WIDTH: f32 = 110.0;
-/// The width of a switch's track.
-const SWITCH_WIDTH: f32 = 34.0;
-/// The height of a switch's track.
-const SWITCH_HEIGHT: f32 = 20.0;
-/// The size of a switch's knob.
-const KNOB_SIZE: f32 = 16.0;
-/// The space between a switch's knob and its track's end.
-const KNOB_INSET: f32 = 2.0;
-/// The track of a switch that is off: black at a low alpha.
-const SWITCH_OFF_TRACK: u32 = 0x00000026;
-/// The width of the room of a Serve switch, with its label.
-const SERVE_WIDTH: f32 = 96.0;
 /// The height of a family's row.
 const FAMILY_ROW_HEIGHT: f32 = 54.0;
 /// The height of a part's row.
@@ -105,10 +86,8 @@ pub struct Family {
 /// serves it in the settings file.
 #[derive(Clone, Debug, Deserialize)]
 pub struct CatalogModel {
-    /// The id of the part whose row holds its switch; none puts the switch on
-    /// the family's row.
-    #[serde(default)]
-    pub part: Option<String>,
+    /// Its name.
+    pub name: String,
     /// The ids of the parts that must lie on disk to serve it.
     pub needs: Vec<String>,
     /// Its entry in the settings file's models list. A path, under one of
@@ -228,7 +207,7 @@ fn match_name(pattern: &str, name: &str) -> bool {
 
 /// Returns the files under `root` that `pattern` names: names split by /,
 /// each of which may hold a *.
-fn find_files(root: &Path, pattern: &str) -> Vec<PathBuf> {
+pub fn find_files(root: &Path, pattern: &str) -> Vec<PathBuf> {
     let mut found = vec![root.to_path_buf()];
     for name in pattern.split('/') {
         let mut next = Vec::new();
@@ -403,49 +382,6 @@ fn write_home_path(path: &Path) -> String {
     }
 }
 
-/// Returns `template`, a catalog model's entry, with its paths under
-/// `models`, the models folder: a * in a path stands for the first name on
-/// disk that matches it. Fails when no file matches such a path.
-pub fn resolve_entry(
-    models: &Path,
-    template: &Map<String, Value>,
-) -> Result<Map<String, Value>, String> {
-    let mut entry = Map::new();
-    for (key, value) in template {
-        let resolved = match value.as_str() {
-            Some(path) if PATH_KEYS.contains(&key.as_str()) => {
-                let full = if path.contains('*') {
-                    let found = find_files(models, path).into_iter().next();
-                    found.ok_or_else(|| format!("no file in the models folder matches {path}"))?
-                } else {
-                    models.join(path)
-                };
-                Value::String(full.to_string_lossy().into_owned())
-            }
-            _ => value.clone(),
-        };
-        entry.insert(key.clone(), resolved);
-    }
-    Ok(entry)
-}
-
-/// Returns the checkpoint's folder of `model` under `models`, the models
-/// folder: its entry's model.
-fn find_model_folder(models: &Path, model: &CatalogModel) -> PathBuf {
-    let folder = model.entry.get("model").and_then(Value::as_str);
-    models.join(folder.unwrap_or_default())
-}
-
-/// Returns the place, in `settings`' models list, of the entry whose model is
-/// `folder`.
-fn find_entry(settings: &Map<String, Value>, folder: &Path) -> Option<usize> {
-    let entries = settings.get("models")?.as_array()?;
-    entries.iter().position(|entry| {
-        let model = entry.get("model").and_then(Value::as_str);
-        model.is_some_and(|model| expand_home(model) == folder)
-    })
-}
-
 /// The Library tab's state: the catalog, which families show their parts,
 /// the models folder, and what of each part lies in it.
 pub struct LibraryView {
@@ -455,32 +391,15 @@ pub struct LibraryView {
     expanded: Vec<bool>,
     /// The folder under which the parts' files lie, if one is known.
     folder: Option<PathBuf>,
-    /// The server's settings file, whose models list Serve edits.
-    settings: Option<PathBuf>,
     /// What of each part lies on disk, by its family and its place.
     disk: Vec<Vec<PartDisk>>,
-    /// Whether the settings file serves each model, by its family and its
-    /// place.
-    served: Vec<Vec<bool>>,
-    /// The model whose switch a first click armed, by its family and its
-    /// place: its entry holds settings that the catalog's does not.
-    armed: Option<(usize, usize)>,
-    /// Why the last Serve could not change the settings file, if it could
-    /// not.
-    trouble: Option<String>,
-    /// Whether Serve changed the settings file since the server's last
-    /// restart from the Library.
-    changed: bool,
-    /// The model whose switch moved last, by its family and its place: its
-    /// knob slides, while the others stand.
-    switched: Option<(usize, usize)>,
 }
 
 impl LibraryView {
     /// Returns the tab's state with the app's catalog, the first family's
-    /// parts shown, for the settings file at `settings`. The models folder is
-    /// `named`, which --models names, else the one that the settings file
-    /// keeps parts under, else eremite's own.
+    /// parts shown. The models folder is `named`, which --models names, else
+    /// the one that the settings file at `settings` keeps parts under, else
+    /// eremite's own.
     pub fn new(named: Option<PathBuf>, settings: Option<&Path>) -> LibraryView {
         let catalog = read_catalog();
         let count = catalog.as_ref().map_or(0, |catalog| catalog.families.len());
@@ -494,126 +413,33 @@ impl LibraryView {
             catalog,
             expanded,
             folder,
-            settings: settings.map(Path::to_path_buf),
             disk: Vec::new(),
-            served: Vec::new(),
-            armed: None,
-            trouble: None,
-            changed: false,
-            switched: None,
         };
         library.read_disk();
         library
     }
 
-    /// Reads again what of each part lies in the models folder, and which
-    /// models the settings file serves. No switch slides after it.
+    /// Returns the models folder, if one is known.
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    /// Reads again what of each part lies in the models folder.
     pub fn read_disk(&mut self) {
-        self.switched = None;
-        let (Ok(catalog), Some(folder)) = (&self.catalog, &self.folder) else {
-            self.disk = Vec::new();
-            self.served = Vec::new();
-            return;
+        self.disk = match (&self.catalog, &self.folder) {
+            (Ok(catalog), Some(folder)) => catalog
+                .families
+                .iter()
+                .map(|family| {
+                    family
+                        .parts
+                        .iter()
+                        .map(|part| read_part_disk(folder, part))
+                        .collect()
+                })
+                .collect(),
+            _ => Vec::new(),
         };
-        self.disk = catalog
-            .families
-            .iter()
-            .map(|family| {
-                family
-                    .parts
-                    .iter()
-                    .map(|part| read_part_disk(folder, part))
-                    .collect()
-            })
-            .collect();
-        let settings = self
-            .settings
-            .as_deref()
-            .and_then(|path| read_settings_file(path).ok())
-            .unwrap_or_default();
-        self.served = catalog
-            .families
-            .iter()
-            .map(|family| {
-                family
-                    .models
-                    .iter()
-                    .map(|model| find_entry(&settings, &find_model_folder(folder, model)).is_some())
-                    .collect()
-            })
-            .collect();
-    }
-
-    /// Serves the model at `model` of the family at `family`, or stops
-    /// serving it, as its switch asks, and reads the disk again.
-    fn switch_model(&mut self, (family, model): (usize, usize)) {
-        match self.edit_models_list((family, model)) {
-            Ok(()) => self.trouble = None,
-            Err(why) => self.trouble = Some(why),
-        }
-        self.read_disk();
-        self.switched = Some((family, model));
-    }
-
-    /// Returns whether every part that the model at `model` of the family at
-    /// `family` needs lies on disk, as last read.
-    fn holds_needs(&self, (family, model): (usize, usize)) -> bool {
-        let Ok(catalog) = &self.catalog else {
-            return false;
-        };
-        let family_parts = &catalog.families[family].parts;
-        catalog.families[family].models[model]
-            .needs
-            .iter()
-            .all(|need| {
-                let part = family_parts.iter().position(|part| &part.id == need);
-                part.is_some_and(|part| self.find_disk(family, part).state == PartState::OnDisk)
-            })
-    }
-
-    /// Adds the catalog's entry of the model at `model` of the family at
-    /// `family` to the settings file's models list, or removes the entry
-    /// that serves it. An entry that holds settings that the catalog's does
-    /// not goes only at a second click: the first one arms its switch.
-    fn edit_models_list(&mut self, (family, model): (usize, usize)) -> Result<(), String> {
-        let (Ok(catalog), Some(folder)) = (&self.catalog, &self.folder) else {
-            return Err("the Library has no models folder".into());
-        };
-        let Some(path) = &self.settings else {
-            return Err("the app reads no settings file".into());
-        };
-        let template = &catalog.families[family].models[model];
-        let mut settings = read_settings_file(path)?;
-        let resolved = resolve_entry(folder, &template.entry);
-        match find_entry(&settings, &find_model_folder(folder, template)) {
-            Some(index) => {
-                let entry = &settings["models"][index];
-                let own = resolved
-                    .as_ref()
-                    .ok()
-                    .map(|resolved| Value::Object(resolved.clone()));
-                if own.as_ref() != Some(entry) && self.armed != Some((family, model)) {
-                    self.armed = Some((family, model));
-                    return Ok(());
-                }
-                if let Some(Value::Array(models)) = settings.get_mut("models") {
-                    models.remove(index);
-                }
-            }
-            None => {
-                let entry = Value::Object(resolved?);
-                match settings.get_mut("models") {
-                    Some(Value::Array(models)) => models.push(entry),
-                    _ => {
-                        settings.insert("models".into(), Value::Array(vec![entry]));
-                    }
-                }
-            }
-        }
-        self.armed = None;
-        write_settings_file(path, settings)?;
-        self.changed = true;
-        Ok(())
     }
 
     /// Returns what of the part at `part` of the family at `family` lies on
@@ -667,99 +493,6 @@ fn paint_check(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
     }
 }
 
-/// Returns the room of a Serve switch, empty: it keeps the rows' columns
-/// in line.
-fn render_serve_room() -> AnyElement {
-    div().flex_none().w(px(SERVE_WIDTH)).into_any_element()
-}
-
-/// Returns the Serve switch of the model at `model` of the family at
-/// `family`, with its label: on while the settings file serves the model, in
-/// the accent; armed, in red, after a first click on a switch whose entry
-/// holds settings of its own; dimmed while a part that the model needs is
-/// not on disk. A click changes the settings file through `library_of`, the
-/// tab's state in `V`.
-fn render_serve<V: 'static>(
-    (family, model): (usize, usize),
-    library: &LibraryView,
-    library_of: fn(&mut V) -> &mut LibraryView,
-    cx: &mut Context<V>,
-) -> AnyElement {
-    let on = library
-        .served
-        .get(family)
-        .and_then(|models| models.get(model))
-        .copied()
-        .unwrap_or(false);
-    let armed = library.armed == Some((family, model));
-    let usable = on || library.holds_needs((family, model));
-    let track = match (armed, on) {
-        (true, _) => rgb(theme::DANGER),
-        (false, true) => rgb(theme::ACCENT),
-        (false, false) => rgba(SWITCH_OFF_TRACK),
-    };
-    let ends = (KNOB_INSET, SWITCH_WIDTH - KNOB_INSET - KNOB_SIZE);
-    let (start, end) = if on { ends } else { (ends.1, ends.0) };
-    let key = format!("serve-{family}-{model}");
-    let knob = div()
-        .absolute()
-        .top(px(KNOB_INSET))
-        .size(px(KNOB_SIZE))
-        .rounded_full()
-        .bg(rgb(theme::GROUND))
-        .shadow_sm();
-    let knob: AnyElement = if library.switched == Some((family, model)) {
-        knob.with_animation(
-            ElementId::Name(format!("{key}-knob-{on}").into()),
-            Animation::new(theme::FADE_IN).with_easing(ease_out_quint()),
-            move |knob, share| knob.left(px(start + (end - start) * share)),
-        )
-        .into_any_element()
-    } else {
-        knob.left(px(end)).into_any_element()
-    };
-    let tip = match (usable, armed, on) {
-        (false, _, _) => "A part that it needs is not on disk",
-        (true, true, _) => "Click again to remove its entry, with its own settings",
-        (true, false, true) => "Stop serving it: its entry leaves the settings file",
-        (true, false, false) => "Serve it: its entry joins the settings file",
-    };
-    let switch = div()
-        .id(ElementId::Name(key.into()))
-        .relative()
-        .flex_none()
-        .w(px(SWITCH_WIDTH))
-        .h(px(SWITCH_HEIGHT))
-        .rounded_full()
-        .bg(track)
-        .child(knob)
-        .on_hover(show_on_hover(tip));
-    let switch = if usable {
-        switch.on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-            library_of(view).switch_model((family, model));
-            cx.notify();
-        }))
-    } else {
-        switch.opacity(theme::DISABLED_OPACITY)
-    };
-    let label = if armed { theme::DANGER } else { theme::INK };
-    div()
-        .flex_none()
-        .w(px(SERVE_WIDTH))
-        .flex()
-        .items_center()
-        .justify_end()
-        .gap_2()
-        .child(
-            div()
-                .text_size(theme::SMALL_TEXT_SIZE)
-                .text_color(rgb(label))
-                .child("Serve"),
-        )
-        .child(switch)
-        .into_any_element()
-}
-
 /// Returns what of a part lies on disk, as `disk` says: a check and "on
 /// disk", the bytes that lie there of a part that is not whole, or "not on
 /// disk".
@@ -794,10 +527,9 @@ fn render_part_state(disk: PartDisk) -> impl IntoElement {
     }
 }
 
-/// Returns the row of `part`: its name and what it is for, its size, what of
-/// it lies on disk, as `disk` says, and `serve`, the Serve switch of a model
-/// or its empty room.
-fn render_part(part: &Part, disk: PartDisk, serve: AnyElement) -> impl IntoElement {
+/// Returns the row of `part`: its name and what it is for, its size, and
+/// what of it lies on disk, as `disk` says.
+fn render_part(part: &Part, disk: PartDisk) -> impl IntoElement {
     div()
         .h(px(PART_ROW_HEIGHT))
         .px_3()
@@ -831,7 +563,6 @@ fn render_part(part: &Part, disk: PartDisk, serve: AnyElement) -> impl IntoEleme
                 .child(format_disk_bytes(part.bytes)),
         )
         .child(render_part_state(disk))
-        .child(serve)
 }
 
 /// Returns the card of `family`, the family at `index`: its toggle, its name
@@ -926,34 +657,15 @@ fn render_family<V: 'static>(
                 .text_color(rgb(theme::INK_SECONDARY))
                 .child(summary),
         );
-    // A model's switch sits on the row of the part that it names, else on
-    // the family's row.
-    let find_model = |part: Option<&str>| {
-        family
-            .models
-            .iter()
-            .position(|model| model.part.as_deref() == part)
-    };
-    let row = row.child(match find_model(None) {
-        Some(model) => render_serve((index, model), library, library_of, cx),
-        None => render_serve_room(),
-    });
     let parts = expanded.then(|| {
         let last = family.parts.len().saturating_sub(1);
-        let mut rows = Vec::new();
-        for (place, part) in family.parts.iter().enumerate() {
-            let serve = match find_model(Some(&part.id)) {
-                Some(model) => render_serve((index, model), library, library_of, cx),
-                None => render_serve_room(),
-            };
-            rows.push(
-                div()
-                    .when(place < last, |row| {
-                        row.border_b_1().border_color(rgba(theme::HAIRLINE))
-                    })
-                    .child(render_part(part, library.find_disk(index, place), serve)),
-            );
-        }
+        let rows = family.parts.iter().enumerate().map(|(place, part)| {
+            div()
+                .when(place < last, |row| {
+                    row.border_b_1().border_color(rgba(theme::HAIRLINE))
+                })
+                .child(render_part(part, library.find_disk(index, place)))
+        });
         fade_in(
             div()
                 .ml(px(PARTS_INDENT))
@@ -982,27 +694,12 @@ fn render_family<V: 'static>(
 
 /// Returns the line over the cards: the models folder, and the bytes of the
 /// parts that lie in it.
-fn render_folder_line<V: 'static>(
-    library: &LibraryView,
-    (library_of, restart): LibraryHooks<V>,
-    cx: &mut Context<V>,
-) -> impl IntoElement {
+fn render_folder_line(library: &LibraryView) -> impl IntoElement {
     let folder = library
         .folder
         .as_deref()
         .map_or_else(|| "none: HOME is not set".to_string(), write_home_path);
     let bytes: u64 = library.disk.iter().flatten().map(|disk| disk.bytes).sum();
-    // After Serve changed the settings file, the server takes the change at
-    // its next start.
-    let restart_button = library.changed.then(|| {
-        render_card_button("library-restart", "Restart server", true).on_click(cx.listener(
-            move |view, _: &ClickEvent, _, cx| {
-                library_of(view).changed = false;
-                restart(view, cx);
-                cx.notify();
-            },
-        ))
-    });
     div()
         .flex_none()
         .flex()
@@ -1017,21 +714,18 @@ fn render_folder_line<V: 'static>(
         )
         .child(
             div()
-                .flex_1()
                 .text_size(theme::SMALL_TEXT_SIZE)
                 .text_color(rgb(theme::INK_SECONDARY))
                 .child(format!("{} in models", format_disk_bytes(bytes))),
         )
-        .children(restart_button)
 }
 
-/// Returns the Library tab: the models folder, why the last Serve failed, if
-/// it did, and a card for each family of the catalog; or why the catalog
-/// cannot be read. Clicks change `library`, the tab's state, through
-/// `library_of`; Restart server calls `restart`.
+/// Returns the Library tab: the models folder, and a card for each family of
+/// the catalog; or why the catalog cannot be read. Clicks change `library`,
+/// the tab's state, through `library_of`.
 pub fn render_library<V: 'static>(
     library: &LibraryView,
-    (library_of, restart): LibraryHooks<V>,
+    library_of: fn(&mut V) -> &mut LibraryView,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let catalog = match &library.catalog {
@@ -1056,14 +750,7 @@ pub fn render_library<V: 'static>(
         .gap(theme::GAP)
         .px(theme::MARGIN)
         .pb(theme::MARGIN)
-        .child(render_folder_line(library, (library_of, restart), cx))
-        .children(library.trouble.as_ref().map(|trouble| {
-            div()
-                .flex_none()
-                .text_size(theme::SMALL_TEXT_SIZE)
-                .text_color(rgb(theme::DANGER))
-                .child(SharedString::from(format!("Serve: {trouble}")))
-        }))
+        .child(render_folder_line(library))
         .child(
             div()
                 .id("library")
@@ -1101,15 +788,19 @@ mod tests {
         }
     }
 
-    /// Each model of the catalog names parts of its own family, and an entry
-    /// with its checkpoint's folder; a family's models sit on different rows.
+    /// Each model of the catalog has a name, names parts of its own family,
+    /// and has an entry with its checkpoint's folder.
     #[test]
     fn a_models_parts_are_those_of_its_family() {
         let catalog = read_catalog().unwrap();
         for family in &catalog.families {
             let ids: Vec<&str> = family.parts.iter().map(|part| part.id.as_str()).collect();
-            let mut rows = Vec::new();
             for model in &family.models {
+                assert!(
+                    !model.name.is_empty(),
+                    "{}: a model without a name",
+                    family.name
+                );
                 for need in &model.needs {
                     assert!(
                         ids.contains(&need.as_str()),
@@ -1117,20 +808,11 @@ mod tests {
                         family.name
                     );
                 }
-                if let Some(part) = &model.part {
-                    assert!(ids.contains(&part.as_str()), "{}: part {part}", family.name);
-                }
                 assert!(
                     model.entry.get("model").and_then(Value::as_str).is_some(),
                     "{}: an entry without its model",
                     family.name
                 );
-                assert!(
-                    !rows.contains(&model.part),
-                    "{}: two switches on one row",
-                    family.name
-                );
-                rows.push(model.part.clone());
             }
             for (index, part) in family.parts.iter().enumerate() {
                 let again = family.parts[index + 1..]
@@ -1204,83 +886,6 @@ mod tests {
         assert_eq!(whole.state, PartState::OnDisk);
         let all = (2 + index.len() + 8) as u64;
         assert_eq!(whole.bytes, all);
-    }
-
-    /// Serve adds the catalog's entry, its paths under the models folder; an
-    /// entry with settings of its own goes only at a second click.
-    #[test]
-    fn serve_adds_an_entry_and_removes_it_at_a_second_click_when_it_is_set() {
-        let folder =
-            std::env::temp_dir().join(format!("eremite-serve-test-{}", std::process::id()));
-        let models = folder.join("models");
-        let path = folder.join("server.json");
-        let catalog = read_catalog().unwrap();
-        // the catalog's family whose one model needs one part: a checkpoint
-        let family = catalog
-            .families
-            .iter()
-            .position(|family| family.parts.len() == 1 && family.models.len() == 1)
-            .unwrap();
-        let part = &catalog.families[family].parts[0];
-        let _ = std::fs::remove_dir_all(&folder);
-        for file in &part.files {
-            let file = models.join(file);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            // an index names no shards here
-            std::fs::write(&file, r#"{"weight_map": {}}"#).unwrap();
-        }
-        std::fs::write(&path, r#"{"port": 8010, "models": []}"#).unwrap();
-        let mut library = LibraryView::new(Some(models.clone()), Some(&path));
-        assert!(library.holds_needs((family, 0)));
-        library.switch_model((family, 0));
-        let served = read_settings_file(&path).unwrap();
-        let model = models.join(part.folder.as_ref().unwrap());
-        let entry = &served["models"][0];
-        let on = library.served[family][0];
-        // the entry gains a setting of its own, as the Models page sets it
-        let mut set = served.clone();
-        set["models"][0]["memory"] = Value::from(4);
-        write_settings_file(&path, set).unwrap();
-        library.read_disk();
-        library.switch_model((family, 0));
-        let armed = (library.armed, read_settings_file(&path).unwrap());
-        library.switch_model((family, 0));
-        let removed = read_settings_file(&path).unwrap();
-        std::fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(entry["model"], model.to_string_lossy().as_ref());
-        assert!(on);
-        assert_eq!(armed.0, Some((family, 0)));
-        assert_eq!(
-            armed.1["models"][0]["memory"], 4,
-            "the first click keeps it"
-        );
-        assert_eq!(removed["models"], serde_json::json!([]));
-        assert!(!library.served[family][0]);
-    }
-
-    #[test]
-    fn an_entry_takes_the_files_that_its_patterns_find() {
-        let folder =
-            std::env::temp_dir().join(format!("eremite-entry-test-{}", std::process::id()));
-        let set = folder.join("maker/set");
-        std::fs::create_dir_all(&set).unwrap();
-        std::fs::write(set.join("set-00001-of-00002.gguf"), "").unwrap();
-        let template = serde_json::json!({
-            "model": "maker/model",
-            "experts": "maker/set/*-00001-of-*.gguf",
-            "variant": "fl2va/a"
-        });
-        let entry = resolve_entry(&folder, template.as_object().unwrap());
-        let missing = serde_json::json!({"model": "m", "experts": "none/*.gguf"});
-        let none = resolve_entry(&folder, missing.as_object().unwrap());
-        std::fs::remove_dir_all(&folder).unwrap();
-        let entry = entry.unwrap();
-        let path = |rest: &str| folder.join(rest).to_string_lossy().into_owned();
-        assert_eq!(entry["model"], path("maker/model"));
-        assert_eq!(entry["experts"], path("maker/set/set-00001-of-00002.gguf"));
-        // a key that names no path keeps its value
-        assert_eq!(entry["variant"], "fl2va/a");
-        assert!(none.is_err());
     }
 
     #[test]
