@@ -30,7 +30,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -678,18 +678,21 @@ impl RequestStatus {
 }
 
 /// A session of a model, for the model's status. A session is a state that
-/// the state cache keeps.
+/// the state cache keeps, or a saved state that no state in memory holds.
 #[derive(Clone, Debug, PartialEq)]
 struct SessionStatus {
     /// The session's number in the log.
     number: u64,
+    /// Where the session's state is: in memory, or on the SSD only.
+    place: SessionPlace,
     /// The number of tokens whose rows the state holds.
     tokens: usize,
     /// When a request last used the state.
-    last_used_at: Instant,
+    last_used_time: SystemTime,
     /// Whether a request runs in the state.
     busy: bool,
-    /// The bytes that the state cache counts for the state and its snapshots.
+    /// The bytes of the state and its snapshots: those that the state cache
+    /// counts, or those of their files on the SSD.
     bytes: u64,
     /// The position of the state's latest prompt-end snapshot, if it has one.
     prompt_end: Option<usize>,
@@ -1356,7 +1359,12 @@ fn build_model_memory_json(shared: &Shared) -> Vec<Value> {
                 "workspace": stats.model_workspace,
                 "states": stats.own_state_bytes,
                 "states_committed": status.state_committed_bytes,
-                "sessions": status.sessions.len(),
+                // The sessions whose states take memory.
+                "sessions": status
+                    .sessions
+                    .iter()
+                    .filter(|session| session.place == SessionPlace::Memory)
+                    .count(),
                 "tracked": tracked,
             })
         })
@@ -1407,8 +1415,15 @@ pub fn build_model_status_json(model_index: usize) -> Value {
         .map(|session| {
             json!({
                 "session": session.number,
+                "place": session.place.name(),
                 "tokens": session.tokens,
-                "idle_seconds": round((now - session.last_used_at).as_secs_f64(), 0),
+                "idle_seconds": round(
+                    SystemTime::now()
+                        .duration_since(session.last_used_time)
+                        .unwrap_or_default()
+                        .as_secs_f64(),
+                    0
+                ),
                 "busy": session.busy,
                 "bytes": session.bytes,
                 "prompt_end": session.prompt_end,
@@ -2021,6 +2036,8 @@ struct States {
     /// For a model that resumes only from snapshots, a prefill takes a snapshot
     /// at every multiple of this many positions.
     snapshot_interval: usize,
+    /// Each model's order of its sessions, as the status listed them last.
+    session_orders: Vec<SessionOrder>,
 }
 
 impl States {
@@ -2028,12 +2045,14 @@ impl States {
     /// model's `limits`, by the model's index, without a store.
     /// `snapshot_interval` is the prefills' snapshot interval.
     fn new(limits: Vec<ModelLimits>, snapshot_interval: usize) -> Self {
+        let session_orders = limits.iter().map(|_| SessionOrder::default()).collect();
         Self {
             cache: Cache::new(limits),
             handles: HashMap::new(),
             store: None,
             cut_short: HashSet::new(),
             snapshot_interval,
+            session_orders,
         }
     }
 
@@ -2248,10 +2267,15 @@ impl States {
             .expect("the state found above");
         if plan == UnloadPlan::SaveThenFree {
             self.save_state(shared, state_id, &entry, false);
-            if !self.cache.has_saved_copy(model_index, &entry.tokens) {
-                self.cache.entries.insert(state_id, entry);
-                return format!("session {number} not unloaded: the SSD did not save it");
-            }
+        }
+        let Some(copy) = self.cache.find_saved_copy(model_index, &entry.tokens) else {
+            self.cache.entries.insert(state_id, entry);
+            return format!("session {number} not unloaded: the SSD did not save it");
+        };
+        // The session keeps its number on the SSD, also when a saved copy held
+        // it already.
+        if let Some(saved_state) = self.cache.saved_states.get_mut(&copy) {
+            saved_state.session = number;
         }
         let tokens = entry.tokens.len();
         let bytes = self.free_state(state_id, entry);
@@ -2303,41 +2327,15 @@ impl States {
             .state_committed_bytes
             .store(self.cache.count_bytes(), Ordering::Relaxed);
         for (model_index, shared_model) in shared.models.iter().enumerate() {
-            let entries: Vec<_> = self
-                .cache
-                .entries
-                .iter()
-                .filter(|(_, entry)| entry.model == model_index)
-                .collect();
-            let token_lists: Vec<&[i32]> =
-                entries.iter().map(|(_, entry)| &entry.tokens[..]).collect();
+            let handles = &self.handles;
+            let sessions = list_sessions(
+                &self.cache,
+                model_index,
+                &mut self.session_orders[model_index],
+                |state_id| SystemTime::now() - handles[&state_id].last_used_at.elapsed(),
+            );
             let mut status = lock(&shared_model.status);
-            status.sessions = order_by_tokens(&token_lists)
-                .into_iter()
-                .map(|(i, shared_with_next)| {
-                    let (state_id, entry) = entries[i];
-                    SessionStatus {
-                        number: entry.number,
-                        tokens: entry.tokens.len(),
-                        last_used_at: self.handles[state_id].last_used_at,
-                        busy: entry.busy,
-                        bytes: entry.bytes
-                            + entry
-                                .snapshots
-                                .iter()
-                                .map(|snapshot| snapshot.bytes)
-                                .sum::<u64>(),
-                        prompt_end: entry
-                            .snapshots
-                            .iter()
-                            .filter(|snapshot| snapshot.kind == SnapshotKind::PromptEnd)
-                            .map(|snapshot| snapshot.pos)
-                            .max(),
-                        snapshots: list_snapshots(&entry.snapshots),
-                        shared_with_next,
-                    }
-                })
-                .collect();
+            status.sessions = sessions;
             status.state_committed_bytes = self.cache.count_model_bytes(model_index);
             status.state_limit_bytes = self.cache.limits[model_index].bytes;
         }
@@ -2378,14 +2376,203 @@ fn order_by_tokens(token_lists: &[&[i32]]) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// Where a session's state is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionPlace {
+    /// In memory: a state that the state cache keeps.
+    Memory,
+    /// On the SSD only: a saved state that no state in memory holds in full.
+    Ssd,
+}
+
+impl SessionPlace {
+    /// Returns the place's name, as the status shows it.
+    fn name(self) -> &'static str {
+        match self {
+            SessionPlace::Memory => "memory",
+            SessionPlace::Ssd => "ssd",
+        }
+    }
+}
+
+/// A session in the order of the sessions: a state in memory or a saved state,
+/// by its id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionKey {
+    /// The state in memory with this id.
+    Memory(state_cache::StateId),
+    /// The saved state with this id, on the SSD only.
+    Ssd(state_cache::SavedStateId),
+}
+
+/// The order of a model's sessions as the status listed them last, with what
+/// it holds for. The next status takes the order again while no state of the
+/// model starts or ends a request, appears or goes, no prefill adds prompt
+/// tokens, and no saved state of the model changes. Decoded tokens only
+/// lengthen a state past what it shares with the others, so they leave the
+/// order as it is. Only a state whose decoded tokens are those of another
+/// session shares more with it than the order says, until its request ends.
+#[derive(Default)]
+struct SessionOrder {
+    /// The cache's count of prompt additions that the order holds for.
+    prompt_additions: u64,
+    /// The states in memory that the order holds for: each its id, its last
+    /// use on the cache's clock, and whether a request runs in it.
+    states: Vec<(state_cache::StateId, u64, bool)>,
+    /// The saved states that the order holds for: each its id, its version,
+    /// and its last use on the cache's clock.
+    saved_states: Vec<(state_cache::SavedStateId, u64, u64)>,
+    /// The sessions in the order of their tokens, each with the tokens that it
+    /// shares with the next one.
+    order: Vec<(SessionKey, usize)>,
+}
+
+/// Orders the sessions of the model at `model_index` by their tokens: each
+/// state that `cache` keeps, and each saved state that no state in memory
+/// holds in full, which is on the SSD only. Returns each one with the tokens
+/// that it shares with the next one.
+fn order_sessions(cache: &Cache, model_index: usize) -> Vec<(SessionKey, usize)> {
+    let entries: Vec<_> = cache
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.model == model_index)
+        .collect();
+    let saved_states: Vec<_> = cache
+        .saved_states
+        .iter()
+        .filter(|(_, saved_state)| {
+            saved_state.model == Some(model_index)
+                && !entries
+                    .iter()
+                    .any(|(_, entry)| entry.tokens.starts_with(&saved_state.tokens))
+        })
+        .collect();
+    let token_lists: Vec<&[i32]> = entries
+        .iter()
+        .map(|(_, entry)| &entry.tokens[..])
+        .chain(
+            saved_states
+                .iter()
+                .map(|(_, saved_state)| &saved_state.tokens[..]),
+        )
+        .collect();
+    order_by_tokens(&token_lists)
+        .into_iter()
+        .map(|(i, shared_with_next)| match entries.get(i) {
+            Some(&(&state_id, _)) => (SessionKey::Memory(state_id), shared_with_next),
+            None => {
+                let (&saved_id, _) = saved_states[i - entries.len()];
+                (SessionKey::Ssd(saved_id), shared_with_next)
+            }
+        })
+        .collect()
+}
+
+/// Lists the sessions of the model at `model_index`, in the order of their
+/// tokens: each state that `cache` keeps, and each saved state that no state
+/// in memory holds in full, which is on the SSD only. It orders them again
+/// only when `last_order`, the order of the last list, no longer holds.
+/// `find_last_use` returns when a request last used a state in memory.
+fn list_sessions(
+    cache: &Cache,
+    model_index: usize,
+    last_order: &mut SessionOrder,
+    find_last_use: impl Fn(state_cache::StateId) -> SystemTime,
+) -> Vec<SessionStatus> {
+    let states: Vec<_> = cache
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.model == model_index)
+        .map(|(&state_id, entry)| (state_id, entry.last_used, entry.busy))
+        .collect();
+    let saved_states: Vec<_> = cache
+        .saved_states
+        .iter()
+        .filter(|(_, saved_state)| saved_state.model == Some(model_index))
+        .map(|(&saved_id, saved_state)| (saved_id, saved_state.version, saved_state.last_used))
+        .collect();
+    if cache.prompt_additions != last_order.prompt_additions
+        || states != last_order.states
+        || saved_states != last_order.saved_states
+    {
+        *last_order = SessionOrder {
+            prompt_additions: cache.prompt_additions,
+            states,
+            saved_states,
+            order: order_sessions(cache, model_index),
+        };
+    }
+    let find_prompt_end = |snapshots: &[Snapshot]| {
+        snapshots
+            .iter()
+            .filter(|snapshot| snapshot.kind == SnapshotKind::PromptEnd)
+            .map(|snapshot| snapshot.pos)
+            .max()
+    };
+    last_order
+        .order
+        .iter()
+        .filter_map(|&(key, shared_with_next)| match key {
+            SessionKey::Memory(state_id) => {
+                let entry = cache.entries.get(&state_id)?;
+                Some(SessionStatus {
+                    number: entry.number,
+                    place: SessionPlace::Memory,
+                    tokens: entry.tokens.len(),
+                    last_used_time: find_last_use(state_id),
+                    busy: entry.busy,
+                    bytes: entry.bytes
+                        + entry
+                            .snapshots
+                            .iter()
+                            .map(|snapshot| snapshot.bytes)
+                            .sum::<u64>(),
+                    prompt_end: find_prompt_end(&entry.snapshots),
+                    snapshots: list_snapshots(&entry.snapshots),
+                    shared_with_next,
+                })
+            }
+            SessionKey::Ssd(saved_id) => {
+                let saved_state = cache.saved_states.get(&saved_id)?;
+                let snapshots: Vec<Snapshot> = saved_state
+                    .snapshots
+                    .iter()
+                    .map(|saved_snapshot| saved_snapshot.snapshot)
+                    .collect();
+                Some(SessionStatus {
+                    number: saved_state.session,
+                    place: SessionPlace::Ssd,
+                    tokens: saved_state.tokens.len(),
+                    last_used_time: saved_state.last_used_time,
+                    busy: false,
+                    bytes: saved_state.count_bytes(),
+                    prompt_end: find_prompt_end(&snapshots),
+                    snapshots: list_snapshots(&snapshots),
+                    shared_with_next,
+                })
+            }
+        })
+        .collect()
+}
+
 /// Returns a copy of the tokens of session `number` of the model at
-/// `model_index`, or None when `cache` keeps no such session.
+/// `model_index`: those of its state in `cache`, or of its saved state.
+/// Returns None when `cache` keeps no such session.
 fn find_session_tokens(cache: &Cache, model_index: usize, number: u64) -> Option<Vec<i32>> {
-    cache
+    let in_memory = cache
         .entries
         .values()
         .find(|entry| entry.model == model_index && entry.number == number)
-        .map(|entry| entry.tokens.clone())
+        .map(|entry| entry.tokens.clone());
+    in_memory.or_else(|| {
+        cache
+            .saved_states
+            .values()
+            .find(|saved_state| {
+                saved_state.model == Some(model_index) && saved_state.session == number
+            })
+            .map(|saved_state| saved_state.tokens.clone())
+    })
 }
 
 /// The worker on the engine thread.
@@ -2502,6 +2689,7 @@ impl Worker {
                 usable += 1;
                 tokens += found.saved_state.tokens.len();
             }
+            found.saved_state.session = states.cache.take_session_number();
             states.cache.add_saved_state(found.id, found.saved_state);
         }
         engine::log(&format!(
@@ -6355,6 +6543,111 @@ mod tests {
             None,
             "a session of another model"
         );
+    }
+
+    /// The sessions of a model are its states in memory and its saved states
+    /// that no state in memory holds in full, on the SSD only, all in the
+    /// order of their tokens. A session on the SSD only keeps its number, its
+    /// last use and its snapshots, and its text reads from its saved state.
+    #[test]
+    fn sessions_on_the_ssd_only_join_the_sessions_in_memory() {
+        let limits = ModelLimits {
+            bytes: 1 << 30,
+            states: 8,
+        };
+        let mut cache = Cache::new(vec![limits; 2]);
+        let in_memory = cache.add_state(0, 0);
+        cache.entries.get_mut(&in_memory).unwrap().tokens = (0..100).collect();
+        cache.set_idle(in_memory, 1 << 20);
+        let saved_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        // A saved state of `tokens` of model `model`, for the session `session`,
+        // in one part, with a generation-end snapshot at its end.
+        let make_saved_state = |model: usize, tokens: Vec<i32>, session: u64| {
+            let len = tokens.len();
+            state_cache::SavedState {
+                model: Some(model),
+                tokens,
+                parts: vec![state_cache::Part {
+                    from: 0,
+                    to: len,
+                    bytes: 1000,
+                    owner: session,
+                    file_number: 0,
+                }],
+                snapshots: vec![state_cache::SavedSnapshot {
+                    snapshot: Snapshot {
+                        pos: len,
+                        kind: SnapshotKind::GenerationEnd,
+                        bytes: 10,
+                        stale_rows: 0,
+                    },
+                    version: 1,
+                }],
+                replaced_positions: 0,
+                last_used: 0,
+                version: 1,
+                session,
+                last_used_time: saved_at,
+            }
+        };
+        // The state in memory holds the first saved state's tokens. The second
+        // parts from it after 80 tokens. The third is another model's.
+        cache.add_saved_state(1, make_saved_state(0, (0..50).collect(), 40));
+        let mut parted: Vec<i32> = (0..80).collect();
+        parted.extend(500..520);
+        cache.add_saved_state(2, make_saved_state(0, parted.clone(), 41));
+        cache.add_saved_state(3, make_saved_state(1, (0..10).collect(), 42));
+        let used_at = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000);
+        let mut order = SessionOrder::default();
+        let sessions = list_sessions(&cache, 0, &mut order, |_| used_at);
+        let listed: Vec<_> = sessions
+            .iter()
+            .map(|session| (session.number, session.place, session.shared_with_next))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (in_memory, SessionPlace::Memory, 80),
+                (41, SessionPlace::Ssd, 0)
+            ]
+        );
+        let on_ssd = &sessions[1];
+        assert_eq!(
+            (
+                on_ssd.tokens,
+                on_ssd.last_used_time,
+                on_ssd.bytes,
+                on_ssd.busy
+            ),
+            (100, saved_at, 1010, false)
+        );
+        assert_eq!(on_ssd.snapshots, [(100, SnapshotKind::GenerationEnd)]);
+        assert_eq!(sessions[0].last_used_time, used_at);
+        assert_eq!(find_session_tokens(&cache, 0, 41), Some(parted));
+        assert_eq!(find_session_tokens(&cache, 0, 42), None, "another model's");
+        // A decoded token keeps the order, and the session in memory grows.
+        let kept = order.order.clone();
+        cache.add_decoded_token(in_memory, 9_999);
+        let sessions = list_sessions(&cache, 0, &mut order, |_| used_at);
+        assert_eq!(order.order, kept);
+        assert_eq!(sessions[0].tokens, 101);
+        // A new saved state orders the sessions again.
+        cache.add_saved_state(4, make_saved_state(0, (900..950).collect(), 43));
+        let sessions = list_sessions(&cache, 0, &mut order, |_| used_at);
+        let numbers: Vec<u64> = sessions.iter().map(|session| session.number).collect();
+        assert_eq!(numbers, [in_memory, 41, 43]);
+        // A prefill's prompt tokens order the sessions again: a new state that
+        // prefills the first 60 tokens of the one in memory shares them.
+        let prefilling = cache.add_state(0, 0);
+        list_sessions(&cache, 0, &mut order, |_| used_at);
+        let prompt: Vec<i32> = (0..60).collect();
+        cache.add_prefilled_tokens(prefilling, &prompt, 0);
+        let sessions = list_sessions(&cache, 0, &mut order, |_| used_at);
+        let shared = sessions
+            .iter()
+            .find(|session| session.number == prefilling)
+            .map(|session| session.shared_with_next);
+        assert_eq!(shared, Some(60));
     }
 
     /// The terminal UI's d key deletes an idle session's state from memory.

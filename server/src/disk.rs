@@ -192,11 +192,9 @@ pub struct FoundSavedState {
     pub id: SavedStateId,
     /// The identity of the model that saved it.
     pub identity: [u8; IDENTITY_BYTES],
-    /// The saved state. Its model is None until the caller matches the
-    /// identity.
+    /// The saved state, with its last use from the modification time of its
+    /// index. Its model is None until the caller matches the identity.
     pub saved_state: SavedState,
-    /// Its last use: the modification time of its index.
-    pub last_used_time: SystemTime,
 }
 
 /// A file name of the store, parsed.
@@ -372,6 +370,10 @@ pub fn decode_index(index: &[u8]) -> Option<([u8; IDENTITY_BYTES], SavedState)> 
         // the cache sets it when it adds the saved state
         last_used: 0,
         version,
+        // the worker gives it a number when it adds the saved state
+        session: 0,
+        // the store sets it from the index's modification time
+        last_used_time: SystemTime::UNIX_EPOCH,
     };
     // a part's record: from at 0, to at 4, bytes at 8, owner at 16, file
     // number at 24, a reserved word at 28
@@ -498,7 +500,8 @@ impl Store {
                     })
             };
             match decode_index(&index) {
-                Some((identity, saved_state)) if has_whole_files(&saved_state) => {
+                Some((identity, mut saved_state)) if has_whole_files(&saved_state) => {
+                    saved_state.last_used_time = last_used_time;
                     named.extend(saved_state.parts.iter().map(format_part_file_name));
                     named.extend(
                         saved_state
@@ -510,7 +513,6 @@ impl Store {
                         id,
                         identity,
                         saved_state,
-                        last_used_time,
                     });
                 }
                 _ => {
@@ -526,7 +528,7 @@ impl Store {
                 let _ = fs::remove_file(dir.join(&name));
             }
         }
-        found.sort_by_key(|found_state| found_state.last_used_time);
+        found.sort_by_key(|found_state| found_state.saved_state.last_used_time);
         let store = Store {
             folder: dir.to_path_buf(),
             _lock: lock,
@@ -866,6 +868,8 @@ impl Store {
             // the cache sets it when it adds the saved state
             last_used: 0,
             version,
+            session: entry.number,
+            last_used_time,
         };
         if let Err(message) = self.write_index(target, &io.read_model_identity(), &saved_state) {
             self.delete_files(target, &[part], &saved_state.snapshots);
@@ -972,8 +976,9 @@ impl Store {
                 return Err(damage("its snapshot is damaged or of another shape".into()));
             }
         }
-        self.set_last_used(id, SystemTime::now());
-        cache.mark_saved_state_used(id);
+        let now = SystemTime::now();
+        self.set_last_used(id, now);
+        cache.mark_saved_state_used(id, now);
         self.load_count += 1;
         Ok(snapshot)
     }
@@ -1020,6 +1025,8 @@ mod tests {
             replaced_positions: 1,
             last_used: 0,
             version: 3,
+            session: 0,
+            last_used_time: SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -1209,6 +1216,8 @@ mod tests {
             replaced_positions: 0,
             last_used: 0,
             version: 1,
+            session: 0,
+            last_used_time: SystemTime::UNIX_EPOCH,
         };
         fs::write(
             dir.join(format_index_file_name(id)),
@@ -1286,7 +1295,7 @@ mod tests {
                 found[0].saved_state.tokens.len(),
                 found[0].saved_state.parts.len(),
                 found[0].saved_state.count_bytes(),
-                found[0].last_used_time
+                found[0].saved_state.last_used_time
             ),
             (2, [3; IDENTITY_BYTES], 800, 2, 600 + 500, last_used_time)
         );
