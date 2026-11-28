@@ -3,20 +3,25 @@
 //! the checkpoints and files that its models need, and what of each lies in
 //! the models folder. The catalog, not the app's code, names the models.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use futures::StreamExt;
+use futures::channel::mpsc::UnboundedSender;
 use gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, Canvas, ClickEvent, Context, ElementId,
-    FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, SharedString, Styled,
-    Window, canvas, div, ease_out_quint, point, prelude::*, px, rgb, rgba, transparent_black,
+    Animation, AnimationExt, AnyElement, Bounds, Canvas, ClickEvent, ContentMask, Context, Div,
+    ElementId, FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, SharedString,
+    Stateful, Styled, Window, canvas, div, ease_out_quint, fill, point, prelude::*, px, rgb, rgba,
+    size, transparent_black,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::download::{DownloadNews, DownloadState, PartDownload, describe_held, describe_pace};
 use crate::settings::expand_home;
 use crate::settings_window::read_settings_file;
 use crate::smooth::{SmoothLook, render_smooth_ground};
-use crate::text::{render_message, section_label};
+use crate::text::{render_message, section_label, tabular_figures};
 use crate::theme;
 use crate::tooltip::show_on_hover;
 
@@ -25,6 +30,8 @@ const CATALOG: &str = include_str!("../../scripts/models.json");
 /// The models folder under the home folder when nothing else names one:
 /// eremite's own.
 const DEFAULT_MODELS_FOLDER: &str = ".local/share/eremite/models";
+/// The argument before the models folder.
+pub const MODELS_ARGUMENT: &str = "--models";
 /// The keys of a model's entry in the settings file that name a part's
 /// folder or file.
 pub const PATH_KEYS: [&str; 6] = [
@@ -37,8 +44,13 @@ pub const PATH_KEYS: [&str; 6] = [
 ];
 /// The end of the name of a checkpoint's index, which names its shards.
 const INDEX_SUFFIX: &str = ".safetensors.index.json";
-/// The width of a part's state on disk.
-const STATE_WIDTH: f32 = 110.0;
+/// The width of the room at a part's right: its download's button, or what
+/// of it lies on disk, at most a figure and "on disk".
+const ACTION_WIDTH: f32 = 110.0;
+/// The height of a part's download button: room for small text.
+const PART_BUTTON_HEIGHT: f32 = 24.0;
+/// The height of a download's bar: a thin line under the part's name.
+const PROGRESS_HEIGHT: f32 = 6.0;
 /// The height of a family's row.
 const FAMILY_ROW_HEIGHT: f32 = 42.0;
 /// The room between a part's box and its text at the sides.
@@ -77,8 +89,10 @@ const CHEVRON_STROKE: f32 = 1.5;
 const CHEVRON_POINTS: [(f32, f32); 3] = [(3.5, 2.0), (6.5, 5.0), (3.5, 8.0)];
 /// The width of a family's summary at its row's right.
 const SUMMARY_WIDTH: f32 = 170.0;
-/// The width of a part's size.
-const SIZE_WIDTH: f32 = 80.0;
+/// The width of a part's sizes: room for its bytes on disk of its size,
+/// and under them a download's speed and time left, such as "99.9 MB/s
+/// · 23 h 59 min left".
+const SIZE_WIDTH: f32 = 170.0;
 /// The space at the left of a family's parts: under its name, past the
 /// toggle.
 const PARTS_INDENT: f32 = 42.0;
@@ -378,7 +392,7 @@ pub fn read_part_disk(models: &Path, part: &Part) -> PartDisk {
 pub fn find_models_argument(arguments: &[String]) -> Option<PathBuf> {
     let at = arguments
         .iter()
-        .position(|argument| argument == "--models")?;
+        .position(|argument| argument == MODELS_ARGUMENT)?;
     arguments.get(at + 1).map(PathBuf::from)
 }
 
@@ -467,6 +481,12 @@ pub struct LibraryView {
     folder: Option<PathBuf>,
     /// What of each part lies on disk, by its family and its place.
     disk: Vec<Vec<PartDisk>>,
+    /// The parts' downloads that run or failed, by the part's family and
+    /// place, each with the number that its news carries.
+    downloads: HashMap<(usize, usize), (u64, PartDownload)>,
+    /// The number of the next download, which tells its news from that of
+    /// an earlier download of the same part.
+    next_download: u64,
 }
 
 impl LibraryView {
@@ -489,6 +509,8 @@ impl LibraryView {
             turned: None,
             folder,
             disk: Vec::new(),
+            downloads: HashMap::new(),
+            next_download: 0,
         };
         library.read_disk();
         library
@@ -521,6 +543,64 @@ impl LibraryView {
                 .collect(),
             _ => Vec::new(),
         };
+    }
+
+    /// Starts downloading the part at `key`, its family's place and its own,
+    /// into the models folder; its news goes to `news`. Returns the number
+    /// that its news carries, or None when the part or the folder is unknown.
+    fn start_download(
+        &mut self,
+        key: (usize, usize),
+        news: UnboundedSender<Option<DownloadNews>>,
+    ) -> Option<u64> {
+        let (Ok(catalog), Some(folder)) = (&self.catalog, &self.folder) else {
+            return None;
+        };
+        let family = catalog.families.get(key.0)?;
+        let part = family.parts.get(key.1)?;
+        let download = PartDownload::start((&family.name, &part.id), folder, news);
+        let id = self.next_download;
+        self.next_download += 1;
+        self.downloads.insert(key, (id, download));
+        Some(id)
+    }
+
+    /// Stops the download of the part at `key`.
+    fn stop_download(&mut self, key: (usize, usize)) {
+        if let Some((_, download)) = self.downloads.get_mut(&key) {
+            download.stop();
+        }
+    }
+
+    /// Takes `news` from the download numbered `id` of the part at `key`;
+    /// news of an earlier download of the part counts for nothing. A
+    /// download that is over goes. Once a download ends, as it finishes,
+    /// fails or stops, what lies on disk is read again.
+    fn take_download_news(&mut self, (key, id): ((usize, usize), u64), news: Option<DownloadNews>) {
+        let Some((current, download)) = self.downloads.get_mut(&key) else {
+            return;
+        };
+        if *current != id {
+            return;
+        }
+        let ends = matches!(
+            news,
+            None | Some(DownloadNews::Finished { .. } | DownloadNews::Failed { .. })
+        );
+        if download.take_news(news) {
+            self.downloads.remove(&key);
+        }
+        if ends {
+            self.read_disk();
+        }
+    }
+
+    /// Returns what the download of the part at `part` of the family at
+    /// `family` does, while one runs or after it failed.
+    fn find_download(&self, family: usize, part: usize) -> Option<&DownloadState> {
+        self.downloads
+            .get(&(family, part))
+            .map(|(_, download)| &download.state)
     }
 
     /// Returns what of the part at `part` of the family at `family` lies on
@@ -606,7 +686,6 @@ fn paint_check(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
 fn render_part_state(disk: PartDisk) -> impl IntoElement {
     let state = div()
         .flex_none()
-        .w(px(STATE_WIDTH))
         .flex()
         .items_center()
         .justify_end()
@@ -666,13 +745,15 @@ fn find_part_place(part: &Part, models: &Path) -> PathBuf {
 }
 
 /// Returns the row of `part`, the part at `place` of the family at `index`:
-/// its name and what it is for, over one line of its place under `models`,
+/// its name and what it is for, over one line: its place under `models`,
 /// the models folder, and a link to each repository that it comes from;
-/// then its size, and what of it lies on disk, as `disk` says.
+/// or, while `download` runs or after it failed, what it does. At its
+/// right, its sizes, as its `disk` and its download say, then `action`.
 fn render_part(
     (index, place, part): (usize, usize, &Part),
-    disk: PartDisk,
+    (disk, download): (PartDisk, Option<&DownloadState>),
     models: Option<&Path>,
+    action: AnyElement,
 ) -> impl IntoElement {
     let repositories = list_repositories(part);
     let shared = find_shared_folders(&repositories).join("/");
@@ -720,6 +801,10 @@ fn render_part(
         }
         line.push(piece);
     }
+    let line = match download {
+        Some(state) => vec![render_download_line((index, place), state)],
+        None => line,
+    };
     div()
         .h(px(PART_ROW_HEIGHT))
         .px(px(PART_PAD))
@@ -769,18 +854,235 @@ fn render_part(
                         .children(line),
                 ),
         )
+        .child(render_part_sizes((index, place, part), (disk, download)))
         .child(
             div()
-                .debug_selector(|| format!("library-size-{index}-{place}"))
                 .flex_none()
-                .w(px(SIZE_WIDTH))
+                .w(px(ACTION_WIDTH))
                 .flex()
                 .justify_end()
-                .text_size(theme::SMALL_TEXT_SIZE)
-                .text_color(rgb(theme::INK_SECONDARY))
-                .child(format_disk_bytes(part.bytes)),
+                .child(action),
         )
-        .child(render_part_state(disk))
+}
+
+/// Returns the sizes of `part`, the part at `place` of the family at
+/// `index`, in two lines beside its own. While `download` fetches: the
+/// bytes on disk of all the part's bytes, over the speed so far and the
+/// time left. Else: for a part partly on disk, as its `disk` says, the
+/// bytes on disk of its size; for another, its size. The figures are all
+/// as wide, so that the sizes keep their width as they change.
+fn render_part_sizes(
+    (index, place, part): (usize, usize, &Part),
+    (disk, download): (PartDisk, Option<&DownloadState>),
+) -> impl IntoElement {
+    let (held, pace) = match download {
+        Some(DownloadState::Fetching {
+            total,
+            bytes,
+            done,
+            since,
+        }) => (
+            describe_held(total.saturating_sub(*bytes) + done, *total),
+            describe_pace(*bytes, *done, since.elapsed()),
+        ),
+        _ if disk.state == PartState::Partial => (describe_held(disk.bytes, part.bytes), None),
+        _ => (format_disk_bytes(part.bytes), None),
+    };
+    let mut sizes = div()
+        .debug_selector(|| format!("library-size-{index}-{place}"))
+        .flex_none()
+        .w(px(SIZE_WIDTH))
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(LINE_GAP))
+        .text_size(theme::SMALL_TEXT_SIZE)
+        .text_color(rgb(theme::INK_SECONDARY))
+        .child(
+            div()
+                .h(px(NAME_LINE_HEIGHT))
+                .line_height(px(NAME_LINE_HEIGHT))
+                .child(held),
+        )
+        .child(
+            div()
+                .h(px(DETAIL_LINE_HEIGHT))
+                .line_height(px(DETAIL_LINE_HEIGHT))
+                .children(pace),
+        );
+    sizes
+        .text_style()
+        .get_or_insert_with(Default::default)
+        .font_features = Some(tabular_figures());
+    sizes
+}
+
+/// Paints a download's bar in `bounds`: its track, a capsule, then the same
+/// capsule in the accent, cut off at `share` of its width, so that the fill
+/// keeps the track's round left end however little it is.
+fn paint_progress(bounds: Bounds<Pixels>, share: f32, window: &mut Window) {
+    let radius = bounds.size.height / 2.0;
+    window.paint_quad(fill(bounds, rgba(theme::TRACK)).corner_radii(radius));
+    let filled = Bounds::new(
+        bounds.origin,
+        size(bounds.size.width * share, bounds.size.height),
+    );
+    window.with_content_mask(Some(ContentMask { bounds: filled }), |window| {
+        window.paint_quad(fill(bounds, rgb(theme::ACCENT)).corner_radii(radius));
+    });
+}
+
+/// Returns the line of the download of the part at `key` in place of its
+/// place and links: what it does, as `state` says. A fetch shows a bar of
+/// the bytes fetched, with the speed so far and the time left; a failure
+/// shows why, whole in its tooltip.
+fn render_download_line(key: (usize, usize), state: &DownloadState) -> AnyElement {
+    match state {
+        DownloadState::Checking => div()
+            .truncate()
+            .child("Checking the files on disk")
+            .into_any_element(),
+        DownloadState::Fetching {
+            total, bytes, done, ..
+        } => {
+            // The bar shows the part's bytes on disk, those of an earlier
+            // download among them.
+            let held = total.saturating_sub(*bytes) + done;
+            let share = match total {
+                0 => 1.0,
+                total => (held as f32 / *total as f32).min(1.0),
+            };
+            let (index, place) = key;
+            // The bar takes the whole line: the figures stand in the sizes.
+            div()
+                .debug_selector(|| format!("library-bar-{index}-{place}"))
+                .flex_1()
+                .min_w_0()
+                .h(px(PROGRESS_HEIGHT))
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| paint_progress(bounds, share, window),
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
+        }
+        DownloadState::Failed(why) => {
+            let (index, place) = key;
+            div()
+                .id(ElementId::Name(
+                    format!("library-failed-{index}-{place}").into(),
+                ))
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(theme::DANGER))
+                .on_hover(show_on_hover(why.clone()))
+                .child(SharedString::from(why.clone()))
+                .into_any_element()
+        }
+    }
+}
+
+/// Returns a part's button named `id` with `label`: the accent on its tint
+/// when `primary`, as a download's, else gray, as a stop's.
+fn render_part_button(id: ElementId, label: &'static str, primary: bool) -> Stateful<Div> {
+    let (ground, ink) = if primary {
+        (rgba(theme::ACCENT_TINT), rgb(theme::ACCENT))
+    } else {
+        (rgba(theme::TRACK), rgb(theme::INK_SECONDARY))
+    };
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(PART_BUTTON_HEIGHT))
+        .px_3()
+        .flex()
+        .items_center()
+        .rounded_full()
+        .bg(ground)
+        .text_color(ink)
+        .text_size(theme::SMALL_TEXT_SIZE)
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .child(label)
+}
+
+/// Returns what stands at the right of the part at `key`, as its `disk`
+/// and its `download` say: Stop while its download runs; Try again after
+/// it failed; Download, or Resume for a part partly on disk, when
+/// `folder_known`, a models folder is known; else what of it lies on disk.
+/// Its clicks change the tab's state through `library_of`.
+fn render_part_action<V: 'static>(
+    key: (usize, usize),
+    (disk, download): (PartDisk, Option<&DownloadState>),
+    (folder_known, library_of): (bool, fn(&mut V) -> &mut LibraryView),
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let (index, place) = key;
+    let named = |name: &str| ElementId::Name(format!("library-{name}-{index}-{place}").into());
+    let start = move |view: &mut V, _: &ClickEvent, _: &mut Window, cx: &mut Context<V>| {
+        start_part_download(view, key, library_of, cx);
+    };
+    match download {
+        Some(DownloadState::Checking | DownloadState::Fetching { .. }) => {
+            render_part_button(named("stop"), "Stop", false)
+                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    library_of(view).stop_download(key);
+                    cx.notify();
+                }))
+                .into_any_element()
+        }
+        Some(DownloadState::Failed(_)) => render_part_button(named("again"), "Try again", true)
+            .on_click(cx.listener(start))
+            .into_any_element(),
+        None if folder_known && disk.state == PartState::Missing => {
+            render_part_button(named("download"), "Download", true)
+                .on_click(cx.listener(start))
+                .into_any_element()
+        }
+        None if folder_known && disk.state == PartState::Partial => {
+            render_part_button(named("download"), "Resume", true)
+                .on_click(cx.listener(start))
+                .into_any_element()
+        }
+        None => render_part_state(disk).into_any_element(),
+    }
+}
+
+/// Starts downloading the part at `key`, and follows its news: each batch
+/// of news that has come changes the tab's state, through `library_of`, and
+/// draws the window again.
+fn start_part_download<V: 'static>(
+    view: &mut V,
+    key: (usize, usize),
+    library_of: fn(&mut V) -> &mut LibraryView,
+    cx: &mut Context<V>,
+) {
+    let (news, mut coming) = futures::channel::mpsc::unbounded();
+    let Some(id) = library_of(view).start_download(key, news) else {
+        return;
+    };
+    cx.notify();
+    cx.spawn(async move |view, cx| {
+        while let Some(first) = coming.next().await {
+            let mut batch = vec![first];
+            while let Ok(more) = coming.try_recv() {
+                batch.push(more);
+            }
+            let taken = view.update(cx, |view, cx| {
+                let library = library_of(view);
+                for news in batch {
+                    library.take_download_news((key, id), news);
+                }
+                cx.notify();
+            });
+            if taken.is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
 /// Returns the card of `family`, the family at `index`: its toggle, its name
@@ -887,8 +1189,20 @@ fn render_family<V: 'static>(
                 })
                 .child(render_part(
                     (index, place, part),
-                    library.find_disk(index, place),
+                    (
+                        library.find_disk(index, place),
+                        library.find_download(index, place),
+                    ),
                     library.folder.as_deref(),
+                    render_part_action(
+                        (index, place),
+                        (
+                            library.find_disk(index, place),
+                            library.find_download(index, place),
+                        ),
+                        (library.folder.is_some(), library_of),
+                        cx,
+                    ),
                 ))
         });
         let parts = div().pb(px(CARD_INSET)).child(
@@ -1040,7 +1354,8 @@ mod tests {
                 state: PartState::OnDisk,
                 bytes: self.part.bytes,
             };
-            let row = render_part((0, 0, &self.part), disk, Some(&self.models));
+            let action = render_part_state(disk).into_any_element();
+            let row = render_part((0, 0, &self.part), (disk, None), Some(&self.models), action);
             div().size_full().child(div().w(px(ROW_WIDTH)).child(row))
         }
     }
@@ -1079,6 +1394,77 @@ mod tests {
             "the links run into each other"
         );
         assert!(second.right() <= size.left(), "the links run into the size");
+    }
+
+    /// The width of the tests' download lines.
+    const LINE_WIDTH: f32 = 400.0;
+
+    /// A window with two download lines, whose texts differ in length.
+    struct TwoDownloads;
+
+    impl Render for TwoDownloads {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let since = std::time::Instant::now();
+            let fetching = |done| DownloadState::Fetching {
+                total: 4_000_000_000,
+                bytes: 4_000_000_000,
+                done,
+                since,
+            };
+            let line = |key, state: &DownloadState| {
+                div()
+                    .w(px(LINE_WIDTH))
+                    .flex()
+                    .child(render_download_line(key, state))
+            };
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(line((0, 0), &fetching(0)))
+                .child(line((0, 1), &fetching(1_000_000_000)))
+        }
+    }
+
+    /// A download's bar keeps its width as the text beside it grows or
+    /// shrinks: the bytes, the speed and the time left move nothing.
+    #[gpui::test]
+    fn a_download_bar_keeps_its_width_as_its_text_changes(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| TwoDownloads);
+        let first = cx
+            .debug_bounds("library-bar-0-0")
+            .expect("the first line showed no bar");
+        let second = cx
+            .debug_bounds("library-bar-0-1")
+            .expect("the second line showed no bar");
+        assert_eq!(first.size.width, second.size.width);
+    }
+
+    /// The tab takes a download's news only from the part's download that
+    /// runs now, not from an earlier one of the same part; a finished
+    /// download goes.
+    #[test]
+    fn a_part_takes_news_only_from_its_current_download() {
+        let mut library = LibraryView::new(Some(PathBuf::from("/no-models-here")), None);
+        let checking = PartDownload::with_state(DownloadState::Checking);
+        library.downloads.insert((0, 0), (1, checking));
+        let started = || {
+            Some(DownloadNews::Started {
+                total: 8,
+                bytes: 8,
+                files: 1,
+            })
+        };
+        library.take_download_news(((0, 0), 0), started());
+        assert_eq!(library.find_download(0, 0), Some(&DownloadState::Checking));
+        library.take_download_news(((0, 0), 1), started());
+        assert!(matches!(
+            library.find_download(0, 0),
+            Some(DownloadState::Fetching { bytes: 8, .. })
+        ));
+        let finished = Some(DownloadNews::Finished { differ: Vec::new() });
+        library.take_download_news(((0, 0), 1), finished);
+        assert_eq!(library.find_download(0, 0), None);
     }
 
     /// A part that fills a folder lies in that folder; a part of loose files

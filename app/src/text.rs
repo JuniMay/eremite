@@ -1,12 +1,27 @@
 //! The text that the views share: a section's label, a view's message, and
 //! figures and durations written as the terminal UI writes them.
 
-use gpui::{AnyElement, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, rgb};
+use std::sync::Arc;
+
+use gpui::{
+    AnyElement, FontFeatures, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
+    rgb,
+};
 
 use crate::theme;
 
+/// The OpenType feature that gives every figure one width.
+const TABULAR_FIGURES: &str = "tnum";
+/// The value that turns an OpenType feature on.
+const FEATURE_ON: u32 = 1;
 /// The bytes of a GiB.
 const GIB: f64 = (1u64 << 30) as f64;
+
+/// Returns the font features whose figures are all as wide, so that a
+/// number keeps its width as it changes.
+pub fn tabular_figures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![(TABULAR_FIGURES.to_string(), FEATURE_ON)]))
+}
 
 /// Returns a section's label, in small capitals.
 pub fn section_label(text: &'static str) -> impl IntoElement {
