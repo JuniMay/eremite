@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 
 use crate::dropdown::{DropdownAction, DropdownActions, render_dropdown};
 use crate::feed::{Kind, ServedModel};
-use crate::icon::{render_icon, render_icon_button};
+use crate::icon::render_icon;
 use crate::library::read_catalog;
 use crate::models::describe_model;
 use crate::motion::{ChoiceLook, fade_in, lay_over, show_choice};
@@ -36,7 +36,7 @@ use crate::serving::{self, FillChoice, Servable};
 use crate::settings::expand_home;
 use crate::switch::{SwitchLook, render_switch};
 use crate::text::render_message;
-use crate::text_field::{TextField, TextFieldEvent};
+use crate::text_field::{PathPick, TextField, TextFieldEvent};
 use crate::theme;
 use crate::tooltip::{render_pointer_watch, render_tooltips, show_on_hover};
 use crate::window::MainWindow;
@@ -81,10 +81,6 @@ const ICON_SIZE: f32 = 20.0;
 const ROW_HEIGHT: f32 = 40.0;
 /// The radius of a group's corners.
 const GROUP_RADIUS: f32 = 10.0;
-/// The width of the label of a field's unit.
-const UNIT_WIDTH: f32 = 30.0;
-/// The width of the room of a line's reset button: an icon button's.
-const RESET_WIDTH: f32 = 22.0;
 /// The width of the Models page's list of models.
 const MODEL_LIST_WIDTH: f32 = 196.0;
 /// The height of a model's row in the list: room for its name over what it
@@ -175,8 +171,8 @@ impl SettingKind {
         const PATH_WIDTH: f32 = 240.0;
         /// The width of a field of a port.
         const PORT_WIDTH: f32 = 80.0;
-        /// The width of a field of a number.
-        const NUMBER_WIDTH: f32 = 72.0;
+        /// The width of a field of a number, with room for its unit.
+        const NUMBER_WIDTH: f32 = 96.0;
         /// The width of a field of a size: room for two numbers.
         const SIZE_WIDTH: f32 = 100.0;
         match self {
@@ -207,17 +203,6 @@ impl SettingKind {
     fn takes_default(self) -> bool {
         !matches!(self, SettingKind::Port)
     }
-}
-
-/// What the Mac's chooser picks for a path setting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PathPick {
-    /// A file that exists.
-    File,
-    /// A folder.
-    Folder,
-    /// Nothing: the path is typed, as of a socket that the server makes.
-    Typed,
 }
 
 /// A setting on a page.
@@ -530,14 +515,10 @@ fn describe_value(value: &Value) -> SharedString {
     }
 }
 
-/// Returns a setting's line in a group: `label` at its left, then `control`,
-/// `width` wide, the room of `reset`, its reset button if it has one, and
-/// `unit`.
-fn render_setting_line(
-    label: impl Into<SharedString>,
-    (control, width): (AnyElement, f32),
-    (reset, unit): (Option<AnyElement>, &'static str),
-) -> Div {
+/// Returns a setting's line in a group: `label` at its left, then `control`
+/// at the right of its room, `width` wide, so that the controls of all lines
+/// end at one edge.
+fn render_setting_line(label: impl Into<SharedString>, (control, width): (AnyElement, f32)) -> Div {
     div()
         .h(px(ROW_HEIGHT))
         .px_3()
@@ -545,15 +526,13 @@ fn render_setting_line(
         .items_center()
         .gap_2()
         .child(div().flex_1().min_w_0().truncate().child(label.into()))
-        .child(div().flex_none().w(px(width)).child(control))
-        .child(div().flex_none().w(px(RESET_WIDTH)).children(reset))
         .child(
             div()
                 .flex_none()
-                .w(px(UNIT_WIDTH))
-                .text_size(theme::SMALL_TEXT_SIZE)
-                .text_color(rgb(theme::INK_TERTIARY))
-                .child(unit),
+                .w(px(width))
+                .flex()
+                .justify_end()
+                .child(control),
         )
 }
 
@@ -988,9 +967,15 @@ impl SettingsWindow {
     ) -> Entity<TextField> {
         let text = value.map(write_setting_text).unwrap_or_default();
         let field = cx.new(|cx| {
-            let field = TextField::new(&text, DEFAULT_PLACEHOLDER, window, cx);
+            let field = TextField::new(&text, DEFAULT_PLACEHOLDER, window, cx).with_unit(spec.unit);
+            // A set field can go back to the server's default.
+            let field = if spec.kind.takes_default() {
+                field.clearable()
+            } else {
+                field
+            };
             match spec.kind {
-                SettingKind::Path(_) => field.monospaced(),
+                SettingKind::Path(pick) => field.monospaced().choosing(pick),
                 SettingKind::Port
                 | SettingKind::Number { .. }
                 | SettingKind::CountOrOff { .. }
@@ -1004,14 +989,12 @@ impl SettingsWindow {
             }
         });
         let index = self.rows.len();
-        self.fields
-            .push(cx.subscribe(&field, move |view, field, event, cx| {
-                match event {
-                    TextFieldEvent::Committed(text) => view.save_field(index, &field, text, cx),
-                    // The row's reset button shows while the field holds text.
-                    TextFieldEvent::Changed(_) => cx.notify(),
-                }
-            }));
+        self.fields.push(
+            cx.subscribe(&field, move |view, field, event, cx| match event {
+                TextFieldEvent::Committed(text) => view.save_field(index, &field, text, cx),
+                TextFieldEvent::Changed(_) => {}
+            }),
+        );
         field
     }
 
@@ -1230,64 +1213,24 @@ impl SettingsWindow {
         let mut lines: Vec<AnyElement> = Vec::new();
         for &index in &indexes {
             let row = &self.rows[index];
-            let (control, reset): (AnyElement, Option<AnyElement>) = match &row.control {
-                Control::Field(field) => {
-                    // A set field can go back to the server's default.
-                    let set = !field.read(cx).text().is_empty();
-                    let reset = (set && row.spec.kind.takes_default()).then(|| {
-                        render_icon_button(("settings-reset", index), "icons/rotate-ccw.svg")
-                            .on_hover(show_on_hover("Back to the server's default"))
-                            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                                view.reset_row(index, cx);
-                            }))
-                            .into_any_element()
-                    });
-                    let control =
-                        match row.spec.kind {
-                            SettingKind::Path(pick) if pick != PathPick::Typed => {
-                                let choose = render_icon_button(
-                                    ("settings-choose", index),
-                                    "icons/folder-open.svg",
-                                )
-                                .on_hover(show_on_hover(match pick {
-                                    PathPick::Folder => "Choose a folder",
-                                    _ => "Choose a file",
-                                }))
-                                .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
-                                    view.choose_path(index, pick, cx);
-                                }));
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(div().flex_1().min_w_0().child(field.clone()))
-                                    .child(choose)
-                                    .into_any_element()
-                            }
-                            _ => field.clone().into_any_element(),
-                        };
-                    (control, reset)
-                }
-                Control::Chips(chosen) => (
-                    self.render_choices(index, (row.spec.kind, chosen), window, cx)
-                        .into_any_element(),
-                    None,
-                ),
+            let control = match &row.control {
+                Control::Field(field) => field.clone().into_any_element(),
+                Control::Chips(chosen) => self
+                    .render_choices(index, (row.spec.kind, chosen), window, cx)
+                    .into_any_element(),
                 Control::Parts { value, parts } => {
-                    (self.render_part_dropdown(index, (value, parts), cx), None)
+                    self.render_part_dropdown(index, (value, parts), cx)
                 }
             };
             let width = row.spec.kind.find_control_width();
-            lines.push(
-                render_setting_line(row.spec.label, (control, width), (reset, row.spec.unit))
-                    .into_any_element(),
-            );
+            lines.push(render_setting_line(row.spec.label, (control, width)).into_any_element());
         }
         render_group_box(group, lines)
     }
 
-    /// Asks for what the row at `index`'s path setting takes, `pick`, in the
-    /// Mac's own chooser, and saves the path that it gives.
+    /// Asks for what the part dropdown of the row at `index` takes, `pick`,
+    /// in the Mac's own chooser, and saves the path that it gives as the
+    /// dropdown's choice.
     fn choose_path(&mut self, index: usize, pick: PathPick, cx: &mut Context<SettingsWindow>) {
         let options = PathPromptOptions {
             files: pick == PathPick::File,
@@ -1303,36 +1246,12 @@ impl SettingsWindow {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let _ = view.update(cx, |view, cx| view.take_chosen_path(index, &path, cx));
+            let text = path.display().to_string();
+            let _ = view.update(cx, |view, cx| {
+                view.save_choice(index, Some(Value::String(text)), cx);
+            });
         })
         .detach();
-    }
-
-    /// Puts `path`, which the chooser gave, in the field of the row at
-    /// `index`, and saves it.
-    fn take_chosen_path(&mut self, index: usize, path: &Path, cx: &mut Context<SettingsWindow>) {
-        let text = path.display().to_string();
-        if let Some(Control::Parts { .. }) = self.rows.get(index).map(|row| &row.control) {
-            self.save_choice(index, Some(Value::String(text)), cx);
-            return;
-        }
-        let Some(Control::Field(field)) = self.rows.get(index).map(|row| &row.control) else {
-            return;
-        };
-        let field = field.clone();
-        field.update(cx, |field, cx| field.set_text(&text, cx));
-        self.save_field(index, &field, &text, cx);
-    }
-
-    /// Sets the row at `index` back to the server's default: empties its
-    /// field and removes its key from the settings file.
-    fn reset_row(&mut self, index: usize, cx: &mut Context<SettingsWindow>) {
-        let Some(Control::Field(field)) = self.rows.get(index).map(|row| &row.control) else {
-            return;
-        };
-        let field = field.clone();
-        field.update(cx, |field, cx| field.set_text("", cx));
-        self.save_field(index, &field, "", cx);
     }
 
     /// Returns the groups of the page's rows, in their order, with the

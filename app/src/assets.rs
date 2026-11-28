@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use gpui::{AssetSource, Result, SharedString};
 
 /// Each icon's path, as views name it, and its file's bytes.
-static ICONS: [(&str, &[u8]); 8] = [
+static ICONS: [(&str, &[u8]); 7] = [
     ("icons/box.svg", include_bytes!("../icons/box.svg")),
     (
         "icons/chevron-down.svg",
@@ -17,10 +17,6 @@ static ICONS: [(&str, &[u8]); 8] = [
     (
         "icons/folder-open.svg",
         include_bytes!("../icons/folder-open.svg"),
-    ),
-    (
-        "icons/rotate-ccw.svg",
-        include_bytes!("../icons/rotate-ccw.svg"),
     ),
     ("icons/server.svg", include_bytes!("../icons/server.svg")),
     (

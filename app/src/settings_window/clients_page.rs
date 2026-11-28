@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClickEvent, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement,
-    PathPromptOptions, SharedString, Styled, Subscription, Window, div, prelude::*, px, rgb, rgba,
+    SharedString, Styled, Subscription, Window, div, prelude::*, px, rgb, rgba,
 };
 
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ use crate::icon::render_icon_button;
 use crate::server_card::render_card_button;
 use crate::settings::read_server_settings;
 use crate::switch::{SwitchLook, render_switch};
-use crate::text_field::{TextField, TextFieldEvent};
+use crate::text_field::{PathPick, TextField, TextFieldEvent};
 use crate::theme;
 use crate::tooltip::show_on_hover;
 
@@ -673,8 +673,11 @@ impl CodexChoice {
             .home
             .or_else(found)
             .unwrap_or_else(|| DEFAULT_CODEX_HOME.to_string());
-
-        let home = cx.new(|cx| TextField::new(&home_text, "", window, cx).monospaced());
+        let home = cx.new(|cx| {
+            TextField::new(&home_text, "", window, cx)
+                .monospaced()
+                .choosing(PathPick::Folder)
+        });
         let home_changes = cx.subscribe(&home, |view, _, event, cx| {
             let Some(codex) = &mut view.codex else {
                 return;
@@ -857,38 +860,6 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// Asks for the new Codex home's folder in the Mac's own chooser, and
-    /// keeps the folder that it gives.
-    fn choose_codex_home(&mut self, cx: &mut Context<SettingsWindow>) {
-        let options = PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose".into()),
-        };
-        let chosen = cx.prompt_for_paths(options);
-        cx.spawn(async move |view, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = view.update(cx, |view, cx| {
-                let Some(codex) = &mut view.codex else {
-                    return;
-                };
-                let text = path.display().to_string();
-                codex.home.update(cx, |field, cx| field.set_text(&text, cx));
-                codex.home_text = text;
-                codex.save();
-                codex.read_home();
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// Writes the shell function that starts Codex with the new home into
     /// the shell profile at `profile`, and says what it did.
     fn add_codex_to_profile(&mut self, profile: &Path, cx: &mut Context<SettingsWindow>) {
@@ -967,17 +938,10 @@ impl SettingsWindow {
                     ),
             )
             .child(div().flex_none().child(setup));
-        let choose = render_icon_button("codex-home-choose", "icons/folder-open.svg")
-            .on_hover(show_on_hover("Choose a folder"))
-            .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.choose_codex_home(cx)));
-        let home_control = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(div().flex_1().min_w_0().child(codex.home.clone()))
-            .child(choose)
-            .into_any_element();
-        let home = render_setting_line("Codex home", (home_control, HOME_FIELD_WIDTH), (None, ""));
+        let home = render_setting_line(
+            "Codex home",
+            (codex.home.clone().into_any_element(), HOME_FIELD_WIDTH),
+        );
         let codex_group = render_group_box(
             "Codex",
             vec![offer.into_any_element(), home.into_any_element()],
@@ -1018,7 +982,7 @@ impl SettingsWindow {
             let named = (MODEL_DROPDOWN, MODEL_LABEL);
             render_dropdown(named, (&labels, place), CHOICE_WIDTH, open, actions, cx)
         };
-        let models = render_setting_line(MODEL_LABEL, (model_control, CHOICE_WIDTH), (None, ""));
+        let models = render_setting_line(MODEL_LABEL, (model_control, CHOICE_WIDTH));
         // The image tool is off, or on: with the one image model served, by
         // its name.
         let image_tool = codex.find_image_tool(&served);
@@ -1047,7 +1011,7 @@ impl SettingsWindow {
             actions,
             cx,
         );
-        let images = render_setting_line(IMAGE_LABEL, (image_control, CHOICE_WIDTH), (None, ""));
+        let images = render_setting_line(IMAGE_LABEL, (image_control, CHOICE_WIDTH));
         let look = SwitchLook {
             on: codex.web_search,
             armed: false,
@@ -1063,14 +1027,7 @@ impl SettingsWindow {
                 cx.notify();
             },
         ));
-        let search = render_setting_line(
-            "Web search",
-            (
-                div().flex().justify_end().child(switch).into_any_element(),
-                CHOICE_WIDTH,
-            ),
-            (None, ""),
-        );
+        let search = render_setting_line("Web search", (switch.into_any_element(), CHOICE_WIDTH));
         let gets = render_group_box(
             "What the home gets",
             vec![

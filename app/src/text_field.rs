@@ -8,15 +8,17 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    GlobalElementId, InspectorElementId, IntoElement, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, PathBuilder, Pixels,
-    Point, Render, ShapedLine, SharedString, Style, Styled, Subscription, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba,
-    size, transparent_black,
+    GlobalElementId, InspectorElementId, IntoElement, KeyBinding, LayoutId, Length, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, PathBuilder,
+    PathPromptOptions, Pixels, Point, Render, ShapedLine, SharedString, Style, Styled,
+    Subscription, TextRun, UTF16Selection, UnderlineStyle, Window, actions, canvas, div, fill,
+    point, prelude::*, px, rgb, rgba, size, transparent_black,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::icon::{ICON_BUTTON_SIZE, render_icon_button};
 use crate::theme;
+use crate::tooltip::show_on_hover;
 
 actions!(
     text_field,
@@ -63,8 +65,6 @@ const RING_WIDTH: f32 = 2.0;
 const CARET_WIDTH: f32 = 2.0;
 /// The room at a search field's left, where its magnifier sits.
 const SEARCH_TEXT_LEFT: f32 = 24.0;
-/// The room at a search field's right, where its clear button sits.
-const SEARCH_TEXT_RIGHT: f32 = 22.0;
 /// The radius of the magnifier's ring.
 const MAGNIFIER_RADIUS: f32 = 3.5;
 /// The width of the magnifier's lines.
@@ -74,10 +74,13 @@ const MAGNIFIER_HANDLE: f32 = 3.5;
 /// How far the magnifier's ring sits up and to the left of the middle, so
 /// that the ring and its handle together center.
 const MAGNIFIER_SHIFT: f32 = 1.0;
-/// The width and height of a search field's clear button.
+/// The width and height of a field's clear button.
 const CLEAR_SIZE: f32 = 14.0;
-/// The space between the clear button and the field's right edge.
-const CLEAR_RIGHT: f32 = 4.0;
+/// The name by which the tests find a field's folder button.
+const CHOOSE_SELECTOR: &str = "text-field-choose";
+/// The space before a button inside a field: after the text, or after the
+/// clear button.
+const BUTTON_GAP: f32 = 4.0;
 /// How far each arm of the clear button's cross reaches from its middle.
 const CLEAR_CROSS_ARM: f32 = 2.75;
 /// The width of the cross's lines.
@@ -241,6 +244,17 @@ impl TextEdit {
     }
 }
 
+/// What the Mac's chooser picks for a path field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathPick {
+    /// A file that exists.
+    File,
+    /// A folder.
+    Folder,
+    /// Nothing: the path is typed, as of a socket that the server makes.
+    Typed,
+}
+
 /// What a text field tells its view.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TextFieldEvent {
@@ -266,6 +280,15 @@ pub struct TextField {
     /// Whether it searches: round and filled, with a magnifier at its left
     /// and, while it holds text, a button that clears it.
     search: bool,
+    /// The unit after its text, in gray, while it holds text.
+    unit: Option<SharedString>,
+    /// Whether a button inside it clears its text while it holds some; a
+    /// field that is not a search field then saves its empty text, as a
+    /// setting's reset does.
+    clearable: bool,
+    /// What the folder button inside its right end picks in the Mac's
+    /// chooser: none while its path is typed.
+    pick: PathPick,
     /// Whether its text is wrong, which a red ring around it shows.
     wrong: bool,
     /// The layout of its line in the last frame, which places the caret and
@@ -303,6 +326,9 @@ impl TextField {
             monospaced: false,
             right_aligned: false,
             search: false,
+            unit: None,
+            clearable: false,
+            pick: PathPick::Typed,
             wrong: false,
             line: None,
             bounds: None,
@@ -332,15 +358,62 @@ impl TextField {
         self
     }
 
-    /// Clears the text, as a search field's clear button does.
+    /// Returns the field with `unit` after its text, in gray, while it holds
+    /// text; none when `unit` is empty.
+    pub fn with_unit(mut self, unit: &str) -> TextField {
+        self.unit = (!unit.is_empty()).then(|| SharedString::from(unit.to_string()));
+        self
+    }
+
+    /// Returns the field with a button inside it that clears its text while
+    /// it holds some, and then saves the empty text.
+    pub fn clearable(mut self) -> TextField {
+        self.clearable = true;
+        self
+    }
+
+    /// Returns the field with a folder button inside its right end, which
+    /// asks the Mac's own chooser for `pick`; none for a typed path.
+    pub fn choosing(mut self, pick: PathPick) -> TextField {
+        self.pick = pick;
+        self
+    }
+
+    /// Clears the text, as the clear button does: a field that is not a
+    /// search field saves its empty text at once.
     fn clear(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<TextField>) {
         self.edit = TextEdit::new("");
         self.show_change(cx);
+        if !self.search {
+            self.commit(cx);
+        }
     }
 
-    /// Returns the field's text.
-    pub fn text(&self) -> &str {
-        &self.edit.text
+    /// Asks the Mac's own chooser for what the field's path takes, as the
+    /// folder button does, and puts the path that it gives in the field,
+    /// whose editing then ends.
+    fn choose_path(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<TextField>) {
+        let options = PathPromptOptions {
+            files: self.pick == PathPick::File,
+            directories: self.pick == PathPick::Folder,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn(async move |field, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let text = path.display().to_string();
+            let _ = field.update(cx, |field, cx| {
+                field.set_text(&text, cx);
+                field.commit(cx);
+            });
+        })
+        .detach();
     }
 
     /// Returns where the field's line lay in the last frame, once it showed.
@@ -724,11 +797,24 @@ impl Render for TextField {
         } else {
             rgba(theme::WELL)
         };
-        let clear = (self.search && !self.edit.text.is_empty()).then(|| {
+        let holds = !self.edit.text.is_empty();
+        let clears = (self.search || self.clearable) && holds;
+        let chooses = self.pick != PathPick::Typed;
+        let unit = self.unit.clone().filter(|_| holds).map(|unit| {
+            div()
+                .flex_none()
+                .pl_1()
+                .text_color(rgb(theme::INK_TERTIARY))
+                .child(unit)
+        });
+        // The buttons inside the field's right end: the clear button while
+        // the field clears, then the folder button. The last one sits as far
+        // in from the right edge as from the top and the bottom.
+        let clear = clears.then(|| {
             div()
                 .id("clear")
-                .absolute()
-                .right(px(CLEAR_RIGHT))
+                .flex_none()
+                .ml(px(BUTTON_GAP))
                 .size(px(CLEAR_SIZE))
                 .rounded_full()
                 .bg(rgb(theme::INK_TERTIARY))
@@ -742,6 +828,33 @@ impl Render for TextField {
                 )
                 .on_click(cx.listener(Self::clear))
         });
+        let choose = chooses.then(|| {
+            let tip = match self.pick {
+                PathPick::Folder => "Choose a folder",
+                PathPick::File | PathPick::Typed => "Choose a file",
+            };
+            render_icon_button("choose", "icons/folder-open.svg")
+                .ml(px(BUTTON_GAP))
+                .cursor(CursorStyle::Arrow)
+                .debug_selector(|| CHOOSE_SELECTOR.into())
+                .on_hover(show_on_hover(tip))
+                // The press is the button's: it neither focuses the field nor
+                // moves its caret.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(Self::choose_path))
+        });
+        let right = if chooses {
+            (height - px(ICON_BUTTON_SIZE)) / 2.0
+        } else if clears {
+            (height - px(CLEAR_SIZE)) / 2.0
+        } else {
+            theme::WELL_PAD
+        };
+        let left = if self.search {
+            px(SEARCH_TEXT_LEFT)
+        } else {
+            theme::WELL_PAD
+        };
         let magnifier = self.search.then(|| {
             canvas(
                 |_, _, _| {},
@@ -777,7 +890,8 @@ impl Render for TextField {
             .on_mouse_move(cx.listener(Self::drag_pointer))
             .relative()
             .size_full()
-            .px(theme::WELL_PAD)
+            .pl(left)
+            .pr(right)
             .flex()
             .items_center()
             .overflow_hidden()
@@ -792,12 +906,11 @@ impl Render for TextField {
                     .font_family(theme::CODE_FONT)
                     .text_size(theme::SMALL_TEXT_SIZE)
             })
-            .when(self.search, |field| {
-                field.pl(px(SEARCH_TEXT_LEFT)).pr(px(SEARCH_TEXT_RIGHT))
-            })
             .children(magnifier)
             .child(TextLine { field: cx.entity() })
-            .children(clear);
+            .children(unit)
+            .children(clear)
+            .children(choose);
         // The ring lies outside the field, which clips what it holds.
         div()
             .relative()
@@ -852,9 +965,13 @@ impl Element for TextLine {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
+        // The line takes the room that the field's unit leaves.
+        let style = Style {
+            flex_grow: 1.0,
+            min_size: size(px(0.).into(), Length::Auto),
+            size: size(Length::Auto, window.line_height().into()),
+            ..Style::default()
+        };
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1007,6 +1124,95 @@ impl Element for TextLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+    /// How far the tests' field lies from the window's top and left edges.
+    const PLACE: f32 = 40.0;
+    /// The width of the tests' field.
+    const WIDTH: f32 = 240.0;
+
+    /// A window with one field.
+    struct OneField {
+        /// The field.
+        field: Entity<TextField>,
+    }
+
+    impl Render for OneField {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let placed = div()
+                .absolute()
+                .top(px(PLACE))
+                .left(px(PLACE))
+                .w(px(WIDTH))
+                .child(self.field.clone());
+            div().size_full().child(placed)
+        }
+    }
+
+    /// A press on a path field's folder button is the button's: it does not
+    /// start the field's editing, which a press on the text does. The test
+    /// lets the button go elsewhere, as no click must open the Mac's chooser,
+    /// which the test platform lacks.
+    #[gpui::test]
+    fn a_press_on_the_folder_button_leaves_the_field_alone(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let field =
+                cx.new(|cx| TextField::new("/a/b", "", window, cx).choosing(PathPick::File));
+            OneField { field }
+        });
+        view.update(cx, |_, cx| cx.notify());
+        let button = cx.debug_bounds(CHOOSE_SELECTOR);
+        let button = button.expect("the field showed no folder button");
+        let field = view.read_with(cx, |view, _| view.field.clone());
+        let line = field.read_with(cx, |field, _| field.find_line_bounds());
+        let line = line.expect("the field showed no line");
+        let is_editing = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| field.focus_handle(cx).is_focused(window))
+        };
+        let left = MouseButton::Left;
+        cx.simulate_mouse_down(button.center(), left, Modifiers::none());
+        assert!(
+            !is_editing(cx),
+            "a press on the folder button started the editing"
+        );
+        cx.simulate_mouse_up(line.center(), left, Modifiers::none());
+        cx.simulate_mouse_down(line.center(), left, Modifiers::none());
+        assert!(
+            is_editing(cx),
+            "a press on the text did not start the editing"
+        );
+    }
+
+    /// A path field's folder button lies inside the field's right end, as
+    /// far in from the right edge as from the top, and the field's text
+    /// ends before it.
+    #[gpui::test]
+    fn the_folder_button_lies_inside_the_fields_right_end(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let field = cx.new(|cx| {
+                TextField::new("/a/b", "", window, cx)
+                    .monospaced()
+                    .clearable()
+                    .choosing(PathPick::Folder)
+            });
+            OneField { field }
+        });
+        view.update(cx, |_, cx| cx.notify());
+        let button = cx.debug_bounds(CHOOSE_SELECTOR);
+        let button = button.expect("the field showed no folder button");
+        let field = view.read_with(cx, |view, _| view.field.clone());
+        let line = field.read_with(cx, |field, _| field.find_line_bounds());
+        let line = line.expect("the field showed no line");
+        let inset = (theme::WELL_HEIGHT - px(ICON_BUTTON_SIZE)) / 2.0;
+        assert_eq!(button.right(), px(PLACE + WIDTH) - inset);
+        assert_eq!(button.top(), px(PLACE) + inset);
+        assert!(
+            line.right() <= button.left(),
+            "the text ends at {:?}, past the button's left edge at {:?}",
+            line.right(),
+            button.left()
+        );
+    }
 
     #[test]
     fn typing_replaces_the_selection_and_deleting_takes_whole_characters() {
