@@ -34,10 +34,15 @@ the new run's.
 ## The window
 
 The window's header holds the app's name and a row of five tabs: Overview,
-Memory, History, Models and Library. At its right, it says whether the server
-serves, and how many requests run and wait. The footer gives the server's
-address, or why the server gives no status, and holds Settings and Stop
-server. The accent, for the chosen tab and for what is on, is a deep blue.
+Memory, History, Models and Library. At its right, it says what the server
+does: Serving, with how many requests run and wait; Starting, with the seconds
+since its start; Stopping; Stopped; Ended with an error; Not reachable, while
+the app gets no status: no answer in time, an answer that it cannot read, an
+error, or a settings file that it cannot read; or Connecting, before its first
+answer. The footer gives the server's address, and why the server gives no
+status while it gives none, and holds Settings and the button that starts or
+stops the server (Running the
+server). The accent, for the chosen tab and for what is on, is a deep blue.
 
 The views show rather than explain: they have no keys and no notes about
 themselves. When the pointer stops on a tile, a part of a bar, a run or a
@@ -264,11 +269,45 @@ its key, so that the server's default holds, and shows "default"; a port
 cannot be empty. A text that does not read as its setting, such as a number
 past the server's range or an address that is not IPv4 or localhost, turns
 its field's outline red, says at the page's top what it must be, and saves
-nothing. The server reads the file when it starts.
+nothing. The server reads the file when it starts: Restart server, at the
+window's foot, stops the server and starts it again, or starts it when it
+does not run, and the window follows the address and key that the settings
+file gives then.
 
 A text field edits one line. The arrows move the caret, and with Shift they
 select; Command with the arrows, Home and End go to the ends; Command A, C,
 X and V select all, copy, cut and paste. Input methods compose text, and
 Control Command Space opens the character palette.
 
-Library and the footer's Stop server are not built yet: Library says so.
+## Running the server
+
+The app starts the server's program, `eremite-server` next to its own, with
+the settings file that it reads, as a process of its own that goes on after
+the app quits. The server's output goes to the log file that
+`build/eremite-app --log FILE` names, else to
+`~/.local/state/eremite/server.log`, which each start begins anew. Each start reads the
+settings file again, as the server does at its start, and the window then
+reads the status at the address and with the key that the file gives. Stop
+server asks the server to stop (`POST /v1/control/stop`, `docs/server.md`);
+a server that the app started and that has not answered yet ends at once,
+and the run is Stopped.
+
+While nothing listens at the server's address, a card in the middle of the
+window stands for the views:
+
+- Ready to start: the checks of what a start needs, each passed or not: the
+  server's program, the settings file with the address it gives, the API key,
+  which the server takes with 16 to 256 characters, and each model's folder
+  that the file names; then Start, Settings and Quit eremite. The card shows
+  too while the window cannot read the settings file, with the check that
+  says why.
+- Starting: the seconds since the start and the log's last line, with Stop
+  and Log.
+- Ended with an error, for a server that the app started and that ended before
+  it answered: how long after its start it ended, with its exit status or its
+  signal, and the log's last line, or why the app could not start it; then
+  Start again, Log and Settings.
+
+Log shows the log file's last 200 lines in the card, or hides them again.
+
+Library is not built yet: it says so.

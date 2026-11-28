@@ -12,6 +12,8 @@ mod memory;
 mod models;
 mod motion;
 mod overview;
+mod server_card;
+mod server_run;
 mod session_panel;
 mod settings;
 mod settings_window;
@@ -44,6 +46,7 @@ fn open_main_window(cx: &mut App) {
     text_field::bind_text_field_keys(cx);
     let arguments: Vec<String> = std::env::args().collect();
     let path = settings::find_settings_path(&arguments);
+    let log_path = server_run::find_log_path(&arguments);
     let settings = path
         .as_deref()
         .ok_or_else(|| "no settings file: HOME is not set".to_string())
@@ -63,7 +66,7 @@ fn open_main_window(cx: &mut App) {
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
-        cx.new(|cx| MainWindow::new(settings, path, window, cx))
+        cx.new(|cx| MainWindow::new(settings, (path, log_path), window, cx))
     })
     .expect("the window opens");
     cx.activate(true);
