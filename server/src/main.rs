@@ -66,8 +66,8 @@ fn die(message: &str) -> ! {
     exit(1)
 }
 
-/// A served model: its names, its context, its tokenizer and its family's chat
-/// format.
+/// A served model: its names, its context, its tokenizer, its family's chat
+/// format, and its entry in the settings file.
 struct Served {
     /// The name that requests give in `model`.
     id: String,
@@ -79,6 +79,10 @@ struct Served {
     tokenizer: engine::Tokenizer,
     /// The model's chat format, with the model's defaults.
     format: Format,
+    /// The checkpoint's folder, as the model's entry gives it.
+    folder: String,
+    /// The keys that the model's entry takes.
+    setting_keys: Vec<&'static str>,
 }
 
 /// A model family's format, with a served model's defaults.
@@ -480,9 +484,10 @@ fn find_after(query: &str) -> Option<u64> {
         .find_map(|pair| pair.strip_prefix("after=")?.parse().ok())
 }
 
-/// Answers GET /v1/status with every served model's object, its kind and its
-/// live status, the control's status, and the windows that the desktop app's
-/// figures and charts span.
+/// Answers GET /v1/status with every served model's object, its kind, its
+/// checkpoint's folder, the keys that its entry takes and its live status,
+/// the control's status, and the windows that the desktop app's figures and
+/// charts span.
 async fn report_server_status(State(shared): App) -> Response {
     worker::refresh_status().await;
     let models = shared
@@ -492,6 +497,8 @@ async fn report_server_status(State(shared): App) -> Response {
         .map(|(index, model)| {
             let mut object = build_model_object(&shared, model);
             object["kind"] = find_model_kind(&model.format).name().into();
+            object["folder"] = model.folder.clone().into();
+            object["settings"] = model.setting_keys.clone().into();
             object["status"] = worker::build_model_status_json(index);
             object
         })
@@ -1683,29 +1690,10 @@ fn main() {
     for model in &configuration.models {
         let family = Family::of(&model.engine.model).unwrap_or_else(|error| die(&error));
         let mut model = model.clone();
-        if family == Family::D1 {
-            let context = d1::read_context(&model.engine.model).unwrap_or_else(|error| die(&error));
-            model
-                .fit_decision_model(context)
-                .unwrap_or_else(|error| die(&error));
-        } else if family == Family::MinimaxH3Image {
-            model.fit_image_model().unwrap_or_else(|error| die(&error));
-        } else if family == Family::MinimaxH3Video {
-            model.fit_video_model().unwrap_or_else(|error| die(&error));
-        } else if family == Family::NemotronTranscribe {
-            model
-                .fit_nemotron_model()
-                .unwrap_or_else(|error| die(&error));
-        } else if let Some(key) = model
-            .keys
-            .iter()
-            .find(|key| config::MEDIA_MODEL_KEYS.contains(&key.as_str()))
-        {
-            die(&format!(
-                "{}: {key} is a setting of an image or video model",
-                model.engine.model
-            ));
-        }
+        let folder = model.engine.model.clone();
+        model
+            .fit_family(family, || d1::read_context(&folder))
+            .unwrap_or_else(|error| die(&error));
         let mut options = model.engine.clone();
         options
             .configure(family)
@@ -1877,6 +1865,8 @@ fn main() {
             ctx,
             tokenizer,
             format,
+            folder: settings.options.model.clone(),
+            setting_keys: config::list_model_keys(*family),
         });
     }
     // The ranking model's prompts take its checkpoint and its tokenizer.

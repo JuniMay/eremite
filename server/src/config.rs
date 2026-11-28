@@ -99,7 +99,68 @@ pub const MEDIA_MODEL_KEYS: [&str; 11] = [
     "variant",
 ];
 
+/// The keys that every model's entry takes.
+const COMMON_MODEL_KEYS: [&str; 5] = ["model", "id", "ctx", "memory", "idle_unload"];
+
+/// Returns the keys that the entry of a model of `family` takes: those that
+/// every model's entry takes, then its family's own.
+pub fn list_model_keys(family: engine::Architecture) -> Vec<&'static str> {
+    use engine::Architecture as Family;
+    let generating_without = |left_out: &[&str]| -> Vec<&'static str> {
+        GENERATING_KEYS
+            .iter()
+            .filter(|key| !left_out.contains(key))
+            .copied()
+            .collect()
+    };
+    let own = match family {
+        Family::DeepSeek => generating_without(&INKLING2_ONLY_KEYS),
+        Family::Inkling2 => generating_without(&DEEPSEEK_ONLY_KEYS),
+        Family::NemotronTranscribe => {
+            generating_without(&[DEEPSEEK_ONLY_KEYS.as_slice(), &INKLING2_ONLY_KEYS].concat())
+        }
+        Family::D1 => Vec::new(),
+        Family::MinimaxH3Image => IMAGE_KEYS.to_vec(),
+        Family::MinimaxH3Video => IMAGE_KEYS
+            .iter()
+            .filter(|key| **key != "default_size")
+            .chain(&VIDEO_ONLY_KEYS)
+            .copied()
+            .collect(),
+    };
+    COMMON_MODEL_KEYS.iter().copied().chain(own).collect()
+}
+
 impl ModelConfig {
+    /// Fits the settings to a model of `family`, as the fit of its kind does,
+    /// and refuses image and video settings for a model that generates text.
+    /// `read_context` reads a decision model's context from its checkpoint.
+    /// Returns the message about the first setting that does not fit.
+    pub fn fit_family(
+        &mut self,
+        family: engine::Architecture,
+        read_context: impl FnOnce() -> Result<i32, String>,
+    ) -> Result<(), String> {
+        use engine::Architecture as Family;
+        match family {
+            Family::D1 => self.fit_decision_model(read_context()?),
+            Family::MinimaxH3Image => self.fit_image_model(),
+            Family::MinimaxH3Video => self.fit_video_model(),
+            Family::NemotronTranscribe => self.fit_nemotron_model(),
+            Family::DeepSeek | Family::Inkling2 => match self
+                .keys
+                .iter()
+                .find(|key| MEDIA_MODEL_KEYS.contains(&key.as_str()))
+            {
+                Some(key) => Err(format!(
+                    "{}: {key} is a setting of an image or video model",
+                    self.engine.model
+                )),
+                None => Ok(()),
+            },
+        }
+    }
+
     /// Creates the settings of the model in the directory `model`. The context
     /// holds the most tokens, the context lookup gives up to the most
     /// proposals per pass, and the state cache keeps up to 256 of its states.
@@ -1278,6 +1339,57 @@ mod tests {
         assert_eq!(lookup(json!({"model": "/m"})), 15);
         assert_eq!(lookup(json!({"model": "/m", "lookup": "off"})), 0);
         assert_eq!(lookup(json!({"model": "/m", "lookup": 4})), 4);
+    }
+
+    /// A family's list of keys holds the keys that its entry takes and no
+    /// other: each listed key fits the family, and each other key of a
+    /// model's entry is refused.
+    #[test]
+    fn a_familys_keys_are_those_that_fit_it() {
+        use engine::Architecture as Family;
+        // A value that each key of a model's entry takes, but model.
+        let values = json!({
+            "id": "a", "ctx": 4096, "memory": 1, "idle_unload": 10,
+            "experts": "/m/experts.gguf", "ced": 4096, "fp8_kv": true, "draft": 1,
+            "lookup": 4, "max_cached_states": 8, "text_encoder": "/m/encoder",
+            "dit": "/m/dit", "vae": "/m/vae", "default_size": "512x512",
+            "audio_vae": "/m/audio", "lora": "/m/lora", "lora_strength": 1.0,
+            "steps": 10, "shift_video": 1.0, "shift_audio": 1.0, "variant": "fl2va"
+        });
+        let families = [
+            Family::DeepSeek,
+            Family::Inkling2,
+            Family::D1,
+            Family::MinimaxH3Image,
+            Family::MinimaxH3Video,
+            Family::NemotronTranscribe,
+        ];
+        for family in families {
+            let keys = list_model_keys(family);
+            // An image or a video model needs the paths of its checkpoint.
+            let needed: &[&str] = match family {
+                Family::MinimaxH3Image => &["text_encoder", "dit", "vae"],
+                Family::MinimaxH3Video => &["text_encoder", "dit", "vae", "audio_vae"],
+                _ => &[],
+            };
+            for (key, value) in values.as_object().unwrap() {
+                let mut entry = json!({"model": "/m/x"});
+                for needed in needed {
+                    entry[*needed] = values[*needed].clone();
+                }
+                entry[key] = value.clone();
+                let fits = parse(&json!({"models": [entry]})).and_then(|config| {
+                    let mut model = config.models[0].clone();
+                    model.fit_family(family, || Ok(4096))?;
+                    model.engine.configure(family)
+                });
+                assert_eq!(
+                    fits.is_ok(),
+                    keys.contains(&key.as_str()),
+                    "{family:?} {key}: {fits:?}"
+                );
+            }
+        }
     }
 
     #[test]
