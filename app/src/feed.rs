@@ -1,6 +1,7 @@
-//! The reading of the server's status: a thread asks GET /v1/status once a
-//! sample of the history charts, as the terminal UI does, and sends each
-//! answer, or the reason it got none, to the window.
+//! The reading of the server's status and log: a thread asks GET /v1/status
+//! once a sample of the history charts, as the terminal UI does, then
+//! GET /v1/log for the log lines that it has not read, and sends each answer,
+//! or the reason it got none, to the window.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -101,7 +102,32 @@ impl ServerStatus {
     }
 }
 
-/// What one ask for the server's status gave.
+/// A line of the server's log, as GET /v1/log gives it.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LogLine {
+    /// The time of day when it was logged.
+    pub time: String,
+    /// The id of the model that it is about, or None for a line about no
+    /// model.
+    pub model: Option<String>,
+    /// Its text.
+    pub text: String,
+}
+
+/// The server's answer to GET /v1/log.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct LogAnswer {
+    /// The lines logged since the server started.
+    logged: u64,
+    /// How many of its newest lines the server keeps.
+    kept: usize,
+    /// The lines after those that the ask had seen, the oldest first.
+    lines: Vec<LogLine>,
+}
+
+/// What one ask of the server gave.
 pub enum Reading {
     /// The server answered `status`, `at` seconds after the feed started.
     Status {
@@ -109,6 +135,16 @@ pub enum Reading {
         at: f64,
         /// The answer.
         status: Box<ServerStatus>,
+    },
+    /// The server gave new log lines.
+    Log {
+        /// The new lines, the oldest first.
+        lines: Vec<LogLine>,
+        /// How many of its newest lines the server keeps.
+        kept: usize,
+        /// Whether the server started again since the last lines, so that the
+        /// lines kept before belong to an earlier run.
+        restarted: bool,
     },
     /// The server gave no answer, for this reason.
     Unreachable(String),
@@ -137,6 +173,9 @@ fn read_statuses(settings: ServerSettings, sender: UnboundedSender<Reading>) {
     // history window over the charts' columns.
     let mut sample = Duration::from_secs_f64(settings.history_window / CHART_COLUMNS as f64);
     let mut next = Instant::now();
+    // The log lines that the feed has seen, of those logged since the
+    // server's start.
+    let mut seen = 0;
     loop {
         let reading = match ask_status(&agent, &settings) {
             Ok(status) => {
@@ -150,8 +189,23 @@ fn read_statuses(settings: ServerSettings, sender: UnboundedSender<Reading>) {
             }
             Err(reason) => Reading::Unreachable(reason),
         };
+        let answered = matches!(reading, Reading::Status { .. });
         if sender.unbounded_send(reading).is_err() {
             return;
+        }
+        if answered && let Ok(answer) = ask_log(&agent, &settings, seen) {
+            let restarted = answer.logged < seen;
+            seen = answer.logged;
+            if restarted || !answer.lines.is_empty() {
+                let log = Reading::Log {
+                    lines: answer.lines,
+                    kept: answer.kept,
+                    restarted,
+                };
+                if sender.unbounded_send(log).is_err() {
+                    return;
+                }
+            }
         }
         next = (next + sample).max(Instant::now());
         thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -165,6 +219,14 @@ fn ask_status(agent: &ureq::Agent, settings: &ServerSettings) -> Result<ServerSt
         settings,
     )?;
     serde_json::from_str(&body).map_err(|error| format!("cannot read the status: {error}"))
+}
+
+/// Returns the server's log lines after the first `seen` since its start, or
+/// why it gave none.
+fn ask_log(agent: &ureq::Agent, settings: &ServerSettings, seen: u64) -> Result<LogAnswer, String> {
+    let url = format!("{}/v1/log?after={seen}", settings.base_url);
+    let body = send(agent.get(url), settings)?;
+    serde_json::from_str(&body).map_err(|error| format!("cannot read the log: {error}"))
 }
 
 /// Returns a new agent for one request to the server of `settings`, which

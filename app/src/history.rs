@@ -1156,4 +1156,73 @@ mod tests {
         .expect("the server's form");
         assert_eq!(list_counted_models(&status), [false, true, false]);
     }
+
+    /// The width of the tests' History view: the narrowest window's.
+    const VIEW_WIDTH: f32 = 860.0;
+    /// The height of the tests' History view: room for the tables and the
+    /// charts.
+    const VIEW_HEIGHT: f32 = 700.0;
+
+    /// A view of History, VIEW_WIDTH wide, for the server's status.
+    struct History(ServerStatus, Samples);
+
+    impl gpui::Render for History {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(VIEW_WIDTH))
+                .h(px(VIEW_HEIGHT))
+                .flex()
+                .flex_col()
+                .child(render_history(&self.0, &self.1))
+        }
+    }
+
+    /// In the narrowest window, every name of the tables' rows and every
+    /// table's name shows whole: none is cut at its column's edge.
+    #[gpui::test]
+    fn the_tables_show_every_name_whole(cx: &mut gpui::TestAppContext) {
+        let status: ServerStatus = serde_json::from_str(
+            r#"{"models": [
+                {"id": "deepseek-v4.1-flash", "kind": "chat"},
+                {"id": "inkling-2-mini", "kind": "chat"},
+                {"id": "d1-2b", "kind": "decision"},
+                {"id": "minimax-h3-image", "kind": "image"},
+                {"id": "minimax-h3-video", "kind": "video"}]}"#,
+        )
+        .expect("the server's form");
+        let (_, cx) = cx.add_window_view(|_, _| History(status, Samples::new(WINDOWS)));
+        let (label, name) = (theme::LABEL_SIZE, theme::SMALL_TEXT_SIZE);
+        let (bold, plain) = (FontWeight::SEMIBOLD, FontWeight::NORMAL);
+        // Each cell's name, the text that it shows, and that text's size and
+        // weight.
+        let cells = [
+            ("Decoding, tok/s head", "DECODING, TOK/S", label, bold),
+            ("Prefill, tok/s head", "PREFILL, TOK/S", label, bold),
+            ("Jobs head", "JOBS", label, bold),
+            ("all models", "all models", name, bold),
+            ("deepseek-v4.1-flash", "deepseek-v4.1-flash", name, plain),
+            ("inkling-2-mini", "inkling-2-mini", name, plain),
+            ("minimax-h3-image", "minimax-h3-image", name, plain),
+            ("minimax-h3-video", "minimax-h3-video", name, plain),
+            ("seconds per step", "seconds per step", name, plain),
+        ];
+        for (selector, shown, size, weight) in cells {
+            let cell = cx.debug_bounds(selector).expect(selector);
+            let whole = cx.update(|window, _| {
+                let mut style = window.text_style();
+                style.font_weight = weight;
+                let runs = [style.to_run(shown.len())];
+                window
+                    .text_system()
+                    .shape_line(SharedString::from(shown), size, &runs, None)
+                    .width
+            });
+            assert!(
+                cell.size.width >= whole,
+                "{selector}: {:?} of room for {:?} of text",
+                cell.size.width,
+                whole
+            );
+        }
+    }
 }

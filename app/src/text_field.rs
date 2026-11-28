@@ -6,12 +6,13 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId,
-    InspectorElementId, IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ShapedLine,
-    SharedString, Style, Styled, Subscription, TextRun, UTF16Selection, UnderlineStyle, Window,
-    actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, InspectorElementId, IntoElement, KeyBinding, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, PathBuilder, Pixels,
+    Point, Render, ShapedLine, SharedString, Style, Styled, Subscription, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba,
+    size, transparent_black,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -61,6 +62,27 @@ const FIELD_PAD: f32 = 7.0;
 const FIELD_RADIUS: f32 = 6.0;
 /// The width of the caret.
 const CARET_WIDTH: f32 = 1.5;
+/// The room at a search field's left, where its magnifier sits.
+const SEARCH_TEXT_LEFT: f32 = 24.0;
+/// The room at a search field's right, where its clear button sits.
+const SEARCH_TEXT_RIGHT: f32 = 22.0;
+/// The radius of the magnifier's ring.
+const MAGNIFIER_RADIUS: f32 = 3.5;
+/// The width of the magnifier's lines.
+const MAGNIFIER_STROKE: f32 = 1.3;
+/// The length of the magnifier's handle.
+const MAGNIFIER_HANDLE: f32 = 3.5;
+/// How far the magnifier's ring sits up and to the left of the middle, so
+/// that the ring and its handle together center.
+const MAGNIFIER_SHIFT: f32 = 1.0;
+/// The width and height of a search field's clear button.
+const CLEAR_SIZE: f32 = 14.0;
+/// The space between the clear button and the field's right edge.
+const CLEAR_RIGHT: f32 = 4.0;
+/// How far each arm of the clear button's cross reaches from its middle.
+const CLEAR_CROSS_ARM: f32 = 2.75;
+/// The width of the cross's lines.
+const CLEAR_CROSS_STROKE: f32 = 1.3;
 
 /// Binds the keys of the text fields, in their key context.
 pub fn bind_text_field_keys(cx: &mut App) {
@@ -223,6 +245,8 @@ impl TextEdit {
 /// What a text field tells its view.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TextFieldEvent {
+    /// The text changed to this text, at a key or an input method.
+    Changed(String),
     /// The editing ended, at Return or when the field lost focus, with this
     /// text.
     Committed(String),
@@ -240,6 +264,9 @@ pub struct TextField {
     monospaced: bool,
     /// Whether its text sits at its right, as a number does.
     right_aligned: bool,
+    /// Whether it searches: round and filled, with a magnifier at its left
+    /// and, while it holds text, a button that clears it.
+    search: bool,
     /// Whether its text is wrong, which its outline shows in red.
     wrong: bool,
     /// The layout of its line in the last frame, which places the caret and
@@ -276,6 +303,7 @@ impl TextField {
             placeholder: SharedString::from(placeholder.to_string()),
             monospaced: false,
             right_aligned: false,
+            search: false,
             wrong: false,
             line: None,
             bounds: None,
@@ -297,6 +325,26 @@ impl TextField {
         self
     }
 
+    /// Returns the field as a search field: round and filled, with a
+    /// magnifier at its left and, while it holds text, a button that clears
+    /// it.
+    pub fn searching(mut self) -> TextField {
+        self.search = true;
+        self
+    }
+
+    /// Clears the text, as a search field's clear button does.
+    fn clear(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<TextField>) {
+        self.edit = TextEdit::new("");
+        self.show_change(cx);
+    }
+
+    /// Returns where the field's line lay in the last frame, once it showed.
+    #[cfg(test)]
+    pub fn find_line_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.bounds
+    }
+
     /// Marks the field's text as wrong, or right again.
     pub fn mark_wrong(&mut self, wrong: bool, cx: &mut Context<TextField>) {
         if self.wrong != wrong {
@@ -308,6 +356,13 @@ impl TextField {
     /// Tells the view that the editing ended, with the text.
     fn commit(&mut self, cx: &mut Context<TextField>) {
         cx.emit(TextFieldEvent::Committed(self.edit.text.clone()));
+    }
+
+    /// Draws the field again after its text changed, and tells the view the
+    /// new text.
+    fn show_change(&mut self, cx: &mut Context<TextField>) {
+        cx.notify();
+        cx.emit(TextFieldEvent::Changed(self.edit.text.clone()));
     }
 
     /// Ends the editing, as Return does.
@@ -379,7 +434,7 @@ impl TextField {
             self.edit.select_to(to);
         }
         self.edit.replace(None, "");
-        cx.notify();
+        self.show_change(cx);
     }
 
     /// Deletes the selection, or the character after the caret.
@@ -389,14 +444,14 @@ impl TextField {
             self.edit.select_to(to);
         }
         self.edit.replace(None, "");
-        cx.notify();
+        self.show_change(cx);
     }
 
     /// Puts the clipboard's text in place of the selection, on one line.
     fn press_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<TextField>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.edit.replace(None, &text.replace('\n', " "));
-            cx.notify();
+            self.show_change(cx);
         }
     }
 
@@ -412,7 +467,7 @@ impl TextField {
     fn press_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<TextField>) {
         self.press_copy(&Copy, window, cx);
         self.edit.replace(None, "");
-        cx.notify();
+        self.show_change(cx);
     }
 
     /// Opens the system's palette of characters and emoji.
@@ -528,7 +583,7 @@ impl EntityInputHandler for TextField {
     ) {
         let range = range.map(|range| self.edit.find_byte_range(&range));
         self.edit.replace(range, new);
-        cx.notify();
+        self.show_change(cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -546,7 +601,7 @@ impl EntityInputHandler for TextField {
             new_edit.find_byte_range(&range)
         });
         self.edit.replace_and_mark(range, new, within);
-        cx.notify();
+        self.show_change(cx);
     }
 
     fn bounds_for_range(
@@ -578,15 +633,96 @@ impl EntityInputHandler for TextField {
     }
 }
 
+/// Paints a magnifier, the mark of a search field, in the middle of `bounds`:
+/// a ring with a handle down to the right.
+fn paint_magnifier(bounds: Bounds<Pixels>, window: &mut Window) {
+    let color = rgb(theme::INK_TERTIARY);
+    let radius = px(MAGNIFIER_RADIUS);
+    // The ring sits up and to the left, so that ring and handle center.
+    let center = bounds.center() - point(px(MAGNIFIER_SHIFT), px(MAGNIFIER_SHIFT));
+    let ring = Bounds::new(
+        center - point(radius, radius),
+        size(radius * 2.0, radius * 2.0),
+    );
+    window.paint_quad(
+        fill(ring, transparent_black())
+            .corner_radii(radius)
+            .border_widths(px(MAGNIFIER_STROKE))
+            .border_color(color),
+    );
+    let reach = radius * std::f32::consts::FRAC_1_SQRT_2;
+    let start = center + point(reach, reach);
+    let handle = px(MAGNIFIER_HANDLE) * std::f32::consts::FRAC_1_SQRT_2;
+    let mut path = PathBuilder::stroke(px(MAGNIFIER_STROKE));
+    path.move_to(start);
+    path.line_to(start + point(handle, handle));
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Paints the cross of a search field's clear button in the middle of
+/// `bounds`, in the window's ground.
+fn paint_clear_cross(bounds: Bounds<Pixels>, window: &mut Window) {
+    let center = bounds.center();
+    let arm = px(CLEAR_CROSS_ARM);
+    let mut path = PathBuilder::stroke(px(CLEAR_CROSS_STROKE));
+    path.move_to(center - point(arm, arm));
+    path.line_to(center + point(arm, arm));
+    path.move_to(center + point(arm, -arm));
+    path.line_to(center - point(arm, -arm));
+    if let Ok(path) = path.build() {
+        window.paint_path(path, rgb(theme::GROUND));
+    }
+}
+
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<TextField>) -> impl IntoElement {
+        let focused = self.focus.is_focused(window);
         let outline = if self.wrong {
             rgb(theme::DANGER)
-        } else if self.focus.is_focused(window) {
+        } else if focused {
             rgb(theme::ACCENT)
+        } else if self.search {
+            rgba(theme::CLEAR_GROUND)
         } else {
             rgba(theme::HAIRLINE)
         };
+        // A search field is filled while it waits, and white while it edits.
+        let ground = if self.search && !focused {
+            rgba(theme::TRACK)
+        } else {
+            rgb(theme::GROUND)
+        };
+        let clear = (self.search && !self.edit.text.is_empty()).then(|| {
+            div()
+                .id("clear")
+                .absolute()
+                .right(px(CLEAR_RIGHT))
+                .size(px(CLEAR_SIZE))
+                .rounded_full()
+                .bg(rgb(theme::INK_TERTIARY))
+                .cursor(CursorStyle::Arrow)
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        |bounds, _, window, _| paint_clear_cross(bounds, window),
+                    )
+                    .size_full(),
+                )
+                .on_click(cx.listener(Self::clear))
+        });
+        let magnifier = self.search.then(|| {
+            canvas(
+                |_, _, _| {},
+                |bounds, _, window, _| paint_magnifier(bounds, window),
+            )
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(SEARCH_TEXT_LEFT))
+        });
         div()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
@@ -609,6 +745,7 @@ impl Render for TextField {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release_pointer))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_pointer))
             .on_mouse_move(cx.listener(Self::drag_pointer))
+            .relative()
             .h(px(FIELD_HEIGHT))
             .w_full()
             .px(px(FIELD_PAD))
@@ -616,7 +753,7 @@ impl Render for TextField {
             .items_center()
             .overflow_hidden()
             .rounded(px(FIELD_RADIUS))
-            .bg(rgb(theme::GROUND))
+            .bg(ground)
             .border_1()
             .border_color(outline)
             .text_size(theme::TEXT_SIZE)
@@ -625,7 +762,15 @@ impl Render for TextField {
                     .font_family(theme::CODE_FONT)
                     .text_size(theme::SMALL_TEXT_SIZE)
             })
+            .when(self.search, |field| {
+                field
+                    .rounded_full()
+                    .pl(px(SEARCH_TEXT_LEFT))
+                    .pr(px(SEARCH_TEXT_RIGHT))
+            })
+            .children(magnifier)
             .child(TextLine { field: cx.entity() })
+            .children(clear)
     }
 }
 

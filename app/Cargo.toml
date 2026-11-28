@@ -24,3 +24,7 @@ ureq = { version = "3", default-features = false }
 # runtime_shaders: its Metal shaders compile when the app starts, as the
 # engine's kernels do, so a build needs no Metal toolchain.
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+
+[dev-dependencies]
+# Windows, clicks and focus in the tests, without a screen.
+gpui = { version = "=0.2.2", features = ["runtime_shaders", "test-support"] }
