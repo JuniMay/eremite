@@ -605,8 +605,30 @@ async fn delete_session_state(
     let Some(index) = find_served_model(&shared, &id) else {
         return refuse_unknown_model(&id);
     };
-    worker::ask_to_delete_session_state(index, session);
+    worker::ask_to_change_session_state(index, session, worker::StateChange::Delete);
     let answer = json!({"object": "session.deletion", "model": shared.models[index].id,
+        "session": session});
+    (
+        StatusCode::ACCEPTED,
+        [(header::CONTENT_TYPE, "application/json")],
+        answer.to_string(),
+    )
+        .into_response()
+}
+
+/// Answers POST /v1/models/{id}/sessions/{session}/unload: asks the worker to
+/// save the session's state to the SSD, then delete it from memory, and
+/// answers 202. The worker unloads no state that a request runs in. It keeps a
+/// state in memory when the SSD does not save it, and logs what it did.
+async fn unload_session_state(
+    State(shared): App,
+    Path((id, session)): Path<(String, u64)>,
+) -> Response {
+    let Some(index) = find_served_model(&shared, &id) else {
+        return refuse_unknown_model(&id);
+    };
+    worker::ask_to_change_session_state(index, session, worker::StateChange::Unload);
+    let answer = json!({"object": "session.unload", "model": shared.models[index].id,
         "session": session});
     (
         StatusCode::ACCEPTED,
@@ -2047,6 +2069,10 @@ fn main() {
             get(report_session_text)
                 .merge(delete(delete_session_state))
                 .fallback(refuse_other_than_get_or_delete),
+        )
+        .route(
+            "/v1/models/{id}/sessions/{session}/unload",
+            post(unload_session_state).fallback(refuse_other_than_post),
         )
         .route(
             "/v1/chat/completions",

@@ -356,7 +356,11 @@ fn run_view(
                     model_index,
                     session,
                 } => {
-                    worker::ask_to_delete_session_state(model_index, session);
+                    worker::ask_to_change_session_state(
+                        model_index,
+                        session,
+                        worker::StateChange::Delete,
+                    );
                     true
                 }
                 Asked::Nothing => false,
