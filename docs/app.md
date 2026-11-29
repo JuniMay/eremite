@@ -274,7 +274,9 @@ the terminal UI's tree (`status-view/`):
   where a prompt can resume: at each prompt's end, at each generation's end,
   and at each branch point, on the run that holds its position.
 - A label at each session's end gives its number, "on the SSD" for a session
-  on the SSD only, and its GiB, in memory or on the SSD. It sits on the
+  on the SSD only, and its GiB, in memory or on the SSD. While a request runs
+  in the session, the label starts with a dot in the accent, and resting the
+  pointer on it tells whether the request prefills or decodes. It sits on the
   line where the row ends. Where the row goes on past the session's end, it
   sits above the line, or under it after a label above, so that no label
   covers the next. A click on a label chooses the session; without a choice,

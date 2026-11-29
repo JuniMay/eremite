@@ -6,7 +6,8 @@
 //! memory on the row, and under it the tree of its sessions along the token
 //! positions, the terminal UI's tree. A run that several sessions share is
 //! dark, and thicker for more sessions, up to a ceiling. A session's own run
-//! is in the accent while a request runs in it, and gray while it is idle. A
+//! is in the accent while a request runs in it, and its label then starts
+//! with a dot in the accent; the run is gray while the session is idle. A
 //! ring marks where runs part, and a tick each of a session's snapshots. A
 //! label at each session's end chooses the session, and opens its panel
 //! beside the tree. Resting the pointer on a run, a tick or a label tells its
@@ -858,7 +859,8 @@ fn render_tree<V: 'static>(
         .labels
         .iter()
         .map(|&(end, row, place, index)| {
-            let number = status.sessions[index].number;
+            let session = &status.sessions[index];
+            let number = session.number;
             let on_line = row_middle(row) - LABEL_HEIGHT / 2.0;
             let top = match place {
                 LabelPlace::OnLine => on_line,
@@ -867,6 +869,7 @@ fn render_tree<V: 'static>(
             };
             let label = div()
                 .id(("session-label", index))
+                .debug_selector(move || format!("session-label-{number}"))
                 .absolute()
                 .left(relative(end as f32 / span))
                 .top(px(top))
@@ -877,8 +880,19 @@ fn render_tree<V: 'static>(
                 .border_1()
                 .flex()
                 .items_center()
+                .gap_1p5()
                 .whitespace_nowrap()
                 .text_size(theme::SMALL_TEXT_SIZE)
+                .when(session.busy, |label| {
+                    label.child(
+                        div()
+                            .debug_selector(move || format!("session-dot-{number}"))
+                            .flex_none()
+                            .size(theme::DOT_SIZE)
+                            .rounded_full()
+                            .bg(rgb(theme::ACCENT)),
+                    )
+                })
                 .child(SharedString::from(describe_session(status, index)))
                 .block_mouse_except_scroll()
                 .on_hover(show_on_hover(describe_session_tip(status, index)))
@@ -1292,6 +1306,39 @@ mod tests {
         cx.run_until_parked();
         let scroll = cx.update(|_, cx| keep_scroll_handle("session-tree", cx));
         assert!(scroll.bounds().size.width > px(0.0), "the tree showed");
+    }
+
+    /// A session that a request runs in shows a dot at the start of its label,
+    /// which stays within the tree at the tree's least width. An idle
+    /// session's label shows none.
+    #[gpui::test]
+    fn a_busy_sessions_label_shows_a_dot(cx: &mut gpui::TestAppContext) {
+        let status: ModelStatus = serde_json::from_str(
+            r#"{"sessions": [
+                {"session": 7, "place": "memory", "tokens": 20000, "shared_with_next": 8000,
+                 "idle_seconds": 5, "bytes": 1073741824},
+                {"session": 9, "place": "memory", "tokens": 416183, "shared_with_next": 0,
+                 "busy": true, "bytes": 536870912}]}"#,
+        )
+        .expect("the worker's form");
+        let (_, cx) = cx.add_window_view(|_, _| Tree(status, ModelsChoice::default()));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("session-dot-7").is_none(),
+            "an idle session shows no dot"
+        );
+        let dot = cx
+            .debug_bounds("session-dot-9")
+            .expect("the busy session's dot");
+        let label = cx.debug_bounds("session-label-9").expect("its label");
+        let tree = cx.update(|_, cx| keep_scroll_handle("session-tree", cx).bounds());
+        assert!(label.contains(&dot.center()), "the dot sits in the label");
+        assert!(
+            label.right() <= tree.right(),
+            "the label ends at {:?}, the tree at {:?}",
+            label.right(),
+            tree.right()
+        );
     }
 
     /// A session on the SSD only draws its own run dotted, and the run that it
