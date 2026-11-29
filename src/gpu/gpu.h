@@ -1,6 +1,7 @@
 #ifndef EREMITE_GPU_GPU_H
 #define EREMITE_GPU_GPU_H
 #include "engine/memory.h"
+#include "platform/threads.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -162,6 +163,12 @@ void gpu_run_kernel(GpuCommandBuffer *c, uint32_t groups_x, uint32_t groups_y,
                     uint32_t groups_z, uint32_t threads_x, uint32_t threads_y,
                     uint32_t threads_z);
 
+// Runs the selected kernel with its threadgroup grid dimensions read from three
+// uint32_t values at byte offset off inside indirect.
+void gpu_run_kernel_indirect(GpuCommandBuffer *c, const Buf *indirect,
+                             size_t off, uint32_t threads_x, uint32_t threads_y,
+                             uint32_t threads_z);
+
 // Returns a new event at 0.
 GpuEvent *gpu_event_new(Gpu *gpu);
 
@@ -190,6 +197,10 @@ void gpu_wait_signal(GpuEvent *event, uint64_t value);
 // the program if the event never gave out value, or if a command buffer
 // failed.
 int gpu_has_signaled(GpuEvent *event, uint64_t value);
+
+// Signals target once the GPU has signaled value on event, or at once if
+// value has already been signaled or a command buffer failed.
+void gpu_event_notify(GpuEvent *event, uint64_t value, ThreadsEvent *target);
 
 // Sets how long a wait for a signal lasts, in seconds, before it ends the
 // program. The default is a minute.
@@ -229,6 +240,10 @@ int gpu_has_finished(Gpu *gpu, uint64_t number);
 // Waits until the command buffer numbered number has finished. Ends the
 // program if it was never begun, if it is not committed yet, or if it failed.
 void gpu_wait_until_finished(Gpu *gpu, uint64_t number);
+
+// Signals target once the command buffer numbered number has finished, or at
+// once if it has already finished.
+void gpu_notify_finished(Gpu *gpu, uint64_t number, ThreadsEvent *target);
 
 // Returns how many command buffers begun in the queue are not committed yet.
 // Each one holds back the command buffers begun after it.

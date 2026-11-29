@@ -1,6 +1,7 @@
 #include "base/clock.h"
 #include "check.h"
 #include "engine/pass.h"
+#include <stdatomic.h>
 #include <string.h>
 
 // Tests passes on their own stacks: interleaving, variables, stack depth,
@@ -101,6 +102,41 @@ static void block_lone_gpu_wait(void *wait) {
 static void waits_for_gpu_alone(void *wait) {
   pass_wait(&(PassWait){.ready = lone_gpu_wait_over,
                         .block = block_lone_gpu_wait,
+                        .context = wait,
+                        .kind = PASS_WAIT_GPU});
+}
+
+// A multi-pass wait for the GPU with a notify callback: the callback signals
+// the event asynchronously without polling.
+typedef struct {
+  // Whether the wait has completed.
+  _Atomic int done;
+  // Number of times notify was called.
+  int notified;
+  // Event passed to notify, signaled by the helper thread.
+  ThreadsEvent *target;
+} NotifiedGpuWait;
+
+static int notified_gpu_ready(void *wait) {
+  return atomic_load(&((NotifiedGpuWait *)wait)->done);
+}
+
+static void finish_notified_gpu(void *wait) {
+  NotifiedGpuWait *w = wait;
+  atomic_store(&w->done, 1);
+  threads_event_signal(w->target);
+}
+
+static void notified_gpu_notify(void *wait, ThreadsEvent *target) {
+  NotifiedGpuWait *w = wait;
+  w->notified++;
+  w->target = target;
+  threads_async(NULL, THREADS_INITIATED, w, finish_notified_gpu);
+}
+
+static void waits_for_notified_gpu(void *wait) {
+  pass_wait(&(PassWait){.ready = notified_gpu_ready,
+                        .notify = notified_gpu_notify,
                         .context = wait,
                         .kind = PASS_WAIT_GPU});
 }
@@ -214,6 +250,16 @@ int main(void) {
         "a wait for any pass blocks in the GPU's wait of the only pass");
   check(pass_resume(p) == 1, "the pass then ends");
   pass_free(p);
+
+  NotifiedGpuWait ng = {0};
+  Pass *npair[2] = {pass_new(waits_for_notified_gpu, &ng, 1 << 20),
+                    pass_new(waits_for_another_pass, NULL, 1 << 20)};
+  pass_resume(npair[0]), pass_resume(npair[1]);
+  check(pass_wait_for_any(npair, 2, event) && ng.notified == 1 &&
+            pass_ready(npair[0]),
+        "a wait for any pass blocks on notify for a notified GPU wait");
+  check(pass_resume(npair[0]) == 1, "the notified GPU pass then ends");
+  pass_free(npair[0]), pass_free(npair[1]);
   threads_event_free(event);
 
   p = pass_new(yielding, NULL, 1 << 20);

@@ -69,6 +69,36 @@ int main(int argc, char **argv) {
   check(gpu_has_finished(gpu, c.number),
         "a command buffer still shows as finished after it is checked");
 
+  // Event-driven notification wakes a waiter on both GPU signal and command
+  // buffer completion without polling.
+  ThreadsEvent *te = threads_event_new();
+  GpuCommandBuffer cn = gpu_begin(gpu);
+  slow(&cn, kernel, &y);
+  uint64_t nv = gpu_signal(&cn, event);
+  gpu_commit(&cn);
+  int notified_sig = !gpu_has_signaled(event, nv);
+  while (!gpu_has_signaled(event, nv)) {
+    gpu_event_notify(event, nv, te);
+    threads_event_wait(te);
+  }
+  check(notified_sig && gpu_has_signaled(event, nv),
+        "gpu_event_notify wakes the waiter once the signal is reached");
+  gpu_sync(gpu);
+  threads_event_take(te);
+
+  GpuCommandBuffer cf = gpu_begin(gpu);
+  slow(&cf, kernel, &y);
+  gpu_commit(&cf);
+  int notified_fin = !gpu_has_finished(gpu, cf.number);
+  while (!gpu_has_finished(gpu, cf.number)) {
+    gpu_notify_finished(gpu, cf.number, te);
+    threads_event_wait(te);
+  }
+  check(notified_fin && gpu_has_finished(gpu, cf.number),
+        "gpu_notify_finished wakes the waiter once the command buffer ends");
+  gpu_sync(gpu);
+  threads_event_free(te);
+
   check(gpu_count_uncommitted_in_queue(gpu) == 0,
         "no command buffer is open at first");
   GpuCommandBuffer detached = gpu_begin_detached(gpu);

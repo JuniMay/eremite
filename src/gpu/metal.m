@@ -76,12 +76,18 @@ struct GpuEvent {
   id<MTLSharedEvent> event;
   // The last value given out.
   uint64_t signaled;
+  // Last value and target registered with notifyListener to avoid duplicate
+  // listener callbacks across wakeups.
+  uint64_t notified_value;
+  ThreadsEvent *notified_target;
 };
 
 // A committed command buffer that is not checked yet, and its number.
 typedef struct {
   id<MTLCommandBuffer> buffer;
   uint64_t number;
+  // Waiter event already registered for this command buffer's completion.
+  ThreadsEvent *notified_target;
 } Committed;
 
 // A buffer marked to be freed. It is freed when every command buffer with a
@@ -171,6 +177,11 @@ struct Gpu {
   // The thread's state, and when it began; 0 before the first change.
   int thread_state;
   double thread_since;
+  // Shared-event listener, serial notify queue, and concurrent wait queue for
+  // multi-pass GPU completion notifications without per-commit handler cost.
+  MTLSharedEventListener *listener;
+  dispatch_queue_t notify_queue;
+  dispatch_queue_t wait_queue;
 };
 
 // Returns the bits of the smallest table that count resident buffers fill at
@@ -224,6 +235,14 @@ Gpu *gpu_new(const char *source, size_t len) {
                                   error:&err];
   if (!gpu->library) die("Metal compile: %s", describe(err));
   free(src);
+  dispatch_queue_attr_t notify_attr = dispatch_queue_attr_make_with_qos_class(
+      DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+  gpu->notify_queue = dispatch_queue_create("eremite.gpu.notify", notify_attr);
+  gpu->listener =
+      [[MTLSharedEventListener alloc] initWithDispatchQueue:gpu->notify_queue];
+  dispatch_queue_attr_t wait_attr = dispatch_queue_attr_make_with_qos_class(
+      DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INTERACTIVE, 0);
+  gpu->wait_queue = dispatch_queue_create("eremite.gpu.wait", wait_attr);
   return gpu;
 }
 
@@ -451,7 +470,7 @@ static void move_to_done(Gpu *gpu, id<MTLCommandBuffer> c, uint64_t number) {
   gpu->open[at] = gpu->open[--gpu->nopen];
   gpu->done = room_for_one_more(gpu->done, gpu->ndone, &gpu->done_cap,
                                 sizeof *gpu->done);
-  gpu->done[gpu->ndone++] = (Committed){[c retain], number};
+  gpu->done[gpu->ndone++] = (Committed){[c retain], number, NULL};
   gpu->last = c;
   gpu->last_number = number;
 }
@@ -495,9 +514,19 @@ void gpu_run_kernel(GpuCommandBuffer *c, uint32_t groups_x, uint32_t groups_y,
       threadsPerThreadgroup:MTLSizeMake(threads_x, threads_y, threads_z)];
 }
 
+void gpu_run_kernel_indirect(GpuCommandBuffer *c, const Buf *indirect,
+                             size_t off, uint32_t threads_x, uint32_t threads_y,
+                             uint32_t threads_z) {
+  [encoder(c)
+      dispatchThreadgroupsWithIndirectBuffer:indirect->obj
+                        indirectBufferOffset:indirect->off + off
+                       threadsPerThreadgroup:MTLSizeMake(threads_x, threads_y,
+                                                         threads_z)];
+}
+
 GpuEvent *gpu_event_new(Gpu *gpu) {
   GpuEvent *event = xmalloc(sizeof *event);
-  *event = (GpuEvent){gpu, [gpu->device newSharedEvent], 0};
+  *event = (GpuEvent){gpu, [gpu->device newSharedEvent], 0, 0, NULL};
   return event;
 }
 
@@ -729,6 +758,33 @@ int gpu_has_signaled(GpuEvent *event, uint64_t value) {
   return 0;
 }
 
+void gpu_event_notify(GpuEvent *event, uint64_t value, ThreadsEvent *target) {
+  if (value > event->signaled)
+    die("GPU: waiting for value %llu, which the event never gave out",
+        (unsigned long long)value);
+  if ([event->event signaledValue] >= value) {
+    threads_event_signal(target);
+    return;
+  }
+  Gpu *gpu = event->gpu;
+  for (int i = 0; i < gpu->ndone; i++)
+    if ([gpu->done[i].buffer status] == MTLCommandBufferStatusError) {
+      threads_event_signal(target);
+      return;
+    }
+  if (event->notified_value != value || event->notified_target != target) {
+    event->notified_value = value;
+    event->notified_target = target;
+    [event->event notifyListener:gpu->listener
+                         atValue:value
+                           block:^(id<MTLSharedEvent> e, uint64_t v) {
+                             (void)e, (void)v;
+                             threads_event_signal(target);
+                           }];
+  }
+  if ([event->event signaledValue] >= value) threads_event_signal(target);
+}
+
 void gpu_set_signal_timeout(Gpu *gpu, double seconds) {
   // Metal takes whole milliseconds, at most UINT64_MAX of them.
   double milliseconds = seconds * 1000;
@@ -791,6 +847,27 @@ void gpu_wait_until_finished(Gpu *gpu, uint64_t number) {
   [c waitUntilCompleted];
   if ([c status] == MTLCommandBufferStatusError)
     die("GPU: %s", describe([c error]));
+}
+
+void gpu_notify_finished(Gpu *gpu, uint64_t number, ThreadsEvent *target) {
+  int at = committed_at(gpu, number);
+  if (at < 0) {
+    threads_event_signal(target);
+    return;
+  }
+  id<MTLCommandBuffer> c = gpu->done[at].buffer;
+  if ([c status] >= MTLCommandBufferStatusCompleted) {
+    threads_event_signal(target);
+    return;
+  }
+  if (gpu->done[at].notified_target == target) return;
+  gpu->done[at].notified_target = target;
+  [c retain];
+  dispatch_async(gpu->wait_queue, ^{
+    [c waitUntilCompleted];
+    [c release];
+    threads_event_signal(target);
+  });
 }
 
 int gpu_count_uncommitted_in_queue(Gpu *gpu) { return gpu->open_in_queue; }

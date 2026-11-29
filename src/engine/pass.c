@@ -169,17 +169,19 @@ void pass_run(Pass *p) {
 
 int pass_wait_for_any(Pass *const *passes, int n, ThreadsEvent *event) {
   for (;;) {
-    int gpu = 0, notified = 0;
+    int gpu = 0, unnotified_gpu = 0, notified = 0;
     for (int k = 0; k < n; k++) {
       if (pass_ready(passes[k])) return 1;
-      gpu |= pass_waiting_for(passes[k]) == PASS_WAIT_GPU;
+      int is_gpu = pass_waiting_for(passes[k]) == PASS_WAIT_GPU;
+      gpu |= is_gpu;
+      unnotified_gpu |= is_gpu && passes[k]->wait.notify == NULL;
       notified |= passes[k]->wait.notify != NULL;
     }
     if (gpu && n == 1) {  // the only pass blocks in its wait for the GPU
       pass_block(passes[0]);
       return 1;
     }
-    if (gpu) {
+    if (unnotified_gpu) {
       if (threads_event_take(event)) return 1;
       __asm__ __volatile__("yield");  // a hint to the core while it looks again
       continue;
