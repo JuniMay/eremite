@@ -96,6 +96,43 @@ int main(void) {
   for (size_t i = 0; i < sizeof got; i++) untouched &= got[i] == 0xa5;
   check(untouched, "a read of no rows writes nothing");
 
+  // Single-row read fast path.
+  uint8_t single[ROW_BYTES];
+  int64_t single_row = 7;
+  io_read_rows(fd, TABLE_START, ROW_BYTES, &single_row, 1, single);
+  int single_ok = 1;
+  for (uint32_t b = 0; b < ROW_BYTES; b++)
+    single_ok &= single[b] ==
+                 byte_at(TABLE_START + (uint64_t)single_row * ROW_BYTES + b);
+  check(single_ok, "a single-row read gives that row's bytes");
+
+  // Large unsorted batch with duplicates, adjacent blocks, separated blocks,
+  // and radix sort (exceeds SMALL_ROW_BATCH).
+  static constexpr int LARGE_ROWS = 512;
+  static constexpr uint32_t SMALL_ROW = 8;
+  int64_t large_ids[LARGE_ROWS];
+  for (int i = 0; i < LARGE_ROWS; i++)
+    large_ids[i] = (i % 7 == 0) ? (i / 7) : ((i * 97 + 13) % 4096);
+  uint8_t *large_got = malloc((size_t)LARGE_ROWS * ROW_BYTES);
+  io_read_rows(fd, TABLE_START, ROW_BYTES, large_ids, LARGE_ROWS, large_got);
+  int large_ok = 1;
+  for (int i = 0; i < LARGE_ROWS; i++)
+    for (uint32_t b = 0; b < ROW_BYTES; b++)
+      large_ok &= large_got[(size_t)i * ROW_BYTES + b] ==
+                  byte_at(TABLE_START + (uint64_t)large_ids[i] * ROW_BYTES + b);
+  check(large_ok, "large unsorted row batches match across coalesced spans");
+  free(large_got);
+
+  // Small 8-byte rows heavily coalesced within shared 4 KiB blocks.
+  uint8_t small_got[LARGE_ROWS * SMALL_ROW];
+  io_read_rows(fd, TABLE_START, SMALL_ROW, large_ids, LARGE_ROWS, small_got);
+  int small_ok = 1;
+  for (int i = 0; i < LARGE_ROWS; i++)
+    for (uint32_t b = 0; b < SMALL_ROW; b++)
+      small_ok &= small_got[(size_t)i * SMALL_ROW + b] ==
+                  byte_at(TABLE_START + (uint64_t)large_ids[i] * SMALL_ROW + b);
+  check(small_ok, "small rows coalesced within shared blocks match");
+
   fflush(stdout);
   pid_t child = fork();
   if (!child) {
