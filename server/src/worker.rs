@@ -583,7 +583,7 @@ struct RequestStatus {
     /// The videos finished so far for a video request.
     generated_videos: usize,
     /// The experts of the request's latest tokens, the oldest first.
-    routes: Vec<Route>,
+    routes: Vec<Arc<Route>>,
 }
 
 /// The experts that one token of a request chose, and where each one was.
@@ -1769,7 +1769,7 @@ struct Generation {
     measured_token_at: Option<Instant>,
     /// The experts of the request's latest tokens, the oldest first, as many
     /// as the status keeps.
-    routes: VecDeque<Route>,
+    routes: VecDeque<Arc<Route>>,
 }
 
 impl Generation {
@@ -1962,6 +1962,10 @@ struct WorkerModel {
     idle_decode_streams: Vec<Stream>,
     /// Chooses how the decoding requests split into calls.
     call_chooser: CallChooser,
+    /// Decoding expert bytes read at the start of the current call-chooser run.
+    decode_read_bytes_at_run: u64,
+    /// Whether the current call-chooser run observed decoding SSD reads.
+    decode_had_ssd_reads: bool,
     /// The round of decoding that the call chooser measures, if one runs.
     round: Option<Round>,
     /// The order of the decoding requests' turns.
@@ -2675,6 +2679,8 @@ impl Worker {
                     idle_prefill_streams: Vec::new(),
                     idle_decode_streams: Vec::new(),
                     call_chooser: CallChooser::new(),
+                    decode_read_bytes_at_run: 0,
+                    decode_had_ssd_reads: false,
                     round: None,
                     turns: Turns::default(),
                     model,
@@ -5049,10 +5055,22 @@ impl WorkerModel {
             .filter(|generation| generation.is_decoding())
             .count();
         if decoding_count >= 2 && self.round.is_none() {
+            let has_ssd_reads = if self.experts_per_row == 0 {
+                false
+            } else {
+                let read_bytes = self.model.read_stats().decode.bytes;
+                if self.call_chooser.at_run_boundary(decoding_count) {
+                    self.decode_had_ssd_reads = read_bytes > self.decode_read_bytes_at_run;
+                    self.decode_read_bytes_at_run = read_bytes;
+                } else if read_bytes > self.decode_read_bytes_at_run {
+                    self.decode_had_ssd_reads = true;
+                }
+                self.decode_had_ssd_reads
+            };
             let was_split = self.call_chooser.is_split();
-            let is_split = self
-                .call_chooser
-                .begin_round(decoding_count, max_rows_per_call);
+            let is_split =
+                self.call_chooser
+                    .begin_round(decoding_count, max_rows_per_call, has_ssd_reads);
             // A gap counts only when both of its tokens came in this
             // arrangement. Calls of the other arrangement that still run would
             // give tokens in the round.
@@ -5407,7 +5425,7 @@ impl WorkerModel {
         if routes.len() == self.view.kept_route_tokens {
             routes.pop_front();
         }
-        routes.push_back(Route { experts, sources });
+        routes.push_back(Arc::new(Route { experts, sources }));
     }
 
     // ---- a decision model's requests ----
@@ -6477,10 +6495,10 @@ mod tests {
             generated_images: 0,
             videos_requested: 0,
             generated_videos: 0,
-            routes: vec![Route {
+            routes: vec![Arc::new(Route {
                 experts: vec![17, 300],
                 sources: vec![0, 4],
-            }],
+            })],
         };
         let (image_events, _image_rx) = mpsc::unbounded_channel();
         let image_job = Job {
