@@ -193,19 +193,20 @@ pub fn render_session_panel<V: 'static>(
         None => copy.opacity(theme::DISABLED_OPACITY),
     };
     // Why the buttons that change the state do nothing, when they do nothing.
-    let state_refusal = if session.busy {
-        Some("A request runs in this session")
-    } else if session.place != Place::Memory {
-        Some("The state is on the SSD only")
-    } else {
-        None
+    let delete_refusal = session.busy.then_some("A request runs in this session");
+    let unload_refusal = delete_refusal
+        .or_else(|| (session.place != Place::Memory).then_some("The state is on the SSD only"))
+        .or_else(|| {
+            status
+                .state_disk
+                .is_none()
+                .then_some("The server saves no states on the SSD")
+        });
+    // What a click on Delete state deletes.
+    let delete_tip = match session.place {
+        Place::Ssd => "Delete the saved state from the SSD",
+        Place::Memory | Place::Other => "Delete the state from memory, unsaved",
     };
-    let unload_refusal = state_refusal.or_else(|| {
-        status
-            .state_disk
-            .is_none()
-            .then_some("The server saves no states on the SSD")
-    });
     let unload = render_button("unload-state", "Unload", theme::INK, theme::HAIRLINE)
         .block_mouse_except_scroll();
     let unload = match unload_refusal {
@@ -224,7 +225,7 @@ pub fn render_session_panel<V: 'static>(
             })),
     };
     let armed = choice.delete_armed == Some(number);
-    let delete = if let Some(reason) = state_refusal {
+    let delete = if let Some(reason) = delete_refusal {
         render_button(
             "delete-state",
             "Delete state",
@@ -253,7 +254,7 @@ pub fn render_session_panel<V: 'static>(
             theme::DANGER_OUTLINE,
         )
         .block_mouse_except_scroll()
-        .on_hover(show_on_hover("Delete the state from memory, unsaved"))
+        .on_hover(show_on_hover(delete_tip))
         .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
             choice_of(view).delete_armed = Some(number);
             cx.notify();
@@ -704,6 +705,33 @@ mod tests {
                 choice.change_asked, asked,
                 "busy {busy}, {place}, saves states {saves_states}"
             );
+        }
+    }
+
+    /// Two clicks on Delete state ask the window to delete the session's
+    /// state, in memory or on the SSD only: the first arms the button, and the
+    /// second deletes. The button does nothing for a session that a request
+    /// runs in.
+    #[gpui::test]
+    fn delete_asks_to_delete_a_state_in_memory_or_on_the_ssd(cx: &mut TestAppContext) {
+        for (busy, place, asked) in [
+            (false, "memory", Some((3, StateChange::Delete))),
+            (false, "ssd", Some((3, StateChange::Delete))),
+            (true, "memory", None),
+        ] {
+            let status: ModelStatus = serde_json::from_value(serde_json::json!({
+                "sessions": [{"session": 3, "tokens": 48, "busy": busy, "place": place}]
+            }))
+            .unwrap();
+            let (panel, cx) = cx.add_window_view(|_, _| {
+                Panel(status, ModelsChoice::default(), ScrollHandle::new())
+            });
+            for _ in ["arm", "delete"] {
+                let button = cx.debug_bounds("delete-state").expect("the button showed");
+                cx.simulate_click(button.center(), Modifiers::none());
+            }
+            let choice = panel.read_with(cx, |panel, _| panel.1);
+            assert_eq!(choice.change_asked, asked, "busy {busy}, {place}");
         }
     }
 

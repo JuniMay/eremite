@@ -125,7 +125,8 @@ const IDLE_RUN: u32 = 0xAEAEB2;
 /// A change to a session's state that the session panel asks the server for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateChange {
-    /// Deletes the state from memory without saving it to the SSD.
+    /// Deletes the state from memory without saving it to the SSD, or the
+    /// saved state of a session on the SSD only.
     Delete,
     /// Saves the state to the SSD, then deletes it from memory.
     Unload,

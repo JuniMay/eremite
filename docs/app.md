@@ -309,11 +309,12 @@ for it again when the session's tokens change:
   the text arrived; Unload, which asks the server to save the session's state
   on the SSD and free its memory
   (`POST /v1/models/{id}/sessions/{session}/unload`); and Delete state, which
-  turns red at a first click and deletes the session's state from memory at
-  a second. Choosing another session or model forgets the first click.
-  Unload and Delete state do nothing for a session that a request
-  runs in or that is on the SSD only, and Unload does nothing when the server
-  saves no states on the SSD. The server keeps a state in memory when it
+  turns red at a first click and at a second deletes the session's state
+  (`DELETE /v1/models/{id}/sessions/{session}`): from memory, unsaved, or,
+  for a session on the SSD only, its saved state on the SSD. Choosing another
+  session or model forgets the first click. Unload and Delete state do
+  nothing for a session that a request runs in; Unload does nothing for a
+  session on the SSD only, nor when the server saves no states on the SSD. The server keeps a state in memory when it
   cannot save it, and its log says why.
 
 The panel closes with its × button, and then no label is chosen; a click on
