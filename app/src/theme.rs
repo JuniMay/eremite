@@ -1,6 +1,6 @@
 //! The app's look: its colors and its sizes. Colors are 0xRRGGBB, or
 //! 0xRRGGBBAA where a color lets the ground show through. The accent is a
-//! deep blue.
+//! warm brown.
 
 use std::time::Duration;
 
@@ -22,12 +22,13 @@ pub const INK_SECONDARY: u32 = 0x3A3A3C;
 pub const INK_TERTIARY: u32 = 0x6E6E73;
 /// Lines between parts: black at 12%.
 pub const HAIRLINE: u32 = 0x0000001F;
-/// The deep blue of what is chosen or on: the tab, a switch, a chip.
-pub const ACCENT: u32 = 0x1C3F94;
+/// The warm brown of what is chosen or on: the tab, a switch, a chip. It
+/// stands 7.4 to 1 against the window's ground, as the app's icon draws it.
+pub const ACCENT: u32 = 0x7A4A26;
 /// The ground of a chosen item: the accent at 12%.
-pub const ACCENT_TINT: u32 = 0x1C3F941F;
+pub const ACCENT_TINT: u32 = 0x7A4A261F;
 /// The outline of a chosen chip or label: the accent at 45%.
-pub const ACCENT_OUTLINE: u32 = 0x1C3F9473;
+pub const ACCENT_OUTLINE: u32 = 0x7A4A2673;
 /// The red of actions that stop or delete.
 pub const DANGER: u32 = 0xC2362F;
 /// The dot of a server that starts or stops: amber, as a light that waits.
