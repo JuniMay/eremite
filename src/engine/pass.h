@@ -10,8 +10,9 @@ typedef struct Pass Pass;
 
 // What a pass waits for: ready says without blocking whether the wait is
 // over, and block waits until it is. Both run outside the pass. For a wait
-// that another thread ends, notify makes the event be signaled when the wait
-// may be over. It is null for a wait that the GPU or another pass ends.
+// that another thread or the GPU ends, notify makes the event be signaled when
+// the wait may be over. It is null for a wait that another pass ends or an
+// unnotified GPU wait.
 enum { PASS_WAIT_OTHER, PASS_WAIT_GPU, PASS_WAIT_READ };
 
 typedef struct {
@@ -63,10 +64,9 @@ void pass_set_wait_kind(Pass *pass, int kind);
 void pass_block(const Pass *pass);
 
 // Waits until one of the n passes can continue, or the event is signaled.
-// If the only pass waits for the GPU, it blocks in that wait: looking would
-// keep a core busy. While one of several passes waits for the GPU, it looks at
-// them and at the event again at once: a thread that looks notices the GPU's
-// end sooner than a blocked thread wakes. Otherwise it has each wait with a
+// If the only pass waits for the GPU, it blocks in that wait. While one of
+// several passes waits for the GPU without a notify callback, it yields and
+// re-checks both the passes and the event. Otherwise it has each wait with a
 // notify signal the event, and blocks on the event.
 // Returns 0 at once if no pass can continue and none waits for the GPU or has
 // a notify: the passes then wait only for each other.
