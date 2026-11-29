@@ -349,10 +349,17 @@ impl MainWindow {
             // shows; another failure is trouble.
             Reading::Unreachable(failure) if failure.refused => {
                 let ended = self.reap_server();
-                let before = self.run;
-                self.run = before.refuse(ended, Instant::now());
                 self.status = None;
                 self.trouble = None;
+                // A stopping server that the app started may still save its
+                // states, with their folder locked, after its port closed:
+                // the stop ends, and a restart starts the new server, once
+                // its process has ended.
+                if matches!(self.run, ServerRun::Stopping { .. }) && self.child.is_some() {
+                    return;
+                }
+                let before = self.run;
+                self.run = before.refuse(ended, Instant::now());
                 if matches!(before, ServerRun::Stopping { then_start: true }) {
                     self.start_server(cx);
                 }
@@ -1454,6 +1461,87 @@ mod tests {
                 .contains("authorization: bearer a-key-of-twenty-chars"),
             "the stop came without the key: {stop}"
         );
+    }
+
+    /// A restart starts the new server only once the server that the app
+    /// started has ended: until then, the run keeps stopping, though nothing
+    /// answers at its address, since the old server may still save its
+    /// states.
+    #[gpui::test]
+    fn a_restart_waits_for_the_old_server_to_end(cx: &mut TestAppContext) {
+        // A stand-in for the old server: cat, which waits for its input until
+        // the input ends.
+        let child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("cat starts");
+        let (main, cx) = cx.add_window_view(|window, cx| {
+            let settings = Err(String::from("the test runs no server"));
+            MainWindow::new(settings, Default::default(), window, cx)
+        });
+        // A reading that nothing answers at the server's address.
+        let refused = || {
+            Reading::Unreachable(crate::feed::Failure {
+                reason: "nothing listens".into(),
+                refused: true,
+            })
+        };
+        let restarting = ServerRun::Stopping { then_start: true };
+        let waited = main.update(cx, |main, cx| {
+            main.child = Some(child);
+            main.run = restarting;
+            main.take_reading(main.feed_number, refused(), cx);
+            main.run
+        });
+        assert_eq!(waited, restarting, "the old server still runs");
+        let started = main.update(cx, |main, cx| {
+            let mut old = main.child.take().expect("the old server");
+            drop(old.stdin.take());
+            let _ = old.wait();
+            main.child = Some(old);
+            main.take_reading(main.feed_number, refused(), cx);
+            main.run
+        });
+        assert_ne!(started, restarting, "the old server ended");
+    }
+
+    /// A stop of a server that the app started ends once its process has
+    /// ended, so that a start does not come while the old server may still
+    /// save its states.
+    #[gpui::test]
+    fn a_stop_ends_once_the_old_server_has_ended(cx: &mut TestAppContext) {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("cat starts");
+        let input = child.stdin.take();
+        let (main, cx) = cx.add_window_view(|window, cx| {
+            let settings = Err(String::from("the test runs no server"));
+            MainWindow::new(settings, Default::default(), window, cx)
+        });
+        let refused = crate::feed::Failure {
+            reason: "nothing listens".into(),
+            refused: true,
+        };
+        let stopping = ServerRun::Stopping { then_start: false };
+        let waited = main.update(cx, |main, cx| {
+            main.child = Some(child);
+            main.run = stopping;
+            main.take_reading(main.feed_number, Reading::Unreachable(refused.clone()), cx);
+            main.run
+        });
+        assert_eq!(waited, stopping, "the old server still runs");
+        drop(input);
+        let stopped = main.update(cx, |main, cx| {
+            if let Some(old) = main.child.as_mut() {
+                let _ = old.wait();
+            }
+            main.take_reading(main.feed_number, Reading::Unreachable(refused), cx);
+            main.run
+        });
+        assert_eq!(stopped, ServerRun::Stopped);
     }
 
     /// Quit ends a server that the app started and that has not answered yet,
