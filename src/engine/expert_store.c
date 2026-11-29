@@ -67,6 +67,8 @@ typedef struct {
   int npiece;
   // The load counts as a read-ahead in flight.
   int background_load;
+  // The load counts as a decoding read-ahead in flight.
+  int decode_load;
   // Pieces not read or dropped yet.
   _Atomic int unfinished;
   // Piece k was started or dropped.
@@ -166,8 +168,9 @@ struct ExpertStore {
   uint16_t qlayer[QUEUE];
   pthread_mutex_t qlock;
   pthread_cond_t qcond;
-  // Demand pieces, and read-ahead slots, in flight.
-  _Atomic int demand, prefetching;
+  // Demand pieces, all read-ahead slots, and decoding read-ahead slots in
+  // flight.
+  _Atomic int demand, prefetching, decode_prefetching;
   // The layer that requests make resident: its experts used this token stay.
   int serving;
   unsigned held_references;
@@ -185,6 +188,9 @@ struct ExpertStore {
   // When the GPU's excess was last unmapped: the driver shows it within
   // freed_memory_delay.
   double unmapped;
+  // Last reading of the GPU driver's resident bytes and its timestamp.
+  uint64_t gpu_driver_bytes;
+  double gpu_driver_at;
 };
 
 // Every store, for what concerns them all: the slot memory that reads have
@@ -261,11 +267,19 @@ static int64_t gpu_target(const ExpertStore *st) {
   return target ? (int64_t)target : INT64_MAX;
 }
 
-// The working set less the GPU driver's resident memory.
-static int64_t gpu_room(const ExpertStore *st) {
+// The working set less the GPU driver's resident memory, cached for the
+// configured memory-reading interval to avoid per-layer IOKit queries.
+static int64_t gpu_room(ExpertStore *st) {
   int64_t target = gpu_target(st);
-  return target == INT64_MAX ? INT64_MAX
-                             : target - (int64_t)system_memory_gpu_driver();
+  if (target == INT64_MAX) return INT64_MAX;
+  double t = now();
+  if (!st->gpu_driver_at ||
+      t - st->gpu_driver_at >=
+          cache_settings.times.available_memory_reading_interval) {
+    st->gpu_driver_bytes = system_memory_gpu_driver();
+    st->gpu_driver_at = t;
+  }
+  return target - (int64_t)st->gpu_driver_bytes;
 }
 
 // Whether the expert in slot s must stay: a pass holds it, or GPU work reaches
@@ -764,8 +778,12 @@ static void piece_finished(ExpertStore *st, Slot *s, int read) {
   int last_piece =
       atomic_fetch_sub_explicit(&s->unfinished, 1, memory_order_acq_rel) == 1;
   if (last_piece) {
-    if (s->background_load)
+    if (s->background_load) {
       atomic_fetch_sub_explicit(&st->prefetching, 1, memory_order_relaxed);
+      if (s->decode_load)
+        atomic_fetch_sub_explicit(&st->decode_prefetching, 1,
+                                  memory_order_relaxed);
+    }
     if (st->transform &&
         atomic_load_explicit(&s->read, memory_order_acquire) == s->npiece)
       st->transform(st->context, s->layer, s->expert, s->b.ptr, s->at,
@@ -1311,24 +1329,33 @@ static void start(ExpertStore *st, int i, int urgent) {
   for (int k = 0; k < n; k++) s->extent += s->piece[k].len;
   atomic_store_explicit(&s->read, 0, memory_order_relaxed);
   s->background_load = !urgent;
+  s->decode_load = !urgent && st->pass_layer < 0;
   atomic_store_explicit(&s->unfinished, n, memory_order_relaxed);
   s->loading = threads_group_new();
   // A stale queue entry may claim a reused slot as soon as taken is reset, so
   // the group's pieces and the read-ahead's count go first.
   for (int k = 0; k < n; k++) threads_group_enter(s->loading);
-  if (!urgent)
+  if (!urgent) {
     atomic_fetch_add_explicit(&st->prefetching, 1, memory_order_relaxed);
+    if (s->decode_load)
+      atomic_fetch_add_explicit(&st->decode_prefetching, 1,
+                                memory_order_relaxed);
+  }
   for (int k = 0; k < n; k++)
     atomic_store_explicit(&s->taken[k], 0, memory_order_release);
   if (urgent) {
     claim(st, i);
     return;
   }
+  // Decoding read-aheads sit in [0, layers) ahead of prompt read-aheads in
+  // [layers, 2 * layers) so a prompt's bulk queue does not delay decoding.
+  uint16_t priority =
+      s->decode_load ? (uint16_t)s->layer : (uint16_t)(s->layer + st->layers);
   pthread_mutex_lock(&st->qlock);
   for (int k = 0; k < n; k++) {
     while (st->qtail - st->qhead == QUEUE)
       pthread_cond_wait(&st->qcond, &st->qlock);
-    queue_push(st, (uint32_t)(i << 4 | k), (uint16_t)s->layer);
+    queue_push(st, (uint32_t)(i << 4 | k), priority);
   }
   pthread_cond_broadcast(&st->qcond);
   pthread_mutex_unlock(&st->qlock);
@@ -1465,10 +1492,11 @@ int expert_store_layer_is_reachable(ExpertStore *st, int layer,
   if (st->ready_generation[layer] == *generation &&
       st->ready_unmaps[layer] == st->unmaps)
     return 1;
-  for (int e = 0; e < st->experts; e++) {
+  int count = layer < st->scored_layers ? st->experts : st->stage_experts;
+  for (int e = 0; e < count; e++) {
     int i = WHERE(layer, e);
-    if (i < 0 || st->slots[i].loading || !st->slots[i].mapped ||
-        st->slots[i].fresh)
+    if (i < 0 || st->slots[i].loading ||
+        (!st->slots[i].pinned && (!st->slots[i].mapped || st->slots[i].fresh)))
       return 0;
   }
   st->ready_generation[layer] = *generation,
@@ -1508,14 +1536,19 @@ static void reads_block(void *context) {
   }
 }
 
-// Has each expert's read signal the event when it is in.
+// Has one still-reading expert signal the event when it finishes, or signals
+// immediately if every read finished since the readiness check.
 static void reads_notify(void *context, ThreadsEvent *event) {
   ReadsWait *w = context;
   ExpertStore *st = w->st;
-  for (int k = 0; k < w->n; k++) {
-    ThreadsGroup *g = st->slots[WHERE(w->layer, w->experts[k])].loading;
-    if (g) threads_group_notify(g, event);
+  for (int k = w->n - 1; k >= 0; k--) {
+    int i = WHERE(w->layer, w->experts[k]);
+    if (slot_reading(st, i)) {
+      threads_group_notify(st->slots[i].loading, event);
+      return;
+    }
   }
+  threads_event_signal(event);
 }
 
 void expert_store_wait_for_reads(ExpertStore *st, int layer, const int *experts,
@@ -1539,9 +1572,19 @@ void expert_store_read_and_wait(ExpertStore *st, int layer, const int *experts,
 void expert_store_read_ahead(ExpertStore *st, int layer, const int *experts,
                              int n, int inflight) {
   // The limit is per pass: passes running together each read ahead as many.
+  // Decoding and prompt passes count separately so a prompt's bulk queue
+  // cannot starve decoding read-aheads.
   int others = __atomic_load_n(&st->other_passes, __ATOMIC_RELAXED);
   int limit = inflight * (1 + (others > 0 ? others : 0));
-  for (int k = 0; k < n && st->prefetching < limit; k++) {
+  int decoding = st->pass_layer < 0;
+  for (int k = 0; k < n; k++) {
+    int active = decoding ? atomic_load_explicit(&st->decode_prefetching,
+                                                 memory_order_relaxed)
+                          : atomic_load_explicit(&st->prefetching,
+                                                 memory_order_relaxed) -
+                                atomic_load_explicit(&st->decode_prefetching,
+                                                     memory_order_relaxed);
+    if (active >= limit) break;
     int e = experts[k];
     if (WHERE(layer, e) >= 0) continue;
     int i = take(st, layer, e, 1);
