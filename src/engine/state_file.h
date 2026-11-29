@@ -46,6 +46,31 @@ void identity_add_gguf_set(CC_SHA256_CTX *h, const char *path);
 // weights.
 void identity_add_config(CC_SHA256_CTX *h, const char *dir);
 
+// What the identity of a model's saved states depends on.
+typedef struct {
+  // The model family's name.
+  const char *family;
+  // The version of the family's state layout.
+  int state_version;
+  // The checkpoint's folder.
+  const char *dir;
+  // The name that stands in for the weights and the GGUF experts, or null.
+  const char *state_tag;
+  // Whether the family takes GGUF experts.
+  int takes_experts;
+  // The GGUF experts that replace the checkpoint's, or null.
+  const char *experts;
+  // The settings that change a state's rows or shapes, in a fixed order.
+  const int64_t *settings;
+  // How many settings there are.
+  int settings_count;
+} StateIdentity;
+
+// Writes to out the identity of saved states that depend on `in`: the family
+// and its state layout, the checkpoint's weights and its GGUF experts, or the
+// state tag and the config.json alone in their place, and the settings.
+void state_identity_write(const StateIdentity *in, uint8_t out[32]);
+
 // Returns crc continued over the n bytes at data: CRC32C (Castagnoli), with
 // the ARM crc32c instructions.
 uint32_t crc32c(uint32_t crc, const void *data, size_t n);

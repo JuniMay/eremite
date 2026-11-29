@@ -814,46 +814,35 @@ eremite_snapshot *eremite_snapshot_read(eremite_model *m, int fd) {
   return snapshot_file_read(m->ops, fd);
 }
 
-static void identity_number(CC_SHA256_CTX *h, int64_t v) {
-  CC_SHA256_Update(h, &v, sizeof v);
-}
+// The most settings that a family's state identity takes: DeepSeek's six.
+static constexpr int IDENTITY_SETTINGS_MOST = 6;
 
 void eremite_state_identity(eremite_model *m, uint8_t out[32]) {
   if (!m->identified) {
-    CC_SHA256_CTX h;
-    CC_SHA256_Init(&h);
-    static const char tag[] = "eremite saved state";
-    CC_SHA256_Update(&h, tag, sizeof tag);
-    CC_SHA256_Update(&h, m->ops->family, (CC_LONG)strlen(m->ops->family) + 1);
-    identity_number(&h, m->ops->state_version);
-    // A state tag stands in for the weights and the experts' GGUF set; the
-    // config.json still gives the states' shapes.
-    if (m->state_tag) {
-      static constexpr char TAGGED[] = "state tag";
-      CC_SHA256_Update(&h, TAGGED, sizeof TAGGED);
-      CC_SHA256_Update(&h, m->state_tag, (CC_LONG)strlen(m->state_tag) + 1);
-      identity_add_config(&h, m->dir);
-    } else {
-      identity_add_folder(&h, m->dir);
-    }
-    identity_number(&h, m->opt.draft);
-    identity_number(&h, m->opt.lookup);
+    int64_t settings[IDENTITY_SETTINGS_MOST];
+    int count = 0;
+    settings[count++] = m->opt.draft;
+    settings[count++] = m->opt.lookup;
+    StateIdentity in = {.family = m->ops->family,
+                        .state_version = m->ops->state_version,
+                        .dir = m->dir,
+                        .state_tag = m->state_tag,
+                        .settings = settings};
     if (m->ops == &inkling2_ops) {
-      identity_number(&h, m->opt.inkling2.fp8_kv != 0);
+      settings[count++] = m->opt.inkling2.fp8_kv != 0;
     } else if (m->ops == &deepseek_ops) {
       const DeepSeekOptions *d = &m->opt.deepseek;
       uint32_t substitute;
       memcpy(&substitute, &d->substitute, sizeof substitute);
-      identity_number(&h, d->ced);
-      identity_number(&h, d->prefill_prune);
-      identity_number(&h, d->packed_state_rows != 0);
-      identity_number(&h, substitute);
-      if (!m->state_tag) {
-        identity_number(&h, d->experts != NULL);
-        if (d->experts) identity_add_gguf_set(&h, d->experts);
-      }
+      settings[count++] = d->ced;
+      settings[count++] = d->prefill_prune;
+      settings[count++] = d->packed_state_rows != 0;
+      settings[count++] = substitute;
+      in.takes_experts = 1;
+      in.experts = d->experts;
     }
-    CC_SHA256_Final(m->identity, &h);
+    in.settings_count = count;
+    state_identity_write(&in, m->identity);
     m->identified = 1;
   }
   memcpy(out, m->identity, 32);

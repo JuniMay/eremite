@@ -288,6 +288,79 @@ static void identity_checks(void) {
   check(memcmp(base, again, 32), "every file of a GGUF set counts");
 }
 
+// Returns the identity of the checkpoint in the test directory's `folder`
+// as a DeepSeek model's, with the state tag `tag`, the GGUF experts set of
+// the test directory whose first file is `experts`, or none, and the settings
+// draft 0 and lookup `lookup`.
+static void model_identity(const char *folder, const char *tag,
+                           const char *experts, int64_t lookup,
+                           uint8_t out[32]) {
+  char dir[8192], gguf[8192];
+  snprintf(dir, sizeof dir, "%s/%s", directory, folder);
+  snprintf(gguf, sizeof gguf, "%s/%s", directory, experts ? experts : "");
+  int64_t settings[] = {0, lookup};
+  state_identity_write(&(StateIdentity){.family = "DeepSeek",
+                                        .state_version = 1,
+                                        .dir = dir,
+                                        .state_tag = tag,
+                                        .takes_experts = 1,
+                                        .experts = experts ? gguf : NULL,
+                                        .settings = settings,
+                                        .settings_count = 2},
+                       out);
+}
+
+// Adds the number v to h, as the identity adds a number.
+static void add_number(CC_SHA256_CTX *h, int64_t v) {
+  CC_SHA256_Update(h, &v, sizeof v);
+}
+
+// With a state tag, the tag and the config.json stand in for the weights and
+// the GGUF experts. Without one, the identity is laid out as saved states
+// were written before tags, so that they stay readable.
+static void tag_identity_checks(void) {
+  const char *experts = "x-00001-of-00002.gguf";
+  uint8_t composed[32], laid_out[32];
+  model_identity("model", NULL, experts, 7, composed);
+  char dir[8192], gguf[8192];
+  snprintf(dir, sizeof dir, "%s/model", directory);
+  snprintf(gguf, sizeof gguf, "%s/%s", directory, experts);
+  CC_SHA256_CTX h;
+  CC_SHA256_Init(&h);
+  static const char magic[] = "eremite saved state";
+  CC_SHA256_Update(&h, magic, sizeof magic);
+  CC_SHA256_Update(&h, "DeepSeek", sizeof "DeepSeek");
+  add_number(&h, 1);  // the state version
+  identity_add_folder(&h, dir);
+  add_number(&h, 0);  // draft
+  add_number(&h, 7);  // lookup
+  add_number(&h, 1);  // the experts are GGUF
+  identity_add_gguf_set(&h, gguf);
+  CC_SHA256_Final(laid_out, &h);
+  check(!memcmp(composed, laid_out, 32),
+        "without a tag, the identity keeps the layout of earlier saves");
+
+  uint8_t tagged[32], again[32];
+  model_identity("model", "tag", experts, 7, tagged);
+  check(memcmp(tagged, composed, 32), "a tag gives another identity");
+  model_identity("model", "tag", NULL, 7, again);
+  check(!memcmp(tagged, again, 32), "with a tag, the GGUF experts leave it");
+  write_file("model/a.safetensors", "weights-Z", 300000);
+  model_identity("model", "tag", NULL, 7, again);
+  check(!memcmp(tagged, again, 32), "with a tag, the weights leave it");
+  model_identity("model", NULL, NULL, 7, composed);
+  write_file("model/a.safetensors", "weights-a", 300000);
+  model_identity("model", NULL, NULL, 7, again);
+  check(memcmp(composed, again, 32), "without a tag, the weights count");
+  model_identity("model", "another tag", NULL, 7, again);
+  check(memcmp(tagged, again, 32), "another tag gives another identity");
+  model_identity("model", "tag", NULL, 8, again);
+  check(memcmp(tagged, again, 32), "with a tag, a setting still counts");
+  write_file("model/config.json", "{\"a\": 3}", 8);
+  model_identity("model", "tag", NULL, 7, again);
+  check(memcmp(tagged, again, 32), "with a tag, config.json still counts");
+}
+
 // ---- paged regions ----
 
 enum { PAGED_SLICES = 2, PAGED_ROWS = 256, PAGED_UNIT = 1024 };
@@ -672,6 +745,7 @@ int main(void) {
   check(!snapshot_file_read(&fake, snap), "a damaged snapshot is refused");
 
   identity_checks();
+  tag_identity_checks();
   check(crc32c(0, "123456789", 9) == 0xe3069283,
         "CRC32C gives the standard check value of \"123456789\"");
   check(crc32c(crc32c(0, "1234", 4), "56789", 5) == 0xe3069283,
