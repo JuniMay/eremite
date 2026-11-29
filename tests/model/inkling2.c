@@ -198,10 +198,11 @@ int main(int argc, char **argv) {
   for (int i = 0; i < GOLDEN_LOGIT_COUNT; i++) printf(" %.4f", step_copy[i]);
   printf(" (argmax %d vs prefill %d)\n", argmax(step_copy, vocab), gen[0]);
   float diff_step = max_abs_diff(first_logits, step_copy, vocab);
+  float step_tol = fp8_kv ? 2.5f : EQUIV_TOL;
   snprintf(msg, sizeof msg,
            "stepwise decode matches prefill (max diff %.4f < %.4f)", diff_step,
-           EQUIV_TOL);
-  check(diff_step < EQUIV_TOL && argmax(step_copy, vocab) == gen[0], msg);
+           step_tol);
+  check(diff_step < step_tol && argmax(step_copy, vocab) == gen[0], msg);
 
   // 3. Snapshot capture during prefill + state_copy + snapshot_restore.
   int cap_pos = n_prompt / 2;

@@ -3412,69 +3412,119 @@ kernel void ink2_moe_mxfp8_down_mv(device const Ink2ExpertRef *experts [[buffer(
 #undef INK2_MX_DN_EMIT
 }
 
-// Stages one 64x64 NVFP4 weight tile (scaled by E4M3 block scale only, which is
-// bit-exact in BF16; the per-expert FP32 factor is applied after matmul2d) into
-// threadgroup BF16 memory across 128 threads (32 values/thread).
-inline void ink2_stage_nvfp4_tile(device const uchar *we, device const uchar *se,
-                                  uint n0, uint k0, uint n, uint k, threadgroup bfloat *ws,
-                                  uint t) {
-  uint r_local = t / 2u, half_k = t & 1u;
+// Raw NVFP4 half-tile loaded into registers for software-pipelined GEMM staging.
+struct Ink2Nvfp4RawHalf {
+  uint4 q;
+  uchar s0, s1;
+  bool valid;
+};
+
+// Loads 32 raw NVFP4 weights (16 bytes) and their 2 FP8 scales for one thread.
+inline Ink2Nvfp4RawHalf ink2_load_nvfp4_raw(device const uchar *we, device const uchar *se,
+                                            uint n0, uint k0, uint n, uint k, uint t) {
+  uint r_local = t >> 1u, half_k = t & 1u;
   uint r = n0 + r_local;
-  uint w_row_bytes = k / 2u, blocks = k / INK2_NVFP4_BLOCK;
+  Ink2Nvfp4RawHalf h;
+  h.valid = (r < n);
+  if (h.valid) {
+    uint w_row_bytes = k >> 1u, blocks = k / INK2_NVFP4_BLOCK;
+    uint k_off = k0 + half_k * INK2_STAGE_HALF_K;
+    uint b0 = k_off / INK2_NVFP4_BLOCK;
+    h.q = *(device const uint4 *)(we + (ulong)r * w_row_bytes + (k_off >> 1u));
+    h.s0 = se[(ulong)r * blocks + b0];
+    h.s1 = se[(ulong)r * blocks + b0 + 1u];
+  } else {
+    h.q = uint4(0u);
+    h.s0 = 0u;
+    h.s1 = 0u;
+  }
+  return h;
+}
+
+// Decodes one preloaded NVFP4 half-tile into threadgroup BF16 memory without
+// per-block unscaling (the exact power-of-2 2^22 factor is folded into ef).
+inline void ink2_store_nvfp4_raw(Ink2Nvfp4RawHalf h, threadgroup bfloat *ws, uint t) {
+  uint r_local = t >> 1u, half_k = t & 1u;
   threadgroup bfloat4 *dst =
       (threadgroup bfloat4 *)(ws + r_local * INK2_MM_TILE + half_k * INK2_STAGE_HALF_K);
-  if (r < n) {
-    uint b0 = (k0 + half_k * INK2_STAGE_HALF_K) / INK2_NVFP4_BLOCK;
-    uint4 q =
-        *(device const uint4 *)(we + (ulong)r * w_row_bytes + (k0 + half_k * INK2_STAGE_HALF_K) / 2u);
-    float sc0 = fp8(se[(ulong)r * blocks + b0]);
-    float sc1 = fp8(se[(ulong)r * blocks + b0 + 1u]);
+  if (h.valid) {
+    float sc0 = ink2_fp8_raw(h.s0);
+    float sc1 = ink2_fp8_raw(h.s1);
     float4 a, b, c, d;
-    fp4x8(q.x, a, b);
+    ink2_fp4x8_raw(h.q.x, a, b);
     dst[0] = bfloat4(a * sc0);
     dst[1] = bfloat4(b * sc0);
-    fp4x8(q.y, c, d);
+    ink2_fp4x8_raw(h.q.y, c, d);
     dst[2] = bfloat4(c * sc0);
     dst[3] = bfloat4(d * sc0);
-    fp4x8(q.z, a, b);
+    ink2_fp4x8_raw(h.q.z, a, b);
     dst[4] = bfloat4(a * sc1);
     dst[5] = bfloat4(b * sc1);
-    fp4x8(q.w, c, d);
+    ink2_fp4x8_raw(h.q.w, c, d);
     dst[6] = bfloat4(c * sc1);
     dst[7] = bfloat4(d * sc1);
   } else {
-    for (uint i = 0; i < INK2_STAGE_VEC4S; i++) dst[i] = bfloat4(bfloat(0.0f));
+    for (uint i = 0u; i < INK2_STAGE_VEC4S; i++) dst[i] = bfloat4(bfloat(0.0f));
   }
 }
 
-// Stages one 64x64 MXFP8 weight tile (per-row UE8M0 scale per 32) into
-// threadgroup BF16 memory across 128 threads (32 values/thread).
-inline void ink2_stage_mxfp8_tile(device const uchar *we, device const uchar *se,
-                                  uint n0, uint k0, uint n, uint k, threadgroup bfloat *ws,
-                                  uint t) {
-  uint r_local = t / 2u, half_k = t & 1u;
+// Raw MXFP8 half-tile loaded into registers for software-pipelined GEMM staging.
+struct Ink2Mxfp8RawHalf {
+  uint4 q0, q1;
+  uchar s;
+  bool valid;
+};
+
+// Loads 32 raw MXFP8 weights (32 bytes) and their UE8M0 scale for one thread.
+inline Ink2Mxfp8RawHalf ink2_load_mxfp8_raw(device const uchar *we, device const uchar *se,
+                                            uint n0, uint k0, uint n, uint k, uint t) {
+  uint r_local = t >> 1u, half_k = t & 1u;
   uint r = n0 + r_local;
-  uint blocks = k / INK2_MXFP8_BLOCK;
+  Ink2Mxfp8RawHalf h;
+  h.valid = (r < n);
+  if (h.valid) {
+    uint blocks = k / INK2_MXFP8_BLOCK;
+    uint k_off = k0 + half_k * INK2_STAGE_HALF_K;
+    uint b0 = k_off / INK2_MXFP8_BLOCK;
+    device const uint4 *wr = (device const uint4 *)(we + (ulong)r * k + k_off);
+    h.q0 = wr[0];
+    h.q1 = wr[1];
+    h.s = se[(ulong)r * blocks + b0];
+  } else {
+    h.q0 = uint4(0u);
+    h.q1 = uint4(0u);
+    h.s = 0u;
+  }
+  return h;
+}
+
+// Decodes one preloaded MXFP8 half-tile into threadgroup BF16 memory without
+// per-block 2^8 unscaling (folded into the GEMM epilogue).
+inline void ink2_store_mxfp8_raw(Ink2Mxfp8RawHalf h, threadgroup bfloat *ws, uint t) {
+  uint r_local = t >> 1u, half_k = t & 1u;
   threadgroup bfloat4 *dst =
       (threadgroup bfloat4 *)(ws + r_local * INK2_MM_TILE + half_k * INK2_STAGE_HALF_K);
-  if (r < n) {
-    uint b0 = (k0 + half_k * INK2_STAGE_HALF_K) / INK2_MXFP8_BLOCK;
-    device const uint4 *wr =
-        (device const uint4 *)(we + (ulong)r * k + k0 + half_k * INK2_STAGE_HALF_K);
-    uint4 q0 = wr[0], q1 = wr[1];
-    float sc = e8m0(se[(ulong)r * blocks + b0]) * INK2_FP8_SCALE;
-    dst[0] = bfloat4(fp8x4(q0.x) * sc);
-    dst[1] = bfloat4(fp8x4(q0.y) * sc);
-    dst[2] = bfloat4(fp8x4(q0.z) * sc);
-    dst[3] = bfloat4(fp8x4(q0.w) * sc);
-    dst[4] = bfloat4(fp8x4(q1.x) * sc);
-    dst[5] = bfloat4(fp8x4(q1.y) * sc);
-    dst[6] = bfloat4(fp8x4(q1.z) * sc);
-    dst[7] = bfloat4(fp8x4(q1.w) * sc);
+  if (h.valid) {
+    float sc = e8m0(h.s);
+    dst[0] = bfloat4(fp8x4(h.q0.x) * sc);
+    dst[1] = bfloat4(fp8x4(h.q0.y) * sc);
+    dst[2] = bfloat4(fp8x4(h.q0.z) * sc);
+    dst[3] = bfloat4(fp8x4(h.q0.w) * sc);
+    dst[4] = bfloat4(fp8x4(h.q1.x) * sc);
+    dst[5] = bfloat4(fp8x4(h.q1.y) * sc);
+    dst[6] = bfloat4(fp8x4(h.q1.z) * sc);
+    dst[7] = bfloat4(fp8x4(h.q1.w) * sc);
   } else {
-    for (uint i = 0; i < INK2_STAGE_VEC4S; i++) dst[i] = bfloat4(bfloat(0.0f));
+    for (uint i = 0u; i < INK2_STAGE_VEC4S; i++) dst[i] = bfloat4(bfloat(0.0f));
   }
 }
+
+// Shared threadgroup buffer aliased between 64x64 BF16 weight staging (8 KiB)
+// and 64x64 FP32 SwiGLU output staging (16 KiB) for 2x TG occupancy.
+union Ink2MoeUpSmem {
+  bfloat ws[INK2_MM_TILE * INK2_MM_TILE];
+  float out_tile[INK2_MM_TILE * INK2_MM_TILE];
+};
 
 // Tiled MPP NVFP4 w13 + softcapped SwiGLU for tiles with count > 8 (up to 64).
 // Grid: x = n / 64, y = ntiles. Threadgroup: 128 threads (4 simdgroups).
@@ -3489,8 +3539,7 @@ kernel void ink2_moe_nvfp4_up_mm(device const Ink2ExpertRef *experts [[buffer(0)
   Ink2MoeTile tl = tiles[tg.y];
   if (tl.count <= INK2_MV_MAX_M) return;
 
-  threadgroup bfloat ws[INK2_MM_TILE * INK2_MM_TILE];
-  threadgroup float out_tile[INK2_MM_TILE * INK2_MM_TILE];
+  threadgroup Ink2MoeUpSmem smem;
   constexpr auto desc = matmul2d_descriptor(
       INK2_MM_TILE, INK2_MM_TILE, INK2_MM_TILE, false, true, false,
       matmul2d_descriptor::mode::multiply_accumulate);
@@ -3499,7 +3548,7 @@ kernel void ink2_moe_nvfp4_up_mm(device const Ink2ExpertRef *experts [[buffer(0)
   tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tx(
       (device bfloat *)x_bf16, dextents<int32_t, 2>(p.k, p.npairs + INK2_MM_TILE));
   tensor<threadgroup bfloat, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>, tensor_inline> tw(
-      ws, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>());
+      smem.ws, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>());
   auto c = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)), decltype(tw), float>();
   for (uint16_t i = 0; i < c.get_capacity(); i++)
     if (c.is_valid_element(i)) c[i] = 0.0f;
@@ -3508,18 +3557,21 @@ kernel void ink2_moe_nvfp4_up_mm(device const Ink2ExpertRef *experts [[buffer(0)
   Ink2ExpertRef er = experts[tl.expert];
   device const uchar *we = er.w13;
   device const uchar *se = er.s13;
-  float ef = factor13[tl.expert];
+  float ef = factor13[tl.expert] * INK2_NVFP4_UNSCALE;
 
-  for (uint k0 = 0; k0 < p.k; k0 += INK2_MM_TILE) {
-    ink2_stage_nvfp4_tile(we, se, n0, k0, p.n, p.k, ws, t);
+  Ink2Nvfp4RawHalf cur = ink2_load_nvfp4_raw(we, se, n0, 0u, p.n, p.k, t);
+  for (uint k0 = 0u; k0 < p.k; k0 += INK2_MM_TILE) {
+    ink2_store_nvfp4_raw(cur, smem.ws, t);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k0 + INK2_MM_TILE < p.k)
+      cur = ink2_load_nvfp4_raw(we, se, n0, k0 + INK2_MM_TILE, p.n, p.k, t);
     auto a = tx.slice(k0, tl.start);
     op.run(a, tw, c);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   tensor<threadgroup float, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>, tensor_inline> to(
-      out_tile, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>());
+      smem.out_tile, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>());
   c.store(to);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3527,8 +3579,8 @@ kernel void ink2_moe_nvfp4_up_mm(device const Ink2ExpertRef *experts [[buffer(0)
   constexpr uint HALF_TILE = INK2_MM_TILE / 2u;
   for (uint idx = t; idx < tl.count * HALF_TILE; idx += INK2_MM_SIMDGROUPS * INK2_SIMD) {
     uint r = idx / HALF_TILE, j = idx % HALF_TILE;
-    float g = bf(out_tile[r * INK2_MM_TILE + 2u * j] * ef);
-    float u = bf(out_tile[r * INK2_MM_TILE + 2u * j + 1u] * ef);
+    float g = bf(smem.out_tile[r * INK2_MM_TILE + 2u * j] * ef);
+    float u = bf(smem.out_tile[r * INK2_MM_TILE + 2u * j + 1u] * ef);
     h_out[(ulong)(tl.start + r) * inter + pair_col0 + j] =
         bfloat(ink2_softcapped_swiglu(g, u, p.gate_cap, p.up_cap));
   }
@@ -3566,11 +3618,14 @@ kernel void ink2_moe_nvfp4_down_mm(device const Ink2ExpertRef *experts [[buffer(
   Ink2ExpertRef er = experts[tl.expert];
   device const uchar *we = er.w2;
   device const uchar *se = er.s2;
-  float ef = factor2[tl.expert];
+  float ef = factor2[tl.expert] * INK2_NVFP4_UNSCALE;
 
-  for (uint k0 = 0; k0 < p.k; k0 += INK2_MM_TILE) {
-    ink2_stage_nvfp4_tile(we, se, n0, k0, p.n, p.k, ws, t);
+  Ink2Nvfp4RawHalf cur = ink2_load_nvfp4_raw(we, se, n0, 0u, p.n, p.k, t);
+  for (uint k0 = 0u; k0 < p.k; k0 += INK2_MM_TILE) {
+    ink2_store_nvfp4_raw(cur, ws, t);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k0 + INK2_MM_TILE < p.k)
+      cur = ink2_load_nvfp4_raw(we, se, n0, k0 + INK2_MM_TILE, p.n, p.k, t);
     auto a = tx.slice(k0, tl.start);
     op.run(a, tw, c);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3600,8 +3655,7 @@ kernel void ink2_moe_mxfp8_up_mm(device const Ink2ExpertRef *experts [[buffer(0)
   Ink2MoeTile tl = tiles[tg.y];
   if (tl.count <= INK2_MV_MAX_M) return;
 
-  threadgroup bfloat ws[INK2_MM_TILE * INK2_MM_TILE];
-  threadgroup float out_tile[INK2_MM_TILE * INK2_MM_TILE];
+  threadgroup Ink2MoeUpSmem smem;
   constexpr auto desc = matmul2d_descriptor(
       INK2_MM_TILE, INK2_MM_TILE, INK2_MM_TILE, false, true, false,
       matmul2d_descriptor::mode::multiply_accumulate);
@@ -3610,7 +3664,7 @@ kernel void ink2_moe_mxfp8_up_mm(device const Ink2ExpertRef *experts [[buffer(0)
   tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tx(
       (device bfloat *)x_bf16, dextents<int32_t, 2>(p.k, p.npairs + INK2_MM_TILE));
   tensor<threadgroup bfloat, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>, tensor_inline> tw(
-      ws, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>());
+      smem.ws, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>());
   auto c = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)), decltype(tw), float>();
   for (uint16_t i = 0; i < c.get_capacity(); i++)
     if (c.is_valid_element(i)) c[i] = 0.0f;
@@ -3620,16 +3674,19 @@ kernel void ink2_moe_mxfp8_up_mm(device const Ink2ExpertRef *experts [[buffer(0)
   device const uchar *we = er.w13;
   device const uchar *se = er.s13;
 
-  for (uint k0 = 0; k0 < p.k; k0 += INK2_MM_TILE) {
-    ink2_stage_mxfp8_tile(we, se, n0, k0, p.n, p.k, ws, t);
+  Ink2Mxfp8RawHalf cur = ink2_load_mxfp8_raw(we, se, n0, 0u, p.n, p.k, t);
+  for (uint k0 = 0u; k0 < p.k; k0 += INK2_MM_TILE) {
+    ink2_store_mxfp8_raw(cur, smem.ws, t);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k0 + INK2_MM_TILE < p.k)
+      cur = ink2_load_mxfp8_raw(we, se, n0, k0 + INK2_MM_TILE, p.n, p.k, t);
     auto a = tx.slice(k0, tl.start);
     op.run(a, tw, c);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   tensor<threadgroup float, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>, tensor_inline> to(
-      out_tile, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>());
+      smem.out_tile, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>());
   c.store(to);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3637,8 +3694,8 @@ kernel void ink2_moe_mxfp8_up_mm(device const Ink2ExpertRef *experts [[buffer(0)
   constexpr uint HALF_TILE = INK2_MM_TILE / 2u;
   for (uint idx = t; idx < tl.count * HALF_TILE; idx += INK2_MM_SIMDGROUPS * INK2_SIMD) {
     uint r = idx / HALF_TILE, j = idx % HALF_TILE;
-    float g = bf(out_tile[r * INK2_MM_TILE + 2u * j]);
-    float u = bf(out_tile[r * INK2_MM_TILE + 2u * j + 1u]);
+    float g = bf(smem.out_tile[r * INK2_MM_TILE + 2u * j] * INK2_FP8_SCALE);
+    float u = bf(smem.out_tile[r * INK2_MM_TILE + 2u * j + 1u] * INK2_FP8_SCALE);
     h_out[(ulong)(tl.start + r) * inter + pair_col0 + j] =
         bfloat(ink2_softcapped_swiglu(g, u, p.gate_cap, p.up_cap));
   }
@@ -3676,9 +3733,12 @@ kernel void ink2_moe_mxfp8_down_mm(device const Ink2ExpertRef *experts [[buffer(
   device const uchar *we = er.w2;
   device const uchar *se = er.s2;
 
-  for (uint k0 = 0; k0 < p.k; k0 += INK2_MM_TILE) {
-    ink2_stage_mxfp8_tile(we, se, n0, k0, p.n, p.k, ws, t);
+  Ink2Mxfp8RawHalf cur = ink2_load_mxfp8_raw(we, se, n0, 0u, p.n, p.k, t);
+  for (uint k0 = 0u; k0 < p.k; k0 += INK2_MM_TILE) {
+    ink2_store_mxfp8_raw(cur, ws, t);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k0 + INK2_MM_TILE < p.k)
+      cur = ink2_load_mxfp8_raw(we, se, n0, k0 + INK2_MM_TILE, p.n, p.k, t);
     auto a = tx.slice(k0, tl.start);
     op.run(a, tw, c);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3690,7 +3750,7 @@ kernel void ink2_moe_mxfp8_down_mm(device const Ink2ExpertRef *experts [[buffer(
       uint col = n0 + at[0], r = at[1];
       if (r < tl.count && col < p.n) {
         uint pair = tl.start + r;
-        y_out[(ulong)pair * p.n + col] = bf(c[i]) * pw[pair];
+        y_out[(ulong)pair * p.n + col] = bf(c[i] * INK2_FP8_SCALE) * pw[pair];
       }
     }
   }
@@ -5366,7 +5426,6 @@ kernel void ink2_loop_reset_copy(device const float *blk_src [[buffer(0)]],
   cur[i] = pre_loop_cur[i];
 }
 
-
 // ---- optimized prefill kernels ----
 
 // Parameters for staging past sliding-window KV rows into a contiguous BF16 slab.
@@ -5562,6 +5621,534 @@ kernel void ink2_qkvr_prep_fp8_slide_prefill(device const float *q_in [[buffer(0
       bf(v * min(INK2_REL_CLIP / (sqrt(sq) + INK2_CLIP_EPS), 1.0f));
 }
 
+// Maximum pairs packed into one prefill MoE matrix tile.
+constant constexpr uint INK2_MM_GROUP_MAX = 64u;
+// Exact power-of-2 unscale for half2 NVFP4 staging: e2m1x2 (2^-14) * fp8_x128 (2^7) = 2^-7.
+constant constexpr float INK2_NVFP4_F16_UNSCALE = 128.0f;
+
+// Gathers FP32 hidden rows indexed by `ptok[pair]` into FP16 rows for fast
+// half-precision NVFP4 and native hardware MXFP8 prefill MoE GEMMs.
+kernel void ink2_moe_gather_f16(device const float4 *x [[buffer(0)]],
+                                device const int *ptok [[buffer(1)]],
+                                device half4 *x_f16 [[buffer(2)]],
+                                constant uint &dim4 [[buffer(3)]],
+                                uint2 i [[thread_position_in_grid]]) {
+  if (i.x >= dim4) return;
+  x_f16[(ulong)i.y * dim4 + i.x] = half4(x[(ulong)ptok[i.y] * dim4 + i.x]);
+}
+
+// Decodes one FP8 E4M3 scale byte as true_scale * 2^7 in exact FP16 (covers all
+// normals and subnormals up to 448 * 128 = 57344 <= 65504 without overflow).
+inline half ink2_fp8_scale_x128(uchar b) {
+  return as_type<half>(ushort(((b & 0x7Fu) << 7) | ((b & 0x80u) << 8))) * half(32768.0h);
+}
+
+// Decodes 8 NVFP4 nibbles times FP16 scale*2^7 into exact FP16 (true * 2^-7).
+inline void ink2_fp4x8_f16(uint u, half sc, thread half4 &a, thread half4 &b) {
+  half2 h0 = e2m1x2((u & 0xFu) | ((u & 0xF0u) << 12)) * sc;
+  half2 h1 = e2m1x2(((u >> 8) & 0xFu) | ((u & 0xF000u) << 4)) * sc;
+  half2 h2 = e2m1x2(((u >> 16) & 0xFu) | ((u >> 4) & 0xF0000u)) * sc;
+  half2 h3 = e2m1x2(((u >> 24) & 0xFu) | ((u >> 12) & 0xF0000u)) * sc;
+  a = half4(h0, h1);
+  b = half4(h2, h3);
+}
+
+// Decodes one preloaded NVFP4 half-tile into threadgroup FP16 memory using pure
+// half2 ALU (100% bit-exact for all E2M1 x FP8 E4M3 pairs; epilogue applies 2^7).
+inline void ink2_store_nvfp4_f16(Ink2Nvfp4RawHalf h, threadgroup half *ws, uint t) {
+  uint r_local = t >> 1u, half_k = t & 1u;
+  threadgroup half4 *dst =
+      (threadgroup half4 *)(ws + r_local * INK2_MM_TILE + half_k * INK2_STAGE_HALF_K);
+  if (h.valid) {
+    half sc0 = ink2_fp8_scale_x128(h.s0);
+    half sc1 = ink2_fp8_scale_x128(h.s1);
+    half4 a, b, c, d;
+    ink2_fp4x8_f16(h.q.x, sc0, a, b);
+    dst[0] = a;
+    dst[1] = b;
+    ink2_fp4x8_f16(h.q.y, sc0, c, d);
+    dst[2] = c;
+    dst[3] = d;
+    ink2_fp4x8_f16(h.q.z, sc1, a, b);
+    dst[4] = a;
+    dst[5] = b;
+    ink2_fp4x8_f16(h.q.w, sc1, c, d);
+    dst[6] = c;
+    dst[7] = d;
+  } else {
+    for (uint i = 0u; i < INK2_STAGE_VEC4S; i++) dst[i] = half4(0.0h);
+  }
+}
+
+// Shared threadgroup buffer aliased between 64x64 FP16 weight staging (8 KiB)
+// and 64x64 FP32 SwiGLU output staging (16 KiB).
+union Ink2MoeUpF16Smem {
+  half ws[INK2_MM_TILE * INK2_MM_TILE];
+  float out_tile[INK2_MM_TILE * INK2_MM_TILE];
+};
+
+// Adaptive 32/64/128-row FP16-activation NVFP4 w13 + softcapped SwiGLU kernel.
+// Shares each dequantized 64x64 weight tile across 2x64 rows when count > 64,
+// and halves matrix work with a 32x64 tile when count <= 32.
+// Grid: x = n / 64, y = ntiles. TG: 128 threads.
+kernel void ink2_moe_nvfp4_up_mm_f16(device const Ink2ExpertRef *experts [[buffer(0)]],
+                                     device const float *factor13 [[buffer(1)]],
+                                     device const half *x_f16 [[buffer(2)]],
+                                     device const Ink2MoeTile *tiles [[buffer(3)]],
+                                     device half *h_out [[buffer(4)]],
+                                     constant Ink2MoeParam &p [[buffer(5)]],
+                                     uint2 tg [[threadgroup_position_in_grid]],
+                                     uint t [[thread_index_in_threadgroup]]) {
+  Ink2MoeTile tl = tiles[tg.y];
+  if (tl.count <= INK2_MV_MAX_M) return;
+
+  threadgroup Ink2MoeUpF16Smem smem;
+  uint n0 = tg.x * INK2_MM_TILE;
+  Ink2ExpertRef er = experts[tl.expert];
+  device const uchar *we = er.w13;
+  device const uchar *se = er.s13;
+  float ef = factor13[tl.expert] * INK2_NVFP4_F16_UNSCALE;
+  uint inter = p.n / 2u, pair_col0 = n0 / 2u;
+  constexpr uint HALF_TILE = INK2_MM_TILE / 2u;
+
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> tx(
+      (device half *)x_f16, dextents<int32_t, 2>(p.k, p.npairs + INK2_MM_GROUP_MAX));
+  tensor<threadgroup half, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>, tensor_inline> tw(
+      smem.ws, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>());
+
+  if (tl.count <= 32u) {
+    constexpr auto desc32 = matmul2d_descriptor(
+        32, INK2_MM_TILE, INK2_MM_TILE, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc32, execution_simdgroups<INK2_MM_SIMDGROUPS>> op;
+    auto c = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)), decltype(tw), float>();
+    for (uint16_t i = 0; i < c.get_capacity(); i++)
+      if (c.is_valid_element(i)) c[i] = 0.0f;
+    Ink2Nvfp4RawHalf cur = ink2_load_nvfp4_raw(we, se, n0, 0u, p.n, p.k, t);
+    for (uint k0 = 0u; k0 < p.k; k0 += INK2_MM_TILE) {
+      ink2_store_nvfp4_f16(cur, smem.ws, t);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (k0 + INK2_MM_TILE < p.k)
+        cur = ink2_load_nvfp4_raw(we, se, n0, k0 + INK2_MM_TILE, p.n, p.k, t);
+      auto a = tx.slice(k0, tl.start);
+      op.run(a, tw, c);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    tensor<threadgroup float, extents<int32_t, INK2_MM_TILE, 32>, tensor_inline> to(
+        smem.out_tile, extents<int32_t, INK2_MM_TILE, 32>());
+    c.store(to);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = t; idx < tl.count * HALF_TILE; idx += INK2_MM_SIMDGROUPS * INK2_SIMD) {
+      uint r = idx / HALF_TILE, j = idx % HALF_TILE;
+      float g = bf(smem.out_tile[r * INK2_MM_TILE + 2u * j] * ef);
+      float u = bf(smem.out_tile[r * INK2_MM_TILE + 2u * j + 1u] * ef);
+      h_out[(ulong)(tl.start + r) * inter + pair_col0 + j] =
+          half(ink2_softcapped_swiglu(g, u, p.gate_cap, p.up_cap));
+    }
+    return;
+  }
+
+  constexpr auto desc64 = matmul2d_descriptor(
+      INK2_MM_TILE, INK2_MM_TILE, INK2_MM_TILE, false, true, false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc64, execution_simdgroups<INK2_MM_SIMDGROUPS>> op;
+  auto c = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)), decltype(tw), float>();
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) c[i] = 0.0f;
+
+  Ink2Nvfp4RawHalf cur = ink2_load_nvfp4_raw(we, se, n0, 0u, p.n, p.k, t);
+  for (uint k0 = 0u; k0 < p.k; k0 += INK2_MM_TILE) {
+    ink2_store_nvfp4_f16(cur, smem.ws, t);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k0 + INK2_MM_TILE < p.k)
+      cur = ink2_load_nvfp4_raw(we, se, n0, k0 + INK2_MM_TILE, p.n, p.k, t);
+    auto a = tx.slice(k0, tl.start);
+    op.run(a, tw, c);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  tensor<threadgroup float, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>, tensor_inline> to(
+      smem.out_tile, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>());
+  c.store(to);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint idx = t; idx < tl.count * HALF_TILE; idx += INK2_MM_SIMDGROUPS * INK2_SIMD) {
+    uint r = idx / HALF_TILE, j = idx % HALF_TILE;
+    float g = bf(smem.out_tile[r * INK2_MM_TILE + 2u * j] * ef);
+    float u = bf(smem.out_tile[r * INK2_MM_TILE + 2u * j + 1u] * ef);
+    h_out[(ulong)(tl.start + r) * inter + pair_col0 + j] =
+        half(ink2_softcapped_swiglu(g, u, p.gate_cap, p.up_cap));
+  }
+}
+
+// Adaptive 32/64-row FP16-activation NVFP4 w2 kernel.
+// Grid: x = n / 64, y = ntiles. TG: 128 threads.
+kernel void ink2_moe_nvfp4_down_mm_f16(device const Ink2ExpertRef *experts [[buffer(0)]],
+                                       device const float *factor2 [[buffer(1)]],
+                                       device const half *h_f16 [[buffer(2)]],
+                                       device const float *pw [[buffer(3)]],
+                                       device const Ink2MoeTile *tiles [[buffer(4)]],
+                                       device float *y_out [[buffer(5)]],
+                                       constant Ink2MoeParam &p [[buffer(6)]],
+                                       uint2 tg [[threadgroup_position_in_grid]],
+                                       uint t [[thread_index_in_threadgroup]]) {
+  Ink2MoeTile tl = tiles[tg.y];
+  if (tl.count <= INK2_MV_MAX_M) return;
+
+  threadgroup half ws[INK2_MM_TILE * INK2_MM_TILE];
+  uint n0 = tg.x * INK2_MM_TILE;
+  Ink2ExpertRef er = experts[tl.expert];
+  device const uchar *we = er.w2;
+  device const uchar *se = er.s2;
+  float ef = factor2[tl.expert] * INK2_NVFP4_F16_UNSCALE;
+
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> tx(
+      (device half *)h_f16, dextents<int32_t, 2>(p.k, p.npairs + INK2_MM_GROUP_MAX));
+  tensor<threadgroup half, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>, tensor_inline> tw(
+      ws, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>());
+
+  if (tl.count <= 32u) {
+    constexpr auto desc32 = matmul2d_descriptor(
+        32, INK2_MM_TILE, INK2_MM_TILE, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc32, execution_simdgroups<INK2_MM_SIMDGROUPS>> op;
+    auto c = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)), decltype(tw), float>();
+    for (uint16_t i = 0; i < c.get_capacity(); i++)
+      if (c.is_valid_element(i)) c[i] = 0.0f;
+    Ink2Nvfp4RawHalf cur = ink2_load_nvfp4_raw(we, se, n0, 0u, p.n, p.k, t);
+    for (uint k0 = 0u; k0 < p.k; k0 += INK2_MM_TILE) {
+      ink2_store_nvfp4_f16(cur, ws, t);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (k0 + INK2_MM_TILE < p.k)
+        cur = ink2_load_nvfp4_raw(we, se, n0, k0 + INK2_MM_TILE, p.n, p.k, t);
+      auto a = tx.slice(k0, tl.start);
+      op.run(a, tw, c);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint16_t i = 0; i < c.get_capacity(); i++)
+      if (c.is_valid_element(i)) {
+        auto at = c.get_multidimensional_index(i);
+        uint col = n0 + at[0], r = at[1];
+        if (r < tl.count && col < p.n) {
+          uint pair = tl.start + r;
+          y_out[(ulong)pair * p.n + col] = bf(c[i] * ef) * pw[pair];
+        }
+      }
+    return;
+  }
+
+  constexpr auto desc64 = matmul2d_descriptor(
+      INK2_MM_TILE, INK2_MM_TILE, INK2_MM_TILE, false, true, false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc64, execution_simdgroups<INK2_MM_SIMDGROUPS>> op;
+  auto c = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)), decltype(tw), float>();
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) c[i] = 0.0f;
+
+  Ink2Nvfp4RawHalf cur = ink2_load_nvfp4_raw(we, se, n0, 0u, p.n, p.k, t);
+  for (uint k0 = 0u; k0 < p.k; k0 += INK2_MM_TILE) {
+    ink2_store_nvfp4_f16(cur, ws, t);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k0 + INK2_MM_TILE < p.k)
+      cur = ink2_load_nvfp4_raw(we, se, n0, k0 + INK2_MM_TILE, p.n, p.k, t);
+    auto a = tx.slice(k0, tl.start);
+    op.run(a, tw, c);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) {
+      auto at = c.get_multidimensional_index(i);
+      uint col = n0 + at[0], r = at[1];
+      if (r < tl.count && col < p.n) {
+        uint pair = tl.start + r;
+        y_out[(ulong)pair * p.n + col] = bf(c[i] * ef) * pw[pair];
+      }
+    }
+}
+
+// Native hardware blockwise MXFP8 weight tensor (E4M3 codes + UE8M0 32x1 scales).
+using Ink2Mxfp8 = tensor<device metal_fp8_e4m3_format, dextents<int32_t, 2>, tensor_inline,
+                         tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>>;
+inline Ink2Mxfp8 ink2_mxfp8_tensor(device const uchar *w, device const uchar *s, int k, int n) {
+  return Ink2Mxfp8((device uchar *)w, dextents<int32_t, 2>(k, n),
+                   tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>(
+                       (device uchar *)s));
+}
+
+// Native hardware half x MXFP8 w13 + softcapped SwiGLU kernel (zero software
+// weight dequant, zero K-loop barriers, adaptive 32/64-row tiling).
+// Grid: x = n / 64, y = ntiles. TG: 128 threads.
+kernel void ink2_moe_mxfp8_up_mm_f16(device const Ink2ExpertRef *experts [[buffer(0)]],
+                                     device const half *x_f16 [[buffer(1)]],
+                                     device const Ink2MoeTile *tiles [[buffer(2)]],
+                                     device half *h_out [[buffer(3)]],
+                                     constant Ink2MoeParam &p [[buffer(4)]],
+                                     uint2 tg [[threadgroup_position_in_grid]],
+                                     uint t [[thread_index_in_threadgroup]]) {
+  Ink2MoeTile tl = tiles[tg.y];
+  if (tl.count <= INK2_MV_MAX_M) return;
+
+  constexpr uint MK = 128u;
+  threadgroup float out_tile[INK2_MM_TILE * INK2_MM_TILE];
+  uint n0 = tg.x * INK2_MM_TILE;
+  Ink2ExpertRef er = experts[tl.expert];
+  Ink2Mxfp8 tw = ink2_mxfp8_tensor(er.w13, er.s13, int(p.k), int(p.n));
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> tx(
+      (device half *)x_f16, dextents<int32_t, 2>(p.k, p.npairs + INK2_MM_GROUP_MAX));
+  uint inter = p.n / 2u, pair_col0 = n0 / 2u;
+  constexpr uint HALF_TILE = INK2_MM_TILE / 2u;
+
+  if (tl.count <= 32u) {
+    constexpr auto desc32 = matmul2d_descriptor(
+        32, INK2_MM_TILE, MK, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc32, execution_simdgroups<INK2_MM_SIMDGROUPS>> op;
+    auto c = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)),
+                                                   decltype(tw.slice(0, 0)), float>();
+    for (uint16_t i = 0; i < c.get_capacity(); i++)
+      if (c.is_valid_element(i)) c[i] = 0.0f;
+    for (uint k0 = 0u; k0 < p.k; k0 += MK) {
+      auto a = tx.slice(k0, tl.start);
+      auto b = tw.slice(k0, n0);
+      op.run(a, b, c);
+    }
+    tensor<threadgroup float, extents<int32_t, INK2_MM_TILE, 32>, tensor_inline> to(
+        out_tile, extents<int32_t, INK2_MM_TILE, 32>());
+    c.store(to);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = t; idx < tl.count * HALF_TILE; idx += INK2_MM_SIMDGROUPS * INK2_SIMD) {
+      uint r = idx / HALF_TILE, j = idx % HALF_TILE;
+      float g = bf(out_tile[r * INK2_MM_TILE + 2u * j]);
+      float u = bf(out_tile[r * INK2_MM_TILE + 2u * j + 1u]);
+      h_out[(ulong)(tl.start + r) * inter + pair_col0 + j] =
+          half(ink2_softcapped_swiglu(g, u, p.gate_cap, p.up_cap));
+    }
+    return;
+  }
+
+  constexpr auto desc64 = matmul2d_descriptor(
+      INK2_MM_TILE, INK2_MM_TILE, MK, false, true, false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc64, execution_simdgroups<INK2_MM_SIMDGROUPS>> op;
+  auto c = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)),
+                                                 decltype(tw.slice(0, 0)), float>();
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) c[i] = 0.0f;
+  for (uint k0 = 0u; k0 < p.k; k0 += MK) {
+    auto b = tw.slice(k0, n0);
+    auto a = tx.slice(k0, tl.start);
+    op.run(a, b, c);
+  }
+  tensor<threadgroup float, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>, tensor_inline> to(
+      out_tile, extents<int32_t, INK2_MM_TILE, INK2_MM_TILE>());
+  c.store(to);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint idx = t; idx < tl.count * HALF_TILE; idx += INK2_MM_SIMDGROUPS * INK2_SIMD) {
+    uint r = idx / HALF_TILE, j = idx % HALF_TILE;
+    float g = bf(out_tile[r * INK2_MM_TILE + 2u * j]);
+    float u = bf(out_tile[r * INK2_MM_TILE + 2u * j + 1u]);
+    h_out[(ulong)(tl.start + r) * inter + pair_col0 + j] =
+        half(ink2_softcapped_swiglu(g, u, p.gate_cap, p.up_cap));
+  }
+}
+
+// Native hardware half x MXFP8 w2 kernel (zero threadgroup memory, zero K-loop
+// barriers, adaptive 32/64-row tiling). Grid: x = n / 64, y = ntiles. TG: 128.
+kernel void ink2_moe_mxfp8_down_mm_f16(device const Ink2ExpertRef *experts [[buffer(0)]],
+                                       device const half *h_f16 [[buffer(1)]],
+                                       device const float *pw [[buffer(2)]],
+                                       device const Ink2MoeTile *tiles [[buffer(3)]],
+                                       device float *y_out [[buffer(4)]],
+                                       constant Ink2MoeParam &p [[buffer(5)]],
+                                       uint2 tg [[threadgroup_position_in_grid]]) {
+  Ink2MoeTile tl = tiles[tg.y];
+  if (tl.count <= INK2_MV_MAX_M) return;
+
+  constexpr uint MK = 128u;
+  uint n0 = tg.x * INK2_MM_TILE;
+  Ink2ExpertRef er = experts[tl.expert];
+  Ink2Mxfp8 tw = ink2_mxfp8_tensor(er.w2, er.s2, int(p.k), int(p.n));
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> tx(
+      (device half *)h_f16, dextents<int32_t, 2>(p.k, p.npairs + INK2_MM_GROUP_MAX));
+
+  if (tl.count <= 32u) {
+    constexpr auto desc32 = matmul2d_descriptor(
+        32, INK2_MM_TILE, MK, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc32, execution_simdgroups<INK2_MM_SIMDGROUPS>> op;
+    auto c = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)),
+                                                   decltype(tw.slice(0, 0)), float>();
+    for (uint16_t i = 0; i < c.get_capacity(); i++)
+      if (c.is_valid_element(i)) c[i] = 0.0f;
+    for (uint k0 = 0u; k0 < p.k; k0 += MK) {
+      auto a = tx.slice(k0, tl.start);
+      auto b = tw.slice(k0, n0);
+      op.run(a, b, c);
+    }
+    for (uint16_t i = 0; i < c.get_capacity(); i++)
+      if (c.is_valid_element(i)) {
+        auto at = c.get_multidimensional_index(i);
+        uint col = n0 + at[0], r = at[1];
+        if (r < tl.count && col < p.n) {
+          uint pair = tl.start + r;
+          y_out[(ulong)pair * p.n + col] = bf(c[i]) * pw[pair];
+        }
+      }
+    return;
+  }
+
+  constexpr auto desc64 = matmul2d_descriptor(
+      INK2_MM_TILE, INK2_MM_TILE, MK, false, true, false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc64, execution_simdgroups<INK2_MM_SIMDGROUPS>> op;
+  auto c = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)),
+                                                 decltype(tw.slice(0, 0)), float>();
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) c[i] = 0.0f;
+  for (uint k0 = 0u; k0 < p.k; k0 += MK) {
+    auto b = tw.slice(k0, n0);
+    auto a = tx.slice(k0, tl.start);
+    op.run(a, b, c);
+  }
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) {
+      auto at = c.get_multidimensional_index(i);
+      uint col = n0 + at[0], r = at[1];
+      if (r < tl.count && col < p.n) {
+        uint pair = tl.start + r;
+        y_out[(ulong)pair * p.n + col] = bf(c[i]) * pw[pair];
+      }
+    }
+}
+
+// Groups arbitrary-size prefill routed (token, expert) pairs deterministically
+// on GPU in exact token order into compacted mv_tiles (1..8 pairs) and 64-pair
+// mm_tiles (9..64 pairs), emitting indirect dispatch arguments in indirect[0..14].
+// Grid: 1 threadgroup of 128 threads (one thread per expert 0..127).
+kernel void ink2_moe_group_prefill(device const uint *route_ids [[buffer(0)]],
+                                   device const float *route_w [[buffer(1)]],
+                                   device int *ptok [[buffer(2)]],
+                                   device float *pw [[buffer(3)]],
+                                   device int *tp [[buffer(4)]],
+                                   device Ink2MoeTile *mv_tiles [[buffer(5)]],
+                                   device Ink2MoeTile *mm_tiles [[buffer(6)]],
+                                   device uint *indirect [[buffer(7)]],
+                                   constant Ink2MoeGroupIndParam &p [[buffer(8)]],
+                                   uint t [[thread_index_in_threadgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup uint sg_pairs[INK2_ROUTE_SGS];
+  threadgroup uint sg_mv[INK2_ROUTE_SGS];
+  threadgroup uint sg_mm[INK2_ROUTE_SGS];
+
+  uint npairs = p.rows * p.topk;
+  uint npairs4 = npairs >> 2u;
+  device const uint4 *rids4 = (device const uint4 *)route_ids;
+  uint cnt = 0u;
+  for (uint i = 0u; i < npairs4; i++) {
+    uint4 v = rids4[i];
+    cnt += uint(v.x == t) + uint(v.y == t) + uint(v.z == t) + uint(v.w == t);
+  }
+  for (uint i = npairs4 << 2u; i < npairs; i++)
+    if (route_ids[i] == t) cnt++;
+
+  uint full_mm = cnt / INK2_MM_GROUP_MAX;
+  uint rem = cnt - full_mm * INK2_MM_GROUP_MAX;
+  uint mv_n = (rem > 0u && rem <= INK2_MV_MAX_M) ? 1u : 0u;
+  uint mm_n = full_mm + (rem > INK2_MV_MAX_M ? 1u : 0u);
+
+  uint p_in_sg = simd_prefix_exclusive_sum(cnt);
+  uint p_sg_tot = simd_sum(cnt);
+  uint mv_in_sg = simd_prefix_exclusive_sum(mv_n);
+  uint mv_sg_tot = simd_sum(mv_n);
+  uint mm_in_sg = simd_prefix_exclusive_sum(mm_n);
+  uint mm_sg_tot = simd_sum(mm_n);
+  if (lane == 0u) {
+    sg_pairs[sg] = p_sg_tot;
+    sg_mv[sg] = mv_sg_tot;
+    sg_mm[sg] = mm_sg_tot;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint p_base = 0u, mv_base = 0u, mm_base = 0u, tot_mv = 0u, tot_mm = 0u;
+  for (uint g = 0u; g < INK2_ROUTE_SGS; g++) {
+    if (g < sg) {
+      p_base += sg_pairs[g];
+      mv_base += sg_mv[g];
+      mm_base += sg_mm[g];
+    }
+    tot_mv += sg_mv[g];
+    tot_mm += sg_mm[g];
+  }
+
+  uint start = p_base + p_in_sg;
+  if (mm_n) {
+    uint base_tile = mm_base + mm_in_sg;
+    for (uint k = 0u; k < mm_n; k++) {
+      uint off = k * INK2_MM_GROUP_MAX;
+      uint take = min(INK2_MM_GROUP_MAX, cnt - off);
+      mm_tiles[base_tile + k] = Ink2MoeTile{t, start + off, take, 0u};
+    }
+  }
+  if (mv_n) {
+    uint mv_off = full_mm * INK2_MM_GROUP_MAX;
+    mv_tiles[mv_base + mv_in_sg] = Ink2MoeTile{t, start + mv_off, rem, 0u};
+  }
+
+  uint pos = start;
+  for (uint i = 0u; i < npairs4; i++) {
+    uint4 v = rids4[i];
+    uint base = i << 2u;
+    if (v.x == t) {
+      ptok[pos] = int(base / p.topk);
+      pw[pos] = route_w[base];
+      tp[base] = int(pos++);
+    }
+    if (v.y == t) {
+      uint idx = base + 1u;
+      ptok[pos] = int(idx / p.topk);
+      pw[pos] = route_w[idx];
+      tp[idx] = int(pos++);
+    }
+    if (v.z == t) {
+      uint idx = base + 2u;
+      ptok[pos] = int(idx / p.topk);
+      pw[pos] = route_w[idx];
+      tp[idx] = int(pos++);
+    }
+    if (v.w == t) {
+      uint idx = base + 3u;
+      ptok[pos] = int(idx / p.topk);
+      pw[pos] = route_w[idx];
+      tp[idx] = int(pos++);
+    }
+  }
+  for (uint i = npairs4 << 2u; i < npairs; i++) {
+    if (route_ids[i] == t) {
+      ptok[pos] = int(i / p.topk);
+      pw[pos] = route_w[i];
+      tp[i] = int(pos++);
+    }
+  }
+
+  if (t == 0u) {
+    indirect[0] = tot_mv ? p.gx13_mv : 0u;
+    indirect[1] = tot_mv;
+    indirect[2] = tot_mv ? 1u : 0u;
+    indirect[3] = tot_mv ? p.gx2_mv : 0u;
+    indirect[4] = tot_mv;
+    indirect[5] = tot_mv ? 1u : 0u;
+    indirect[6] = tot_mm ? p.gx_gather : 0u;
+    indirect[7] = tot_mm ? npairs : 0u;
+    indirect[8] = tot_mm ? 1u : 0u;
+    indirect[9] = tot_mm ? p.gx13_mm : 0u;
+    indirect[10] = tot_mm;
+    indirect[11] = tot_mm ? 1u : 0u;
+    indirect[12] = tot_mm ? p.gx2_mm : 0u;
+    indirect[13] = tot_mm;
+    indirect[14] = tot_mm ? 1u : 0u;
+  }
+}
 
 // Hardware matmul2d message gate apply for prefill (rank == 64):
 // out = (1 - tanh(g @ forget_w^T)) * h + tanh(g @ gain_w^T) * m.

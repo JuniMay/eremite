@@ -2968,14 +2968,21 @@ typedef struct {
   float eps;
 } Msg3Param;
 
-// Tests sliding-window prefill KV staging, hardware matmul2d message gates,
-// and 32x64 narrow BF16 matmuls.
+// Tests Inkling-2-Mini prefill kernels: linear sliding-window KV staging,
+// GPU prefill MoE grouping, FP16 adaptive NVFP4 and native hardware MXFP8 MoE
+// GEMMs, hardware matmul2d message gates, and 32x64 narrow MM.
 static void test_prefill_overhaul_kernels(Gpu *gpu, MemorySlot *slot) {
   int k_stage = gpu_find_kernel(gpu, "ink2_slide_kv_stage");
   int k_stage_fp8 = gpu_find_kernel(gpu, "ink2_slide_kv_stage_fp8");
   int k_sprep = gpu_find_kernel(gpu, "ink2_qkvr_prep_slide_prefill");
   int k_sprep_fp8 = gpu_find_kernel(gpu, "ink2_qkvr_prep_fp8_slide_prefill");
   int k_pref = gpu_find_kernel(gpu, "ink2_attend_prefill_rel");
+  int k_grp_pref = gpu_find_kernel(gpu, "ink2_moe_group_prefill");
+  int k_gather_f16 = gpu_find_kernel(gpu, "ink2_moe_gather_f16");
+  int k_nv_up_f16 = gpu_find_kernel(gpu, "ink2_moe_nvfp4_up_mm_f16");
+  int k_nv_dn_f16 = gpu_find_kernel(gpu, "ink2_moe_nvfp4_down_mm_f16");
+  int k_mx_up_f16 = gpu_find_kernel(gpu, "ink2_moe_mxfp8_up_mm_f16");
+  int k_mx_dn_f16 = gpu_find_kernel(gpu, "ink2_moe_mxfp8_down_mm_f16");
   int k_mg = gpu_find_kernel(gpu, "ink2_msg_gate_apply");
   int k_mg_mm = gpu_find_kernel(gpu, "ink2_msg_gate_apply_mm");
   int k_mg3 = gpu_find_kernel(gpu, "ink2_msg_gate_apply_3");
@@ -3122,6 +3129,303 @@ static void test_prefill_overhaul_kernels(Gpu *gpu, MemorySlot *slot) {
     if (!isfinite(((const float *)out_ref.ptr)[i])) f8_stage_ok = 0;
   check(f8_stage_ok, "ink2_slide_kv_stage_fp8 + qkvr_prep_fp8_slide_prefill");
 
+  // 2. ink2_moe_group_prefill on 134 rows (1072 pairs): expert 0 has 134 pairs
+  // (64 + 64 in mm_tiles + 6 tail routed to mv_tiles), expert 1 has 70 pairs
+  // (64 in mm_tiles + 6 in mv_tiles), expert 2 has 64 pairs.
+  constexpr uint32_t MM_GROUP_MAX = 64u;
+  uint32_t g_rows = 134u, g_pairs = g_rows * TOPK;
+  Buf rids = gpu_alloc(gpu, slot, (size_t)g_pairs * sizeof(uint32_t));
+  Buf rw = gpu_alloc(gpu, slot, (size_t)g_pairs * sizeof(float));
+  Buf ptok = gpu_alloc(gpu, slot, (size_t)g_pairs * sizeof(int));
+  Buf pw = gpu_alloc(gpu, slot, (size_t)g_pairs * sizeof(float));
+  Buf tp = gpu_alloc(gpu, slot, (size_t)g_pairs * sizeof(int));
+  Buf mv_t = gpu_alloc(gpu, slot, (size_t)EXPERTS * sizeof(MoeTile));
+  Buf mm_t = gpu_alloc(gpu, slot,
+                       (size_t)(EXPERTS + g_pairs / MM_GROUP_MAX + 1u) *
+                           sizeof(MoeTile));
+  Buf ind_b = gpu_alloc(gpu, slot, 15 * sizeof(uint32_t));
+  uint32_t exp_cnt[EXPERTS] = {0};
+  for (uint32_t r = 0; r < g_rows; r++) {
+    ((uint32_t *)rids.ptr)[r * TOPK + 0] = 0u;  // count = 134 -> 2 mm + 1 mv(6)
+    ((uint32_t *)rids.ptr)[r * TOPK + 1] = r < 70u ? 1u : 2u;  // 70 (64+6) & 64
+    for (uint32_t k = 2; k < TOPK; k++)
+      ((uint32_t *)rids.ptr)[r * TOPK + k] =
+          3u + ((r * 7u + k * 13u) % (EXPERTS - 3u));
+    for (uint32_t k = 0; k < TOPK; k++) {
+      exp_cnt[((uint32_t *)rids.ptr)[r * TOPK + k]]++;
+      ((float *)rw.ptr)[r * TOPK + k] = 0.05f + 0.01f * (float)k;
+    }
+  }
+
+  struct {
+    uint32_t rows, topk, gx13_mv, gx2_mv, gx13_mm, gx2_mm, gx_gather;
+  } gip = {g_rows, TOPK, 128u, 72u, 64u, 36u, 18u};
+
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_grp_pref, (Buf[]){rids, rw, ptok, pw, tp, mv_t, mm_t, ind_b},
+         8, &gip, sizeof gip, 1, 1, 1, ROUTE_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  uint32_t want_mv = 0u, want_mm = 0u;
+  for (uint32_t e = 0; e < EXPERTS; e++) {
+    uint32_t full = exp_cnt[e] / MM_GROUP_MAX;
+    uint32_t rem = exp_cnt[e] - full * MM_GROUP_MAX;
+    if (rem > 0u && rem <= 8u) want_mv++;
+    want_mm += full + (rem > 8u ? 1u : 0u);
+  }
+  const uint32_t *ip = (const uint32_t *)ind_b.ptr;
+  int gp_ok = (ip[1] == want_mv && ip[4] == want_mv && ip[10] == want_mm &&
+               ip[13] == want_mm && ip[7] == g_pairs);
+  const int *ptp = (const int *)ptok.ptr;
+  const float *pwp = (const float *)pw.ptr;
+  const int *tpp = (const int *)tp.ptr;
+  for (uint32_t p = 0; p < g_pairs && gp_ok; p++) {
+    int pos = tpp[p];
+    if (pos < 0 || (uint32_t)pos >= g_pairs || ptp[pos] != (int)(p / TOPK) ||
+        fabsf(pwp[pos] - ((const float *)rw.ptr)[p]) > TOL_F32)
+      gp_ok = 0;
+  }
+  uint32_t sum_pairs = 0u;
+  for (uint32_t t = 0; t < want_mv && gp_ok; t++) {
+    MoeTile tl = ((const MoeTile *)mv_t.ptr)[t];
+    sum_pairs += tl.count;
+    if (tl.count == 0u || tl.count > 8u) gp_ok = 0;
+  }
+  for (uint32_t t = 0; t < want_mm && gp_ok; t++) {
+    MoeTile tl = ((const MoeTile *)mm_t.ptr)[t];
+    sum_pairs += tl.count;
+    if (tl.count <= 8u || tl.count > MM_GROUP_MAX) gp_ok = 0;
+  }
+  if (sum_pairs != g_pairs) gp_ok = 0;
+  check(gp_ok, "ink2_moe_group_prefill partitions 64-pair mm + <=8 tail mv");
+
+  // 3. Adaptive 32/64-row FP16 NVFP4 and native hardware MXFP8 MoE GEMMs
+  // (3 tiles with counts 20 <= 32, 32 <= 32, and 56 <= 64 -> 108 pairs total).
+  uint32_t f_dim = 256u, f_inter = 128u, f_n13 = 2u * f_inter, f_nexp = 3u;
+  uint32_t f_counts[3] = {20u, 32u, 56u};
+  uint32_t f_pairs = f_counts[0] + f_counts[1] + f_counts[2];
+  Buf fx = gpu_alloc(gpu, slot, (size_t)f_pairs * f_dim * sizeof(float));
+  Buf fx_f16 = gpu_alloc(
+      gpu, slot, (size_t)(f_pairs + MM_GROUP_MAX) * f_dim * sizeof(uint16_t));
+  Buf fh_f16 = gpu_alloc(
+      gpu, slot, (size_t)(f_pairs + MM_GROUP_MAX) * f_inter * sizeof(uint16_t));
+  Buf fy_pair = gpu_alloc(gpu, slot, (size_t)f_pairs * f_dim * sizeof(float));
+  Buf f_ptok = gpu_alloc(gpu, slot, (size_t)f_pairs * sizeof(int));
+  Buf f_pw = gpu_alloc(gpu, slot, (size_t)f_pairs * sizeof(float));
+  Buf f_tiles = gpu_alloc(gpu, slot, f_nexp * sizeof(MoeTile));
+  memset(fx_f16.ptr, 0, fx_f16.size);
+  memset(fh_f16.ptr, 0, fh_f16.size);
+  for (uint32_t i = 0; i < f_pairs * f_dim; i++)
+    ((float *)fx.ptr)[i] = bf_round(rng_f32(&rng) * 0.5f);
+  for (uint32_t i = 0; i < f_pairs; i++) {
+    ((int *)f_ptok.ptr)[i] = (int)i;
+    ((float *)f_pw.ptr)[i] = 0.4f + rng_f32(&rng) * 0.3f;
+  }
+  uint32_t f_off = 0u;
+  for (uint32_t e = 0; e < f_nexp; e++) {
+    ((MoeTile *)f_tiles.ptr)[e] = (MoeTile){e, f_off, f_counts[e], 0u};
+    f_off += f_counts[e];
+  }
+
+  // 3a. NVFP4 FP16 adaptive GEMM (includes subnormal FP8 scale bytes
+  // 0x01..0x07).
+  Buf fnv_w13 = gpu_alloc(gpu, slot, (size_t)f_nexp * f_n13 * (f_dim / 2));
+  Buf fnv_s13 =
+      gpu_alloc(gpu, slot, (size_t)f_nexp * f_n13 * (f_dim / NVFP4_BLOCK));
+  Buf fnv_f13 = gpu_alloc(gpu, slot, (size_t)f_nexp * sizeof(float));
+  Buf fnv_w2 = gpu_alloc(gpu, slot, (size_t)f_nexp * f_dim * (f_inter / 2));
+  Buf fnv_s2 =
+      gpu_alloc(gpu, slot, (size_t)f_nexp * f_dim * (f_inter / NVFP4_BLOCK));
+  Buf fnv_f2 = gpu_alloc(gpu, slot, (size_t)f_nexp * sizeof(float));
+  Buf fnv_refs = gpu_alloc(gpu, slot, (size_t)f_nexp * sizeof(ExpertRef));
+  for (size_t i = 0; i < fnv_w13.size; i++)
+    ((uint8_t *)fnv_w13.ptr)[i] = (uint8_t)rng_next(&rng);
+  for (size_t i = 0; i < fnv_s13.size; i++)
+    ((uint8_t *)fnv_s13.ptr)[i] =
+        (i & 15u) == 0u ? (uint8_t)(1u + (rng_next(&rng) % 7u))
+                        : (uint8_t)(0x24u + (rng_next(&rng) % 0x14u));
+  for (size_t i = 0; i < fnv_w2.size; i++)
+    ((uint8_t *)fnv_w2.ptr)[i] = (uint8_t)rng_next(&rng);
+  for (size_t i = 0; i < fnv_s2.size; i++)
+    ((uint8_t *)fnv_s2.ptr)[i] =
+        (i & 15u) == 0u ? (uint8_t)(1u + (rng_next(&rng) % 7u))
+                        : (uint8_t)(0x24u + (rng_next(&rng) % 0x14u));
+  for (uint32_t e = 0; e < f_nexp; e++) {
+    ((float *)fnv_f13.ptr)[e] = 0.13f + 0.03f * (float)e;
+    ((float *)fnv_f2.ptr)[e] = 0.11f + 0.04f * (float)e;
+    ((ExpertRef *)fnv_refs.ptr)[e] = (ExpertRef){
+        .w13 =
+            fnv_w13.address + fnv_w13.off + (uint64_t)e * f_n13 * (f_dim / 2),
+        .s13 = fnv_s13.address + fnv_s13.off +
+               (uint64_t)e * f_n13 * (f_dim / NVFP4_BLOCK),
+        .w2 = fnv_w2.address + fnv_w2.off + (uint64_t)e * f_dim * (f_inter / 2),
+        .s2 = fnv_s2.address + fnv_s2.off +
+              (uint64_t)e * f_dim * (f_inter / NVFP4_BLOCK)};
+  }
+  uint32_t f_dim4 = f_dim / VEC4_WIDTH;
+  MoeParam fmp13 = {f_n13, f_dim, f_pairs, f_nexp, GATE_CAP, UP_CAP};
+  MoeParam fmp2 = {f_dim, f_inter, f_pairs, f_nexp, GATE_CAP, UP_CAP};
+  cmd = gpu_begin(gpu);
+  gpu_declare_read(&cmd, &fnv_w13);
+  gpu_declare_read(&cmd, &fnv_s13);
+  gpu_declare_read(&cmd, &fnv_w2);
+  gpu_declare_read(&cmd, &fnv_s2);
+  run_op(&cmd, k_gather_f16, (Buf[]){fx, f_ptok, fx_f16}, 3, &f_dim4,
+         sizeof f_dim4, (f_dim4 + 31u) / 32u, f_pairs, 1, 32, 1, 1);
+  run_op(&cmd, k_nv_up_f16, (Buf[]){fnv_refs, fnv_f13, fx_f16, f_tiles, fh_f16},
+         5, &fmp13, sizeof fmp13, f_n13 / MM_TILE, f_nexp, 1, MM_THREADS, 1, 1);
+  run_op(&cmd, k_nv_dn_f16,
+         (Buf[]){fnv_refs, fnv_f2, fh_f16, f_pw, f_tiles, fy_pair}, 6, &fmp2,
+         sizeof fmp2, f_dim / MM_TILE, f_nexp, 1, MM_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  float nv_f16_err = 0.0f;
+  const uint8_t *fnw13 = fnv_w13.ptr, *fns13 = fnv_s13.ptr, *fnw2 = fnv_w2.ptr,
+                *fns2 = fnv_s2.ptr;
+  for (uint32_t ti = 0; ti < f_nexp; ti++) {
+    MoeTile tl = ((const MoeTile *)f_tiles.ptr)[ti];
+    for (uint32_t r = 0; r < tl.count; r++) {
+      uint32_t pr = tl.start + r;
+      float href[128];
+      for (uint32_t j = 0; j < f_inter; j++) {
+        double ag = 0.0, au = 0.0;
+        for (uint32_t c = 0; c < f_dim; c++) {
+          uint8_t bg = fnw13[(tl.expert * f_n13 + 2 * j) * (f_dim / 2) + c / 2];
+          uint8_t bu =
+              fnw13[(tl.expert * f_n13 + 2 * j + 1) * (f_dim / 2) + c / 2];
+          float vg =
+              E2M1_TABLE[(c & 1) ? (bg >> E2M1_SHIFT) : (bg & E2M1_MASK)];
+          float vu =
+              E2M1_TABLE[(c & 1) ? (bu >> E2M1_SHIFT) : (bu & E2M1_MASK)];
+          float sg = e4m3_to_f32(
+              fns13[(tl.expert * f_n13 + 2 * j) * (f_dim / NVFP4_BLOCK) +
+                    c / NVFP4_BLOCK]);
+          float su = e4m3_to_f32(
+              fns13[(tl.expert * f_n13 + 2 * j + 1) * (f_dim / NVFP4_BLOCK) +
+                    c / NVFP4_BLOCK]);
+          float xv = ((const float *)fx.ptr)[pr * f_dim + c];
+          ag +=
+              (double)(vg * sg * ((const float *)fnv_f13.ptr)[tl.expert]) * xv;
+          au +=
+              (double)(vu * su * ((const float *)fnv_f13.ptr)[tl.expert]) * xv;
+        }
+        href[j] =
+            cpu_softcapped_swiglu(bf_round((float)ag), bf_round((float)au));
+      }
+      for (uint32_t d = 0; d < f_dim; d++) {
+        double acc = 0.0;
+        for (uint32_t j = 0; j < f_inter; j++) {
+          uint8_t b = fnw2[(tl.expert * f_dim + d) * (f_inter / 2) + j / 2];
+          float v = E2M1_TABLE[(j & 1) ? (b >> E2M1_SHIFT) : (b & E2M1_MASK)];
+          float s = e4m3_to_f32(
+              fns2[(tl.expert * f_dim + d) * (f_inter / NVFP4_BLOCK) +
+                   j / NVFP4_BLOCK]);
+          acc += (double)(v * s * ((const float *)fnv_f2.ptr)[tl.expert]) *
+                 href[j];
+        }
+        float ref = bf_round((float)acc) * ((const float *)f_pw.ptr)[pr];
+        nv_f16_err =
+            fmaxf(nv_f16_err,
+                  fabsf(((const float *)fy_pair.ptr)[pr * f_dim + d] - ref));
+      }
+    }
+  }
+  check_err("ink2_moe_nvfp4_mm_f16 (32/64/128 tiles)", nv_f16_err, TOL_BF16);
+
+  // 3b. Native hardware half x MXFP8 GEMM (32/64/128 tiles).
+  Buf fmx_w13 = gpu_alloc(gpu, slot, (size_t)f_nexp * f_n13 * f_dim);
+  Buf fmx_s13 =
+      gpu_alloc(gpu, slot, (size_t)f_nexp * f_n13 * (f_dim / MXFP8_BLOCK));
+  Buf fmx_w2 = gpu_alloc(gpu, slot, (size_t)f_nexp * f_dim * f_inter);
+  Buf fmx_s2 =
+      gpu_alloc(gpu, slot, (size_t)f_nexp * f_dim * (f_inter / MXFP8_BLOCK));
+  Buf fmx_refs = gpu_alloc(gpu, slot, (size_t)f_nexp * sizeof(ExpertRef));
+  for (size_t i = 0; i < fmx_w13.size; i++) {
+    uint8_t c = (uint8_t)rng_next(&rng);
+    if ((c & 0x7Fu) == 0x7Fu) c &= 0xFEu;
+    ((uint8_t *)fmx_w13.ptr)[i] = c;
+  }
+  for (size_t i = 0; i < fmx_s13.size; i++)
+    ((uint8_t *)fmx_s13.ptr)[i] = (uint8_t)(119u + (rng_next(&rng) % 4u));
+  for (size_t i = 0; i < fmx_w2.size; i++) {
+    uint8_t c = (uint8_t)rng_next(&rng);
+    if ((c & 0x7Fu) == 0x7Fu) c &= 0xFEu;
+    ((uint8_t *)fmx_w2.ptr)[i] = c;
+  }
+  for (size_t i = 0; i < fmx_s2.size; i++)
+    ((uint8_t *)fmx_s2.ptr)[i] = (uint8_t)(119u + (rng_next(&rng) % 4u));
+  for (uint32_t e = 0; e < f_nexp; e++) {
+    ((ExpertRef *)fmx_refs.ptr)[e] = (ExpertRef){
+        .w13 = fmx_w13.address + fmx_w13.off + (uint64_t)e * f_n13 * f_dim,
+        .s13 = fmx_s13.address + fmx_s13.off +
+               (uint64_t)e * f_n13 * (f_dim / MXFP8_BLOCK),
+        .w2 = fmx_w2.address + fmx_w2.off + (uint64_t)e * f_dim * f_inter,
+        .s2 = fmx_s2.address + fmx_s2.off +
+              (uint64_t)e * f_dim * (f_inter / MXFP8_BLOCK)};
+  }
+  cmd = gpu_begin(gpu);
+  gpu_declare_read(&cmd, &fmx_w13);
+  gpu_declare_read(&cmd, &fmx_s13);
+  gpu_declare_read(&cmd, &fmx_w2);
+  gpu_declare_read(&cmd, &fmx_s2);
+  run_op(&cmd, k_mx_up_f16, (Buf[]){fmx_refs, fx_f16, f_tiles, fh_f16}, 4,
+         &fmp13, sizeof fmp13, f_n13 / MM_TILE, f_nexp, 1, MM_THREADS, 1, 1);
+  run_op(&cmd, k_mx_dn_f16, (Buf[]){fmx_refs, fh_f16, f_pw, f_tiles, fy_pair},
+         5, &fmp2, sizeof fmp2, f_dim / MM_TILE, f_nexp, 1, MM_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  float mx_f16_err = 0.0f;
+  const uint8_t *fmw13 = fmx_w13.ptr, *fms13 = fmx_s13.ptr, *fmw2 = fmx_w2.ptr,
+                *fms2 = fmx_s2.ptr;
+  for (uint32_t ti = 0; ti < f_nexp; ti++) {
+    MoeTile tl = ((const MoeTile *)f_tiles.ptr)[ti];
+    for (uint32_t r = 0; r < tl.count; r++) {
+      uint32_t pr = tl.start + r;
+      float href[128];
+      for (uint32_t j = 0; j < f_inter; j++) {
+        double ag = 0.0, au = 0.0;
+        for (uint32_t c = 0; c < f_dim; c++) {
+          float vg =
+              e4m3_to_f32(fmw13[(tl.expert * f_n13 + 2 * j) * f_dim + c]);
+          float vu =
+              e4m3_to_f32(fmw13[(tl.expert * f_n13 + 2 * j + 1) * f_dim + c]);
+          float sg = ldexpf(
+              1.0f,
+              (int)fms13[(tl.expert * f_n13 + 2 * j) * (f_dim / MXFP8_BLOCK) +
+                         c / MXFP8_BLOCK] -
+                  (int)FP8_EXP_BIAS);
+          float su = ldexpf(1.0f, (int)fms13[(tl.expert * f_n13 + 2 * j + 1) *
+                                                 (f_dim / MXFP8_BLOCK) +
+                                             c / MXFP8_BLOCK] -
+                                      (int)FP8_EXP_BIAS);
+          float xv = ((const float *)fx.ptr)[pr * f_dim + c];
+          ag += (double)(vg * sg) * xv;
+          au += (double)(vu * su) * xv;
+        }
+        href[j] =
+            cpu_softcapped_swiglu(bf_round((float)ag), bf_round((float)au));
+      }
+      for (uint32_t d = 0; d < f_dim; d++) {
+        double acc = 0.0;
+        for (uint32_t j = 0; j < f_inter; j++) {
+          float v = e4m3_to_f32(fmw2[(tl.expert * f_dim + d) * f_inter + j]);
+          float s = ldexpf(
+              1.0f,
+              (int)fms2[(tl.expert * f_dim + d) * (f_inter / MXFP8_BLOCK) +
+                        j / MXFP8_BLOCK] -
+                  (int)FP8_EXP_BIAS);
+          acc += (double)(v * s) * href[j];
+        }
+        float ref = bf_round((float)acc) * ((const float *)f_pw.ptr)[pr];
+        float diff = fabsf(((const float *)fy_pair.ptr)[pr * f_dim + d] - ref);
+        float denom = fmaxf(1.0f, fabsf(ref));
+        mx_f16_err = fmaxf(mx_f16_err, diff / denom);
+      }
+    }
+  }
+  check_err("ink2_moe_mxfp8_mm_f16 native rel (32/64 tiles)", mx_f16_err,
+            0.015f);
+
   // 4. Hardware matmul2d message gates (1-way and 3-way) + ink2_msg_down_3_mm
   // + ink2_mm_bf16_narrow (odd rows = 73 to test edge tiles).
   uint32_t m_rows = 73u, dim = 2304u, rank = 64u, cat_k = 2u * dim,
@@ -3251,13 +3555,17 @@ static void test_prefill_overhaul_kernels(Gpu *gpu, MemorySlot *slot) {
 
   free(hist_k_orig);
   free(hist_v_orig);
-  Buf to_free[] = {q_in,      k_in,      v_in,      r_in,   q_sc,   r_sc,
-                   rel_t,     sink,      gate,      q_hm,   r_out,  k_ring,
-                   v_ring,    k_ring_f8, v_ring_f8, k_slab, v_slab, k_slab_f8,
-                   v_slab_f8, out_ref,   mh,        mm,     mg,     fw0,
-                   gw0,       fw1,       gw1,       fw2,    gw2,    mg_out_ref,
-                   mg_out_mm, dw0,       dw1,       dw2,    dcat,   dout_ref,
-                   dout_mm,   nw,        nout_ref,  nout_mm};
+  Buf to_free[] = {
+      q_in,       k_in,      v_in,     r_in,      q_sc,      r_sc,    rel_t,
+      sink,       gate,      q_hm,     r_out,     k_ring,    v_ring,  k_ring_f8,
+      v_ring_f8,  k_slab,    v_slab,   k_slab_f8, v_slab_f8, out_ref, rids,
+      rw,         ptok,      pw,       tp,        mv_t,      mm_t,    ind_b,
+      fx,         fx_f16,    fh_f16,   fy_pair,   f_ptok,    f_pw,    f_tiles,
+      fnv_w13,    fnv_s13,   fnv_f13,  fnv_w2,    fnv_s2,    fnv_f2,  fnv_refs,
+      fmx_w13,    fmx_s13,   fmx_w2,   fmx_s2,    fmx_refs,  mh,      mm,
+      mg,         fw0,       gw0,      fw1,       gw1,       fw2,     gw2,
+      mg_out_ref, mg_out_mm, dw0,      dw1,       dw2,       dcat,    dout_ref,
+      dout_mm,    nw,        nout_ref, nout_mm};
   for (size_t i = 0; i < sizeof to_free / sizeof *to_free; i++)
     gpu_free(&to_free[i]);
 }
