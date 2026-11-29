@@ -11,7 +11,9 @@
 //! ring marks where runs part, and a tick each of a session's snapshots. A
 //! label at each session's end chooses the session, and opens its panel
 //! beside the tree. Resting the pointer on a run, a tick or a label tells its
-//! details.
+//! details. A scroll with ⌘ over the tree or its axis zooms the positions
+//! around the pointer; zoomed in, the tree scrolls sideways, and the axis
+//! follows it.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -21,10 +23,10 @@ use eremite_status_view::session::SessionText;
 use eremite_status_view::status::{Activity, ModelStatus, Phase, Place, Session, SnapshotKind};
 use eremite_status_view::tree::build_session_tree;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, DragMoveEvent, EmptyView, FontWeight,
-    IntoElement, ParentElement, PathBuilder, Pixels, Point, ScrollHandle, ShapedLine, SharedString,
-    Stateful, Styled, TextStyle, Window, canvas, div, fill, point, prelude::*, px, relative, rgb,
-    rgba, size,
+    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, DragMoveEvent, EmptyView,
+    FontWeight, IntoElement, ParentElement, PathBuilder, Pixels, Point, ScrollHandle,
+    ScrollWheelEvent, ShapedLine, SharedString, Stateful, Styled, TextStyle, Window, canvas, div,
+    fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 use crate::chip_row::render_chip_row;
@@ -121,6 +123,12 @@ const AXIS_STEP_MULTIPLES: [u64; 3] = [1, 2, 5];
 const DECIMAL_BASE: u64 = 10;
 /// The gray of an idle session's run.
 const IDLE_RUN: u32 = 0xAEAEB2;
+/// The points that a scroll with ⌘ over the tree runs to double its zoom, or
+/// to halve it: a short swipe on a trackpad.
+const ZOOM_DOUBLING_SCROLL: f32 = 120.0;
+/// The widest that one token grows as the tree zooms in, in points: wide
+/// enough to tell the runs and ticks of neighboring tokens apart.
+const MOST_TOKEN_WIDTH: f32 = 8.0;
 
 /// A change to a session's state that the session panel asks the server for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +182,10 @@ pub struct ModelsChoice {
     /// The width in points that the session panel was dragged to. None keeps
     /// its first width.
     pub panel_width: Option<f32>,
+    /// How many times wider than the tree's room its positions are, zoomed
+    /// in: the tree then scrolls sideways over them. None fits them all in
+    /// the room.
+    pub tree_zoom: Option<f32>,
     /// The session whose state the next click on its delete button deletes.
     pub delete_armed: Option<u64>,
     /// The session whose state the window asks the server to change, with the
@@ -183,12 +195,14 @@ pub struct ModelsChoice {
 
 impl ModelsChoice {
     /// Chooses the model at `index`: another model shows the session that it
-    /// used last, and forgets a delete that a first click armed.
+    /// used last, forgets a delete that a first click armed, and fits its
+    /// tree in the room.
     pub fn choose_model(&mut self, index: usize) {
         if self.model != index {
             self.model = index;
             self.session = None;
             self.delete_armed = None;
+            self.tree_zoom = None;
         }
     }
 }
@@ -439,7 +453,7 @@ fn render_states<V: 'static>(
         return render_message("No sessions yet".into());
     }
     let shown = find_shown_session(&status.sessions, &choice);
-    let tree = render_tree(status, shown, choice_of, cx);
+    let tree = render_tree(status, (shown, choice.tree_zoom), choice_of, cx);
     let panel = shown.map(|index| {
         render_session_panel(
             status,
@@ -641,36 +655,67 @@ fn find_thickness(sessions: usize) -> f32 {
     BASE_THICKNESS + (THICKNESS_CEILING - BASE_THICKNESS) * growth
 }
 
-/// The marks of the positions' axis for one drawing of the tree. The first
-/// of the tree and the axis to paint works them out, so that the grid's
-/// lines and the axis's names stand at the same positions.
-type AxisMarks = Rc<RefCell<Option<Vec<u64>>>>;
+/// The step between the marks of the positions' axis for one drawing of the
+/// tree. The first of the tree and the axis to paint works it out, so that
+/// the grid's lines and the axis's names stand at the same positions.
+type AxisStep = Rc<RefCell<Option<u64>>>;
 
-/// Lists the marks of the positions' axis up to `span` across `width`: every
-/// step from 0, with the smallest step of AXIS_STEP_MULTIPLES times a power
-/// of ten that leaves at most AXIS_MARKS_MOST steps, and room for each mark's
-/// name, as `measure` measures it, and AXIS_NAME_GAP before the next mark.
-fn list_axis_marks(span: u64, width: Pixels, measure: impl Fn(&str) -> Pixels) -> Vec<u64> {
+/// Returns the step between the marks of the positions' axis, for `span`
+/// positions across `width` points, of which those from `first` to `last`
+/// show: the smallest step of AXIS_STEP_MULTIPLES times a power of ten that
+/// leaves at most AXIS_MARKS_MOST steps among the positions that show, and
+/// room for each shown mark's name, as `measure` measures it, and
+/// AXIS_NAME_GAP before the next mark.
+fn choose_axis_step(
+    span: u64,
+    width: Pixels,
+    (first, last): (u64, u64),
+    measure: impl Fn(&str) -> Pixels,
+) -> u64 {
     let mut power = 1;
     loop {
         for multiple in AXIS_STEP_MULTIPLES {
             let step = multiple * power;
-            if span / step > AXIS_MARKS_MOST {
+            if (last - first) / step > AXIS_MARKS_MOST {
                 continue;
             }
-            let marks: Vec<u64> = (0..=span / step).map(|mark| mark * step).collect();
+            let marks = list_shown_marks(step, (first, last));
             let room = width * (step as f32 / span as f32) - px(AXIS_NAME_GAP);
-            // The last mark's name runs on past the tree's end.
-            let others = &marks[..marks.len() - 1];
+            // The last shown mark's name runs on past the room's end.
+            let others = &marks[..marks.len().saturating_sub(1)];
             if others
                 .iter()
                 .all(|&mark| measure(&name_axis_mark(mark, false)) <= room)
             {
-                return marks;
+                return step;
             }
         }
         power *= DECIMAL_BASE;
     }
+}
+
+/// Lists the marks `step` apart from position 0 that lie between `first` and
+/// `last`.
+fn list_shown_marks(step: u64, (first, last): (u64, u64)) -> Vec<u64> {
+    (first.div_ceil(step)..=last / step)
+        .map(|mark| mark * step)
+        .collect()
+}
+
+/// Returns the first and the last of `span` positions that show in the room
+/// of the tree's positions, zoomed `zoom` times and scrolled as the tree's
+/// scroller `scroll` is.
+fn find_shown_positions(span: u64, scroll: &ScrollHandle, zoom: f32) -> (u64, u64) {
+    let room = find_tree_room(scroll);
+    if room <= 0.0 {
+        return (0, span);
+    }
+    let width = room * zoom;
+    let scrolled = -f32::from(scroll.offset().x);
+    let share = |x: f32| (x / width).clamp(0.0, 1.0) * span as f32;
+    let first = share(scrolled).ceil() as u64;
+    let last = (share(scrolled + room).floor() as u64).max(first);
+    (first.min(span), last.min(span))
 }
 
 /// Returns the name of the axis's mark at `mark`: its count, with "tokens"
@@ -684,18 +729,21 @@ fn name_axis_mark(mark: u64, is_last: bool) -> String {
     }
 }
 
-/// Returns the marks that `marks` holds. Without them, it works them out for
-/// positions up to `span` across `width`, in the axis's text, and keeps them.
-fn find_axis_marks(marks: &AxisMarks, span: u64, width: Pixels, window: &Window) -> Vec<u64> {
-    marks
-        .borrow_mut()
-        .get_or_insert_with(|| {
-            let style = find_axis_style(window);
-            list_axis_marks(span, width, |name| {
-                shape_axis_name(name, &style, window).width
-            })
+/// Returns the step that `step` holds. Without one, it works it out for
+/// `span` positions across `width` points, of which those from the first to
+/// the last of `shown` show, in the axis's text, and keeps it.
+fn find_axis_step(
+    step: &AxisStep,
+    span: u64,
+    (width, shown): (Pixels, (u64, u64)),
+    window: &Window,
+) -> u64 {
+    *step.borrow_mut().get_or_insert_with(|| {
+        let style = find_axis_style(window);
+        choose_axis_step(span, width, shown, |name| {
+            shape_axis_name(name, &style, window).width
         })
-        .clone()
+    })
 }
 
 /// Returns the text style of the axis's names: the window's font at the
@@ -799,11 +847,14 @@ fn describe_run(status: &ModelStatus, run: &Run) -> String {
 }
 
 /// Returns the tree of the sessions of `status` with its axis. The tree
-/// scrolls when its rows are more than the room holds. A session's label
-/// chooses it; `shown` is the index of the session whose label shows chosen.
+/// scrolls when its rows are more than the room holds, and sideways while
+/// `zoom` widens its positions. A session's label chooses it; `shown` is the
+/// index of the session whose label shows chosen. A scroll with ⌘ over the
+/// tree or its axis zooms the positions around the pointer, in the choice
+/// that `choice_of` finds in the window's view `V`.
 fn render_tree<V: 'static>(
     status: &ModelStatus,
-    shown: Option<usize>,
+    (shown, zoom): (Option<usize>, Option<f32>),
     choice_of: fn(&mut V) -> &mut ModelsChoice,
     cx: &mut Context<V>,
 ) -> impl IntoElement + use<V> {
@@ -913,9 +964,11 @@ fn render_tree<V: 'static>(
         })
         .collect();
     let height = 2.0 * TREE_PAD + look.rows as f32 * TREE_ROW_HEIGHT;
-    let marks = AxisMarks::default();
-    let (painted, grid_marks) = (look.clone(), marks.clone());
+    let zoom = zoom.unwrap_or(1.0);
+    let step = AxisStep::default();
+    let (painted, grid_step, grid_scroll) = (look.clone(), step.clone(), tree_scroll.clone());
     let positions = div()
+        .debug_selector(|| "tree-positions".into())
         .absolute()
         .top_0()
         .bottom_0()
@@ -924,7 +977,10 @@ fn render_tree<V: 'static>(
         .child(
             canvas(
                 |_, _, _| {},
-                move |bounds, _, window, _| paint_tree(&painted, &grid_marks, bounds, window),
+                move |bounds, _, window, _| {
+                    let shown = find_shown_positions(painted.span, &grid_scroll, zoom);
+                    paint_tree(&painted, (&grid_step, shown), bounds, window)
+                },
             )
             .absolute()
             .size_full(),
@@ -932,7 +988,18 @@ fn render_tree<V: 'static>(
         .children(run_targets)
         .children(tick_targets)
         .children(labels);
+    // Zoomed in, the positions take the room times the zoom: the room that
+    // the scroller had in the last frame, less its gutter and the labels'
+    // room.
+    let room = find_tree_room(&tree_scroll);
+    let content = div().relative().h(px(height));
+    let content = if zoom > 1.0 && room > 0.0 {
+        content.w(px(TREE_LEFT + room * zoom + LABEL_ROOM))
+    } else {
+        content.w_full()
+    };
     div()
+        .relative()
         .flex_1()
         .min_h_0()
         .flex()
@@ -943,23 +1010,111 @@ fn render_tree<V: 'static>(
                 .id("session-tree")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .overflow_scroll()
                 .track_scroll(&tree_scroll)
                 .pr(BAR_GUTTER)
-                .child(div().relative().w_full().h(px(height)).child(positions))
+                .child(content.child(positions))
                 .child(render_scroll_bar("session-tree", &tree_scroll, BAR_GUTTER)),
         )
-        .child(render_axis(marks, look.span))
+        .child(render_axis((step, look.span), (&tree_scroll, zoom)))
+        .child(render_zoom_watch(look.span, (&tree_scroll, choice_of), cx))
+}
+
+/// Returns the room in points for the tree's positions when they all fit: the
+/// width that the tree's scroller `scroll` had in the last frame, less its
+/// gutter, the space before position 0 and the labels' room. It is 0 before
+/// the first frame.
+fn find_tree_room(scroll: &ScrollHandle) -> f32 {
+    let width = f32::from(scroll.bounds().size.width - BAR_GUTTER);
+    (width - TREE_LEFT - LABEL_ROOM).max(0.0)
+}
+
+/// Returns the zoom of the tree after a scroll with ⌘ of `scroll` points over
+/// it, from `zoom`: a scroll up zooms in, and a scroll down zooms out, to the
+/// zoom that fits the `span` positions in `room` points. A token grows to
+/// MOST_TOKEN_WIDTH at most.
+fn zoom_tree(zoom: f32, scroll: f32, room: f32, span: u64) -> f32 {
+    let most = (span as f32 * MOST_TOKEN_WIDTH / room).max(1.0);
+    (zoom * (scroll / ZOOM_DOUBLING_SCROLL).exp2()).clamp(1.0, most)
+}
+
+/// Returns how far the tree scrolls to the left after its zoom changed from
+/// `from` to `to`, so that the position under the pointer stays under it.
+/// `pointer` is the pointer's distance from the scroller's left edge,
+/// `scrolled` how far the tree was scrolled to the left, and `room` the
+/// positions' room when they all fit.
+fn keep_pointer_position(pointer: f32, scrolled: f32, room: f32, (from, to): (f32, f32)) -> f32 {
+    // The share of all positions that lies left of the pointer.
+    let share = ((pointer + scrolled - TREE_LEFT) / (room * from)).clamp(0.0, 1.0);
+    (TREE_LEFT + share * room * to - pointer).max(0.0)
+}
+
+/// Returns a watch of the scrolls with ⌘ over the tree and its axis, which
+/// zoom the tree's `span` positions around the pointer in the choice that
+/// `choice_of` finds in the window's view `V`, and keep the position under
+/// the pointer in place in the tree's scroller `scroll`. The watch takes such
+/// a scroll before the tree's scroller can, and draws nothing.
+fn render_zoom_watch<V: 'static>(
+    span: u64,
+    (scroll, choice_of): (&ScrollHandle, fn(&mut V) -> &mut ModelsChoice),
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let (view, scroll) = (cx.weak_entity(), scroll.clone());
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let (view, scroll) = (view.clone(), scroll.clone());
+            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture
+                    || !event.modifiers.platform
+                    || !bounds.contains(&event.position)
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                let room = find_tree_room(&scroll);
+                if room <= 0.0 {
+                    return;
+                }
+                let lines = event.delta.pixel_delta(window.line_height());
+                let pointer = f32::from(event.position.x - scroll.bounds().origin.x);
+                let offset = scroll.offset();
+                let _ = view.update(cx, |view, cx| {
+                    let choice = choice_of(view);
+                    let from = choice.tree_zoom.unwrap_or(1.0);
+                    let to = zoom_tree(from, f32::from(lines.y), room, span);
+                    choice.tree_zoom = (to > 1.0).then_some(to);
+                    let scrolled = -f32::from(offset.x);
+                    let kept = keep_pointer_position(pointer, scrolled, room, (from, to));
+                    scroll.set_offset(point(px(-kept), offset.y));
+                    cx.notify();
+                });
+            });
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 /// Paints the tree of `look` in `bounds`, the room of its positions: the
-/// positions' grid at the axis's `marks`, the runs, the forks' dots and the
-/// snapshots' ticks.
-fn paint_tree(look: &TreeLook, marks: &AxisMarks, bounds: Bounds<Pixels>, window: &mut Window) {
+/// positions' grid at the axis's marks, `step` apart, the runs, the forks'
+/// dots and the snapshots' ticks. `shown` holds the first and the last
+/// positions that show; the grid's lines stand under the window's clip.
+fn paint_tree(
+    look: &TreeLook,
+    (step, shown): (&AxisStep, (u64, u64)),
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
     let x =
         |position: u64| bounds.origin.x + bounds.size.width * (position as f32 / look.span as f32);
     let y = |row: usize| bounds.origin.y + px(TREE_PAD + (row as f32 + 0.5) * TREE_ROW_HEIGHT);
-    for mark in find_axis_marks(marks, look.span, bounds.size.width, window) {
+    let step = find_axis_step(step, look.span, (bounds.size.width, shown), window);
+    let clip = window.content_mask().bounds;
+    let marks = list_shown_marks(step, (0, look.span))
+        .into_iter()
+        .filter(|&mark| clip.left() <= x(mark) && x(mark) <= clip.right());
+    for mark in marks {
         let line = Bounds::new(
             point(x(mark), bounds.origin.y),
             size(px(GRID_WIDTH), bounds.size.height),
@@ -1102,38 +1257,58 @@ fn place_dots(path: &[Point<Pixels>], spacing: f32) -> Vec<Point<Pixels>> {
 }
 
 /// Returns the positions' axis under the tree, for positions up to `span`:
-/// the name of each of `marks` under its grid line.
-fn render_axis(marks: AxisMarks, span: u64) -> impl IntoElement {
+/// the name of each mark, `step` apart, under its grid line. The marks move
+/// with the tree's scroller `scroll`, and spread with its `zoom`.
+fn render_axis(
+    (step, span): (AxisStep, u64),
+    (scroll, zoom): (&ScrollHandle, f32),
+) -> impl IntoElement {
+    let scroll = scroll.clone();
     div().relative().flex_none().h(px(AXIS_HEIGHT)).child(
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, cx| paint_axis(&marks, span, bounds, window, cx),
-        )
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left(px(TREE_LEFT))
-        // As far from the right as the tree's positions, which leave the
-        // labels' room and the tree's scroll bar gutter.
-        .right(px(LABEL_ROOM) + BAR_GUTTER),
+        div()
+            .debug_selector(|| "tree-axis".into())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(TREE_LEFT))
+            // As far from the right as the tree's positions, which leave the
+            // labels' room and the tree's scroll bar gutter.
+            .right(px(LABEL_ROOM) + BAR_GUTTER)
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        paint_axis((&step, span), (&scroll, zoom), bounds, window, cx)
+                    },
+                )
+                .absolute()
+                .size_full(),
+            ),
     )
 }
 
-/// Paints the names of the axis's `marks`, for positions up to `span`, in
-/// `bounds`, the room of the tree's positions: each from its mark on.
+/// Paints the names of the axis's marks, `step` apart, for positions up to
+/// `span`, in `bounds`, the room of the tree's positions when they all fit:
+/// each from its mark on. The positions spread `zoom` times as wide, and
+/// move left as far as the tree's scroller `scroll` scrolled. Only the marks
+/// that show in the room have names, and the last of them names the unit.
 fn paint_axis(
-    marks: &AxisMarks,
-    span: u64,
+    (step, span): (&AxisStep, u64),
+    (scroll, zoom): (&ScrollHandle, f32),
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let marks = find_axis_marks(marks, span, bounds.size.width, window);
+    let width = bounds.size.width * zoom;
+    let shown = find_shown_positions(span, scroll, zoom);
+    let step = find_axis_step(step, span, (width, shown), window);
+    let marks = list_shown_marks(step, shown);
     let style = find_axis_style(window);
+    let left = bounds.origin.x + scroll.offset().x;
     for (i, &mark) in marks.iter().enumerate() {
         let name = name_axis_mark(mark, i + 1 == marks.len());
         let line = shape_axis_name(&name, &style, window);
-        let x = bounds.origin.x + bounds.size.width * (mark as f32 / span as f32);
+        let x = left + width * (mark as f32 / span as f32);
         // A name that fails to paint stays blank.
         let _ = line.paint(point(x, bounds.origin.y), bounds.size.height, window, cx);
     }
@@ -1286,7 +1461,12 @@ mod tests {
                 .h(px(TREE_HEIGHT))
                 .flex()
                 .flex_col()
-                .child(render_tree(&self.0, None, choice_of, cx))
+                .child(render_tree(
+                    &self.0,
+                    (None, self.1.tree_zoom),
+                    choice_of,
+                    cx,
+                ))
         }
     }
 
@@ -1307,6 +1487,119 @@ mod tests {
         cx.run_until_parked();
         let scroll = cx.update(|_, cx| keep_scroll_handle("session-tree", cx));
         assert!(scroll.bounds().size.width > px(0.0), "the tree showed");
+    }
+
+    /// A scroll with ⌘ doubles the zoom for each ZOOM_DOUBLING_SCROLL points
+    /// up and halves it down, from the zoom that fits every position up to
+    /// MOST_TOKEN_WIDTH points a token. The position under the pointer stays
+    /// under it.
+    #[test]
+    fn a_scroll_with_command_zooms_around_the_pointer() {
+        let (room, span) = (500.0, 250_000);
+        assert_eq!(zoom_tree(1.0, ZOOM_DOUBLING_SCROLL, room, span), 2.0);
+        assert_eq!(zoom_tree(4.0, -ZOOM_DOUBLING_SCROLL, room, span), 2.0);
+        assert_eq!(
+            zoom_tree(1.5, -10.0 * ZOOM_DOUBLING_SCROLL, room, span),
+            1.0
+        );
+        let most = span as f32 * MOST_TOKEN_WIDTH / room;
+        assert_eq!(zoom_tree(most, ZOOM_DOUBLING_SCROLL, room, span), most);
+        // The share of the positions left of the pointer, at `zoom`, scrolled
+        // `scrolled` points.
+        let share = |pointer: f32, scrolled: f32, zoom: f32| {
+            (pointer + scrolled - TREE_LEFT) / (room * zoom)
+        };
+        let (pointer, scrolled) = (300.0, 120.0);
+        let kept = keep_pointer_position(pointer, scrolled, room, (2.0, 8.0));
+        assert!((share(pointer, kept, 8.0) - share(pointer, scrolled, 2.0)).abs() < 1e-6);
+        // Back to the zoom that fits, nothing is scrolled.
+        assert_eq!(
+            keep_pointer_position(pointer, scrolled, room, (2.0, 1.0)),
+            0.0
+        );
+    }
+
+    /// Sessions one under another, more than the tests' tree shows: the
+    /// tree scrolls up and down.
+    fn list_tall_sessions() -> ModelStatus {
+        let sessions: Vec<serde_json::Value> = (0..12)
+            .map(|number| {
+                serde_json::json!({"session": number, "place": "memory",
+                    "tokens": 1000 * (number + 1), "shared_with_next": 0,
+                    "idle_seconds": number, "bytes": 1048576})
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({ "sessions": sessions }))
+            .expect("the worker's form")
+    }
+
+    /// A scroll with ⌘ over the tree zooms its positions, which then reach
+    /// past the room so that the tree scrolls sideways; it does not scroll
+    /// the tree up or down, as a plain scroll does.
+    #[gpui::test]
+    fn a_scroll_with_command_zooms_the_tree(cx: &mut gpui::TestAppContext) {
+        let (view, cx) =
+            cx.add_window_view(|_, _| Tree(list_tall_sessions(), ModelsChoice::default()));
+        cx.run_until_parked();
+        let scroll = cx.update(|_, cx| keep_scroll_handle("session-tree", cx));
+        // Scrolls `delta` points up over the tree, with `modifiers`.
+        let wheel = |delta: f32, modifiers: gpui::Modifiers, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(ScrollWheelEvent {
+                position: scroll.bounds().center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                modifiers,
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            cx.run_until_parked();
+        };
+        let down = -ZOOM_DOUBLING_SCROLL / 2.0;
+        wheel(down, gpui::Modifiers::none(), cx);
+        let scrolled = scroll.offset().y;
+        assert!(scrolled < px(0.0), "a plain scroll scrolls the tree down");
+        wheel(ZOOM_DOUBLING_SCROLL, gpui::Modifiers::command(), cx);
+        assert_eq!(view.read_with(cx, |view, _| view.1.tree_zoom), Some(2.0));
+        assert_eq!(scroll.offset().y, scrolled, "the zoom scrolled nothing up");
+        assert!(
+            scroll.max_offset().width > px(0.0),
+            "the tree scrolls sideways"
+        );
+    }
+
+    /// Zoomed and scrolled sideways, the tree's positions and the axis's
+    /// marks spread and move alike, so that a mark names the grid line over
+    /// it.
+    #[gpui::test]
+    fn the_axis_follows_the_trees_zoom_and_scroll(cx: &mut gpui::TestAppContext) {
+        let zoom = 4.0;
+        let choice = ModelsChoice {
+            tree_zoom: Some(zoom),
+            ..ModelsChoice::default()
+        };
+        let (view, cx) = cx.add_window_view(|_, _| Tree(list_tall_sessions(), choice));
+        // The second frame lays the positions out in the room of the first.
+        cx.run_until_parked();
+        let scroll = cx.update(|_, cx| keep_scroll_handle("session-tree", cx));
+        scroll.set_offset(point(px(-60.0), px(0.0)));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let positions = cx
+            .debug_bounds("tree-positions")
+            .expect("the positions showed");
+        let axis = cx.debug_bounds("tree-axis").expect("the axis showed");
+        let scale = cx.update(|window, _| window.scale_factor());
+        // Each rounding moves a place by half a device pixel at most, and the
+        // zoom spreads the axis's rounding as many times.
+        let near = px((1.0 + zoom) / (2.0 * scale));
+        let left = axis.left() + scroll.offset().x;
+        assert!(
+            (positions.left() - left).abs() <= near,
+            "{positions:?}, {left:?}"
+        );
+        let width = axis.size.width * zoom;
+        assert!(
+            (positions.size.width - width).abs() <= near,
+            "{positions:?}, {width:?}"
+        );
     }
 
     /// A session that a request runs in shows a dot at the start of its label,
@@ -1504,21 +1797,27 @@ mod tests {
         // A name 6 points wide for each of its letters.
         let measure = |name: &str| px(6.0 * name.chars().count() as f32);
         let wide = px(2000.0);
-        assert_eq!(list_axis_marks(673, wide, measure), [0, 200, 400, 600]);
-        assert_eq!(
-            list_axis_marks(42_000, wide, measure),
-            [0, 10_000, 20_000, 30_000, 40_000]
-        );
-        assert_eq!(list_axis_marks(3, wide, measure), [0, 1, 2, 3]);
+        // The marks of all `span` positions across `width` points.
+        let list = |span: u64, width: Pixels| {
+            let step = choose_axis_step(span, width, (0, span), measure);
+            list_shown_marks(step, (0, span))
+        };
+        assert_eq!(list(673, wide), [0, 200, 400, 600]);
+        assert_eq!(list(42_000, wide), [0, 10_000, 20_000, 30_000, 40_000]);
+        assert_eq!(list(3, wide), [0, 1, 2, 3]);
         // Across 150 points, a step of 10,000 of 42,000 tokens leaves 35.7
         // points: less than "10,000", 36 points, and the gap. A step of
         // 20,000 leaves 71.4.
-        assert_eq!(
-            list_axis_marks(42_000, px(150.0), measure),
-            [0, 20_000, 40_000]
-        );
+        assert_eq!(list(42_000, px(150.0)), [0, 20_000, 40_000]);
         // With no room at all, the axis keeps its start.
-        assert_eq!(list_axis_marks(42_000, px(0.0), measure), [0]);
+        assert_eq!(list(42_000, px(0.0)), [0]);
+        // Zoomed ten times, with the positions from 20,000 to 24,200
+        // showing, the step is ten times smaller.
+        let zoomed = choose_axis_step(42_000, px(20_000.0), (20_000, 24_200), measure);
+        assert_eq!(
+            list_shown_marks(zoomed, (20_000, 24_200)),
+            [20_000, 21_000, 22_000, 23_000, 24_000]
+        );
         assert_eq!(name_axis_mark(40_000, true), "40,000 tokens");
         assert_eq!(describe_model(&status()), "decoding");
     }
