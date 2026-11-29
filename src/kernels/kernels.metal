@@ -54,14 +54,19 @@ inline float4 fp8x4(uint u) {
 inline half2 e2m1x2(uint p) {
   return as_type<half2>(((p & 0x00070007u) << 9) | ((p & 0x00080008u) << 12));
 }
-inline void fp4x8(uint u, thread float4 &a, thread float4 &b) {
+inline void fp4x8_raw(uint u, thread float4 &a, thread float4 &b) {
   uint lo = u & 0x0F0F0F0Fu, hi = (u >> 4) & 0x0F0F0F0Fu;
   half2 h0 = e2m1x2((lo & 0xFFu) | ((hi & 0xFFu) << 16));
   half2 h1 = e2m1x2(((lo >> 8) & 0xFFu) | (((hi >> 8) & 0xFFu) << 16));
   half2 h2 = e2m1x2(((lo >> 16) & 0xFFu) | (((hi >> 16) & 0xFFu) << 16));
   half2 h3 = e2m1x2((lo >> 24) | ((hi >> 24) << 16));
-  a = float4(float2(h0), float2(h1)) * 16384.0f;
-  b = float4(float2(h2), float2(h3)) * 16384.0f;
+  a = float4(float2(h0), float2(h1));
+  b = float4(float2(h2), float2(h3));
+}
+inline void fp4x8(uint u, thread float4 &a, thread float4 &b) {
+  fp4x8_raw(u, a, b);
+  a *= 16384.0f;
+  b *= 16384.0f;
 }
 // Four E2M1 codes, the low 16 bits of p, low nibble first, to floats.
 inline float4 fp4x4(uint p) {
@@ -652,18 +657,40 @@ MV_KERNELS(mvm_bf16)
 // GGUF rows of w1, w3 and w2 (see gguf.metal).
 struct Expert { device const uchar *p[3]; float weight; float pad; };
 
+// One tile of up to 4 (row, slot) pairs sharing a routed expert.
+struct ExpertGroup {
+  device const uchar *p[3];
+  uint count;
+  uint pad;
+  ushort row[4];
+  ushort slot[4];
+  float weight[4];
+};
+
+// Cached resident GPU addresses for one routed expert of a layer.
+struct LayerExpertAddr {
+  ulong p[3];
+  ulong pad;
+};
+
+// Parameters for GPU-side resident expert group packing.
+struct ResolveParams {
+  uint m, topk, num_experts, up_x, down_x, copy_rt, grp_div;
+};
+
 // One 32-value chunk c of 4 FP4 rows (row stride `stride` bytes, scale
 // stride stride / 16) against the chunk's inputs xv, added to acc.
 inline void fp4_chunk4(device const uchar *w, device const uchar *s, uint stride, thread const float4 *xv,
                        uint c, thread float4 &acc) {
+  uint sstride = stride / 16;
   for (uint r = 0; r < 4; r++) {
     uint4 q = ((device const uint4 *)(w + r * stride))[c];
     float4 a, b, d = 0;
-    fp4x8(q.x, a, b); d += a * xv[0] + b * xv[1];
-    fp4x8(q.y, a, b); d += a * xv[2] + b * xv[3];
-    fp4x8(q.z, a, b); d += a * xv[4] + b * xv[5];
-    fp4x8(q.w, a, b); d += a * xv[6] + b * xv[7];
-    acc[r] += (d.x + d.y + d.z + d.w) * e8m0(s[r * (stride / 16) + c]);
+    fp4x8_raw(q.x, a, b); d += a * xv[0] + b * xv[1];
+    fp4x8_raw(q.y, a, b); d += a * xv[2] + b * xv[3];
+    fp4x8_raw(q.z, a, b); d += a * xv[4] + b * xv[5];
+    fp4x8_raw(q.w, a, b); d += a * xv[6] + b * xv[7];
+    acc[r] += ((d.x + d.y + d.z + d.w) * 16384.0f) * e8m0(s[r * sstride + c]);
   }
 }
 
@@ -723,8 +750,29 @@ kernel void moe_down(constant Expert *ex [[buffer(0)]], device const float *h [[
   if (pm && !ex[sg].p[0]) return;
   uint d = tg * 4;
   constexpr uint K = 2304, W = 5120 * 2304 / 2, S = 5120 * 2304 / 32;
-  float4 a = fp4_dot4(ex[sg].p[0] + W + d * (K / 2), ex[sg].p[1] + S + d * (K / 32), K / 2,
-                      (device const float4 *)(h + sg * K), K / 32, lane);
+  device const uchar *w2 = ex[sg].p[0] + W + d * (K / 2);
+  device const uchar *s2 = ex[sg].p[1] + S + d * (K / 32);
+  device const float4 *hv = (device const float4 *)(h + sg * K);
+  float4 a = 0;
+  for (uint c = lane; c < 64u; c += 32u) {
+    float4 xv[8];
+    for (uint i = 0; i < 8; i++) xv[i] = hv[8 * c + i];
+    fp4_chunk4(w2, s2, K / 2, xv, c, a);
+  }
+  uint c_tail = 64u + (lane & 7u), r_tail = lane >> 3;
+  uint4 qt = ((device const uint4 *)(w2 + r_tail * (K / 2)))[c_tail];
+  uchar st = s2[r_tail * (K / 32) + c_tail];
+  float4 ta, tb, td = 0;
+  fp4x8_raw(qt.x, ta, tb); td += ta * hv[8 * c_tail + 0] + tb * hv[8 * c_tail + 1];
+  fp4x8_raw(qt.y, ta, tb); td += ta * hv[8 * c_tail + 2] + tb * hv[8 * c_tail + 3];
+  fp4x8_raw(qt.z, ta, tb); td += ta * hv[8 * c_tail + 4] + tb * hv[8 * c_tail + 5];
+  fp4x8_raw(qt.w, ta, tb); td += ta * hv[8 * c_tail + 6] + tb * hv[8 * c_tail + 7];
+  float tail_sum = ((td.x + td.y + td.z + td.w) * 16384.0f) * e8m0(st);
+#pragma unroll
+  for (uint r = 0; r < 4; r++) {
+    float o = simd_shuffle(tail_sum, 8u * r + (lane & 7u));
+    if (lane < 8u) a[r] += o;
+  }
   a = float4(bf(simd_sum(a.x)), bf(simd_sum(a.y)), bf(simd_sum(a.z)), bf(simd_sum(a.w)));
   if (pm) {
     if (lane == 0)
@@ -744,6 +792,347 @@ kernel void moe_down(constant Expert *ex [[buffer(0)]], device const float *h [[
       out[k * 5120 + i] = bfloat(bf(v));
     }
   }
+}
+
+// Helper for 2..4 pairs sharing one 32-value FP4 chunk of 4 weight rows.
+inline void fp4_chunk4_g(device const uchar *w, device const uchar *s, uint stride,
+                         uint c, uint cnt,
+                         device const float4 *x0, device const float4 *x1,
+                         device const float4 *x2, device const float4 *x3,
+                         thread float4 &a0, thread float4 &a1, thread float4 &a2, thread float4 &a3) {
+  uint sstride = stride / 16, base = 8u * c;
+  for (uint r = 0; r < 4; r++) {
+    uint4 q = ((device const uint4 *)(w + r * stride))[c];
+    float s_row = e8m0(s[r * sstride + c]);
+    float4 d0 = 0, d1 = 0, d2 = 0, d3 = 0, wa, wb;
+    fp4x8_raw(q.x, wa, wb);
+    d0 += wa * x0[base + 0] + wb * x0[base + 1];
+    d1 += wa * x1[base + 0] + wb * x1[base + 1];
+    if (cnt > 2u) d2 += wa * x2[base + 0] + wb * x2[base + 1];
+    if (cnt > 3u) d3 += wa * x3[base + 0] + wb * x3[base + 1];
+    fp4x8_raw(q.y, wa, wb);
+    d0 += wa * x0[base + 2] + wb * x0[base + 3];
+    d1 += wa * x1[base + 2] + wb * x1[base + 3];
+    if (cnt > 2u) d2 += wa * x2[base + 2] + wb * x2[base + 3];
+    if (cnt > 3u) d3 += wa * x3[base + 2] + wb * x3[base + 3];
+    fp4x8_raw(q.z, wa, wb);
+    d0 += wa * x0[base + 4] + wb * x0[base + 5];
+    d1 += wa * x1[base + 4] + wb * x1[base + 5];
+    if (cnt > 2u) d2 += wa * x2[base + 4] + wb * x2[base + 5];
+    if (cnt > 3u) d3 += wa * x3[base + 4] + wb * x3[base + 5];
+    fp4x8_raw(q.w, wa, wb);
+    d0 += wa * x0[base + 6] + wb * x0[base + 7];
+    d1 += wa * x1[base + 6] + wb * x1[base + 7];
+    if (cnt > 2u) d2 += wa * x2[base + 6] + wb * x2[base + 7];
+    if (cnt > 3u) d3 += wa * x3[base + 6] + wb * x3[base + 7];
+    a0[r] += ((d0.x + d0.y + d0.z + d0.w) * 16384.0f) * s_row;
+    a1[r] += ((d1.x + d1.y + d1.z + d1.w) * 16384.0f) * s_row;
+    if (cnt > 2u) a2[r] += ((d2.x + d2.y + d2.z + d2.w) * 16384.0f) * s_row;
+    if (cnt > 3u) a3[r] += ((d3.x + d3.y + d3.z + d3.w) * 16384.0f) * s_row;
+  }
+}
+
+// Expert-grouped MXFP4 up projection for m >= 2 small batches, bit-exact with moe_up.
+kernel void moe_up_g(device const ExpertGroup *groups [[buffer(0)]], device const float *x [[buffer(1)]],
+                     device float *h [[buffer(2)]], constant uint &topk [[buffer(3)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float block[4][32];
+  ExpertGroup eg = groups[tg.y];
+  uint cnt = eg.count;
+  if (!cnt || !eg.p[0]) return;
+  uint row = (tg.x * 8 + sg) * 4;
+  constexpr uint K = 5120, W = K / 2 * 2304, S = K / 32 * 2304;
+  device const uchar *w1 = eg.p[0] + row * (K / 2), *s1 = eg.p[1] + row * (K / 32);
+  device const uchar *w3 = w1 + 2 * W, *s3 = s1 + 2 * S;
+  device const float4 *x0 = (device const float4 *)(x + (ulong)eg.row[0] * K);
+  if (cnt == 1u) {
+    float4 a0 = 0, b0 = 0;
+    for (uint c = lane; c < K / 32; c += 32) {
+      float4 xc[8];
+      for (uint i = 0; i < 8; i++) xc[i] = x0[8u * c + i];
+      fp4_chunk4(w1, s1, K / 2, xc, c, a0);
+      fp4_chunk4(w3, s3, K / 2, xc, c, b0);
+    }
+    a0 = float4(simd_sum(a0.x), simd_sum(a0.y), simd_sum(a0.z), simd_sum(a0.w));
+    b0 = float4(simd_sum(b0.x), simd_sum(b0.y), simd_sum(b0.z), simd_sum(b0.w));
+    if (lane < 4u) {
+      float g = min(bf(a0[lane]), 10.0f), u = clamp(bf(b0[lane]), -10.0f, 10.0f);
+      block[0][sg * 4 + lane] = bf(g / (1.0f + exp(-g)) * u * eg.weight[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      ulong pair = (ulong)eg.row[0] * topk + eg.slot[0];
+      h[pair * 2304 + tg.x * 32 + lane] = fp8_act(block[0][lane]);
+    }
+    return;
+  }
+  device const float4 *x1 = (device const float4 *)(x + (ulong)eg.row[1] * K);
+  device const float4 *x2 = cnt > 2u ? (device const float4 *)(x + (ulong)eg.row[2] * K) : x0;
+  device const float4 *x3 = cnt > 3u ? (device const float4 *)(x + (ulong)eg.row[3] * K) : x0;
+  float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+  float4 b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+  for (uint c = lane; c < K / 32; c += 32) {
+    fp4_chunk4_g(w1, s1, K / 2, c, cnt, x0, x1, x2, x3, a0, a1, a2, a3);
+    fp4_chunk4_g(w3, s3, K / 2, c, cnt, x0, x1, x2, x3, b0, b1, b2, b3);
+  }
+#define MOE_UP_G_STORE(j, av, bv)                                                          \
+  {                                                                                        \
+    float4 ar = float4(simd_sum(av.x), simd_sum(av.y), simd_sum(av.z), simd_sum(av.w));    \
+    float4 br = float4(simd_sum(bv.x), simd_sum(bv.y), simd_sum(bv.z), simd_sum(bv.w));    \
+    if (lane < 4u) {                                                                       \
+      float g = min(bf(ar[lane]), 10.0f), u = clamp(bf(br[lane]), -10.0f, 10.0f);          \
+      block[j][sg * 4 + lane] = bf(g / (1.0f + exp(-g)) * u * eg.weight[j]);               \
+    }                                                                                      \
+  }
+  MOE_UP_G_STORE(0, a0, b0);
+  MOE_UP_G_STORE(1, a1, b1);
+  if (cnt > 2u) MOE_UP_G_STORE(2, a2, b2);
+  if (cnt > 3u) MOE_UP_G_STORE(3, a3, b3);
+#undef MOE_UP_G_STORE
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < cnt) {
+    ulong pair = (ulong)eg.row[sg] * topk + eg.slot[sg];
+    h[pair * 2304 + tg.x * 32 + lane] = fp8_act(block[sg][lane]);
+  }
+}
+
+// Expert-grouped MXFP4 down projection writing per-(row, slot) parts for moe_parts_m.
+kernel void moe_down_g(device const ExpertGroup *groups [[buffer(0)]], device const float *h [[buffer(1)]],
+                       device float *parts [[buffer(2)]], constant uint &topk [[buffer(3)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  ExpertGroup eg = groups[tg.y];
+  uint cnt = eg.count;
+  if (!cnt || !eg.p[0]) return;
+  uint d = (tg.x * 8 + sg) * 4;
+  constexpr uint K = 2304, W = 5120 * 2304 / 2, S = 5120 * 2304 / 32;
+  device const uchar *w2 = eg.p[0] + W + d * (K / 2);
+  device const uchar *s2 = eg.p[1] + S + d * (K / 32);
+  device const float4 *h0 = (device const float4 *)(h + ((ulong)eg.row[0] * topk + eg.slot[0]) * K);
+  if (cnt == 1u) {
+    float4 a0 = 0;
+    for (uint c = lane; c < 64u; c += 32u) {
+      float4 xv[8];
+      for (uint i = 0; i < 8; i++) xv[i] = h0[8u * c + i];
+      fp4_chunk4(w2, s2, K / 2, xv, c, a0);
+    }
+    uint c_tail = 64u + (lane & 7u), r_tail = lane >> 3, base = 8u * c_tail;
+    uint4 qt = ((device const uint4 *)(w2 + r_tail * (K / 2)))[c_tail];
+    uchar st = s2[r_tail * (K / 32) + c_tail];
+    float4 d0 = 0, wa, wb;
+    fp4x8_raw(qt.x, wa, wb); d0 += wa * h0[base + 0] + wb * h0[base + 1];
+    fp4x8_raw(qt.y, wa, wb); d0 += wa * h0[base + 2] + wb * h0[base + 3];
+    fp4x8_raw(qt.z, wa, wb); d0 += wa * h0[base + 4] + wb * h0[base + 5];
+    fp4x8_raw(qt.w, wa, wb); d0 += wa * h0[base + 6] + wb * h0[base + 7];
+    float t0 = ((d0.x + d0.y + d0.z + d0.w) * 16384.0f) * e8m0(st);
+#pragma unroll
+    for (uint r = 0; r < 4; r++) {
+      float o0 = simd_shuffle(t0, 8u * r + (lane & 7u));
+      if (lane < 8u) a0[r] += o0;
+    }
+    float4 ar = float4(bf(simd_sum(a0.x)), bf(simd_sum(a0.y)), bf(simd_sum(a0.z)), bf(simd_sum(a0.w)));
+    if (lane == 0u) {
+      ulong base_p = ((ulong)eg.row[0] * 5120 + d) * 8 + eg.slot[0];
+      for (uint r = 0; r < 4; r++) parts[base_p + r * 8] = ar[r];
+    }
+    return;
+  }
+  device const float4 *h1 = (device const float4 *)(h + ((ulong)eg.row[1] * topk + eg.slot[1]) * K);
+  device const float4 *h2 = cnt > 2u ? (device const float4 *)(h + ((ulong)eg.row[2] * topk + eg.slot[2]) * K) : h0;
+  device const float4 *h3 = cnt > 3u ? (device const float4 *)(h + ((ulong)eg.row[3] * topk + eg.slot[3]) * K) : h0;
+  float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+  for (uint c = lane; c < 64u; c += 32u)
+    fp4_chunk4_g(w2, s2, K / 2, c, cnt, h0, h1, h2, h3, a0, a1, a2, a3);
+  uint c_tail = 64u + (lane & 7u), r_tail = lane >> 3, base = 8u * c_tail;
+  uint4 qt = ((device const uint4 *)(w2 + r_tail * (K / 2)))[c_tail];
+  uchar st = s2[r_tail * (K / 32) + c_tail];
+  float4 d0 = 0, d1 = 0, d2 = 0, d3 = 0, wa, wb;
+  fp4x8_raw(qt.x, wa, wb);
+  d0 += wa * h0[base + 0] + wb * h0[base + 1];
+  d1 += wa * h1[base + 0] + wb * h1[base + 1];
+  if (cnt > 2u) d2 += wa * h2[base + 0] + wb * h2[base + 1];
+  if (cnt > 3u) d3 += wa * h3[base + 0] + wb * h3[base + 1];
+  fp4x8_raw(qt.y, wa, wb);
+  d0 += wa * h0[base + 2] + wb * h0[base + 3];
+  d1 += wa * h1[base + 2] + wb * h1[base + 3];
+  if (cnt > 2u) d2 += wa * h2[base + 2] + wb * h2[base + 3];
+  if (cnt > 3u) d3 += wa * h3[base + 2] + wb * h3[base + 3];
+  fp4x8_raw(qt.z, wa, wb);
+  d0 += wa * h0[base + 4] + wb * h0[base + 5];
+  d1 += wa * h1[base + 4] + wb * h1[base + 5];
+  if (cnt > 2u) d2 += wa * h2[base + 4] + wb * h2[base + 5];
+  if (cnt > 3u) d3 += wa * h3[base + 4] + wb * h3[base + 5];
+  fp4x8_raw(qt.w, wa, wb);
+  d0 += wa * h0[base + 6] + wb * h0[base + 7];
+  d1 += wa * h1[base + 6] + wb * h1[base + 7];
+  if (cnt > 2u) d2 += wa * h2[base + 6] + wb * h2[base + 7];
+  if (cnt > 3u) d3 += wa * h3[base + 6] + wb * h3[base + 7];
+  float s_row = e8m0(st);
+  float t0 = ((d0.x + d0.y + d0.z + d0.w) * 16384.0f) * s_row;
+  float t1 = ((d1.x + d1.y + d1.z + d1.w) * 16384.0f) * s_row;
+  float t2 = cnt > 2u ? ((d2.x + d2.y + d2.z + d2.w) * 16384.0f) * s_row : 0;
+  float t3 = cnt > 3u ? ((d3.x + d3.y + d3.z + d3.w) * 16384.0f) * s_row : 0;
+#pragma unroll
+  for (uint r = 0; r < 4; r++) {
+    uint src_lane = 8u * r + (lane & 7u);
+    float o0 = simd_shuffle(t0, src_lane);
+    float o1 = simd_shuffle(t1, src_lane);
+    float o2 = cnt > 2u ? simd_shuffle(t2, src_lane) : 0;
+    float o3 = cnt > 3u ? simd_shuffle(t3, src_lane) : 0;
+    if (lane < 8u) {
+      a0[r] += o0;
+      a1[r] += o1;
+      if (cnt > 2u) a2[r] += o2;
+      if (cnt > 3u) a3[r] += o3;
+    }
+  }
+#define MOE_DOWN_G_STORE(j, av)                                                                          \
+  {                                                                                                      \
+    float4 ar = float4(bf(simd_sum(av.x)), bf(simd_sum(av.y)), bf(simd_sum(av.z)), bf(simd_sum(av.w)));  \
+    if (lane == 0u) {                                                                                    \
+      ulong base_p = ((ulong)eg.row[j] * 5120 + d) * 8 + eg.slot[j];                                     \
+      for (uint r = 0; r < 4; r++) parts[base_p + r * 8] = ar[r];                                        \
+    }                                                                                                    \
+  }
+  MOE_DOWN_G_STORE(0, a0);
+  MOE_DOWN_G_STORE(1, a1);
+  if (cnt > 2u) MOE_DOWN_G_STORE(2, a2);
+  if (cnt > 3u) MOE_DOWN_G_STORE(3, a3);
+#undef MOE_DOWN_G_STORE
+}
+
+// Batched reduction of m rows' expert parts in ascending expert-ID order,
+// bit-exact with moe_parts per row.
+kernel void moe_parts_m(device const float *parts [[buffer(0)]], device const float *shared_out [[buffer(1)]],
+                        device const float *mix [[buffer(2)]], device const bfloat *res [[buffer(3)]],
+                        device bfloat *out [[buffer(4)]], constant uint &n [[buffer(5)]],
+                        uint2 gi [[thread_position_in_grid]]) {
+  uint i = gi.x, row = gi.y;
+  device const float *rp = parts + (ulong)row * 5120 * 8;
+  device const float *rm = mix + (ulong)row * 24;
+  device const bfloat *rr = res + (ulong)row * 20480;
+  device bfloat *ro = out + (ulong)row * 20480;
+  float y = 0;
+  for (uint e = 0; e < n; e++) y += rp[i * 8 + e];
+  float v0 = bf(y + shared_out[(ulong)row * 5120 + i]);
+  for (uint k = 0; k < 4; k++) {
+    float v = rm[4 + k] * v0;
+    for (uint j = 0; j < 4; j++) v += rm[8 + 4 * j + k] * rr[j * 5120 + i];
+    ro[k * 5120 + i] = bfloat(bf(v));
+  }
+}
+
+// GPU-side resident expert table resolver for one decoded row: sorts topk
+// routed experts in ascending expert-ID order and copies RT for host stats.
+kernel void resolve_experts_row(device const int *rt [[buffer(0)]],
+                                device const LayerExpertAddr *addrs [[buffer(1)]],
+                                device Expert *out [[buffer(2)]],
+                                device int *rt_copy [[buffer(3)]],
+                                constant uint &topk [[buffer(4)]],
+                                uint t [[thread_index_in_threadgroup]]) {
+  if (t < 16u) rt_copy[t] = rt[t];
+  if (t != 0u) return;
+  int idx[8];
+  float wts[8];
+  for (uint k = 0; k < topk; k++) {
+    idx[k] = rt[k];
+    wts[k] = as_type<float>(rt[8 + k]);
+  }
+  for (uint i = 1; i < topk; i++)
+    for (uint j = i; j > 0 && idx[j - 1] > idx[j]; j--) {
+      int ti = idx[j]; idx[j] = idx[j - 1]; idx[j - 1] = ti;
+      float tw = wts[j]; wts[j] = wts[j - 1]; wts[j - 1] = tw;
+    }
+  for (uint k = 0; k < topk; k++) {
+    LayerExpertAddr a = addrs[idx[k]];
+    out[k].p[0] = (device const uchar *)a.p[0];
+    out[k].p[1] = (device const uchar *)a.p[1];
+    out[k].p[2] = (device const uchar *)a.p[2];
+    out[k].weight = wts[k];
+    out[k].pad = 0;
+  }
+}
+
+// GPU-side resident expert group packer for m <= 16 rows: preserves each row's
+// ascending expert-ID slot order, groups pairs by expert in tiles of up to 4,
+// and writes indirect dispatch arguments for up_g and down_g.
+kernel void resolve_expert_groups(device const int *rt [[buffer(0)]],
+                                  device const LayerExpertAddr *addrs [[buffer(1)]],
+                                  device ExpertGroup *out [[buffer(2)]],
+                                  device uint *indirect [[buffer(3)]],
+                                  device int *rt_copy [[buffer(4)]],
+                                  constant ResolveParams &rp [[buffer(5)]],
+                                  uint t [[thread_index_in_threadgroup]]) {
+  if (rp.copy_rt) {
+    uint words = rp.m * 16u;
+    for (uint i = t; i < words; i += 32u) rt_copy[i] = rt[i];
+  }
+  if (t != 0u) return;
+  uint pair_key[96];
+  float pair_w[96];
+  uint np = 0;
+  for (uint r = 0; r < rp.m; r++) {
+    int idx[8];
+    float wts[8];
+    for (uint k = 0; k < rp.topk; k++) {
+      idx[k] = rt[r * 16 + k];
+      wts[k] = as_type<float>(rt[r * 16 + 8 + k]);
+    }
+    for (uint i = 1; i < rp.topk; i++)
+      for (uint j = i; j > 0 && idx[j - 1] > idx[j]; j--) {
+        int ti = idx[j]; idx[j] = idx[j - 1]; idx[j - 1] = ti;
+        float tw = wts[j]; wts[j] = wts[j - 1]; wts[j - 1] = tw;
+      }
+    for (uint k = 0; k < rp.topk; k++) {
+      pair_key[np] = (uint(idx[k]) << 12) | (r << 4) | k;
+      pair_w[np] = wts[k];
+      np++;
+    }
+  }
+  for (uint i = 1; i < np; i++) {
+    uint key = pair_key[i];
+    float w = pair_w[i];
+    uint j = i;
+    while (j > 0 && pair_key[j - 1] > key) {
+      pair_key[j] = pair_key[j - 1];
+      pair_w[j] = pair_w[j - 1];
+      j--;
+    }
+    pair_key[j] = key;
+    pair_w[j] = w;
+  }
+  uint ng = 0, i = 0;
+  while (i < np) {
+    uint e = pair_key[i] >> 12;
+    LayerExpertAddr a = addrs[e];
+    uint c = 0;
+    ExpertGroup g = {};
+    g.p[0] = (device const uchar *)a.p[0];
+    g.p[1] = (device const uchar *)a.p[1];
+    g.p[2] = (device const uchar *)a.p[2];
+    while (i < np && (pair_key[i] >> 12) == e && c < 4u) {
+      uint key = pair_key[i];
+      g.row[c] = ushort((key >> 4) & 0xFFu);
+      g.slot[c] = ushort(key & 0xFu);
+      g.weight[c] = pair_w[i];
+      c++;
+      i++;
+    }
+    g.count = c;
+    out[ng++] = g;
+  }
+  uint div = rp.grp_div ? rp.grp_div : 1u;
+  uint ng_y = (ng + div - 1u) / div;
+  uint ng_pad = ng_y * div;
+  ExpertGroup zero_g = {};
+  for (uint z = ng; z < ng_pad; z++) out[z] = zero_g;
+  indirect[0] = rp.up_x;
+  indirect[1] = ng_y;
+  indirect[2] = 1u;
+  indirect[3] = rp.down_x;
+  indirect[4] = ng_y;
+  indirect[5] = 1u;
 }
 
 // A decoded row's routed experts from their parts (moe_down and gg_down with

@@ -340,21 +340,27 @@ static Buf XP, PT, PC, GP, GPR;  // GP: predicted logits, so that GL keeps the
 // A decoded row's attention: scores, chunk maxima and chunk parts (see
 // attend_one). Sized for FEW rows so multi-row decode and verify batch them.
 static Buf ASC, AMAX, APART;
-// Per-layer batched attention target descriptors and window target descriptors.
-static Buf ATGT, KWTGT;
+// Per-layer batched attention target descriptors, window target descriptors,
+// GPU-side resident expert routing copies, and indirect dispatch arguments.
+static Buf ATGT, KWTGT, FAST_RT, INDIRECT;
+// Global cached GPU address tables for resident layers [CACHE_LAYERS][EXPERTS].
+static Buf LAYER_ADDRS;
+// Slot-mapping generation at which each layer's LAYER_ADDRS table was built.
+static uint64_t layer_addr_gen[CACHE_LAYERS];
 static Buf PARTS;  // decoded rows' experts' down products, row r's at 8 DIM r,
                    // of expert e at 8 i + e
 
 static int K_mm_fp8, K_mm_bf16, K_mv_fp8, K_mv_bf16, K_mvm_fp8, K_mvm_fp8_8,
     K_mvm_bf16, K_mv_fp8_3, K_mv_bf16_3, K_mvm_fp8_3, K_mvm_fp8_8_3,
-    K_mvm_bf16_3, K_moe_up, K_moe_down, K_moe_up_m, K_moe_down_m, K_gg_gather,
-    K_act_quant_h, K_gather_mxfp4, K_act_quant_mxfp4, K_moe_combine,
-    K_moe_parts, K_act_quant, K_embed, K_rmsnorm, K_hc_mix, K_hc_pre_norm,
-    K_hc_post, K_swiglu, K_kv_window, K_kv_window_batch, K_compress,
-    K_index_key, K_index_score, K_index_topk, K_attend_scores, K_attend_values,
-    K_attend_combine, K_attend_scores_batch, K_attend_values_batch,
-    K_attend_combine_batch, K_attn_out, K_attn_out_batch, K_route,
-    K_engram_rows, K_engram_gate, K_copy_rows, K_copy_keys, K_attend_m,
+    K_mvm_bf16_3, K_moe_up, K_moe_down, K_moe_up_g, K_moe_down_g, K_moe_up_m,
+    K_moe_down_m, K_gg_gather, K_act_quant_h, K_gather_mxfp4, K_act_quant_mxfp4,
+    K_moe_combine, K_moe_parts, K_moe_parts_m, K_resolve_experts_row,
+    K_resolve_expert_groups, K_act_quant, K_embed, K_rmsnorm, K_hc_mix,
+    K_hc_pre_norm, K_hc_post, K_swiglu, K_kv_window, K_kv_window_batch,
+    K_compress, K_index_key, K_index_score, K_index_topk, K_attend_scores,
+    K_attend_values, K_attend_combine, K_attend_scores_batch,
+    K_attend_values_batch, K_attend_combine_batch, K_attn_out, K_attn_out_batch,
+    K_route, K_engram_rows, K_engram_gate, K_copy_rows, K_copy_keys, K_attend_m,
     K_hc_mean, K_markov, K_argmax, K_cand_topk, K_x_bf16, K_q_rope, K_vit_bias,
     K_vit_norm, K_vit_rope, K_vit_heads, K_vit_attn, K_vit_swiglu, K_vit_add,
     K_vit_unfold;
@@ -431,36 +437,40 @@ static Buf prefix_taps, prefix_drings[DRAFTS];
 static const struct {
   int type;
   uint32_t bytes;
-  const char *k[4];
-} gg_codes[] = {
-    {GG_Q2_K,
-     84,
-     {"gg_up_q2_k", "gg_down_q2_k", "gg_up_m_q2_k", "gg_down_m_q2_k"}},
-    {GG_IQ2_XXS,
-     66,
-     {"gg_up_iq2_xxs", "gg_down_iq2_xxs", "gg_up_m_iq2_xxs",
-      "gg_down_m_iq2_xxs"}},
-    {GG_IQ2_XS,
-     74,
-     {"gg_up_iq2_xs", "gg_down_iq2_xs", "gg_up_m_iq2_xs", "gg_down_m_iq2_xs"}},
-    {GG_IQ2_S,
-     82,
-     {"gg_up_iq2_s", "gg_down_iq2_s", "gg_up_m_iq2_s", "gg_down_m_iq2_s"}},
-    {GG_IQ3_XXS,
-     98,
-     {"gg_up_iq3_xxs", "gg_down_iq3_xxs", "gg_up_m_iq3_xxs",
-      "gg_down_m_iq3_xxs"}},
-    {GG_IQ1_S,
-     50,
-     {"gg_up_iq1_s", "gg_down_iq1_s", "gg_up_m_iq1_s", "gg_down_m_iq1_s"}},
-    {GG_IQ1_M,
-     56,
-     {"gg_up_iq1_m", "gg_down_iq1_m", "gg_up_m_iq1_m", "gg_down_m_iq1_m"}}};
+  const char *k[6];
+} gg_codes[] = {{GG_Q2_K,
+                 84,
+                 {"gg_up_q2_k", "gg_down_q2_k", "gg_up_g_q2_k",
+                  "gg_down_g_q2_k", "gg_up_m_q2_k", "gg_down_m_q2_k"}},
+                {GG_IQ2_XXS,
+                 66,
+                 {"gg_up_iq2_xxs", "gg_down_iq2_xxs", "gg_up_g_iq2_xxs",
+                  "gg_down_g_iq2_xxs", "gg_up_m_iq2_xxs", "gg_down_m_iq2_xxs"}},
+                {GG_IQ2_XS,
+                 74,
+                 {"gg_up_iq2_xs", "gg_down_iq2_xs", "gg_up_g_iq2_xs",
+                  "gg_down_g_iq2_xs", "gg_up_m_iq2_xs", "gg_down_m_iq2_xs"}},
+                {GG_IQ2_S,
+                 82,
+                 {"gg_up_iq2_s", "gg_down_iq2_s", "gg_up_g_iq2_s",
+                  "gg_down_g_iq2_s", "gg_up_m_iq2_s", "gg_down_m_iq2_s"}},
+                {GG_IQ3_XXS,
+                 98,
+                 {"gg_up_iq3_xxs", "gg_down_iq3_xxs", "gg_up_g_iq3_xxs",
+                  "gg_down_g_iq3_xxs", "gg_up_m_iq3_xxs", "gg_down_m_iq3_xxs"}},
+                {GG_IQ1_S,
+                 50,
+                 {"gg_up_iq1_s", "gg_down_iq1_s", "gg_up_g_iq1_s",
+                  "gg_down_g_iq1_s", "gg_up_m_iq1_s", "gg_down_m_iq1_s"}},
+                {GG_IQ1_M,
+                 56,
+                 {"gg_up_iq1_m", "gg_down_iq1_m", "gg_up_g_iq1_m",
+                  "gg_down_g_iq1_m", "gg_up_m_iq1_m", "gg_down_m_iq1_m"}}};
 
 static constexpr int GG_CODES = sizeof gg_codes / sizeof gg_codes[0];
 
 static struct {
-  int up, down, up_m, down_m;
+  int up, down, up_g, down_g, up_m, down_m;
 } gk[LAYERS];
 
 // The routed experts' bytes in the files, which the expert store reads
@@ -530,8 +540,10 @@ static void gguf_experts(const char *path) {
     expert_spans[l] = 3;
     gk[l].up = gpu_find_kernel(gpu, gg_codes[code[0]].k[0]),
     gk[l].down = gpu_find_kernel(gpu, gg_codes[code[2]].k[1]);
-    gk[l].up_m = gpu_find_kernel(gpu, gg_codes[code[0]].k[2]),
-    gk[l].down_m = gpu_find_kernel(gpu, gg_codes[code[2]].k[3]);
+    gk[l].up_g = gpu_find_kernel(gpu, gg_codes[code[0]].k[2]),
+    gk[l].down_g = gpu_find_kernel(gpu, gg_codes[code[2]].k[3]);
+    gk[l].up_m = gpu_find_kernel(gpu, gg_codes[code[0]].k[4]),
+    gk[l].down_m = gpu_find_kernel(gpu, gg_codes[code[2]].k[5]);
   }
   // A Q6_K output head, if the set has one.
   GgufTensor h;
@@ -882,6 +894,44 @@ typedef struct {
   uint32_t pad;
 } Att;
 
+// One tile of up to 4 (row, slot) pairs sharing a routed expert.
+typedef struct {
+  // GPU addresses of the expert's three matrices.
+  uint64_t p[3];
+  // Active pairs in this group (1 to 4).
+  uint32_t count;
+  // Alignment padding.
+  uint32_t pad;
+  // Token row indices of each pair.
+  uint16_t row[4];
+  // Ascending expert-ID slot indices of each pair.
+  uint16_t slot[4];
+  // Routing weights of each pair.
+  float weight[4];
+} ExpertGroup;
+
+static_assert(sizeof(ExpertGroup) == 64, "Metal ExpertGroup layout");
+
+// Cached resident GPU addresses for one expert of a layer.
+typedef struct {
+  // GPU addresses of the expert's three matrices.
+  uint64_t p[3];
+  // Alignment padding.
+  uint64_t pad;
+} LayerExpertAddr;
+
+static_assert(sizeof(LayerExpertAddr) == 32, "Metal LayerExpertAddr layout");
+
+// Parameters for GPU-side resident expert group packing.
+typedef struct {
+  // Batch rows, experts per row, total layer experts, and grid widths.
+  uint32_t m, topk, num_experts, up_x, down_x;
+  // Whether to copy RT into FAST_RT for host stats after sync.
+  uint32_t copy_rt;
+  // Number of ExpertGroups processed per threadgroup (4 for GGUF, 1 for MXFP4).
+  uint32_t grp_div;
+} ResolveParams;
+
 // Target ring and window coordinates for one row of kv_window_batch.
 typedef struct {
   // GPU address of the target window ring buffer.
@@ -905,6 +955,12 @@ typedef struct {
 
 static_assert(sizeof(AttTarget) == 88, "Metal AttTarget layout");
 
+// Bytes reserved in ETAB per layer or draft stage (fits both FEW single-row
+// ExpertRef slots and FEW * TOPK ExpertGroup tiles).
+static constexpr size_t ETAB_STRIDE = (size_t)FEW * TOPK * sizeof(ExpertGroup);
+static_assert(ETAB_STRIDE >= (size_t)FEW * 256,
+              "ETAB_STRIDE holds FEW single-row ExpertRef tables");
+
 static uint64_t fixed_plan(int allocate) {
   uint64_t bytes = 2 * gpu_round_up_to_pages((size_t)opt.ctx * 32 * 8);
   if (allocate) {
@@ -917,8 +973,7 @@ static uint64_t fixed_plan(int allocate) {
     bytes += gpu_round_up_to_pages(size);                                      \
     if (allocate) buffer = zeros(size);                                        \
   } while (0)
-  size_t expert_tables = 2 * LAYERS * FEW + DRAFTS * BLOCK;
-  W(ETAB, expert_tables * 256);
+  W(ETAB, (size_t)(2 * LAYERS + DRAFTS) * ETAB_STRIDE);
   W(logits, (size_t)FEW * VOCAB * 4);
   W(PARTS, FEW * DIM * 8 * 4);
   W(XP, FEW * DIM * 4);
@@ -930,6 +985,9 @@ static uint64_t fixed_plan(int allocate) {
   W(APART, (size_t)FEW * ATT_CHUNKS * HEADS * 514 * 4);
   W(ATGT, (size_t)(LAYERS + DRAFTS) * FEW * sizeof(AttTarget));
   W(KWTGT, (size_t)LAYERS * FEW * sizeof(KvWinTarget));
+  W(FAST_RT, (size_t)LAYERS * FEW * 16 * sizeof(int));
+  W(INDIRECT, (size_t)(LAYERS + DRAFTS) * 6 * sizeof(uint32_t));
+  W(LAYER_ADDRS, (size_t)CACHE_LAYERS * EXPERTS * sizeof(LayerExpertAddr));
   if (opt.draft) {
     W(MAINH, WINDOW * 3 * DIM * 4);
     W(MXA, WINDOW * DIM * 4);
@@ -976,10 +1034,11 @@ static void prepare_weights(const char *dir, const Options *options) {
 #define K(name) K_##name = gpu_find_kernel(gpu, #name)
   K(mm_fp8), K(mm_bf16), K(mv_fp8), K(mv_bf16), K(mvm_fp8), K(mvm_fp8_8),
       K(mvm_bf16), K(mv_fp8_3), K(mv_bf16_3), K(mvm_fp8_3), K(mvm_fp8_8_3);
-  K(mvm_bf16_3), K(moe_up), K(moe_down), K(moe_up_m), K(moe_down_m),
-      K(gg_gather), K(act_quant_h);
+  K(mvm_bf16_3), K(moe_up), K(moe_down), K(moe_up_g), K(moe_down_g),
+      K(moe_up_m), K(moe_down_m), K(gg_gather), K(act_quant_h);
   K(gather_mxfp4), K(act_quant_mxfp4);
-  K(moe_combine), K(moe_parts), K(act_quant), K(embed), K(rmsnorm), K(hc_mix),
+  K(moe_combine), K(moe_parts), K(moe_parts_m), K(resolve_experts_row),
+      K(resolve_expert_groups), K(act_quant), K(embed), K(rmsnorm), K(hc_mix),
       K(hc_pre_norm), K(hc_post);
   K(swiglu), K(kv_window), K(kv_window_batch), K(compress), K(index_key),
       K(index_score), K(index_topk), K(attn_out), K(attn_out_batch);
@@ -1475,6 +1534,10 @@ typedef struct {
 // candidate_block_size 8 positions). Up to CAND_TOP blocks, all are candidates.
 static constexpr int CAND_LAYER = 20, CAND_TOP = 2048;
 
+// Per-layer flag set during step_rows when all 384 experts of the layer are
+// resident and committed in LAYER_ADDRS (skips residual/lookahead predictions).
+static uint8_t step_layer_fast[LAYERS];
+
 // Of the experts predicted for each of the next two layers, the top 3 are
 // read ahead unless resident, while fewer than INFLIGHT prefetches are
 // reading. The prediction one layer ahead, made a layer after the one two
@@ -1510,6 +1573,11 @@ static void route_top(GpuCommandBuffer *c, int m, const Routing *r, int count,
 static int full_ahead(int m) {
   return !prompt_pass &&
          (m == 1 || (small_rows(m) && opt.deepseek.substitute <= 0));
+}
+
+// Whether layer l needs residual-based expert prediction before attention.
+static int need_residual_pred(int m, int l) {
+  return full_ahead(m) && !(opt.routes_fd < 0 && step_layer_fast[l]);
 }
 
 // Decoding (m <= FEW rows): layer l's experts predicted from the residual part
@@ -1999,10 +2067,11 @@ static void attend_multi_states(GpuCommandBuffer *c, int l, int m, int srow) {
 static void attention(GpuCommandBuffer *c, const Batch *b, int l) {
   Layer *y = &L[l];
   int m = b->m;
+  int pred_res = need_residual_pred(m, l);
   hc_mix(c, m, &HS, hs_off(b), y, 0, &MA, 0, &MF, mf_off(b),
-         full_ahead(m) ? &XP : 0);
-  if (full_ahead(m)) {  // decoding: this layer's experts predicted from the
-                        // residual known before attention
+         pred_res ? &XP : 0);
+  if (pred_res) {  // decoding: this layer's experts predicted from the
+                   // residual known before attention
     predict_residual(c, m, l);
     gpu_signal(c, event);
   }
@@ -2070,13 +2139,16 @@ static void ffn_front(GpuCommandBuffer *c, const Batch *b, int l) {
   Prod p[3] = {{&y->gate, &GL, 0, EXPERTS}};
   Routing r[3] = {{&GL, 0, y, &RT, 0, TOPK, 16, 1}};
   int n = 1, full = full_ahead(m);
-  for (int a = 0; a < (full ? 2 : 1) && l + 1 + a < LAYERS; a++, n++) {
+  for (int a = 0; a < (full ? 2 : 1) && l + 1 + a < LAYERS; a++) {
+    if (!prompt_pass && opt.routes_fd < 0 && step_layer_fast[l + 1 + a])
+      continue;
     uint32_t k = !full || opt.routes_fd >= 0 ? PREDICT : a ? AHEAD : KEEP;
     p[n] =
         (Prod){&L[l + 1 + a].gate, &GP, (size_t)a * m * EXPERTS * 4, EXPERTS};
     r[n] = (Routing){
         &GP,     p[n].off, &L[l + 1 + a], &PR, (size_t)a * m * PREDICT * 4, k,
         PREDICT, 0};
+    n++;
   }
   products(c, n, p, m, &X, 0, DIM, 0);
   route_top(c, m, r, n, b->row);
@@ -2251,7 +2323,7 @@ static void fill_entries(GpuCommandBuffer *c, int l, size_t eo,
 static void encode_experts(GpuCommandBuffer *c, int l, int r,
                            const int *experts, const float *weights, size_t mf,
                            size_t hs) {
-  size_t eo = (size_t)(l * FEW + r) * 256;
+  size_t eo = (size_t)l * ETAB_STRIDE + (size_t)r * 256;
   fill_entries(c, l, eo, experts, weights, 0, 0);
   experts_go(c, l, r, eo, mf, hs, 0);
 }
@@ -2269,10 +2341,123 @@ static void experts_sum(GpuCommandBuffer *c, int r, size_t mf, size_t hs) {
   gpu_run_kernel(c, DIM / 256, 1, 1, 256, 1, 1);
 }
 
+// Batched reduction of m rows' expert parts in ascending expert-ID order.
+static void experts_sum_m(GpuCommandBuffer *c, int m, size_t mf, size_t hs,
+                          uint32_t topk, const Buf *mf_buf, const Buf *hs_buf) {
+  gpu_select_kernel(c, K_moe_parts_m);
+  gpu_bind_buffer(c, 0, &PARTS, 0);
+  gpu_bind_buffer(c, 1, &SHO, 0);
+  gpu_bind_buffer(c, 2, mf_buf, mf);
+  gpu_bind_buffer(c, 3, &H1, 0);
+  gpu_bind_buffer(c, 4, hs_buf, hs);
+  gpu_copy_bytes(c, 5, &topk, sizeof topk);
+  gpu_run_kernel(c, DIM / 256, (uint32_t)m, 1, 256, 1, 1);
+}
+
+// Packs m rows' routed experts (matching ready == want when ready is non-null)
+// into ExpertGroup tiles of up to 4 pairs per expert at ETAB + eo, preserving
+// each row's ascending expert-ID slot order. Returns the number of groups.
+static int build_expert_groups(GpuCommandBuffer *c, int l, size_t eo, int m,
+                               int topk, const int *rt, const float *rw,
+                               const char *ready, int want) {
+  uint32_t pair_key[FEW * TOPK];
+  float pair_w[FEW * TOPK];
+  int np = 0;
+  for (int r = 0; r < m; r++) {
+    int idx[TOPK];
+    float wts[TOPK];
+    for (int k = 0; k < topk; k++) {
+      idx[k] = rt[r * 16 + k];
+      wts[k] = rw[r * 16 + 8 + k];
+    }
+    for (int i = 1; i < topk; i++)
+      for (int j = i; j > 0 && idx[j - 1] > idx[j]; j--) {
+        int ti = idx[j];
+        idx[j] = idx[j - 1], idx[j - 1] = ti;
+        float tw = wts[j];
+        wts[j] = wts[j - 1], wts[j - 1] = tw;
+      }
+    for (int k = 0; k < topk; k++) {
+      if (ready && ready[idx[k]] != want) continue;
+      pair_key[np] =
+          ((uint32_t)idx[k] << 12) | ((uint32_t)r << 4) | (uint32_t)k;
+      pair_w[np] = wts[k];
+      np++;
+    }
+  }
+  for (int i = 1; i < np; i++) {
+    uint32_t key = pair_key[i];
+    float w = pair_w[i];
+    int j = i;
+    while (j > 0 && pair_key[j - 1] > key) {
+      pair_key[j] = pair_key[j - 1];
+      pair_w[j] = pair_w[j - 1];
+      j--;
+    }
+    pair_key[j] = key;
+    pair_w[j] = w;
+  }
+  ExpertGroup *groups = (ExpertGroup *)(ETAB.ptr + eo);
+  int ng = 0, i = 0;
+  while (i < np) {
+    int e = (int)(pair_key[i] >> 12);
+    uint32_t at[EXPERT_STORE_PARTS];
+    int fresh = 0;
+    const Buf *b = expert_store_get_buffer(experts_store, l, e, at, &fresh);
+    if (!b) die("missing held expert %d of layer %d", e, l);
+    if (fresh) gpu_declare_read(c, b);
+    uint64_t p0 = b->address + at[0], p1 = b->address + at[1],
+             p2 = b->address + at[2];
+    while (i < np && (int)(pair_key[i] >> 12) == e) {
+      ExpertGroup g = {.p = {p0, p1, p2}};
+      uint32_t cnt = 0;
+      while (i < np && (int)(pair_key[i] >> 12) == e && cnt < 4u) {
+        uint32_t key = pair_key[i];
+        g.row[cnt] = (uint16_t)((key >> 4) & 0xFFu);
+        g.slot[cnt] = (uint16_t)(key & 0xFu);
+        g.weight[cnt] = pair_w[i];
+        cnt++;
+        i++;
+      }
+      g.count = cnt;
+      groups[ng++] = g;
+    }
+  }
+  return ng;
+}
+
+// Dispatches expert-grouped up and down kernels over ng ExpertGroup tiles at
+// ETAB + eo, writing per-(row, slot) results into PARTS.
+static void experts_go_grouped(GpuCommandBuffer *c, int l, size_t eo, int ng,
+                               uint32_t topk) {
+  if (ng <= 0) return;
+  int gg = l < LAYERS && gk[l].up_g != 0;
+  uint32_t grid_y = (uint32_t)ng;
+  if (gg) {
+    uint32_t ng_y = ((uint32_t)ng + 3u) / 4u;
+    ExpertGroup *groups = (ExpertGroup *)(ETAB.ptr + eo);
+    for (uint32_t z = (uint32_t)ng; z < ng_y * 4u; z++)
+      groups[z] = (ExpertGroup){0};
+    grid_y = ng_y;
+  }
+  gpu_select_kernel(c, gg ? gk[l].up_g : K_moe_up_g);
+  gpu_bind_buffer(c, 0, &ETAB, eo);
+  gpu_bind_buffer(c, 1, &XQ, 0);
+  gpu_bind_buffer(c, 2, &MH, 0);
+  gpu_copy_bytes(c, 3, &topk, sizeof topk);
+  gpu_run_kernel(c, INTER / 32, grid_y, 1, 256, 1, 1);
+  gpu_select_kernel(c, gg ? gk[l].down_g : K_moe_down_g);
+  gpu_bind_buffer(c, 0, &ETAB, eo);
+  gpu_bind_buffer(c, 1, &MH, 0);
+  gpu_bind_buffer(c, 2, &PARTS, 0);
+  gpu_copy_bytes(c, 3, &topk, sizeof topk);
+  gpu_run_kernel(c, DIM / 32, grid_y, 1, 256, 1, 1);
+}
+
 // Where routed_rows writes the entries of row r's experts that were still
 // being read while the others ran, apart from those of the others.
 static size_t late_entries(int l, int r) {
-  return (size_t)(LAYERS * FEW + DRAFTS * BLOCK + l * FEW + r) * 256;
+  return (size_t)(LAYERS + l) * ETAB_STRIDE + (size_t)r * 256;
 }
 
 // The experts that the pass's encoded GPU work still uses: they stay in the
@@ -2281,10 +2466,48 @@ static struct {
   int layer, n, experts[EXPERTS];
 } held;
 
+// Bitmask of cache layers held via expert_store_hold_layer by the active pass.
+static uint64_t held_layers;
+
+static_assert(CACHE_LAYERS < 64, "held_layers bitmask covers all cache layers");
+
 static void held_release(void) {
   if (held.n)
     expert_store_release(experts_store, held.layer, held.experts, held.n),
         held.n = 0;
+  while (held_layers) {
+    int l = __builtin_ctzll(held_layers);
+    held_layers &= held_layers - 1;
+    expert_store_release_layer(experts_store, l);
+  }
+}
+
+// Holds all experts of cache layer l once for this pass's open GPU work.
+static void hold_layer_if_needed(int l) {
+  uint64_t bit = 1ull << l;
+  if (!(held_layers & bit)) {
+    expert_store_hold_layer(experts_store, l);
+    held_layers |= bit;
+  }
+}
+
+// Rebuilds cached GPU address table for reachable cache layer l when its
+// slot-mapping generation has changed.
+static void refresh_layer_addrs(int l, uint64_t gen) {
+  if (layer_addr_gen[l] == gen) return;
+  int count = l < LAYERS ? EXPERTS : DRAFT_EXPERTS;
+  LayerExpertAddr *dst =
+      (LayerExpertAddr *)LAYER_ADDRS.ptr + (size_t)l * EXPERTS;
+  for (int e = 0; e < count; e++) {
+    uint32_t at[EXPERT_STORE_PARTS];
+    int fresh = 0;
+    const Buf *b = expert_store_get_buffer(experts_store, l, e, at, &fresh);
+    if (!b) die("reachable DeepSeek layer %d expert %d has no slot", l, e);
+    dst[e] = (LayerExpertAddr){
+        .p = {b->address + at[0], b->address + at[1], b->address + at[2]},
+        .pad = 0};
+  }
+  layer_addr_gen[l] = gen;
 }
 
 // Requests layer l's experts and holds them; the experts being read.
@@ -2296,23 +2519,53 @@ static int hold_experts(int l, const int *experts, int n) {
   return reading;
 }
 
+// Orders unique predicted experts for m rows starting at base_row in pr by
+// descending batch frequency, then ascending best rank.
+static int rank_predictions(const int *pr, int m, int base_row, int *out) {
+  if (m == 1) {
+    for (int k = 0; k < AHEAD; k++) out[k] = pr[base_row * PREDICT + k];
+    return AHEAD;
+  }
+  uint8_t freq[EXPERTS] = {0};
+  uint8_t best[EXPERTS];
+  int n = 0;
+  for (int k = 0; k < AHEAD; k++) {
+    for (int r = 0; r < m; r++) {
+      int e = pr[(base_row + r) * PREDICT + k];
+      if (!freq[e]) {
+        best[e] = (uint8_t)k;
+        out[n++] = e;
+      }
+      freq[e]++;
+    }
+  }
+  for (int i = 1; i < n; i++) {
+    int e = out[i], j = i;
+    while (j > 0 &&
+           (freq[out[j - 1]] < freq[e] ||
+            (freq[out[j - 1]] == freq[e] && best[out[j - 1]] > best[e])))
+      out[j] = out[j - 1], j--;
+    out[j] = e;
+  }
+  return n;
+}
+
 // The read-aheads of m <= FEW decoded rows after layer l's routing, from
 // the predictions pr for the next two layers (see AHEAD; row r's at
 // r PREDICT and (m + r) PREDICT), while fewer than m INFLIGHT are reading.
 static void read_ahead(int l, int m, const int *pr) {
-  int keep[FEW * KEEP], next[FEW * AHEAD], after[FEW * AHEAD], nk = 0, n = 0;
-  for (int r = 0; r < m; r++) {
+  int keep[FEW * KEEP], next[FEW * AHEAD], after[FEW * AHEAD], nk = 0;
+  for (int r = 0; r < m; r++)
     for (int k = 0; k < KEEP; k++) keep[nk++] = pr[r * PREDICT + k];
-    for (int k = 0; k < AHEAD; k++)
-      next[n] = pr[r * PREDICT + k], after[n++] = pr[(m + r) * PREDICT + k];
-  }
+  int nnext = rank_predictions(pr, m, 0, next);
+  int nafter = rank_predictions(pr, m, m, after);
   int inflight = INFLIGHT * m;
-  if (l + 1 < LAYERS)
+  if (l + 1 < LAYERS && !step_layer_fast[l + 1]) {
     expert_store_cancel_read_aheads(experts_store, l + 1, keep, nk);
-  if (l + 1 < LAYERS)
-    expert_store_read_ahead(experts_store, l + 1, next, n, inflight);
-  if (l + 2 < LAYERS)
-    expert_store_read_ahead(experts_store, l + 2, after, n, inflight);
+    expert_store_read_ahead(experts_store, l + 1, next, nnext, inflight);
+  }
+  if (l + 2 < LAYERS && !step_layer_fast[l + 2])
+    expert_store_read_ahead(experts_store, l + 2, after, nafter, inflight);
 }
 
 static void read_residual_ahead(int layer, const int *keep, int nkeep,
@@ -2444,11 +2697,14 @@ static void routed_rows(GpuCommandBuffer *c, const Batch *b, int l, int ahead,
   int split = may_split && nready > 0 && nready < nn;
   if (split) {
     *c = gpu_begin(gpu);
-    for (int r = 0; r < m; r++) {
-      size_t eo = (size_t)(l * FEW + r) * 256;
-      fill_entries(c, l, eo, rt + r * 16, rw + r * 16 + 8, ready, 1);
-      experts_go(c, l, r, eo, mf_off(b) + (size_t)r * MIX * 4,
-                 hs_off(b) + (size_t)r * HC * DIM * STREAM_BYTES, 1);
+    if (m == 1) {
+      size_t eo = (size_t)l * ETAB_STRIDE;
+      fill_entries(c, l, eo, rt, rw + 8, ready, 1);
+      experts_go(c, l, 0, eo, mf_off(b), hs_off(b), 1);
+    } else {
+      size_t eo = (size_t)l * ETAB_STRIDE;
+      int ng = build_expert_groups(c, l, eo, m, TOPK, rt, rw, ready, 1);
+      experts_go_grouped(c, l, eo, ng, TOPK);
     }
     model_commit(c);
   }
@@ -2457,17 +2713,22 @@ static void routed_rows(GpuCommandBuffer *c, const Batch *b, int l, int ahead,
   if (reading) read_wait_per_read = (now() - t1) / reading;
   phase_s[3] += t1 - t0, phase_s[2] += now() - t1, phase_s[4] -= now() - t0;
   *c = gpu_begin(gpu);
-  for (int r = 0; r < m; r++) {
-    size_t mf = mf_off(b) + (size_t)r * MIX * 4,
-           hs = hs_off(b) + (size_t)r * HC * DIM * STREAM_BYTES;
+  if (m == 1) {
+    size_t mf = mf_off(b), hs = hs_off(b);
     if (!split) {
-      encode_experts(c, l, r, rt + r * 16, rw + r * 16 + 8, mf, hs);
-      continue;
+      encode_experts(c, l, 0, rt, rw + 8, mf, hs);
+    } else {
+      fill_entries(c, l, late_entries(l, 0), rt, rw + 8, ready, 0);
+      experts_go(c, l, 0, late_entries(l, 0), mf, hs, 1);
+      experts_sum(c, 0, mf, hs);
     }
-    fill_entries(c, l, late_entries(l, r), rt + r * 16, rw + r * 16 + 8, ready,
-                 0);
-    experts_go(c, l, r, late_entries(l, r), mf, hs, 1);
-    experts_sum(c, r, mf, hs);
+  } else {
+    size_t eo =
+        split ? (size_t)(LAYERS + l) * ETAB_STRIDE : (size_t)l * ETAB_STRIDE;
+    int ng =
+        build_expert_groups(c, l, eo, m, TOPK, rt, rw, split ? ready : NULL, 0);
+    experts_go_grouped(c, l, eo, ng, TOPK);
+    experts_sum_m(c, m, mf_off(b), hs_off(b), TOPK, &MF, &HS);
   }
 }
 
@@ -2626,21 +2887,19 @@ static void draft_keys(GpuCommandBuffer *c, int rows, int p0) {
   model_sync();
 }
 
-// The draft keys after a step of m sequences' rows (deepseek_decode_rows): row
-// r's into st[r]'s rings at pos[r], each as draft_keys(1, pos[r]) writes them
-// when the sequence decodes alone (the rows' products keep each row's order).
-static void draft_rows(GpuCommandBuffer *c, State *const *st, const int *pos,
-                       int m) {
-  work_capacity(m);
-  *c = gpu_begin(gpu);
+// Encodes draft-stage window key updates for m committed step rows into the
+// open command buffer c, targeting each row's state when nrows > 0 or active
+// state at pos otherwise.
+static void draft_encode_step(GpuCommandBuffer *c, int m, int pos) {
   draft_inputs(c, m);
   for (int d = 0; d < DRAFTS; d++) {
     linear(c, &D[d].wkv, m, &MXQ, 0, DIM, &KV, 0, HEAD_DIM, 1);
-    for (int r = 0; r < m; r++)
-      draft_window(c, &st[r]->dring[d], r, 1, pos[r], d);
+    if (nrows)
+      for (int r = 0; r < m; r++)
+        draft_window(c, &row_state[r]->dring[d], r, 1, row_pos[r], d);
+    else
+      draft_window(c, &D[d].ring, 0, m, pos, d);
   }
-  model_commit(c);
-  model_sync();
 }
 
 // ---- decoding: one token ----
@@ -2651,10 +2910,12 @@ static void draft_rows(GpuCommandBuffer *c, State *const *st, const int *pos,
 static const uint16_t *image_row(int pos);
 
 static void embed_read(const int *tokens, int m, int row, int pos) {
-  int64_t *t = memory_host_alloc_required(work_slot, m * 8);
+  int64_t stack_t[FEW];
+  int64_t *t =
+      m <= FEW ? stack_t : memory_host_alloc_required(work_slot, (size_t)m * 8);
   for (int i = 0; i < m; i++) t[i] = tokens[i] < 0 ? IMAGE_TOKEN : tokens[i];
   io_read_rows(embed_t.fd, embed_t.off, DIM * 2, t, m, EROW.ptr);
-  memory_host_free(work_slot, t);
+  if (m > FEW) memory_host_free(work_slot, t);
   for (int i = 0; i < m;
        i++) {  // layer 0 collapses the identical streams with (1, 0, 0, 0)
     if (tokens[i] < 0)
@@ -2756,6 +3017,85 @@ static GpuCommandBuffer front_ahead(const Batch *b, int l, uint64_t *signal) {
   return front;
 }
 
+// Encodes one full backbone layer (front + GPU-side resident routed experts)
+// into the open command buffer with zero CPU-GPU synchronization.
+static void encode_fast_layer(GpuCommandBuffer *c, const Batch *b, int l) {
+  if (l == 0) embed_encode(c, b->m, b->row);
+  if (l == 1 || l == 14) engram(c, b, l);
+  capture(c, b, l, 1, 1);
+  attention(c, b, l);
+  ffn_front(c, b, l);
+  shared_expert(c, b->m, &L[l]);
+  size_t eo = (size_t)l * ETAB_STRIDE;
+  size_t addr_off = (size_t)l * EXPERTS * sizeof(LayerExpertAddr);
+  size_t rt_off = (size_t)l * FEW * 16 * sizeof(int);
+  if (b->m == 1) {
+    uint32_t topk = TOPK;
+    gpu_select_kernel(c, K_resolve_experts_row);
+    gpu_bind_buffer(c, 0, &RT, 0);
+    gpu_bind_buffer(c, 1, &LAYER_ADDRS, addr_off);
+    gpu_bind_buffer(c, 2, &ETAB, eo);
+    gpu_bind_buffer(c, 3, &FAST_RT, rt_off);
+    gpu_copy_bytes(c, 4, &topk, sizeof topk);
+    gpu_run_kernel(c, 1, 1, 1, 32, 1, 1);
+    experts_go(c, l, 0, eo, mf_off(b), hs_off(b), 0);
+  } else {
+    size_t ind_off = (size_t)l * 6 * sizeof(uint32_t);
+    int gg = gk[l].up_g != 0;
+    ResolveParams rp = {(uint32_t)b->m, TOPK, EXPERTS,     INTER / 32,
+                        DIM / 32,       1u,   gg ? 4u : 1u};
+    gpu_select_kernel(c, K_resolve_expert_groups);
+    gpu_bind_buffer(c, 0, &RT, 0);
+    gpu_bind_buffer(c, 1, &LAYER_ADDRS, addr_off);
+    gpu_bind_buffer(c, 2, &ETAB, eo);
+    gpu_bind_buffer(c, 3, &INDIRECT, ind_off);
+    gpu_bind_buffer(c, 4, &FAST_RT, rt_off);
+    gpu_copy_bytes(c, 5, &rp, sizeof rp);
+    gpu_run_kernel(c, 1, 1, 1, 32, 1, 1);
+    uint32_t topk = TOPK;
+    gpu_select_kernel(c, gg ? gk[l].up_g : K_moe_up_g);
+    gpu_bind_buffer(c, 0, &ETAB, eo);
+    gpu_bind_buffer(c, 1, &XQ, 0);
+    gpu_bind_buffer(c, 2, &MH, 0);
+    gpu_copy_bytes(c, 3, &topk, sizeof topk);
+    gpu_run_kernel_indirect(c, &INDIRECT, ind_off, 256, 1, 1);
+    gpu_select_kernel(c, gg ? gk[l].down_g : K_moe_down_g);
+    gpu_bind_buffer(c, 0, &ETAB, eo);
+    gpu_bind_buffer(c, 1, &MH, 0);
+    gpu_bind_buffer(c, 2, &PARTS, 0);
+    gpu_copy_bytes(c, 3, &topk, sizeof topk);
+    gpu_run_kernel_indirect(c, &INDIRECT, ind_off + 3 * sizeof(uint32_t), 256,
+                            1, 1);
+    experts_sum_m(c, b->m, mf_off(b), hs_off(b), TOPK, &MF, &HS);
+  }
+}
+
+// Credits expert cache usage and updates live routing telemetry after a
+// zero-sync resident decode/verify step completes on the GPU.
+static void record_fast_stats(const Batch *b) {
+  int m = b->m;
+  for (int l = 0; l < LAYERS; l++) {
+    const int *rt = (const int *)FAST_RT.ptr + (size_t)l * FEW * 16;
+    char used[EXPERTS] = {0};
+    int need[EXPERTS], nn = 0;
+    for (int r = 0; r < m; r++)
+      for (int k = 0; k < TOPK; k++) {
+        int e = rt[r * 16 + k];
+        used[e] = 1;
+        expert_stats()->row_own++;
+        if (b->row + r < FEW) {
+          route_id[b->row + r][l][k] = (uint16_t)e;
+          route_from[b->row + r][l][k] = 0;
+          route_step[b->row + r][l] = route_steps;
+        }
+      }
+    for (int e = 0; e < EXPERTS; e++)
+      if (used[e]) need[nn++] = e;
+    expert_stats()->row_unique += nn;
+    expert_store_count_use(experts_store, l, need, nn);
+  }
+}
+
 // m rows at positions pos..: one token, or a token and its drafts.
 static void step_rows(GpuCommandBuffer *c, const int *tokens, int m, int pos) {
   for (int i = 0; i < m; i++)
@@ -2784,21 +3124,64 @@ static void step_rows(GpuCommandBuffer *c, const int *tokens, int m, int pos) {
   phase_s[0] += now() - ts;
   Batch b = {m, pos, 0};
   int ahead = opt.dump_fd < 0;
+  ts = now();
+  expert_store_age_and_resize(experts_store);
+  phase_s[5] += now() - ts;
+  int can_fast =
+      opt.deepseek.substitute <= 0 && opt.routes_fd < 0 && opt.dump_fd < 0;
+  int all_fast = can_fast;
+  uint64_t fast_gen[LAYERS] = {0};
+  for (int l = 0; l < LAYERS; l++) {
+    step_layer_fast[l] =
+        (uint8_t)(can_fast && expert_store_layer_is_reachable(experts_store, l,
+                                                              &fast_gen[l]));
+    if (!step_layer_fast[l]) all_fast = 0;
+  }
+  if (all_fast) {
+    double te = now();
+    for (int l = 0; l < LAYERS; l++) {
+      refresh_layer_addrs(l, fast_gen[l]);
+      hold_layer_if_needed(l);
+    }
+    *c = gpu_begin(gpu);
+    encode_fast_layer(c, &b, 0);
+    model_commit(c);
+    double tw = now();
+    pass_wait_group(rr.read[0]);
+    phase_s[0] += now() - tw;
+    *c = gpu_begin(gpu);
+    for (int l = 1; l < 14; l++) encode_fast_layer(c, &b, l);
+    model_commit(c);
+    tw = now();
+    pass_wait_group(rr.read[1]);
+    phase_s[0] += now() - tw;
+    *c = gpu_begin(gpu);
+    for (int l = 14; l < LAYERS; l++) encode_fast_layer(c, &b, l);
+    hc_pre_norm(c, m, &HS, 0, &MF, 0, &final_norm);
+    head_out(c, m, &logits);
+    if (opt.draft && !verifying) draft_encode_step(c, m, pos);
+    model_commit(c);
+    phase_s[4] += now() - te;
+    double ta = now();
+    model_sync();
+    record_fast_stats(&b);
+    held_release();
+    phase_s[1] += now() - ta;
+    memset(step_layer_fast, 0, sizeof step_layer_fast);
+    for (int e = 0; e < 2; e++) threads_group_free(rr.read[e]);
+    rows_end(&rr);
+    return;
+  }
   // The next layer's front is encoded while the current front runs, and
   // joins the queue right after this layer's experts: no gap between them.
   uint64_t sig = layer_front(c, &b, 0), next = 0;
-  ts = now();
-  expert_store_age_and_resize(
-      experts_store);  // no slot is in use between tokens; layer 0's
-                       // front uses none
-  phase_s[5] += now() - ts;
   for (int l = 0; l < LAYERS; l++) {
     GpuCommandBuffer front = ahead && l + 1 < LAYERS
                                  ? front_ahead(&b, l + 1, &next)
                                  : (GpuCommandBuffer){0};
     double t0 = now();
-    if (full_ahead(
-            m)) {  // the residual's predictions, signaled before the attention
+    if (need_residual_pred(
+            m, l)) {  // the residual's predictions, signaled before attention
       int keep[FEW * KEEP], first[FEW * AHEAD], nk = 0, nf = 0;
       const int *pc = (const int *)PC.ptr;
       model_wait_signal(sig - 1);
@@ -2824,6 +3207,7 @@ static void step_rows(GpuCommandBuffer *c, const int *tokens, int m, int pos) {
     if (l == LAYERS - 1) {
       hc_pre_norm(c, m, &HS, 0, &MF, 0, &final_norm);
       head_out(c, m, &logits);
+      if (opt.draft && !verifying) draft_encode_step(c, m, pos);
     }
     model_commit(c);
     if (l == 0 || l == 13) {  // the next front reads the table's rows
@@ -2851,6 +3235,7 @@ static void step_rows(GpuCommandBuffer *c, const int *tokens, int m, int pos) {
   model_sync();
   held_release();
   phase_s[1] += now() - ta;
+  memset(step_layer_fast, 0, sizeof step_layer_fast);
   for (int e = 0; e < 2; e++) threads_group_free(rr.read[e]);
   rows_end(&rr);
 }
@@ -3346,7 +3731,6 @@ static const float *forward(GpuCommandBuffer *c, const int *tokens, int n,
     } else {
       for (int i = done; i < done + k; i++) {
         step(c, tokens + i, 1, pos + i);
-        if (opt.draft) draft_keys(c, 1, pos + i);
         forward_info.chunks++, forward_info.decoder_tokens++;
         forward_info.decoder_row_layers += LAYERS - 21;
       }
@@ -3690,67 +4074,63 @@ static void draft_stage(GpuCommandBuffer *c, int d, int pos) {
   linear(c, &y->gate, m, &X, 0, DIM, &GL, 0, DRAFT_EXPERTS, 0);
   route_top(c, m, &(Routing){&GL, 0, y, &RT, 0, DRAFT_TOPK, 16, 1}, 1, 0);
   shared_expert(c, m, y);
+  size_t eo = (size_t)(2 * LAYERS + d) * ETAB_STRIDE;
+  uint64_t stage_gen = 0;
+  if (opt.deepseek.substitute <= 0 &&
+      expert_store_layer_is_reachable(experts_store, LAYERS + d, &stage_gen)) {
+    refresh_layer_addrs(LAYERS + d, stage_gen);
+    hold_layer_if_needed(LAYERS + d);
+    size_t addr_off = (size_t)(LAYERS + d) * EXPERTS * sizeof(LayerExpertAddr);
+    size_t ind_off = (size_t)(LAYERS + d) * 6 * sizeof(uint32_t);
+    ResolveParams rp = {
+        (uint32_t)m, DRAFT_TOPK, DRAFT_EXPERTS, INTER / 32, DIM / 32, 0u, 1u};
+    gpu_select_kernel(c, K_resolve_expert_groups);
+    gpu_bind_buffer(c, 0, &RT, 0);
+    gpu_bind_buffer(c, 1, &LAYER_ADDRS, addr_off);
+    gpu_bind_buffer(c, 2, &ETAB, eo);
+    gpu_bind_buffer(c, 3, &INDIRECT, ind_off);
+    gpu_bind_buffer(c, 4, &FAST_RT, 0);
+    gpu_copy_bytes(c, 5, &rp, sizeof rp);
+    gpu_run_kernel(c, 1, 1, 1, 32, 1, 1);
+    uint32_t topk = DRAFT_TOPK;
+    gpu_select_kernel(c, K_moe_up_g);
+    gpu_bind_buffer(c, 0, &ETAB, eo);
+    gpu_bind_buffer(c, 1, &XQ, 0);
+    gpu_bind_buffer(c, 2, &MH, 0);
+    gpu_copy_bytes(c, 3, &topk, sizeof topk);
+    gpu_run_kernel_indirect(c, &INDIRECT, ind_off, 256, 1, 1);
+    gpu_select_kernel(c, K_moe_down_g);
+    gpu_bind_buffer(c, 0, &ETAB, eo);
+    gpu_bind_buffer(c, 1, &MH, 0);
+    gpu_bind_buffer(c, 2, &PARTS, 0);
+    gpu_copy_bytes(c, 3, &topk, sizeof topk);
+    gpu_run_kernel_indirect(c, &INDIRECT, ind_off + 3 * sizeof(uint32_t), 256,
+                            1, 1);
+    experts_sum_m(c, m, 0, 0, DRAFT_TOPK, &DMF, &DHS);
+    return;
+  }
   model_commit(c);
   model_sync();
-  int idx[BLOCK][DRAFT_TOPK], need[BLOCK * DRAFT_TOPK], nn = 0;
-  float wts[BLOCK][DRAFT_TOPK];
-  for (int r = 0; r < m;
-       r++) {  // each row's experts in expert order, as the reference sums them
-    memcpy(idx[r], (int *)RT.ptr + r * 16, sizeof idx[r]);
-    memcpy(wts[r], (float *)RT.ptr + r * 16 + 8, sizeof wts[r]);
+  int need[BLOCK * DRAFT_TOPK], nn = 0;
+  int *rt = (int *)RT.ptr;
+  float *rw = (float *)RT.ptr;
+  for (int r = 0; r < m; r++) {
     if (opt.deepseek.substitute > 0)
       expert_stats()->substituted += substitute(
           LAYERS + d, &D[d], (const float *)GL.ptr + (size_t)r * DRAFT_EXPERTS,
-          DRAFT_EXPERTS, idx[r], wts[r], DRAFT_TOPK, 0, 0);
-    for (int i = 1; i < DRAFT_TOPK; i++)
-      for (int j = i; j > 0 && idx[r][j - 1] > idx[r][j]; j--) {
-        int t = idx[r][j];
-        idx[r][j] = idx[r][j - 1], idx[r][j - 1] = t;
-        float u = wts[r][j];
-        wts[r][j] = wts[r][j - 1], wts[r][j - 1] = u;
-      }
+          DRAFT_EXPERTS, rt + r * 16, rw + r * 16 + 8, DRAFT_TOPK, 0, 0);
     for (int k = 0; k < DRAFT_TOPK; k++) {
-      int i = 0;
-      while (i < nn && need[i] != idx[r][k]) i++;
-      if (i == nn) need[nn++] = idx[r][k];
+      int e = rt[r * 16 + k], i = 0;
+      while (i < nn && need[i] != e) i++;
+      if (i == nn) need[nn++] = e;
     }
   }
   expert_store_read_and_wait(experts_store, LAYERS + d, need, nn);
   *c = gpu_begin(gpu);
-  for (int r = 0; r < m; r++) {
-    size_t eo = (size_t)(LAYERS * FEW + d * BLOCK + r) * 256;
-    ExpertRef *ref = (ExpertRef *)(ETAB.ptr + eo);
-    for (int k = 0; k < DRAFT_TOPK; k++) {
-      uint32_t at[EXPERT_STORE_PARTS];
-      int fresh;
-      const Buf *b = expert_store_get_buffer(experts_store, LAYERS + d,
-                                             idx[r][k], at, &fresh);
-      ref[k] = (ExpertRef){
-          {b->address + at[0], b->address + at[1], b->address + at[2]},
-          wts[r][k],
-          0};
-      if (fresh) gpu_declare_read(c, b);
-    }
-    gpu_select_kernel(c, K_moe_up);
-    gpu_bind_buffer(c, 0, &ETAB, eo),
-        gpu_bind_buffer(c, 1, &XQ, (size_t)r * DIM * 4),
-        gpu_bind_buffer(c, 2, &MH, (size_t)r * DRAFT_TOPK * INTER * 4);
-    gpu_run_kernel(c, INTER / 32, DRAFT_TOPK, 1, 256, 1, 1);
-  }
-  for (int r = 0; r < m; r++) {
-    n = DRAFT_TOPK;
-    gpu_select_kernel(c, K_moe_down);
-    gpu_bind_buffer(c, 0, &ETAB, (size_t)(LAYERS * FEW + d * BLOCK + r) * 256),
-        gpu_bind_buffer(c, 1, &MH, (size_t)r * DRAFT_TOPK * INTER * 4);
-    gpu_bind_buffer(c, 2, &SHO, (size_t)r * DIM * 4),
-        gpu_bind_buffer(c, 3, &DMF, (size_t)r * MIX * 4);
-    gpu_bind_buffer(c, 4, &H1, (size_t)r * HC * DIM * STREAM_BYTES),
-        gpu_bind_buffer(c, 5, &DHS, (size_t)r * HC * DIM * STREAM_BYTES),
-        gpu_copy_bytes(c, 6, &n, 4);
-    uint32_t pm = 0;
-    gpu_copy_bytes(c, 7, &pm, 4), gpu_bind_buffer(c, 8, &PARTS, 0);
-    gpu_run_kernel(c, DIM / 4, 1, 1, 32 * DRAFT_TOPK, 1, 1);
-  }
+  int ng =
+      build_expert_groups(c, LAYERS + d, eo, m, DRAFT_TOPK, rt, rw, NULL, 0);
+  experts_go_grouped(c, LAYERS + d, eo, ng, DRAFT_TOPK);
+  experts_sum_m(c, m, 0, 0, DRAFT_TOPK, &DMF, &DHS);
 }
 
 // The rows are the token at pos and the noise token; after the stages, each
@@ -3795,6 +4175,7 @@ void deepseek_propose_drafts(int token, int pos, int *drafts, int n) {
     gpu_run_kernel(&cmd, 1, 1, 1, 1024, 1, 1);
   }
   model_commit(&cmd), model_sync();
+  held_release();
   memcpy(drafts, (int *)DTOK.ptr + 1, n * sizeof *drafts);
   phase_s[6] += now() - t0;
 }
@@ -4357,7 +4738,6 @@ const float *deepseek_decode_rows(State **st, const int *tokens, const int *pos,
   nrows = m;
   step(&cmd, tokens, m, pos[0]);
   nrows = 0;
-  if (opt.draft) draft_rows(&cmd, st, pos, m);
   history = active->history;
   return (const float *)logits.ptr;
 }
@@ -4865,6 +5245,8 @@ static const PassVariable pass_own[] = {
     V(nimgs),
     V(imgs),
     V(held),
+    V(held_layers),
+    V(step_layer_fast),
     V(HS),
     V(MF),
     V(SEL),
@@ -4883,6 +5265,8 @@ static const PassVariable pass_own[] = {
     V(ETAB),
     V(ATGT),
     V(KWTGT),
+    V(FAST_RT),
+    V(INDIRECT),
     V(PARTS),
     V(logits),
     V(EROW),
@@ -4928,8 +5312,9 @@ Pass *deepseek_pass_new(void (*body)(void *), void *argument) {
 }
 
 static Buf *const pass_fixed_buffers[] = {
-    &PC,  &GPR, &ETAB, &ATGT, &KWTGT, &PARTS, &logits, &MAINH, &MXA,
-    &MXN, &MXQ, &DHS,  &DMF,  &BLK,   &DSEL,  &DLOG,   &DTOK,  &DEROW};
+    &PC,    &GPR,    &ETAB,  &ATGT, &KWTGT, &FAST_RT, &INDIRECT,
+    &PARTS, &logits, &MAINH, &MXA,  &MXN,   &MXQ,     &DHS,
+    &DMF,   &BLK,    &DSEL,  &DLOG, &DTOK,  &DEROW};
 static Buf *const pass_request_buffers[] = {&HS,    &MF,    &SEL,   &CAND, &IMG,
                                             &EC[0], &EC[1], &ES[0], &ES[1]};
 
@@ -4943,7 +5328,8 @@ void deepseek_pass_begin(void) {
   expert_store_set_prompt_layer(experts_store, -1);
   active = &parked, history = parked.history;
   memset(history, 0, sizeof active->history);
-  held.n = 0, nrows = 0, request_rows = 0, pass_work_rows = 0;
+  held.n = 0, held_layers = 0, nrows = 0, request_rows = 0, pass_work_rows = 0;
+  memset(step_layer_fast, 0, sizeof step_layer_fast);
   for (size_t i = 0;
        i < sizeof pass_request_buffers / sizeof *pass_request_buffers; i++)
     *pass_request_buffers[i] = (Buf){0};
