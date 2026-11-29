@@ -1442,7 +1442,6 @@ impl SettingsWindow {
             .w(px(MODEL_LIST_WIDTH))
             .overflow_y_scroll()
             .track_scroll(&scroll)
-            .mr(-theme::GAP)
             .pr(theme::GAP)
             .flex()
             .flex_col()
@@ -1644,12 +1643,16 @@ impl Render for SettingsWindow {
                     .flex_1()
                     .min_h_0()
                     .flex()
+                    // The list keeps its scroll bar in its own right
+                    // padding, so the box adds none there. The box takes the
+                    // list's width: Taffy would measure a list with a negative
+                    // margin as no width.
                     .child(
                         div()
                             .flex_none()
                             .flex()
-                            .p(theme::MARGIN)
-                            .pr(theme::GAP)
+                            .pl(theme::MARGIN)
+                            .py(theme::MARGIN)
                             .border_r_1()
                             .border_color(rgba(theme::HAIRLINE))
                             .child(self.render_model_list(cx)),
@@ -1952,6 +1955,44 @@ mod tests {
         assert!(
             matches!(rows, Some(Ok(count)) if count > 0),
             "the Settings window did not open with rows"
+        );
+    }
+
+    /// The Models page's list keeps its width at the page's left, and the
+    /// chosen model's settings start right of it.
+    #[gpui::test]
+    fn the_model_list_stands_left_of_the_settings(cx: &mut gpui::TestAppContext) {
+        let folder =
+            std::env::temp_dir().join(format!("eremite-model-list-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("server.json");
+        std::fs::write(&path, "{}").unwrap();
+        let models = r#"{"models": [{"model": "/m/a"}, {"model": "/m/b"}]}"#;
+        std::fs::write(folder.join(MODELS_FILE), models).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let main = gpui::WeakEntity::new_invalid();
+            let mut view = SettingsWindow::new(path.clone(), main, window, cx);
+            view.page = SettingsPage::Models;
+            view
+        });
+        // The rows come once the window is open: draw the page with them.
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let shown = PAGES
+            .iter()
+            .position(|&page| page == SettingsPage::Models)
+            .expect("the Models page");
+        let key = format!("settings-view-{shown}");
+        let list = cx.update(|_, cx| keep_scroll_handle("settings-models", cx).bounds());
+        let column = cx.update(|_, cx| keep_scroll_handle(key, cx).bounds());
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(list.size.width, px(MODEL_LIST_WIDTH));
+        assert!(
+            list.right() <= column.left(),
+            "the list ends at {:?}, the settings start at {:?}",
+            list.right(),
+            column.left()
         );
     }
 }
