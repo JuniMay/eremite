@@ -238,60 +238,6 @@ kernel void mv_bf16(device const ushort *w [[buffer(0)]], device const float *x 
 // row's sums are those mv_fp8 and mv_bf16 make for it alone.
 struct MVM { MV mv; uint m, lda, ldy; };
 
-inline void mvm_store(thread float4 *acc, threadgroup float4 (*part)[8], device float *y, constant MVM &p,
-                      uint n, uint ldy, uint row, uint sg, uint lane) {
-  for (uint j = 0; j < p.m; j++) {
-    acc[j] = float4(simd_sum(acc[j].x), simd_sum(acc[j].y), simd_sum(acc[j].z), simd_sum(acc[j].w));
-    if (p.mv.split > 1 && lane == 0) part[j][sg] = acc[j];
-  }
-  if (p.mv.split > 1) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg % p.mv.split) return;
-    for (uint j = 0; j < p.m; j++)
-      for (uint i = 1; i < p.mv.split; i++) acc[j] += part[j][sg + i];
-  }
-  if (lane < 4 && row < n)
-    for (uint j = 0; j < p.m; j++) y[j * ldy + row + lane] = p.mv.round ? bf(acc[j][lane]) : acc[j][lane];
-}
-
-template <uint N>
-kernel void mvm_fp8(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
-                    device const float *x [[buffer(2)]], device float *y [[buffer(3)]],
-                    constant MVM &p [[buffer(4)]], device const uchar *w1 [[buffer(5)]],
-                    device const uchar *s1 [[buffer(6)]], device float *y1 [[buffer(7)]],
-                    device const uchar *w2 [[buffer(8)]], device const uchar *s2 [[buffer(9)]],
-                    device float *y2 [[buffer(10)]], constant uint2 *rows [[buffer(11)]],
-                    uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                    uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float4 part[8][8];
-  if (N > 1 && g.y) w = g.y == 1 ? w1 : w2, s = g.y == 1 ? s1 : s2, y = g.y == 1 ? y1 : y2;
-  uint tg = g.x, n = N > 1 ? rows[g.y].x : p.mv.n, ldy = N > 1 ? rows[g.y].y : p.ldy;
-  uint row = (tg * (8 / p.mv.split) + sg / p.mv.split) * 4, chunks = p.mv.k / 16;
-  float4 acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  if (row < n) {
-    device const uint4 *wr = (device const uint4 *)(w + (ulong)row * p.mv.k);
-    device const uchar *sr = s + (row / 32) * (p.mv.k / 32);
-    x += (row / p.mv.group_rows) * p.mv.group_k;
-    for (uint c = (sg % p.mv.split) * 32 + lane; c < chunks; c += 32 * p.mv.split) {
-      float sc = e8m0(sr[c / 2]) * 256.0f;
-      float4 a[4][4];
-      for (uint r = 0; r < 4; r++) {
-        uint4 q = wr[r * chunks + c];
-        a[r][0] = fp8x4(q.x), a[r][1] = fp8x4(q.y), a[r][2] = fp8x4(q.z), a[r][3] = fp8x4(q.w);
-      }
-      for (uint j = 0; j < p.m; j++) {
-        device const float4 *xr = (device const float4 *)(x + j * p.lda);
-        float4 x0 = xr[4 * c], x1 = xr[4 * c + 1], x2 = xr[4 * c + 2], x3 = xr[4 * c + 3];
-        for (uint r = 0; r < 4; r++) {
-          float4 d = a[r][0] * x0 + a[r][1] * x1 + a[r][2] * x2 + a[r][3] * x3;
-          acc[j][r] += (d.x + d.y + d.z + d.w) * sc;
-        }
-      }
-    }
-  }
-  mvm_store(acc, part, y, p, n, ldy, row, sg, lane);
-}
-
 // Reduces and stores one batch row j from a register accumulator without
 // dynamic array indexing so the compiler keeps all row accumulators in registers.
 inline void mvm_reduce_row(thread float4 &a, uint j, threadgroup float4 (*part)[8],
@@ -308,6 +254,199 @@ inline void mvm_emit_row(float4 a, uint j, threadgroup float4 (*part)[8],
   }
   if (lane < 4u && row < n)
     y[(ulong)j * ldy + row + lane] = p.mv.round ? bf(a[lane]) : a[lane];
+}
+
+template <uint N>
+kernel void mvm_fp8(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
+                    device const float *x [[buffer(2)]], device float *y [[buffer(3)]],
+                    constant MVM &p [[buffer(4)]], device const uchar *w1 [[buffer(5)]],
+                    device const uchar *s1 [[buffer(6)]], device float *y1 [[buffer(7)]],
+                    device const uchar *w2 [[buffer(8)]], device const uchar *s2 [[buffer(9)]],
+                    device float *y2 [[buffer(10)]], constant uint2 *rows [[buffer(11)]],
+                    uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float4 part[4][8];
+  if (N > 1 && g.y) w = g.y == 1 ? w1 : w2, s = g.y == 1 ? s1 : s2, y = g.y == 1 ? y1 : y2;
+  uint tg = g.x, n = N > 1 ? rows[g.y].x : p.mv.n, ldy = N > 1 ? rows[g.y].y : p.ldy;
+  uint row = (tg * (8 / p.mv.split) + sg / p.mv.split) * 4, chunks = p.mv.k / 16;
+  uint c_start = (sg % p.mv.split) * 32 + lane;
+  uint c_step = 32 * p.mv.split;
+  device const uint4 *wr = (device const uint4 *)(w + (ulong)row * p.mv.k);
+  device const uchar *sr = s + (row / 32) * (p.mv.k / 32);
+  x += (row / p.mv.group_rows) * p.mv.group_k;
+
+#define MVM_FP8_ROW_ACC(xr_ptr, av)                                                             \
+  {                                                                                             \
+    float4 d = w0 * (xr_ptr)[4u * c] + w1v * (xr_ptr)[4u * c + 1u] +                            \
+               w2v * (xr_ptr)[4u * c + 2u] + w3v * (xr_ptr)[4u * c + 3u];                       \
+    av[r] += (d.x + d.y + d.z + d.w) * sc;                                                      \
+  }
+
+  if (p.m <= 2u) {
+    float4 a0 = 0, a1 = 0;
+    if (row < n) {
+      device const float4 *xr0 = (device const float4 *)x;
+      device const float4 *xr1 = (device const float4 *)(x + p.lda);
+      for (uint c = c_start; c < chunks; c += c_step) {
+        uint4 q[4];
+#pragma unroll
+        for (uint r = 0; r < 4; r++) q[r] = wr[r * chunks + c];
+        float sc = e8m0(sr[c / 2]) * 256.0f;
+        float4 x00 = xr0[4u * c], x01 = xr0[4u * c + 1u], x02 = xr0[4u * c + 2u], x03 = xr0[4u * c + 3u];
+        float4 x10 = 0, x11 = 0, x12 = 0, x13 = 0;
+        if (p.m > 1u) {
+          x10 = xr1[4u * c], x11 = xr1[4u * c + 1u], x12 = xr1[4u * c + 2u], x13 = xr1[4u * c + 3u];
+        }
+#pragma unroll
+        for (uint r = 0; r < 4; r++) {
+          float4 w0 = fp8x4(q[r].x), w1v = fp8x4(q[r].y), w2v = fp8x4(q[r].z), w3v = fp8x4(q[r].w);
+          float4 d0 = w0 * x00 + w1v * x01 + w2v * x02 + w3v * x03;
+          a0[r] += (d0.x + d0.y + d0.z + d0.w) * sc;
+          if (p.m > 1u) {
+            float4 d1 = w0 * x10 + w1v * x11 + w2v * x12 + w3v * x13;
+            a1[r] += (d1.x + d1.y + d1.z + d1.w) * sc;
+          }
+        }
+      }
+    }
+    mvm_reduce_row(a0, 0u, part, p.mv.split, sg, lane);
+    if (p.m > 1u) mvm_reduce_row(a1, 1u, part, p.mv.split, sg, lane);
+    if (p.mv.split > 1u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg % p.mv.split) return;
+    }
+    mvm_emit_row(a0, 0u, part, y, p, n, ldy, row, sg, lane);
+    if (p.m > 1u) mvm_emit_row(a1, 1u, part, y, p, n, ldy, row, sg, lane);
+    return;
+  }
+
+  float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+  if (row < n) {
+    device const float4 *xr0 = (device const float4 *)x;
+    device const float4 *xr1 = (device const float4 *)(x + p.lda);
+    device const float4 *xr2 = (device const float4 *)(x + 2ul * p.lda);
+    device const float4 *xr3 = (device const float4 *)(x + 3ul * p.lda);
+    for (uint c = c_start; c < chunks; c += c_step) {
+      uint4 q[4];
+#pragma unroll
+      for (uint r = 0; r < 4; r++) q[r] = wr[r * chunks + c];
+      float sc = e8m0(sr[c / 2]) * 256.0f;
+#pragma unroll
+      for (uint r = 0; r < 4; r++) {
+        float4 w0 = fp8x4(q[r].x), w1v = fp8x4(q[r].y), w2v = fp8x4(q[r].z), w3v = fp8x4(q[r].w);
+        MVM_FP8_ROW_ACC(xr0, a0);
+        MVM_FP8_ROW_ACC(xr1, a1);
+        MVM_FP8_ROW_ACC(xr2, a2);
+        if (p.m > 3u) MVM_FP8_ROW_ACC(xr3, a3);
+      }
+    }
+  }
+  mvm_reduce_row(a0, 0u, part, p.mv.split, sg, lane);
+  mvm_reduce_row(a1, 1u, part, p.mv.split, sg, lane);
+  mvm_reduce_row(a2, 2u, part, p.mv.split, sg, lane);
+  if (p.m > 3u) mvm_reduce_row(a3, 3u, part, p.mv.split, sg, lane);
+  if (p.mv.split > 1u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg % p.mv.split) return;
+  }
+  mvm_emit_row(a0, 0u, part, y, p, n, ldy, row, sg, lane);
+  mvm_emit_row(a1, 1u, part, y, p, n, ldy, row, sg, lane);
+  mvm_emit_row(a2, 2u, part, y, p, n, ldy, row, sg, lane);
+  if (p.m > 3u) mvm_emit_row(a3, 3u, part, y, p, n, ldy, row, sg, lane);
+#undef MVM_FP8_ROW_ACC
+}
+
+inline void mvm_reduce_row2(thread float2 &a, uint j, threadgroup float2 (*part)[8],
+                            uint split, uint sg, uint lane) {
+  a = float2(simd_sum(a.x), simd_sum(a.y));
+  if (split > 1u && lane == 0u) part[j][sg] = a;
+}
+
+inline void mvm_emit_row2(float2 a, uint j, threadgroup float2 (*part)[8],
+                          device float *y, constant MVM &p, uint n, uint ldy,
+                          uint row, uint sg, uint lane) {
+  if (p.mv.split > 1u) {
+    for (uint i = 1u; i < p.mv.split; i++) a += part[j][sg + i];
+  }
+  if (lane < 2u && row < n)
+    y[(ulong)j * ldy + row + lane] = p.mv.round ? bf(a[lane]) : a[lane];
+}
+
+// FP8 multi-row kernel for 5..8 batch rows: 2 output rows per simdgroup keeps
+// all 8 accumulators and decoded weights inside the register budget without spilling.
+template <uint N>
+kernel void mvm_fp8_8(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
+                      device const float *x [[buffer(2)]], device float *y [[buffer(3)]],
+                      constant MVM &p [[buffer(4)]], device const uchar *w1 [[buffer(5)]],
+                      device const uchar *s1 [[buffer(6)]], device float *y1 [[buffer(7)]],
+                      device const uchar *w2 [[buffer(8)]], device const uchar *s2 [[buffer(9)]],
+                      device float *y2 [[buffer(10)]], constant uint2 *rows [[buffer(11)]],
+                      uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float2 part[8][8];
+  if (N > 1 && g.y) w = g.y == 1 ? w1 : w2, s = g.y == 1 ? s1 : s2, y = g.y == 1 ? y1 : y2;
+  uint tg = g.x, n = N > 1 ? rows[g.y].x : p.mv.n, ldy = N > 1 ? rows[g.y].y : p.ldy;
+  uint row = (tg * (8 / p.mv.split) + sg / p.mv.split) * 2, chunks = p.mv.k / 16;
+  uint c_start = (sg % p.mv.split) * 32 + lane;
+  uint c_step = 32 * p.mv.split;
+  float2 a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+  if (row < n) {
+    device const uint4 *wr = (device const uint4 *)(w + (ulong)row * p.mv.k);
+    device const uchar *sr = s + (row / 32) * (p.mv.k / 32);
+    x += (row / p.mv.group_rows) * p.mv.group_k;
+    device const float4 *xr0 = (device const float4 *)x;
+    device const float4 *xr1 = (device const float4 *)(x + p.lda);
+    device const float4 *xr2 = (device const float4 *)(x + 2ul * p.lda);
+    device const float4 *xr3 = (device const float4 *)(x + 3ul * p.lda);
+    device const float4 *xr4 = (device const float4 *)(x + 4ul * p.lda);
+    device const float4 *xr5 = (device const float4 *)(x + 5ul * p.lda);
+    device const float4 *xr6 = (device const float4 *)(x + 6ul * p.lda);
+    device const float4 *xr7 = (device const float4 *)(x + 7ul * p.lda);
+    for (uint c = c_start; c < chunks; c += c_step) {
+      uint4 q0 = wr[c], q1 = wr[chunks + c];
+      float sc = e8m0(sr[c / 2]) * 256.0f;
+      float4 w00 = fp8x4(q0.x), w01 = fp8x4(q0.y), w02 = fp8x4(q0.z), w03 = fp8x4(q0.w);
+      float4 w10 = fp8x4(q1.x), w11 = fp8x4(q1.y), w12 = fp8x4(q1.z), w13 = fp8x4(q1.w);
+#define MVM_FP8_2R(xr_ptr, av)                                                                  \
+  {                                                                                             \
+    float4 x0 = (xr_ptr)[4u * c], x1 = (xr_ptr)[4u * c + 1u],                                   \
+           x2 = (xr_ptr)[4u * c + 2u], x3 = (xr_ptr)[4u * c + 3u];                              \
+    float4 d0 = w00 * x0 + w01 * x1 + w02 * x2 + w03 * x3;                                      \
+    float4 d1 = w10 * x0 + w11 * x1 + w12 * x2 + w13 * x3;                                      \
+    (av).x += (d0.x + d0.y + d0.z + d0.w) * sc;                                                 \
+    (av).y += (d1.x + d1.y + d1.z + d1.w) * sc;                                                 \
+  }
+      MVM_FP8_2R(xr0, a0);
+      MVM_FP8_2R(xr1, a1);
+      MVM_FP8_2R(xr2, a2);
+      MVM_FP8_2R(xr3, a3);
+      MVM_FP8_2R(xr4, a4);
+      if (p.m > 5u) MVM_FP8_2R(xr5, a5);
+      if (p.m > 6u) MVM_FP8_2R(xr6, a6);
+      if (p.m > 7u) MVM_FP8_2R(xr7, a7);
+#undef MVM_FP8_2R
+    }
+  }
+  mvm_reduce_row2(a0, 0u, part, p.mv.split, sg, lane);
+  mvm_reduce_row2(a1, 1u, part, p.mv.split, sg, lane);
+  mvm_reduce_row2(a2, 2u, part, p.mv.split, sg, lane);
+  mvm_reduce_row2(a3, 3u, part, p.mv.split, sg, lane);
+  mvm_reduce_row2(a4, 4u, part, p.mv.split, sg, lane);
+  if (p.m > 5u) mvm_reduce_row2(a5, 5u, part, p.mv.split, sg, lane);
+  if (p.m > 6u) mvm_reduce_row2(a6, 6u, part, p.mv.split, sg, lane);
+  if (p.m > 7u) mvm_reduce_row2(a7, 7u, part, p.mv.split, sg, lane);
+  if (p.mv.split > 1u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg % p.mv.split) return;
+  }
+  mvm_emit_row2(a0, 0u, part, y, p, n, ldy, row, sg, lane);
+  mvm_emit_row2(a1, 1u, part, y, p, n, ldy, row, sg, lane);
+  mvm_emit_row2(a2, 2u, part, y, p, n, ldy, row, sg, lane);
+  mvm_emit_row2(a3, 3u, part, y, p, n, ldy, row, sg, lane);
+  mvm_emit_row2(a4, 4u, part, y, p, n, ldy, row, sg, lane);
+  if (p.m > 5u) mvm_emit_row2(a5, 5u, part, y, p, n, ldy, row, sg, lane);
+  if (p.m > 6u) mvm_emit_row2(a6, 6u, part, y, p, n, ldy, row, sg, lane);
+  if (p.m > 7u) mvm_emit_row2(a7, 7u, part, y, p, n, ldy, row, sg, lane);
 }
 
 template <uint N>
@@ -372,17 +511,32 @@ kernel void mvm_bf16(device const ushort *w [[buffer(0)]], device const float *x
   if (p.m <= 4u) {
     float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
     if (row < n) {
+      device const float4 *xr0 = (device const float4 *)x;
+      device const float4 *xr1 = (device const float4 *)(x + p.lda);
+      device const float4 *xr2 = (device const float4 *)(x + 2ul * p.lda);
+      device const float4 *xr3 = (device const float4 *)(x + 3ul * p.lda);
       for (uint c = c_start; c < chunks; c += c_step) {
         uint4 q[4];
 #pragma unroll
         for (uint r = 0; r < 4; r++) q[r] = wr[r * chunks + c];
+        float4 x00 = xr0[2u * c], x01 = xr0[2u * c + 1u];
+        float4 x10 = xr1[2u * c], x11 = xr1[2u * c + 1u];
+        float4 x20 = xr2[2u * c], x21 = xr2[2u * c + 1u];
+        float4 x30 = (p.m > 3u) ? xr3[2u * c] : float4(0);
+        float4 x31 = (p.m > 3u) ? xr3[2u * c + 1u] : float4(0);
 #pragma unroll
         for (uint r = 0; r < 4; r++) {
           float4 w0 = bf16x4(q[r].xy), w1v = bf16x4(q[r].zw);
-          MVM_BF16_DOT(0u, a0);
-          MVM_BF16_DOT(1u, a1);
-          MVM_BF16_DOT(2u, a2);
-          if (p.m > 3u) MVM_BF16_DOT(3u, a3);
+          float4 d0 = w0 * x00 + w1v * x01;
+          a0[r] += d0.x + d0.y + d0.z + d0.w;
+          float4 d1 = w0 * x10 + w1v * x11;
+          a1[r] += d1.x + d1.y + d1.z + d1.w;
+          float4 d2 = w0 * x20 + w1v * x21;
+          a2[r] += d2.x + d2.y + d2.z + d2.w;
+          if (p.m > 3u) {
+            float4 d3 = w0 * x30 + w1v * x31;
+            a3[r] += d3.x + d3.y + d3.z + d3.w;
+          }
         }
       }
     }
@@ -403,21 +557,58 @@ kernel void mvm_bf16(device const ushort *w [[buffer(0)]], device const float *x
 
   float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
   if (row < n) {
+    device const float4 *xr0 = (device const float4 *)x;
+    device const float4 *xr1 = (device const float4 *)(x + p.lda);
+    device const float4 *xr2 = (device const float4 *)(x + 2ul * p.lda);
+    device const float4 *xr3 = (device const float4 *)(x + 3ul * p.lda);
+    device const float4 *xr4 = (device const float4 *)(x + 4ul * p.lda);
+    device const float4 *xr5 = (device const float4 *)(x + 5ul * p.lda);
+    device const float4 *xr6 = (device const float4 *)(x + 6ul * p.lda);
+    device const float4 *xr7 = (device const float4 *)(x + 7ul * p.lda);
     for (uint c = c_start; c < chunks; c += c_step) {
       uint4 q[4];
 #pragma unroll
       for (uint r = 0; r < 4; r++) q[r] = wr[r * chunks + c];
+      float4 x00 = xr0[2u * c], x01 = xr0[2u * c + 1u];
+      float4 x10 = xr1[2u * c], x11 = xr1[2u * c + 1u];
+      float4 x20 = xr2[2u * c], x21 = xr2[2u * c + 1u];
+      float4 x30 = xr3[2u * c], x31 = xr3[2u * c + 1u];
 #pragma unroll
       for (uint r = 0; r < 4; r++) {
         float4 w0 = bf16x4(q[r].xy), w1v = bf16x4(q[r].zw);
-        MVM_BF16_DOT(0u, a0);
-        MVM_BF16_DOT(1u, a1);
-        MVM_BF16_DOT(2u, a2);
-        MVM_BF16_DOT(3u, a3);
-        MVM_BF16_DOT(4u, a4);
-        if (p.m > 5u) MVM_BF16_DOT(5u, a5);
-        if (p.m > 6u) MVM_BF16_DOT(6u, a6);
-        if (p.m > 7u) MVM_BF16_DOT(7u, a7);
+        float4 d0 = w0 * x00 + w1v * x01;
+        a0[r] += d0.x + d0.y + d0.z + d0.w;
+        float4 d1 = w0 * x10 + w1v * x11;
+        a1[r] += d1.x + d1.y + d1.z + d1.w;
+        float4 d2 = w0 * x20 + w1v * x21;
+        a2[r] += d2.x + d2.y + d2.z + d2.w;
+        float4 d3 = w0 * x30 + w1v * x31;
+        a3[r] += d3.x + d3.y + d3.z + d3.w;
+      }
+      float4 x40 = xr4[2u * c], x41 = xr4[2u * c + 1u];
+      float4 x50 = (p.m > 5u) ? xr5[2u * c] : float4(0);
+      float4 x51 = (p.m > 5u) ? xr5[2u * c + 1u] : float4(0);
+      float4 x60 = (p.m > 6u) ? xr6[2u * c] : float4(0);
+      float4 x61 = (p.m > 6u) ? xr6[2u * c + 1u] : float4(0);
+      float4 x70 = (p.m > 7u) ? xr7[2u * c] : float4(0);
+      float4 x71 = (p.m > 7u) ? xr7[2u * c + 1u] : float4(0);
+#pragma unroll
+      for (uint r = 0; r < 4; r++) {
+        float4 w0 = bf16x4(q[r].xy), w1v = bf16x4(q[r].zw);
+        float4 d4 = w0 * x40 + w1v * x41;
+        a4[r] += d4.x + d4.y + d4.z + d4.w;
+        if (p.m > 5u) {
+          float4 d5 = w0 * x50 + w1v * x51;
+          a5[r] += d5.x + d5.y + d5.z + d5.w;
+        }
+        if (p.m > 6u) {
+          float4 d6 = w0 * x60 + w1v * x61;
+          a6[r] += d6.x + d6.y + d6.z + d6.w;
+        }
+        if (p.m > 7u) {
+          float4 d7 = w0 * x70 + w1v * x71;
+          a7[r] += d7.x + d7.y + d7.z + d7.w;
+        }
       }
     }
   }
@@ -452,6 +643,7 @@ kernel void mvm_bf16(device const ushort *w [[buffer(0)]], device const float *x
 MV_KERNELS(mv_fp8)
 MV_KERNELS(mv_bf16)
 MV_KERNELS(mvm_fp8)
+MV_KERNELS(mvm_fp8_8)
 MV_KERNELS(mvm_bf16)
 
 // ---- routed experts: MXFP4 codes and scales in cache slots ----

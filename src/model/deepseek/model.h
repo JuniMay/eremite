@@ -36,7 +36,7 @@ static constexpr int VERIFY_DRAFTS = 15;
 static constexpr int REWIND = 8;
 // Rows of different sequences that one decode pass takes
 // (deepseek_decode_rows, --batch).
-static constexpr int BATCH_ROWS = 6;
+static constexpr int BATCH_ROWS = 8;
 // Fixed power-of-two token span per shared copy-on-write KV page (128 ratio-2
 // rows and 256 ratio-1 rows per page across all 4 KV sources).
 static constexpr int DS_KV_PAGE_TOKENS = 256;
