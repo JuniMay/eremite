@@ -350,7 +350,234 @@ static void test_mvm(Gpu *gpu, MemorySlot *slot) {
 
 // Tests resolve_experts_row, resolve_expert_groups, moe_up_g, moe_down_g,
 // gg_up_g_iq1_m, gg_down_g_iq1_m, and moe_parts_m against single-row kernels.
+static void test_grouped_experts(Gpu *gpu, MemorySlot *slot) {
+  static constexpr uint32_t M = 6;
+  int k_moe_up = gpu_find_kernel(gpu, "moe_up");
+  int k_moe_down = gpu_find_kernel(gpu, "moe_down");
+  int k_moe_up_g = gpu_find_kernel(gpu, "moe_up_g");
+  int k_moe_down_g = gpu_find_kernel(gpu, "moe_down_g");
+  int k_gg_up = gpu_find_kernel(gpu, "gg_up_iq1_m");
+  int k_gg_down = gpu_find_kernel(gpu, "gg_down_iq1_m");
+  int k_gg_up_g = gpu_find_kernel(gpu, "gg_up_g_iq1_m");
+  int k_gg_down_g = gpu_find_kernel(gpu, "gg_down_g_iq1_m");
+  int k_parts_m = gpu_find_kernel(gpu, "moe_parts_m");
+  int k_res_row = gpu_find_kernel(gpu, "resolve_experts_row");
+  int k_res_grp = gpu_find_kernel(gpu, "resolve_expert_groups");
 
+  // Allocate two synthetic experts (one MXFP4, one IQ1_M) reused across 16
+  // table slots with distinct weights to exercise cnt = 1, 2, 3, and 4 groups.
+  Buf fp4_ex[2], iq1_ex[2];
+  for (int i = 0; i < 2; i++) {
+    fp4_ex[i] = gpu_alloc(gpu, slot, FP4_W_BYTES + FP4_S_BYTES);
+    gpu_set_resident(&fp4_ex[i], 1);
+    fill_bytes(fp4_ex[i].ptr, FP4_W_BYTES);
+    uint8_t *sp = (uint8_t *)fp4_ex[i].ptr + FP4_W_BYTES;
+    for (uint32_t j = 0; j < FP4_S_BYTES; j++)
+      sp[j] = (uint8_t)(122 + next_u32() % 5);
+
+    size_t iq1_sz = (size_t)IQ1_W1_BYTES * 2u + IQ1_W2_BYTES;
+    iq1_ex[i] = gpu_alloc(gpu, slot, iq1_sz);
+    gpu_set_resident(&iq1_ex[i], 1);
+    fill_bytes(iq1_ex[i].ptr, iq1_sz);
+    // Keep IQ1_M FP16 scale top nibbles finite and bounded.
+    uint8_t *p = iq1_ex[i].ptr;
+    for (size_t off = 0; off < iq1_sz; off += IQ1_M_BLOCK) {
+      uint16_t *sc = (uint16_t *)(p + off + 48);
+      uint16_t d = 0x2c00u;  // small positive half scale
+      sc[0] = (uint16_t)((sc[0] & 0x0fffu) | ((d & 0x000fu) << 12));
+      sc[1] = (uint16_t)((sc[1] & 0x0fffu) | ((d & 0x00f0u) << 8));
+      sc[2] = (uint16_t)((sc[2] & 0x0fffu) | ((d & 0x0f00u) << 4));
+      sc[3] = (uint16_t)((sc[3] & 0x0fffu) | (d & 0xf000u));
+    }
+  }
+  gpu_commit_residency(gpu);
+
+  Buf addrs_fp4 = gpu_alloc(gpu, slot, NUM_EXPERTS * sizeof(LayerExpertAddr));
+  Buf addrs_iq1 = gpu_alloc(gpu, slot, NUM_EXPERTS * sizeof(LayerExpertAddr));
+  for (uint32_t e = 0; e < NUM_EXPERTS; e++) {
+    int k = (int)(e & 1u);
+    ((LayerExpertAddr *)addrs_fp4.ptr)[e] = (LayerExpertAddr){
+        .p = {fp4_ex[k].address, fp4_ex[k].address + FP4_W_BYTES, 0}, .pad = 0};
+    ((LayerExpertAddr *)addrs_iq1.ptr)[e] = (LayerExpertAddr){
+        .p = {iq1_ex[k].address, iq1_ex[k].address + IQ1_W1_BYTES,
+              iq1_ex[k].address + (size_t)2u * IQ1_W1_BYTES},
+        .pad = 0};
+  }
+
+  // Routing table covering cnt=1, 2, 3, 4, and 5 (split into 4+1) groups.
+  static const int route_ids[M][TOPK] = {
+      {12, 3, 0, 7, 1, 9},   {0, 1, 2, 4, 5, 6},  {0, 1, 3, 8, 10, 11},
+      {0, 1, 3, 13, 14, 15}, {0, 2, 3, 7, 9, 11}, {1, 4, 6, 8, 12, 14},
+  };
+  Buf rt = gpu_alloc(gpu, slot, (size_t)M * 16u * sizeof(int));
+  Buf fast_rt = gpu_alloc(gpu, slot, (size_t)M * 16u * sizeof(int));
+  for (uint32_t r = 0; r < M; r++) {
+    int *ri = (int *)rt.ptr + r * 16u;
+    float *rw = (float *)rt.ptr + r * 16u + 8u;
+    for (uint32_t k = 0; k < TOPK; k++) {
+      ri[k] = route_ids[r][k];
+      rw[k] = 0.1f + 0.05f * (float)(k + r);
+    }
+  }
+
+  Buf x = gpu_alloc(gpu, slot, (size_t)M * DIM * sizeof(float));
+  Buf sho = gpu_alloc(gpu, slot, (size_t)M * DIM * sizeof(float));
+  Buf mf = gpu_alloc(gpu, slot, (size_t)M * 24u * sizeof(float));
+  Buf h1 = gpu_alloc(gpu, slot, (size_t)M * HC * DIM * sizeof(uint16_t));
+  Buf hs_ref = gpu_alloc(gpu, slot, (size_t)M * HC * DIM * sizeof(uint16_t));
+  Buf hs_got = gpu_alloc(gpu, slot, (size_t)M * HC * DIM * sizeof(uint16_t));
+  Buf mh_ref = gpu_alloc(gpu, slot, (size_t)M * TOPK * INTER * sizeof(float));
+  Buf mh_got = gpu_alloc(gpu, slot, (size_t)M * TOPK * INTER * sizeof(float));
+  Buf parts = gpu_alloc(gpu, slot, (size_t)M * DIM * 8u * sizeof(float));
+  Buf etab_ref = gpu_alloc(gpu, slot, (size_t)M * TOPK * sizeof(ExpertEntry));
+  Buf etab_grp = gpu_alloc(gpu, slot, (size_t)64u * sizeof(ExpertGroup));
+  Buf indirect = gpu_alloc(gpu, slot, 6u * sizeof(uint32_t));
+  fill_floats(x.ptr, (size_t)M * DIM, 0.25f);
+  fill_floats(sho.ptr, (size_t)M * DIM, 0.25f);
+  fill_floats(mf.ptr, (size_t)M * 24u, 0.25f);
+  for (size_t i = 0; i < (size_t)M * HC * DIM; i++)
+    ((uint16_t *)h1.ptr)[i] = to_bf16(next_f32() * 0.25f);
+
+  // Build sorted single-row reference tables and compare both MXFP4 and IQ1_M.
+  for (int use_iq1 = 0; use_iq1 < 2; use_iq1++) {
+    const LayerExpertAddr *addrs = use_iq1
+                                       ? (const LayerExpertAddr *)addrs_iq1.ptr
+                                       : (const LayerExpertAddr *)addrs_fp4.ptr;
+    const Buf *addr_buf = use_iq1 ? &addrs_iq1 : &addrs_fp4;
+    for (uint32_t r = 0; r < M; r++) {
+      int idx[TOPK];
+      float wts[TOPK];
+      for (uint32_t k = 0; k < TOPK; k++) {
+        idx[k] = ((int *)rt.ptr)[r * 16u + k];
+        wts[k] = ((float *)rt.ptr)[r * 16u + 8u + k];
+      }
+      for (uint32_t i = 1; i < TOPK; i++)
+        for (uint32_t j = i; j > 0 && idx[j - 1] > idx[j]; j--) {
+          int ti = idx[j];
+          idx[j] = idx[j - 1], idx[j - 1] = ti;
+          float tw = wts[j];
+          wts[j] = wts[j - 1], wts[j - 1] = tw;
+        }
+      ExpertEntry *dst = (ExpertEntry *)etab_ref.ptr + r * TOPK;
+      for (uint32_t k = 0; k < TOPK; k++) {
+        const LayerExpertAddr *a = &addrs[idx[k]];
+        dst[k] = (ExpertEntry){{a->p[0], a->p[1], a->p[2]}, wts[k], 0};
+      }
+    }
+
+    memset(hs_ref.ptr, 0, hs_ref.size);
+    memset(hs_got.ptr, 0, hs_got.size);
+    memset(parts.ptr, 0, parts.size);
+    GpuCommandBuffer cmd = gpu_begin(gpu);
+    uint32_t topk = TOPK, pm = 0;
+    for (uint32_t r = 0; r < M; r++) {
+      gpu_select_kernel(&cmd, use_iq1 ? k_gg_up : k_moe_up);
+      gpu_bind_buffer(&cmd, 0, &etab_ref,
+                      (size_t)r * TOPK * sizeof(ExpertEntry));
+      gpu_bind_buffer(&cmd, 1, &x, (size_t)r * DIM * sizeof(float));
+      gpu_bind_buffer(&cmd, 2, &mh_ref,
+                      (size_t)r * TOPK * INTER * sizeof(float));
+      gpu_run_kernel(&cmd, INTER / 32u, TOPK, 1, 256, 1, 1);
+
+      gpu_select_kernel(&cmd, use_iq1 ? k_gg_down : k_moe_down);
+      gpu_bind_buffer(&cmd, 0, &etab_ref,
+                      (size_t)r * TOPK * sizeof(ExpertEntry));
+      gpu_bind_buffer(&cmd, 1, &mh_ref,
+                      (size_t)r * TOPK * INTER * sizeof(float));
+      gpu_bind_buffer(&cmd, 2, &sho, (size_t)r * DIM * sizeof(float));
+      gpu_bind_buffer(&cmd, 3, &mf, (size_t)r * 24u * sizeof(float));
+      gpu_bind_buffer(&cmd, 4, &h1, (size_t)r * HC * DIM * sizeof(uint16_t));
+      gpu_bind_buffer(&cmd, 5, &hs_ref,
+                      (size_t)r * HC * DIM * sizeof(uint16_t));
+      gpu_copy_bytes(&cmd, 6, &topk, sizeof topk);
+      gpu_copy_bytes(&cmd, 7, &pm, sizeof pm);
+      gpu_bind_buffer(&cmd, 8, &parts, 0);
+      gpu_run_kernel(&cmd, DIM / (use_iq1 ? 8u : 4u), 1, 1,
+                     32u * TOPK * (use_iq1 ? 2u : 1u), 1, 1);
+    }
+
+    ResolveParams rp = {M,         TOPK, NUM_EXPERTS,      INTER / 32u,
+                        DIM / 32u, 1u,   use_iq1 ? 4u : 1u};
+    gpu_select_kernel(&cmd, k_res_grp);
+    gpu_bind_buffer(&cmd, 0, &rt, 0);
+    gpu_bind_buffer(&cmd, 1, addr_buf, 0);
+    gpu_bind_buffer(&cmd, 2, &etab_grp, 0);
+    gpu_bind_buffer(&cmd, 3, &indirect, 0);
+    gpu_bind_buffer(&cmd, 4, &fast_rt, 0);
+    gpu_copy_bytes(&cmd, 5, &rp, sizeof rp);
+    gpu_run_kernel(&cmd, 1, 1, 1, 32, 1, 1);
+
+    gpu_select_kernel(&cmd, use_iq1 ? k_gg_up_g : k_moe_up_g);
+    gpu_bind_buffer(&cmd, 0, &etab_grp, 0);
+    gpu_bind_buffer(&cmd, 1, &x, 0);
+    gpu_bind_buffer(&cmd, 2, &mh_got, 0);
+    gpu_copy_bytes(&cmd, 3, &topk, sizeof topk);
+    gpu_run_kernel_indirect(&cmd, &indirect, 0, 256, 1, 1);
+
+    gpu_select_kernel(&cmd, use_iq1 ? k_gg_down_g : k_moe_down_g);
+    gpu_bind_buffer(&cmd, 0, &etab_grp, 0);
+    gpu_bind_buffer(&cmd, 1, &mh_got, 0);
+    gpu_bind_buffer(&cmd, 2, &parts, 0);
+    gpu_copy_bytes(&cmd, 3, &topk, sizeof topk);
+    gpu_run_kernel_indirect(&cmd, &indirect, 3u * sizeof(uint32_t), 256, 1, 1);
+
+    gpu_select_kernel(&cmd, k_parts_m);
+    gpu_bind_buffer(&cmd, 0, &parts, 0);
+    gpu_bind_buffer(&cmd, 1, &sho, 0);
+    gpu_bind_buffer(&cmd, 2, &mf, 0);
+    gpu_bind_buffer(&cmd, 3, &h1, 0);
+    gpu_bind_buffer(&cmd, 4, &hs_got, 0);
+    gpu_copy_bytes(&cmd, 5, &topk, sizeof topk);
+    gpu_run_kernel(&cmd, DIM / 256u, M, 1, 256, 1, 1);
+    gpu_commit(&cmd), gpu_sync(gpu);
+
+    check(!memcmp(hs_ref.ptr, hs_got.ptr, hs_ref.size),
+          use_iq1 ? "resolve_expert_groups + gg_up_g/down_g_iq1_m + "
+                    "moe_parts_m match gg_up/down bit-for-bit"
+                  : "resolve_expert_groups + moe_up_g/down_g + moe_parts_m "
+                    "match moe_up/down bit-for-bit");
+    check(!memcmp(rt.ptr, fast_rt.ptr, (size_t)M * 16u * sizeof(int)),
+          use_iq1 ? "resolve_expert_groups copies routing table (IQ1_M)"
+                  : "resolve_expert_groups copies routing table (MXFP4)");
+  }
+
+  // Verify resolve_experts_row for m=1.
+  Buf etab_one = gpu_alloc(gpu, slot, TOPK * sizeof(ExpertEntry));
+  GpuCommandBuffer cmd = gpu_begin(gpu);
+  uint32_t topk = TOPK;
+  gpu_select_kernel(&cmd, k_res_row);
+  gpu_bind_buffer(&cmd, 0, &rt, 0);
+  gpu_bind_buffer(&cmd, 1, &addrs_fp4, 0);
+  gpu_bind_buffer(&cmd, 2, &etab_one, 0);
+  gpu_bind_buffer(&cmd, 3, &fast_rt, 0);
+  gpu_copy_bytes(&cmd, 4, &topk, sizeof topk);
+  gpu_run_kernel(&cmd, 1, 1, 1, 32, 1, 1);
+  gpu_commit(&cmd), gpu_sync(gpu);
+  // Compare against row 0's host-sorted ExpertEntry table (build for MXFP4).
+  int idx0[TOPK];
+  float wts0[TOPK];
+  for (uint32_t k = 0; k < TOPK; k++) {
+    idx0[k] = ((int *)rt.ptr)[k];
+    wts0[k] = ((float *)rt.ptr)[8u + k];
+  }
+  for (uint32_t i = 1; i < TOPK; i++)
+    for (uint32_t j = i; j > 0 && idx0[j - 1] > idx0[j]; j--) {
+      int ti = idx0[j];
+      idx0[j] = idx0[j - 1], idx0[j - 1] = ti;
+      float tw = wts0[j];
+      wts0[j] = wts0[j - 1], wts0[j - 1] = tw;
+    }
+  ExpertEntry want0[TOPK];
+  for (uint32_t k = 0; k < TOPK; k++) {
+    const LayerExpertAddr *a =
+        &((const LayerExpertAddr *)addrs_fp4.ptr)[idx0[k]];
+    want0[k] = (ExpertEntry){{a->p[0], a->p[1], a->p[2]}, wts0[k], 0};
+  }
+  check(!memcmp(etab_one.ptr, want0, sizeof want0),
+        "resolve_experts_row matches host-sorted ExpertEntry table");
+}
+
+// Tests gg_head4 and gg_head8 against gg_head1 on a subset of Q6_K rows.
 static void test_gg_head(Gpu *gpu, MemorySlot *slot) {
   static constexpr uint32_t ROWS = 256, NB = DIM / 256u;
   int k_head1 = gpu_find_kernel(gpu, "gg_head1");
@@ -622,6 +849,7 @@ int main(void) {
   const char *source = kernel_library_source(&source_bytes);
   Gpu *gpu = gpu_new(source, source_bytes);
   test_mvm(gpu, slot);
+  test_grouped_experts(gpu, slot);
   test_gg_head(gpu, slot);
   test_batched_attention(gpu, slot);
   return failures != 0;
