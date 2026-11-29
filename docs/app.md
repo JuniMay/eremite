@@ -385,7 +385,10 @@ A served model's settings show under its heading, in up to five groups:
 - Model: the name that requests give, and the experts that replace the
   checkpoint's, from the catalog's quantizations on disk;
 - Memory: its own memory in GiB, 0 for none; the most states that it keeps
-  in memory; and the seconds idle after which it unloads, 0 for never;
+  in memory; the name under which it shares its saved states with the other
+  models of its family that give the same name (`state_tag`, in
+  `docs/server.md`); and the seconds idle after which it unloads, 0 for
+  never;
 - Context and decoding: its context in tokens; the most draft proposals per
   pass; the context-copy proposals per pass, or off; the tokens that an
   approximate prefill replays, or off; and whether its state is approximate
