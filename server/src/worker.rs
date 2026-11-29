@@ -469,7 +469,8 @@ struct Queue {
 /// for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateChange {
-    /// Deletes the state from memory without saving it to the SSD.
+    /// Deletes the state from memory without saving it to the SSD, or the
+    /// saved state of a session on the SSD only.
     Delete,
     /// Saves the state to the SSD, then deletes it from memory.
     Unload,
@@ -2200,14 +2201,15 @@ impl States {
         bytes
     }
 
-    /// Deletes the state of session `number` of the model at `model_index` from
-    /// memory, with its snapshots, without saving it to the SSD. It deletes
-    /// nothing when the state cache keeps no such session, or when a request
-    /// runs in it. Returns the line for the log: what it deleted, or why it
+    /// Deletes the state of session `number` of the model at `model_index`:
+    /// from memory, with its snapshots, without saving it to the SSD, while
+    /// memory keeps it; else its saved states on the SSD. It deletes nothing
+    /// when a request runs in the session, or when neither memory nor the SSD
+    /// keeps it. Returns the line for the log: what it deleted, or why it
     /// deleted nothing.
     fn delete_session_state(&mut self, model_index: usize, number: u64) -> String {
         let Some(state_id) = self.find_session_state(model_index, number) else {
-            return format!("session {number} not deleted: it is no longer in memory");
+            return self.delete_saved_session(model_index, number);
         };
         if self.cache.entries[&state_id].busy {
             return format!("session {number} not deleted: a request runs in it");
@@ -2221,6 +2223,45 @@ impl States {
         let bytes = self.free_state(state_id, entry);
         format!(
             "session {number} deleted from memory, not saved to the SSD: {tokens} tokens, {:.2} GiB",
+            bytes as f64 / GIB
+        )
+    }
+
+    /// Deletes the saved states of session `number` of the model at
+    /// `model_index` from the SSD, each with its snapshots and the parts that
+    /// no other saved state shares. Returns the line for the log: what it
+    /// deleted, or why it deleted nothing.
+    fn delete_saved_session(&mut self, model_index: usize, number: u64) -> String {
+        // Each saved state of the session: its id, its tokens and its bytes.
+        let saved: Vec<(state_cache::SavedStateId, usize, u64)> = self
+            .cache
+            .saved_states
+            .iter()
+            .filter(|(_, saved_state)| {
+                saved_state.model == Some(model_index) && saved_state.session == number
+            })
+            .map(|(&saved_id, saved_state)| {
+                (
+                    saved_id,
+                    saved_state.tokens.len(),
+                    saved_state.count_bytes(),
+                )
+            })
+            .collect();
+        let (Some(store), false) = (self.store.as_mut(), saved.is_empty()) else {
+            return format!("session {number} not deleted: neither memory nor the SSD keeps it");
+        };
+        let tokens = saved
+            .iter()
+            .map(|&(_, tokens, _)| tokens)
+            .max()
+            .unwrap_or(0);
+        let bytes: u64 = saved.iter().map(|&(_, _, bytes)| bytes).sum();
+        for &(saved_id, _, _) in &saved {
+            store.delete_saved_state(&mut self.cache, saved_id);
+        }
+        format!(
+            "session {number} deleted from the SSD: {tokens} tokens, {:.2} GiB",
             bytes as f64 / GIB
         )
     }
@@ -6678,7 +6719,7 @@ mod tests {
         );
         assert_eq!(
             states.delete_session_state(0, other_model),
-            format!("session {other_model} not deleted: it is no longer in memory")
+            format!("session {other_model} not deleted: neither memory nor the SSD keeps it")
         );
         assert_eq!(
             states.delete_session_state(0, idle),
@@ -6687,6 +6728,59 @@ mod tests {
         assert!(!states.cache.entries.contains_key(&idle));
         assert!(states.cache.entries.contains_key(&busy));
         assert!(states.cache.entries.contains_key(&other_model));
+    }
+
+    /// A deletion of a session on the SSD only deletes its saved state, and
+    /// keeps another model's saved state of the same number. It refuses a
+    /// session that neither memory nor the SSD keeps.
+    #[test]
+    fn a_deletion_of_a_session_on_the_ssd_only_deletes_its_saved_state() {
+        let limits = ModelLimits {
+            bytes: 1 << 30,
+            states: 8,
+        };
+        // The test takes no snapshots, so any snapshot interval works.
+        let mut states = States::new(vec![limits; 2], 1);
+        let dir =
+            std::env::temp_dir().join(format!("eremite-worker-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (store, _) = Store::open(&dir).expect("the store");
+        states.store = Some(store);
+        // A saved state of 100 tokens of model `model`, for session 41, in one
+        // part of half a GiB.
+        let make_saved_state = |model: usize| state_cache::SavedState {
+            model: Some(model),
+            tokens: (0..100).collect(),
+            parts: vec![state_cache::Part {
+                from: 0,
+                to: 100,
+                bytes: 1 << 29,
+                owner: 41,
+                file_number: 0,
+            }],
+            snapshots: Vec::new(),
+            replaced_positions: 0,
+            last_used: 0,
+            version: 1,
+            session: 41,
+            last_used_time: SystemTime::UNIX_EPOCH,
+        };
+        states.cache.add_saved_state(1, make_saved_state(0));
+        states.cache.add_saved_state(2, make_saved_state(1));
+        assert_eq!(
+            states.delete_session_state(0, 41),
+            "session 41 deleted from the SSD: 100 tokens, 0.50 GiB"
+        );
+        assert!(!states.cache.saved_states.contains_key(&1));
+        assert!(
+            states.cache.saved_states.contains_key(&2),
+            "another model's"
+        );
+        assert_eq!(
+            states.delete_session_state(0, 41),
+            "session 41 not deleted: neither memory nor the SSD keeps it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An unload finds an idle session's state once the server keeps saved

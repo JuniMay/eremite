@@ -167,8 +167,11 @@ first asks the worker for the session's tokens, in memory or on the SSD.
 It answers 404 for a session that neither keeps.
 
 `DELETE /v1/models/{id}/sessions/{session}` asks the worker to delete the
-session's state from memory, without saving it on the SSD, and answers 202.
-The worker deletes no state that a request runs in, and logs what it did.
+session's state, and answers 202. While memory keeps the state, the worker
+deletes it from memory, without saving it on the SSD; a saved copy on the SSD
+stays. For a session on the SSD only, it deletes the session's saved state:
+its index, its snapshots and the parts that no other saved state shares. The
+worker deletes no state that a request runs in, and logs what it did.
 
 `POST /v1/models/{id}/sessions/{session}/unload` asks the worker to unload the
 session's state to the SSD, and answers 202. The worker saves the state on the
