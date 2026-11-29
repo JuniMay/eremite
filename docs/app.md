@@ -73,7 +73,9 @@ holds Cut, Copy, Paste and Select All, for the text fields.
 The window's close button hides the window rather than closing it, so that the
 app runs on, with its views and its downloads. A click on the Dock's icon while
 no window shows brings the window back, as Open eremite in the menu bar item's
-menu does. Quit eremite ends the app.
+menu does. Quit eremite ends the app. While the server runs or starts, Quit
+first stops it, as Stop server does; the app does not wait for the server to
+end.
 
 The views show rather than explain: they have no keys and no notes about
 themselves. When the pointer stops on a tile, a part of a bar, a run or a
@@ -521,9 +523,8 @@ only its owner reads; and `models.json`, with no models. It never writes over
 a file that is there.
 
 The app starts the server's program, `eremite-server` next to its own, with
-the settings file that it reads, as a process of its own that goes on after
-the app quits. The server's output goes to the log file that
-`build/eremite-app --log FILE` names, else to
+the settings file that it reads, as a process of its own. The server's output
+goes to the log file that `build/eremite-app --log FILE` names, else to
 `~/.eremite/server.log`, which each start begins anew. Each start reads the
 settings file again, as the server does at its start, and the window then
 reads the status at the address and with the key that the file gives. Stop

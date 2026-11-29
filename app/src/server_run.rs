@@ -1,7 +1,7 @@
 //! Running the server from the app: the app starts the server program, which
-//! lies next to its own, as a process of its own that goes on after the app
-//! quits, with its output in a log file. While the server starts, and after
-//! it ended, the app reads the log's last lines from that file.
+//! lies next to its own, as a process of its own, with its output in a log
+//! file. While the server starts, and after it ended, the app reads the log's
+//! last lines from that file.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader};
@@ -137,9 +137,8 @@ pub fn find_log_path(arguments: &[String]) -> Option<PathBuf> {
 }
 
 /// Starts `program` with the settings file at `settings`, as a process of its
-/// own that goes on after the app quits. Its output goes to a new log file at
-/// `log`, made with its folder. Returns the process, which the app waits on to
-/// learn whether it ended.
+/// own. Its output goes to a new log file at `log`, made with its folder.
+/// Returns the process, which the app waits on to learn whether it ended.
 pub fn start_server(program: &Path, settings: &Path, log: &Path) -> Result<Child, String> {
     if let Some(folder) = log.parent() {
         std::fs::create_dir_all(folder)

@@ -182,6 +182,11 @@ pub struct MainWindow {
     run: ServerRun,
     /// The server's process, while the app started it and it has not ended.
     child: Option<Child>,
+    /// The task that sends the server the request to stop, once the app
+    /// asked it to stop: a quit waits until it is sent.
+    stop_request: Option<Task<()>>,
+    /// The subscription that stops the server as the app quits.
+    _quit: Subscription,
     /// The server's program, next to the app's.
     program: Option<PathBuf>,
     /// The log file of a server that the app starts.
@@ -229,6 +234,14 @@ impl MainWindow {
                 cx.notify();
             }
         });
+        let quit = cx.on_app_quit(|view: &mut MainWindow, cx| {
+            let request = view.stop_server_at_quit(cx);
+            async move {
+                if let Some(request) = request {
+                    request.await;
+                }
+            }
+        });
         let mut view = Self {
             settings_path,
             settings_window: None,
@@ -237,6 +250,8 @@ impl MainWindow {
             library,
             run: ServerRun::Unknown,
             child: None,
+            stop_request: None,
+            _quit: quit,
             program: find_server_program(),
             log_path,
             start_error: None,
@@ -520,11 +535,21 @@ impl MainWindow {
             return;
         };
         self.run = self.run.stop(then_start);
-        cx.background_spawn(async move {
+        self.stop_request = Some(cx.background_spawn(async move {
             let _ = ask_to_stop(&settings);
-        })
-        .detach();
+        }));
         cx.notify();
+    }
+
+    /// Stops the server as the app quits, while the window shows it serving or
+    /// starting, as Stop server does. Returns the task that sends the server
+    /// the request to stop, which the app waits on before it ends; the app
+    /// does not wait for the server to end.
+    fn stop_server_at_quit(&mut self, cx: &mut Context<Self>) -> Option<Task<()>> {
+        if matches!(self.find_run_action(), RunAction::Stop) {
+            self.stop_server(false, cx);
+        }
+        self.stop_request.take()
     }
 
     /// Returns what acting on the server's run does now: start the server
@@ -1109,6 +1134,9 @@ impl Render for MainWindow {
 mod tests {
     use super::*;
     use gpui::{Entity, Focusable, Modifiers, TestAppContext, VisualTestContext, point, px};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Stdio};
 
     /// The status of the tests' server: one chat model, with no requests.
     const STATUS_ANSWER: &str = r#"{
@@ -1350,5 +1378,115 @@ mod tests {
         cx.simulate_click(point(BLOCK_SIDE / 2.0, BLOCK_SIDE / 2.0), Modifiers::none());
         let editing = cx.update(|window, cx| search.focus_handle(cx).is_focused(window));
         assert!(!editing, "the search field kept its focus");
+    }
+
+    /// The head that ends the stand-in server's listening.
+    const END_MARK: &str = "END\r\n\r\n";
+
+    /// Answers each request to `listener` at once with 202 and no body, as the
+    /// server answers a stop, and returns the requests' heads, until a head
+    /// starts as END_MARK does.
+    fn listen_until_end(listener: TcpListener) -> Vec<String> {
+        let mut heads = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("a connection");
+            let mut head = String::new();
+            {
+                let mut reader = BufReader::new(&stream);
+                // The head ends at its first empty line.
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+            }
+            if END_MARK.starts_with(head.as_str()) && !head.is_empty() {
+                break;
+            }
+            let answer = "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let _ = stream.write_all(answer.as_bytes());
+            heads.push(head);
+        }
+        heads
+    }
+
+    /// Quit stops the server that the window shows serving, as Stop server
+    /// does: the app asks it to stop, with its key, before the app ends.
+    #[gpui::test]
+    fn quit_asks_the_serving_server_to_stop(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("eremite-quit-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = folder.join("api-key");
+        std::fs::write(&key, "a-key-of-twenty-chars\n").unwrap();
+        let path = folder.join("server.json");
+        let text = format!(r#"{{"port": {port}, "api_key_file": "{}"}}"#, key.display());
+        std::fs::write(&path, text).unwrap();
+        let settings = read_server_settings(&path).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        // A stand-in for the server, at the settings' address.
+        let stand_in = std::thread::spawn(move || listen_until_end(listener));
+        // The window reads no status, so that only the app's stop reaches the
+        // stand-in.
+        let (main, window_cx) = cx.add_window_view(|window, cx| {
+            let settings = Err(String::from("the window reads no status"));
+            MainWindow::new(settings, Default::default(), window, cx)
+        });
+        main.update(window_cx, |main, _| {
+            main.settings = Some(settings);
+            main.run = ServerRun::Serving;
+        });
+        // The test's own context quits: in GPUI 0.2.2, a quit from the
+        // window's context ends the test process at SIGSEGV.
+        cx.quit();
+        let mut end = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        end.write_all(END_MARK.as_bytes()).unwrap();
+        let heads = stand_in.join().unwrap();
+        let stop = heads
+            .iter()
+            .find(|head| head.starts_with("POST /v1/control/stop "))
+            .expect("the app asked the server to stop");
+        assert!(
+            stop.to_lowercase()
+                .contains("authorization: bearer a-key-of-twenty-chars"),
+            "the stop came without the key: {stop}"
+        );
+    }
+
+    /// Quit ends a server that the app started and that has not answered yet,
+    /// as Stop server does.
+    #[gpui::test]
+    fn quit_ends_a_starting_server(cx: &mut TestAppContext) {
+        // A stand-in for a starting server: cat, which waits for its input
+        // until the input ends.
+        let child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("cat starts");
+        let id = child.id().to_string();
+        let (main, window_cx) = cx.add_window_view(|window, cx| {
+            let settings = Err(String::from("the test runs no server"));
+            MainWindow::new(settings, Default::default(), window, cx)
+        });
+        main.update(window_cx, |main, _| {
+            main.child = Some(child);
+            main.run = ServerRun::Starting {
+                since: Instant::now(),
+            };
+        });
+        // The test's own context quits, as above.
+        cx.quit();
+        // kill -0 finds a process until it ended and was reaped.
+        let found = Command::new("kill")
+            .args(["-0", &id])
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill runs")
+            .success();
+        assert!(!found, "the starting server still runs");
     }
 }
