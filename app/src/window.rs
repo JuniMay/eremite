@@ -773,38 +773,40 @@ impl MainWindow {
     /// Returns the chosen tab's view, or why the server gives no status.
     /// `window` measures the views' labels.
     fn render_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // The Library reads the catalog and the disk, so it shows whether or
-        // not the server runs.
-        if self.tab == Tab::Library {
-            return library::render_library(&self.library, find_library, cx);
-        }
-        if let (None, Some(status), Some(samples)) = (&self.trouble, &self.status, &self.samples) {
-            match self.tab {
-                Tab::Overview => {
-                    return overview::render_overview(status, samples, (&self.log, find_log), cx);
-                }
-                Tab::Memory => {
-                    let view = cx.entity_id();
-                    return memory::render_memory(status, &self.memory_map_size, view, window);
-                }
-                Tab::History => return history::render_history(status, samples, cx),
-                Tab::Models => {
-                    let model = status.models.get(self.models.model).map(|model| &model.id);
-                    let text = self
-                        .session_text
-                        .as_ref()
-                        .filter(|(id, _)| Some(id) == model)
-                        .map(|(_, text)| text);
-                    return models::render_models(
-                        (status, samples),
-                        (self.models, find_models_choice),
-                        (text, &self.session_scroll),
-                        &self.chips_scroll,
-                        (window, cx),
-                    );
-                }
-                Tab::Library => {}
+        let answered = match (&self.trouble, &self.status, &self.samples) {
+            (None, Some(status), Some(samples)) => Some((status, samples)),
+            _ => None,
+        };
+        match (self.tab, answered) {
+            // The Library reads the catalog and the disk, so it shows whether
+            // or not the server runs.
+            (Tab::Library, _) => return library::render_library(&self.library, find_library, cx),
+            (Tab::Overview, Some((status, samples))) => {
+                return overview::render_overview(status, samples, (&self.log, find_log), cx);
             }
+            (Tab::Memory, Some((status, _))) => {
+                let view = cx.entity_id();
+                return memory::render_memory(status, &self.memory_map_size, view, window);
+            }
+            (Tab::History, Some((status, samples))) => {
+                return history::render_history(status, samples, cx);
+            }
+            (Tab::Models, Some((status, samples))) => {
+                let model = status.models.get(self.models.model).map(|model| &model.id);
+                let text = self
+                    .session_text
+                    .as_ref()
+                    .filter(|(id, _)| Some(id) == model)
+                    .map(|(_, text)| text);
+                return models::render_models(
+                    (status, samples),
+                    (self.models, find_models_choice),
+                    (text, &self.session_scroll),
+                    &self.chips_scroll,
+                    (window, cx),
+                );
+            }
+            (_, None) => {}
         }
         // Without its settings, the window cannot ask the server: the card
         // says what a start needs.
@@ -813,10 +815,9 @@ impl MainWindow {
         {
             return card;
         }
-        let text = match (&self.trouble, &self.status) {
-            (Some(trouble), _) => format!("The server gives no status: {trouble}"),
-            (None, None) => "Waiting for the server's first answer".to_string(),
-            (None, Some(_)) => format!("{} is not built yet", self.tab.name()),
+        let text = match &self.trouble {
+            Some(trouble) => format!("The server gives no status: {trouble}"),
+            None => "Waiting for the server's first answer".to_string(),
         };
         render_message(text)
     }

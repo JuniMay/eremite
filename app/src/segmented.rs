@@ -2,8 +2,7 @@
 //! gray track that holds a segment for each choice, the chosen one raised
 //! on white, the others flat. When the choice moves, the raised ground
 //! slides from the old segment to the new one over FADE_IN; a control that
-//! just showed stays still. A segment that a first click armed turns red,
-//! for a second click.
+//! just showed stays still.
 
 use std::rc::Rc;
 
@@ -43,9 +42,6 @@ const RAISED_DROP: f32 = 0.5;
 pub struct SegmentedLook {
     /// The place of the chosen segment, if one is chosen.
     pub chosen: Option<usize>,
-    /// The place of the segment that a first click armed, in red, for a
-    /// second click.
-    pub armed: Option<usize>,
 }
 
 /// The action that a click on a segment takes, with the segment's place, in
@@ -115,11 +111,7 @@ pub fn render_segmented<V: 'static>(
             .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                 pick(view, place, window, cx);
             }));
-        if look.armed == Some(place) {
-            segment
-                .bg(rgb(theme::DANGER))
-                .text_color(rgb(theme::GROUND))
-        } else if chosen && slide.is_none() {
+        if chosen && slide.is_none() {
             segment.bg(rgb(theme::GROUND)).shadow(vec![shadow.clone()])
         } else {
             segment.hover(|segment| segment.text_color(rgb(theme::INK)))
@@ -217,7 +209,6 @@ mod tests {
             let labels = ["one", "two", "three"].map(SharedString::from);
             let look = SegmentedLook {
                 chosen: Some(self.chosen),
-                armed: None,
             };
             let pick: SegmentPick<ThreeChoices> = Rc::new(|view, place, _, cx| {
                 view.chosen = place;

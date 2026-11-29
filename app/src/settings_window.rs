@@ -1223,7 +1223,6 @@ impl SettingsWindow {
         }
         let look = SegmentedLook {
             chosen: choices.iter().position(|(_, choice)| choice == chosen),
-            armed: None,
         };
         let labels: Vec<SharedString> = choices.iter().map(|(label, _)| label.clone()).collect();
         let values: Vec<Option<Value>> = choices.into_iter().map(|(_, choice)| choice).collect();
