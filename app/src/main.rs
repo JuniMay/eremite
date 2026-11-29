@@ -68,10 +68,18 @@ fn open_main_window(cx: &mut App) {
     let path = settings::find_settings_path(&arguments);
     let log_path = server_run::find_log_path(&arguments);
     let models_folder = library::find_models_argument(&arguments);
+    // The app's own settings file, without --config, gets what a first start
+    // needs.
+    let own_settings = !settings::names_settings_file(&arguments);
     let settings = path
         .as_deref()
         .ok_or_else(|| "no settings file: HOME is not set".to_string())
-        .and_then(settings::read_server_settings);
+        .and_then(|path| {
+            if own_settings {
+                settings::make_first_settings(path)?;
+            }
+            settings::read_server_settings(path)
+        });
     let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),

@@ -161,6 +161,10 @@ The API key file holds the key that clients send, 16 to 256 characters.
 Without `api_key_file`, the server takes the key from the environment variable
 `EREMITE_API_KEY`.
 
+The desktop app makes these files in `~/.eremite` at its first start, while
+they are missing: `server.json` with port 8000 and the key file, `api-key`,
+which holds a new random key, and `models.json` with no models.
+
 `~/.eremite` is eremite's own folder. By default it holds the settings file
 and the models file, the saved states, SearXNG, the web search's turn
 counters and the videos that the server makes, and the app's log and models

@@ -512,6 +512,13 @@ inside the field, while it holds one. Every line's control ends at one edge.
 
 ## Running the server
 
+At its start, without `--config`, the app makes what the server needs in
+`~/.eremite` while it is missing: `server.json`, which names port 8000 and the
+key file beside it by its whole path, as the server reads that path as it is;
+that key file, `api-key`, with a new random key of 32 hex characters, which
+only its owner reads; and `models.json`, with no models. It never writes over
+a file that is there.
+
 The app starts the server's program, `eremite-server` next to its own, with
 the settings file that it reads, as a process of its own that goes on after
 the app quits. The server's output goes to the log file that
