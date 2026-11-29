@@ -19,7 +19,9 @@
 //!
 //! The files have mode 0600 and the folder 0700: only their owner may use them.
 //! One server at a time uses the folder. It holds a lock on the folder's `lock`
-//! file. Another server runs without saved states.
+//! file. Another server runs without saved states. The store unlocks the file
+//! as it closes, so that the folder is free at once, also while a child
+//! process that the server starts still holds a copy of its descriptor.
 
 use crate::engine::{self, Model};
 use crate::state_cache::{
@@ -169,13 +171,27 @@ pub enum LoadError {
     Unavailable(String),
 }
 
+/// The open `lock` file of a states folder, locked for this server. It
+/// unlocks the file as it closes: a child process holds a copy of every
+/// descriptor until it runs its program, and a lock lasts while any copy of
+/// its descriptor is open, so a close alone could leave the folder taken.
+struct FolderLock(File);
+
+impl Drop for FolderLock {
+    /// Unlocks the folder, for every copy of the descriptor.
+    fn drop(&mut self) {
+        // Safety: the descriptor is the open lock file's.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// The saved states' folder, locked for this server, and counts of this run's
 /// loads, saves and bytes written.
 pub struct Store {
     /// The folder that holds the saved states' files.
     folder: PathBuf,
     /// The open `lock` file. The lock lasts while the store exists.
-    _lock: File,
+    _lock: FolderLock,
     /// The id that the next new saved state gets.
     next_id: SavedStateId,
     /// The saved states loaded in this run.
@@ -531,7 +547,7 @@ impl Store {
         found.sort_by_key(|found_state| found_state.saved_state.last_used_time);
         let store = Store {
             folder: dir.to_path_buf(),
-            _lock: lock,
+            _lock: FolderLock(lock),
             next_id,
             load_count: 0,
             save_count: 0,
