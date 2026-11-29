@@ -1255,84 +1255,20 @@ static uint64_t estimate_work_bytes(int rows) {
 // Returns the bytes currently allocated in this pass's resizable workspace
 // buffers (excluding work.logits, which persists across row-capacity changes).
 static uint64_t work_resizable_bytes(void) {
-  const Buf *list[] = {&work.ids,
-                       &work.cur,
-                       &work.cur2,
-                       &work.residual,
-                       &work.pre_loop_cur,
-                       &work.prev_blk,
-                       &work.prev_cur,
-                       &work.blk,
-                       &work.msg,
-                       &work.attn_in,
-                       &work.q_in,
-                       &work.k_in,
-                       &work.v_in,
-                       &work.msg_cat,
-                       &work.msg_g,
-                       &work.msg_gated,
-                       &work.q_raw,
-                       &work.k_raw,
-                       &work.k_conv,
-                       &work.v_raw,
-                       &work.v_conv,
-                       &work.dyn_w,
-                       &work.r_raw,
-                       &work.r_out,
-                       &work.gate,
-                       &work.sink,
-                       &work.q_hm,
-                       &work.part,
-                       &work.attn_out,
-                       &work.deq_k,
-                       &work.deq_v,
-                       &work.slab_ml,
-                       &work.route_logits,
-                       &work.route_ids,
-                       &work.route_w,
-                       &work.ptok,
-                       &work.pw,
-                       &work.tp,
-                       &work.tiles,
-                       &work.mm_tiles,
-                       &work.moe_indirect,
-                       &work.expert_table,
-                       &work.x_bf16,
-                       &work.h_bf16,
-                       &work.y_pair,
-                       &work.sconv_tgt,
-                       &work.kv_tgt,
-                       &work.mtp.taps,
-                       &work.mtp.ctx,
-                       &work.mtp.k_ctx_raw,
-                       &work.mtp.v_ctx_raw,
-                       &work.mtp.kv_tgt,
-                       &work.mtp.frnn_tgt,
-                       &work.mtp.cur,
-                       &work.mtp.xn,
-                       &work.mtp.q_raw,
-                       &work.mtp.k_raw,
-                       &work.mtp.v_raw,
-                       &work.mtp.q_blk,
-                       &work.mtp.k_blk,
-                       &work.mtp.v_blk,
-                       &work.mtp.part,
-                       &work.mtp.attn_out,
-                       &work.mtp.o_out,
-                       &work.mtp.gate,
-                       &work.mtp.up,
-                       &work.mtp.h_mlp,
-                       &work.mtp.mlp_out,
-                       &work.mtp.h_final,
-                       &work.mtp.rnn_state,
-                       &work.mtp.joint,
-                       &work.mtp.proj,
-                       &work.mtp.latent,
-                       &work.mtp.corr,
-                       &work.mtp.h_eff,
-                       &work.mtp.argmax_parts,
-                       &work.mtp.tok};
-  uint64_t bytes = 0;
+  const Buf *list[] = {
+      &work.ids,          &work.cur,          &work.cur2,     &work.residual,
+      &work.pre_loop_cur, &work.prev_blk,     &work.prev_cur, &work.blk,
+      &work.msg,          &work.attn_in,      &work.q_in,     &work.k_in,
+      &work.v_in,         &work.msg_cat,      &work.msg_g,    &work.msg_gated,
+      &work.q_raw,        &work.k_raw,        &work.k_conv,   &work.v_raw,
+      &work.v_conv,       &work.dyn_w,        &work.r_raw,    &work.r_out,
+      &work.gate,         &work.sink,         &work.q_hm,     &work.part,
+      &work.attn_out,     &work.deq_k,        &work.deq_v,    &work.slab_ml,
+      &work.route_logits, &work.route_ids,    &work.route_w,  &work.ptok,
+      &work.pw,           &work.tp,           &work.tiles,    &work.mm_tiles,
+      &work.moe_indirect, &work.expert_table, &work.x_bf16,   &work.h_bf16,
+      &work.y_pair,       &work.sconv_tgt,    &work.kv_tgt};
+  uint64_t bytes = inkling2_mtp_work_bytes(&work.mtp);
   for (size_t i = 0; i < sizeof list / sizeof *list; i++)
     bytes += list[i]->allocated;
   return bytes;
@@ -3660,7 +3596,7 @@ static void inject_media_rows(const int *tokens, int pos0, int rows) {
 // Returns 1 on completion, or 0 if shutdown interrupted a prefill pass.
 static int run_forward(Ink2State *const *states, const int *tokens,
                        const int *pos, int rows, int batched, int is_prefill,
-                       int logits_mode, const PassWait *wait) {
+                       int logits_mode, int rem_after, const PassWait *wait) {
   int need_logits = logits_mode == 2 ? rows : (logits_mode == 1 ? 1 : 0);
   ensure_work(rows, need_logits);
   memcpy(work.ids.ptr, tokens, (size_t)rows * sizeof(int32_t));
@@ -3811,7 +3747,7 @@ static int run_forward(Ink2State *const *states, const int *tokens,
       int mcount = batched ? rows : 1;
       for (int r = 0; r < mcount; r++) mtp_states[r] = &states[r]->mtp;
       inkling2_mtp_inject(&cmd, &work.mtp, mtp_states, pos, rows, batched,
-                          is_prefill);
+                          is_prefill, rem_after);
       if (logits_mode == 1) {
         size_t last_off = (size_t)(rows - 1) * INK2_DIM * sizeof(float);
         run_unembed_softcap(&cmd, &work.q_in, last_off, &work.logits, 1, 0);
@@ -3974,6 +3910,7 @@ static int ink2_load(Gpu *model_gpu, MemorySlot *work_mem, const char *dir,
       weight_group_required_bytes(text_weights) + fixed +
       estimate_work_bytes(INK2_MAX_VERIFY) +
       expert_store_minimum_bytes(experts_store, INK2_PHYS_LAYERS);
+  int was_loaded = weight_group_resident_bytes(text_weights) > 0;
   if (!memory_wait_for_minimum(slot->account, minimum) ||
       !weight_group_load(text_weights)) {
     memory_pin(slot, 0);
@@ -3983,6 +3920,7 @@ static int ink2_load(Gpu *model_gpu, MemorySlot *work_mem, const char *dir,
   weight_group_set_resident(text_weights, 1);
   gpu_commit_residency(gpu);
   sync_packed_weight_views();
+  if (!was_loaded) inkling2_mtp_prepare_weights(gpu, &unembed_w);
 
   if (!store_started) {
     for (int l = 0; l < INK2_PHYS_LAYERS; l++) {
@@ -4723,14 +4661,14 @@ static void ink2_run_bench(void) {
   int toks[BENCH_PREFILL_ROWS];
   for (int i = 0; i < BENCH_PREFILL_ROWS; i++) toks[i] = 100 + (i % 1000);
   int pos0 = 0;
-  run_forward(&s, toks, &pos0, BENCH_PREFILL_ROWS, 0, 1, 1, NULL);
+  run_forward(&s, toks, &pos0, BENCH_PREFILL_ROWS, 0, 1, 1, 0, NULL);
 
   int pos1 = BENCH_PREFILL_ROWS;
   double g0 = gpu_times(gpu).busy_seconds;
   double w0 = now();
   for (int i = 0; i < 8; i++) {
     int p = pos1 + i;
-    run_forward(&s, toks + i, &p, 1, 0, 0, 1, NULL);
+    run_forward(&s, toks + i, &p, 1, 0, 0, 1, 0, NULL);
   }
   double w1 = (now() - w0) / 8.0;
   double g1 = (gpu_times(gpu).busy_seconds - g0) / 8.0;
@@ -4739,7 +4677,7 @@ static void ink2_run_bench(void) {
   w0 = now();
   for (int i = 0; i < 4; i++) {
     int p = pos1;
-    run_forward(&s, toks, &p, BENCH_VERIFY_ROWS, 0, 0, 2, NULL);
+    run_forward(&s, toks, &p, BENCH_VERIFY_ROWS, 0, 0, 2, 0, NULL);
   }
   double w8 = (now() - w0) / 4.0;
   double g8 = (gpu_times(gpu).busy_seconds - g0) / 4.0;
@@ -4747,7 +4685,7 @@ static void ink2_run_bench(void) {
   g0 = gpu_times(gpu).busy_seconds;
   w0 = now();
   int p512 = BENCH_PREFILL_ROWS;
-  run_forward(&s, toks, &p512, BENCH_PREFILL_ROWS, 0, 1, 1, NULL);
+  run_forward(&s, toks, &p512, BENCH_PREFILL_ROWS, 0, 1, 1, 0, NULL);
   double w512 = now() - w0;
   double g512 = gpu_times(gpu).busy_seconds - g0;
 
@@ -4757,7 +4695,7 @@ static void ink2_run_bench(void) {
   ensure_work(PREFILL_CHUNK, BENCH_VERIFY_ROWS);
   g0 = gpu_times(gpu).busy_seconds;
   w0 = now();
-  run_forward(&s, toks1024, &p1024, PREFILL_CHUNK, 0, 1, 1, NULL);
+  run_forward(&s, toks1024, &p1024, PREFILL_CHUNK, 0, 1, 1, 0, NULL);
   double w1024 = now() - w0;
   double g1024 = gpu_times(gpu).busy_seconds - g0;
 
@@ -4845,7 +4783,8 @@ static const float *ink2_prefill(ModelState *ms, const int *tokens, int n,
     }
     int is_last = (pos + chunk == n);
     int logits_mode = every ? 2 : (is_last ? 1 : 0);
-    if (!run_forward(&s, tokens + pos, &pos, chunk, 0, 1, logits_mode, wait)) {
+    if (!run_forward(&s, tokens + pos, &pos, chunk, 0, 1, logits_mode,
+                     rem - chunk, wait)) {
       stopped = 1;
       break;
     }
@@ -4887,7 +4826,7 @@ static const float *ink2_decode_rows(ModelState *const *states,
   Ink2State *s_arr[INK2_MAX_BATCH_ROWS];
   for (int i = 0; i < m; i++) s_arr[i] = (Ink2State *)states[i];
   int batched = m > 1 ? 1 : 0;
-  run_forward(s_arr, tokens, pos, m, batched, 0, m == 1 ? 1 : 2, NULL);
+  run_forward(s_arr, tokens, pos, m, batched, 0, m == 1 ? 1 : 2, 0, NULL);
   expert_store_age_and_resize(experts_store);
   stats_add(&decode_stats, &c0);
   GpuTimes g1 = gpu_times(gpu);
@@ -4920,7 +4859,7 @@ static const float *ink2_verify(ModelState *ms, const int *tokens, int m,
   GpuTimes g0 = gpu_times(gpu);
   route_steps++;
   Ink2State *s = (Ink2State *)ms;
-  run_forward(&s, tokens, &pos, m, 0, 0, 2, NULL);
+  run_forward(&s, tokens, &pos, m, 0, 0, 2, 0, NULL);
   expert_store_age_and_resize(experts_store);
   stats_add(&decode_stats, &c0);
   GpuTimes g1 = gpu_times(gpu);

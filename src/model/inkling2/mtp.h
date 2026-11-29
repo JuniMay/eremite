@@ -64,6 +64,11 @@ typedef struct {
   Buf part, attn_out, o_out, gate, up, h_mlp, mlp_out, h_final;
   // Markov RNN sequential head buffers, argmax scratch and draft output tokens.
   Buf rnn_state, joint, proj, latent, corr, h_eff, argmax_parts, tok;
+  // Factored Markov unembed scratch: biased draft hidden rows, batched base
+  // logits, per-TG base argmax scratch, per-step best base token IDs,
+  // precomputed static RNN projections, and per-step Cauchy-Schwarz bounds.
+  Buf h_base, base_logits, base_argmax_parts, best_base_id, proj_static,
+      step_bound;
 } Ink2MtpWork;
 
 // Initializes MTP configuration, kernels and weight registration from
@@ -72,6 +77,10 @@ typedef struct {
 // disabled or mtp.safetensors is absent).
 int inkling2_mtp_init(Gpu *gpu, WeightGroup *weights, const char *dir,
                       int requested_drafts, int fp8_kv);
+
+// Builds derived GPU weight tables (factored Markov unembed rows and norms)
+// after the shared weight group loads.
+void inkling2_mtp_prepare_weights(Gpu *gpu, const Buf *unembed_w);
 
 // Returns the active maximum drafts per pass, or 0 when MTP is disabled.
 int inkling2_mtp_active_drafts(void);
@@ -87,6 +96,9 @@ size_t inkling2_mtp_snap_rolling_bytes(void);
 
 // Estimates GPU workspace bytes needed by MTP for `rows` forward tokens.
 uint64_t inkling2_mtp_estimate_work_bytes(int rows);
+
+// Returns the GPU bytes currently allocated in w.
+uint64_t inkling2_mtp_work_bytes(const Ink2MtpWork *w);
 
 // Releases all buffers in w after prior GPU commands finish.
 void inkling2_mtp_free_work(Ink2MtpWork *w);
@@ -116,10 +128,12 @@ void inkling2_mtp_capture_tap(GpuCommandBuffer *cmd, const Buf *src,
 
 // Injects the 4 captured target taps into each draft layer's context KV cache
 // and the rolling f_rnn ring for one sequence (batched == 0) or multiple
-// states (batched == 1).
+// states (batched == 1). During prefill, rem_after is the number of tokens
+// still to follow before the next read or snapshot capture, allowing rolling
+// ring writes that will be completely overwritten to be skipped.
 void inkling2_mtp_inject(GpuCommandBuffer *cmd, Ink2MtpWork *w,
                          Ink2MtpState *const *states, const int *pos, int rows,
-                         int batched, int is_prefill);
+                         int batched, int is_prefill, int rem_after);
 
 // Runs the 3-layer DSpark draft block and sequential Markov RNN head after
 // `token` at `pos`, writing `n` draft token IDs into `drafts`.

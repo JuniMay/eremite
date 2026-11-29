@@ -1508,6 +1508,428 @@ static void test_paged_global_mtp(Gpu *gpu, MemorySlot *slot) {
   gpu_free(&tgt);
 }
 
+// Verifies shared-KV block attention (BF16 and FP8) and the factored Markov
+// RNN + Cauchy-Schwarz pruned unembed pipeline against direct CPU references.
+static void test_fast_mtp_kernels(Gpu *gpu, MemorySlot *slot) {
+  int k_part = gpu_find_kernel(gpu, "ink2_mtp_attend_part");
+  int k_part_blk = gpu_find_kernel(gpu, "ink2_mtp_attend_part_block");
+  int k_part_fp8 = gpu_find_kernel(gpu, "ink2_mtp_attend_part_fp8");
+  int k_part_fp8_blk = gpu_find_kernel(gpu, "ink2_mtp_attend_part_fp8_block");
+  int k_comb = gpu_find_kernel(gpu, "ink2_mtp_attend_combine");
+
+  int ring = 40, window = 32, pos0 = 50, nparts = 3, part_stride = 4;
+  Buf qb = make_buf(
+      gpu, slot, (size_t)INK2_MTP_BLOCK_SIZE * INK2_Q_DIM * sizeof(uint16_t));
+  Buf kc = make_buf(gpu, slot, (size_t)ring * INK2_KV_DIM * sizeof(uint16_t));
+  Buf vc = make_buf(gpu, slot, (size_t)ring * INK2_KV_DIM * sizeof(uint16_t));
+  Buf kc8 = make_buf(gpu, slot, (size_t)ring * INK2_FP8_KV_ROW_BYTES);
+  Buf vc8 = make_buf(gpu, slot, (size_t)ring * INK2_FP8_KV_ROW_BYTES);
+  Buf kb = make_buf(
+      gpu, slot, (size_t)INK2_MTP_BLOCK_SIZE * INK2_KV_DIM * sizeof(uint16_t));
+  Buf vb = make_buf(
+      gpu, slot, (size_t)INK2_MTP_BLOCK_SIZE * INK2_KV_DIM * sizeof(uint16_t));
+  Buf part = make_buf(gpu, slot,
+                      (size_t)INK2_MTP_BLOCK_SIZE * INK2_HEADS * part_stride *
+                          (INK2_HEAD_DIM + 2) * sizeof(float));
+  Buf out_ref = make_buf(
+      gpu, slot, (size_t)INK2_MTP_BLOCK_SIZE * INK2_Q_DIM * sizeof(float));
+  Buf out_blk = make_buf(
+      gpu, slot, (size_t)INK2_MTP_BLOCK_SIZE * INK2_Q_DIM * sizeof(float));
+
+  uint64_t st = 707;
+  for (int i = 0; i < INK2_MTP_BLOCK_SIZE * INK2_Q_DIM; i++)
+    ((uint16_t *)qb.ptr)[i] = f32_to_bf16(rand_f32(&st));
+  for (int i = 0; i < ring * INK2_KV_DIM; i++) {
+    ((uint16_t *)kc.ptr)[i] = f32_to_bf16(rand_f32(&st));
+    ((uint16_t *)vc.ptr)[i] = f32_to_bf16(rand_f32(&st));
+  }
+  for (int r = 0; r < ring; r++) {
+    for (int kh = 0; kh < INK2_KV_HEADS; kh++) {
+      float kf[INK2_HEAD_DIM], vf[INK2_HEAD_DIM];
+      for (int d = 0; d < INK2_HEAD_DIM; d++) {
+        kf[d] = rand_f32(&st);
+        vf[d] = rand_f32(&st);
+      }
+      fp8_kv_pack_head((uint8_t *)kc8.ptr, r, kh, kf);
+      fp8_kv_pack_head((uint8_t *)vc8.ptr, r, kh, vf);
+    }
+  }
+  for (int i = 0; i < INK2_MTP_BLOCK_SIZE * INK2_KV_DIM; i++) {
+    ((uint16_t *)kb.ptr)[i] = f32_to_bf16(rand_f32(&st));
+    ((uint16_t *)vb.ptr)[i] = f32_to_bf16(rand_f32(&st));
+  }
+
+  AttendParam ap = {(uint32_t)pos0,
+                    (uint32_t)INK2_MTP_BLOCK_SIZE,
+                    (uint32_t)ring,
+                    (uint32_t)window,
+                    (uint32_t)nparts,
+                    (uint32_t)part_stride,
+                    0u,
+                    0u,
+                    0u};
+  GpuCommandBuffer cmd = gpu_begin(gpu);
+  gpu_select_kernel(&cmd, k_part);
+  gpu_bind_buffer(&cmd, 0, &qb, 0);
+  gpu_bind_buffer(&cmd, 1, &kc, 0);
+  gpu_bind_buffer(&cmd, 2, &vc, 0);
+  gpu_bind_buffer(&cmd, 3, &kb, 0);
+  gpu_bind_buffer(&cmd, 4, &vb, 0);
+  gpu_bind_buffer(&cmd, 5, &part, 0);
+  gpu_copy_bytes(&cmd, 6, &ap, sizeof ap);
+  gpu_run_kernel(&cmd, (uint32_t)INK2_KV_HEADS, (uint32_t)nparts,
+                 (uint32_t)INK2_MTP_BLOCK_SIZE, ATTEND_THREADS, 1, 1);
+  gpu_select_kernel(&cmd, k_comb);
+  gpu_bind_buffer(&cmd, 0, &part, 0);
+  gpu_bind_buffer(&cmd, 1, &out_ref, 0);
+  gpu_copy_bytes(&cmd, 2, &ap, sizeof ap);
+  gpu_run_kernel(&cmd, (uint32_t)INK2_HEADS, (uint32_t)INK2_MTP_BLOCK_SIZE, 1,
+                 COMBINE_THREADS, 1, 1);
+
+  gpu_select_kernel(&cmd, k_part_blk);
+  gpu_bind_buffer(&cmd, 0, &qb, 0);
+  gpu_bind_buffer(&cmd, 1, &kc, 0);
+  gpu_bind_buffer(&cmd, 2, &vc, 0);
+  gpu_bind_buffer(&cmd, 3, &kb, 0);
+  gpu_bind_buffer(&cmd, 4, &vb, 0);
+  gpu_bind_buffer(&cmd, 5, &part, 0);
+  gpu_copy_bytes(&cmd, 6, &ap, sizeof ap);
+  gpu_run_kernel(&cmd, (uint32_t)(INK2_HEADS * 2), (uint32_t)nparts, 1,
+                 ATTEND_THREADS, 1, 1);
+  gpu_select_kernel(&cmd, k_comb);
+  gpu_bind_buffer(&cmd, 0, &part, 0);
+  gpu_bind_buffer(&cmd, 1, &out_blk, 0);
+  gpu_copy_bytes(&cmd, 2, &ap, sizeof ap);
+  gpu_run_kernel(&cmd, (uint32_t)INK2_HEADS, (uint32_t)INK2_MTP_BLOCK_SIZE, 1,
+                 COMBINE_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+
+  float worst_bf = 0.0f;
+  for (int i = 0; i < INK2_MTP_BLOCK_SIZE * INK2_Q_DIM; i++)
+    worst_bf = fmaxf(
+        worst_bf, fabsf(((float *)out_ref.ptr)[i] - ((float *)out_blk.ptr)[i]));
+  printf("ink2_mtp_attend_part_block BF16 max diff: %.6f\n", worst_bf);
+  check(worst_bf < TOL_F32, "ink2_mtp_attend_part_block matches reference");
+
+  cmd = gpu_begin(gpu);
+  gpu_select_kernel(&cmd, k_part_fp8);
+  gpu_bind_buffer(&cmd, 0, &qb, 0);
+  gpu_bind_buffer(&cmd, 1, &kc8, 0);
+  gpu_bind_buffer(&cmd, 2, &vc8, 0);
+  gpu_bind_buffer(&cmd, 3, &kb, 0);
+  gpu_bind_buffer(&cmd, 4, &vb, 0);
+  gpu_bind_buffer(&cmd, 5, &part, 0);
+  gpu_copy_bytes(&cmd, 6, &ap, sizeof ap);
+  gpu_run_kernel(&cmd, (uint32_t)INK2_KV_HEADS, (uint32_t)nparts,
+                 (uint32_t)INK2_MTP_BLOCK_SIZE, ATTEND_THREADS, 1, 1);
+  gpu_select_kernel(&cmd, k_comb);
+  gpu_bind_buffer(&cmd, 0, &part, 0);
+  gpu_bind_buffer(&cmd, 1, &out_ref, 0);
+  gpu_copy_bytes(&cmd, 2, &ap, sizeof ap);
+  gpu_run_kernel(&cmd, (uint32_t)INK2_HEADS, (uint32_t)INK2_MTP_BLOCK_SIZE, 1,
+                 COMBINE_THREADS, 1, 1);
+
+  gpu_select_kernel(&cmd, k_part_fp8_blk);
+  gpu_bind_buffer(&cmd, 0, &qb, 0);
+  gpu_bind_buffer(&cmd, 1, &kc8, 0);
+  gpu_bind_buffer(&cmd, 2, &vc8, 0);
+  gpu_bind_buffer(&cmd, 3, &kb, 0);
+  gpu_bind_buffer(&cmd, 4, &vb, 0);
+  gpu_bind_buffer(&cmd, 5, &part, 0);
+  gpu_copy_bytes(&cmd, 6, &ap, sizeof ap);
+  gpu_run_kernel(&cmd, (uint32_t)(INK2_HEADS * 2), (uint32_t)nparts, 1,
+                 ATTEND_THREADS, 1, 1);
+  gpu_select_kernel(&cmd, k_comb);
+  gpu_bind_buffer(&cmd, 0, &part, 0);
+  gpu_bind_buffer(&cmd, 1, &out_blk, 0);
+  gpu_copy_bytes(&cmd, 2, &ap, sizeof ap);
+  gpu_run_kernel(&cmd, (uint32_t)INK2_HEADS, (uint32_t)INK2_MTP_BLOCK_SIZE, 1,
+                 COMBINE_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+
+  float worst_fp8 = 0.0f;
+  for (int i = 0; i < INK2_MTP_BLOCK_SIZE * INK2_Q_DIM; i++)
+    worst_fp8 = fmaxf(worst_fp8, fabsf(((float *)out_ref.ptr)[i] -
+                                       ((float *)out_blk.ptr)[i]));
+  printf("ink2_mtp_attend_part_fp8_block FP8 max diff: %.6f\n", worst_fp8);
+  check(worst_fp8 < TOL_F32,
+        "ink2_mtp_attend_part_fp8_block matches reference");
+
+  // Factored Markov RNN + Cauchy-Schwarz pruned unembed across 5 steps.
+  int k_build = gpu_find_kernel(gpu, "ink2_mtp_build_markov_unembed");
+  int k_hadd = gpu_find_kernel(gpu, "ink2_mtp_h_add_bias");
+  int k_base_p = gpu_find_kernel(gpu, "ink2_mtp_base_unembed_part");
+  int k_base_f = gpu_find_kernel(gpu, "ink2_mtp_base_argmax_final");
+  int k_rnn_st = gpu_find_kernel(gpu, "ink2_mtp_rnn_static");
+  int k_rnn_dy = gpu_find_kernel(gpu, "ink2_mtp_rnn_dyn");
+  int k_gru_b = gpu_find_kernel(gpu, "ink2_mtp_markov_gru_bound");
+  int k_mk_p = gpu_find_kernel(gpu, "ink2_mtp_markov_argmax_part");
+  int k_fin = gpu_find_kernel(gpu, "ink2_mtp_unembed_argmax_final");
+
+  typedef struct {
+    uint32_t vocab, dim, rank;
+  } BuildParam;
+
+  typedef struct {
+    uint32_t m, vocab, k, nparts;
+  } BaseParam;
+
+  typedef struct {
+    uint32_t steps, step_idx, pos0, frnn_ring, dim, rank, rnn_out, rnn_in;
+  } RnnParam;
+
+  typedef struct {
+    uint32_t step_idx, vocab, rank;
+    float cap;
+  } MkParam;
+
+  typedef struct {
+    float val;
+    int32_t idx;
+  } Pair;
+
+  uint32_t vocab = 357, dim = 256, rank = 256, steps = 5;
+  uint32_t rnn_out = 3u * rank, rnn_in = 2u * rank + 2u * dim;
+  uint32_t mk_nparts = (vocab + 31u) / 32u, frnn_ring = 8, pos_mk = 5;
+
+  Buf uw = make_buf(gpu, slot, (size_t)vocab * dim * sizeof(uint16_t));
+  Buf hout = make_buf(gpu, slot, (size_t)dim * rank * sizeof(uint16_t));
+  Buf hbias = make_buf(gpu, slot, (size_t)dim * sizeof(float));
+  Buf u_unit = make_buf(gpu, slot, (size_t)vocab * rank * sizeof(uint16_t));
+  Buf u_norm = make_buf(gpu, slot, (size_t)vocab * sizeof(float));
+  Buf hfin = make_buf(gpu, slot, (size_t)8 * dim * sizeof(float));
+  Buf hbase = make_buf(gpu, slot, (size_t)steps * dim * sizeof(float));
+  Buf blog = make_buf(gpu, slot, (size_t)steps * vocab * sizeof(float));
+  Buf bparts = make_buf(gpu, slot, (size_t)steps * mk_nparts * sizeof(Pair));
+  Buf bbest = make_buf(gpu, slot, (size_t)steps * sizeof(int32_t));
+  Buf rproj = make_buf(gpu, slot, (size_t)rnn_out * rnn_in * sizeof(uint16_t));
+  Buf rbias = make_buf(gpu, slot, (size_t)rnn_out * sizeof(float));
+  Buf frnn = make_buf(gpu, slot, (size_t)frnn_ring * dim * sizeof(float));
+  Buf mw1 = make_buf(gpu, slot, (size_t)vocab * rank * sizeof(uint16_t));
+  Buf pstat = make_buf(gpu, slot, (size_t)steps * rnn_out * sizeof(float));
+  Buf pout = make_buf(gpu, slot, (size_t)rnn_out * sizeof(float));
+  Buf rstate = make_buf(gpu, slot, (size_t)rank * sizeof(float));
+  Buf lat = make_buf(gpu, slot, (size_t)rank * sizeof(float));
+  Buf sbound = make_buf(gpu, slot, 2 * sizeof(float));
+  Buf mk_parts = make_buf(gpu, slot, (size_t)mk_nparts * sizeof(Pair));
+  Buf tok = make_buf(gpu, slot, (size_t)8 * sizeof(int32_t));
+
+  for (uint32_t i = 0; i < vocab * dim; i++)
+    ((uint16_t *)uw.ptr)[i] = f32_to_bf16(rand_f32(&st) * 0.25f);
+  for (uint32_t i = 0; i < dim * rank; i++)
+    ((uint16_t *)hout.ptr)[i] = f32_to_bf16(rand_f32(&st) * 0.15f);
+  for (uint32_t i = 0; i < dim; i++)
+    ((float *)hbias.ptr)[i] = rand_f32(&st) * 0.1f;
+  for (uint32_t i = 0; i < 8u * dim; i++)
+    ((float *)hfin.ptr)[i] = rand_f32(&st) * 0.5f;
+  for (uint32_t i = 0; i < rnn_out * rnn_in; i++)
+    ((uint16_t *)rproj.ptr)[i] = f32_to_bf16(rand_f32(&st) * 0.1f);
+  for (uint32_t i = 0; i < rnn_out; i++)
+    ((float *)rbias.ptr)[i] = rand_f32(&st) * 0.1f;
+  for (uint32_t i = 0; i < frnn_ring * dim; i++)
+    ((float *)frnn.ptr)[i] = rand_f32(&st) * 0.5f;
+  for (uint32_t i = 0; i < vocab * rank; i++)
+    ((uint16_t *)mw1.ptr)[i] = f32_to_bf16(rand_f32(&st) * 0.2f);
+  ((int32_t *)tok.ptr)[0] = 17;
+
+  BuildParam bp = {vocab, dim, rank};
+  uint32_t ndim[2] = {steps, dim};
+  BaseParam basep = {steps, vocab, dim, mk_nparts};
+  RnnParam rp = {steps, 0u, pos_mk, frnn_ring, dim, rank, rnn_out, rnn_in};
+  uint32_t rnn_tgs = (rnn_out + 15u) / 16u;
+
+  cmd = gpu_begin(gpu);
+  gpu_select_kernel(&cmd, k_build);
+  gpu_bind_buffer(&cmd, 0, &uw, 0);
+  gpu_bind_buffer(&cmd, 1, &hout, 0);
+  gpu_bind_buffer(&cmd, 2, &u_unit, 0);
+  gpu_bind_buffer(&cmd, 3, &u_norm, 0);
+  gpu_copy_bytes(&cmd, 4, &bp, sizeof bp);
+  gpu_run_kernel(&cmd, (vocab + 15u) / 16u, 1, 1, 128, 1, 1);
+
+  gpu_select_kernel(&cmd, k_hadd);
+  gpu_bind_buffer(&cmd, 0, &hfin, 0);
+  gpu_bind_buffer(&cmd, 1, &hbias, 0);
+  gpu_bind_buffer(&cmd, 2, &hbase, 0);
+  gpu_copy_bytes(&cmd, 3, ndim, sizeof ndim);
+  gpu_run_kernel(&cmd, (steps * dim + 255u) / 256u, 1, 1, 256, 1, 1);
+
+  gpu_select_kernel(&cmd, k_base_p);
+  gpu_bind_buffer(&cmd, 0, &uw, 0);
+  gpu_bind_buffer(&cmd, 1, &hbase, 0);
+  gpu_bind_buffer(&cmd, 2, &blog, 0);
+  gpu_bind_buffer(&cmd, 3, &bparts, 0);
+  gpu_copy_bytes(&cmd, 4, &basep, sizeof basep);
+  gpu_run_kernel(&cmd, mk_nparts, 1, 1, 256, 1, 1);
+
+  gpu_select_kernel(&cmd, k_base_f);
+  gpu_bind_buffer(&cmd, 0, &bparts, 0);
+  gpu_bind_buffer(&cmd, 1, &bbest, 0);
+  gpu_copy_bytes(&cmd, 2, &mk_nparts, sizeof mk_nparts);
+  gpu_run_kernel(&cmd, steps, 1, 1, 256, 1, 1);
+
+  gpu_select_kernel(&cmd, k_rnn_st);
+  gpu_bind_buffer(&cmd, 0, &rproj, 0);
+  gpu_bind_buffer(&cmd, 1, &rbias, 0);
+  gpu_bind_buffer(&cmd, 2, &hfin, 0);
+  gpu_bind_buffer(&cmd, 3, &frnn, 0);
+  gpu_bind_buffer(&cmd, 4, &pstat, 0);
+  gpu_copy_bytes(&cmd, 5, &rp, sizeof rp);
+  gpu_run_kernel(&cmd, rnn_tgs, 1, 1, 256, 1, 1);
+
+  for (uint32_t s = 1u; s <= steps; s++) {
+    rp.step_idx = s;
+    gpu_select_kernel(&cmd, k_rnn_dy);
+    gpu_bind_buffer(&cmd, 0, &rproj, 0);
+    gpu_bind_buffer(&cmd, 1, &rstate, 0);
+    gpu_bind_buffer(&cmd, 2, &mw1, 0);
+    gpu_bind_buffer(&cmd, 3, &tok, 0);
+    gpu_bind_buffer(&cmd, 4, &pstat, 0);
+    gpu_bind_buffer(&cmd, 5, &pout, 0);
+    gpu_copy_bytes(&cmd, 6, &rp, sizeof rp);
+    gpu_run_kernel(&cmd, rnn_tgs, 1, 1, 256, 1, 1);
+
+    MkParam mp = {s, vocab, rank, 30.0f};
+    gpu_select_kernel(&cmd, k_gru_b);
+    gpu_bind_buffer(&cmd, 0, &pout, 0);
+    gpu_bind_buffer(&cmd, 1, &rstate, 0);
+    gpu_bind_buffer(&cmd, 2, &lat, 0);
+    gpu_bind_buffer(&cmd, 3, &blog, 0);
+    gpu_bind_buffer(&cmd, 4, &bbest, 0);
+    gpu_bind_buffer(&cmd, 5, &u_unit, 0);
+    gpu_bind_buffer(&cmd, 6, &u_norm, 0);
+    gpu_bind_buffer(&cmd, 7, &sbound, 0);
+    gpu_copy_bytes(&cmd, 8, &mp, sizeof mp);
+    gpu_run_kernel(&cmd, 1, 1, 1, rank, 1, 1);
+
+    gpu_select_kernel(&cmd, k_mk_p);
+    gpu_bind_buffer(&cmd, 0, &blog, 0);
+    gpu_bind_buffer(&cmd, 1, &u_unit, 0);
+    gpu_bind_buffer(&cmd, 2, &u_norm, 0);
+    gpu_bind_buffer(&cmd, 3, &lat, 0);
+    gpu_bind_buffer(&cmd, 4, &sbound, 0);
+    gpu_bind_buffer(&cmd, 5, &mk_parts, 0);
+    gpu_copy_bytes(&cmd, 6, &mp, sizeof mp);
+    gpu_run_kernel(&cmd, mk_nparts, 1, 1, 256, 1, 1);
+
+    gpu_select_kernel(&cmd, k_fin);
+    gpu_bind_buffer(&cmd, 0, &mk_parts, 0);
+    gpu_bind_buffer(&cmd, 1, &tok, (size_t)s * sizeof(int32_t));
+    gpu_copy_bytes(&cmd, 2, &mk_nparts, sizeof mk_nparts);
+    gpu_run_kernel(&cmd, 1, 1, 1, 256, 1, 1);
+  }
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+
+  // CPU reference for all 5 steps.
+  float *cpu_state = xmalloc((size_t)rank * sizeof(float));
+  memset(cpu_state, 0, (size_t)rank * sizeof(float));
+  float *cpu_joint = xmalloc((size_t)rnn_in * sizeof(float));
+  float *cpu_proj = xmalloc((size_t)rnn_out * sizeof(float));
+  float *cpu_lat = xmalloc((size_t)rank * sizeof(float));
+  float *cpu_heff = xmalloc((size_t)dim * sizeof(float));
+  int32_t cpu_tok[8] = {17};
+  int all_match = 1;
+  for (uint32_t s = 1u; s <= steps; s++) {
+    for (uint32_t j = 0; j < rank; j++)
+      cpu_joint[j] = (s == 1u) ? 0.0f : cpu_state[j];
+    int prev = cpu_tok[s - 1u];
+    for (uint32_t j = 0; j < rank; j++)
+      cpu_joint[rank + j] =
+          bf16_to_f32(((const uint16_t *)mw1.ptr)[(size_t)prev * rank + j]);
+    for (uint32_t d = 0; d < dim; d++) {
+      cpu_joint[2u * rank + d] = ((const float *)hfin.ptr)[(size_t)s * dim + d];
+      cpu_joint[2u * rank + dim + d] =
+          ((const float *)
+               frnn.ptr)[(size_t)((pos_mk - 1u) % frnn_ring) * dim + d];
+    }
+    for (uint32_t r = 0; r < rnn_out; r++) {
+      double acc = ((const float *)rbias.ptr)[r];
+      for (uint32_t j = 0; j < rnn_in; j++)
+        acc += (double)bf16_to_f32(
+                   ((const uint16_t *)rproj.ptr)[(size_t)r * rnn_in + j]) *
+               cpu_joint[j];
+      cpu_proj[r] = (float)acc;
+    }
+    for (uint32_t j = 0; j < rank; j++) {
+      float g = 1.0f / (1.0f + expf(-cpu_proj[j]));
+      float c = tanhf(cpu_proj[rank + j]);
+      float ps = (s == 1u) ? 0.0f : cpu_state[j];
+      cpu_state[j] = c + g * (ps - c);
+      cpu_lat[j] = tanhf(cpu_proj[2u * rank + j]);
+    }
+    for (uint32_t d = 0; d < dim; d++) {
+      double acc = ((const float *)hfin.ptr)[(size_t)s * dim + d] +
+                   ((const float *)hbias.ptr)[d];
+      for (uint32_t j = 0; j < rank; j++)
+        acc += (double)bf16_to_f32(
+                   ((const uint16_t *)hout.ptr)[(size_t)d * rank + j]) *
+               cpu_lat[j];
+      cpu_heff[d] = (float)acc;
+    }
+    float best_v = -INFINITY;
+    int32_t best_i = -1;
+    for (uint32_t v = 0; v < vocab; v++) {
+      double acc = 0.0;
+      for (uint32_t d = 0; d < dim; d++)
+        acc += (double)bf16_to_f32(
+                   ((const uint16_t *)uw.ptr)[(size_t)v * dim + d]) *
+               cpu_heff[d];
+      float lv = 30.0f * tanhf((float)acc / 30.0f);
+      if (lv > best_v) best_v = lv, best_i = (int32_t)v;
+    }
+    cpu_tok[s] = best_i;
+    if (((const int32_t *)tok.ptr)[s] != best_i) all_match = 0;
+  }
+  printf("factored Markov 5-step tokens: GPU [%d,%d,%d,%d,%d] vs CPU "
+         "[%d,%d,%d,%d,%d]\n",
+         ((const int32_t *)tok.ptr)[1], ((const int32_t *)tok.ptr)[2],
+         ((const int32_t *)tok.ptr)[3], ((const int32_t *)tok.ptr)[4],
+         ((const int32_t *)tok.ptr)[5], cpu_tok[1], cpu_tok[2], cpu_tok[3],
+         cpu_tok[4], cpu_tok[5]);
+  check(all_match,
+        "factored Markov RNN + Cauchy-Schwarz unembed matches CPU reference");
+
+  free(cpu_state);
+  free(cpu_joint);
+  free(cpu_proj);
+  free(cpu_lat);
+  free(cpu_heff);
+  gpu_free(&qb);
+  gpu_free(&kc);
+  gpu_free(&vc);
+  gpu_free(&kc8);
+  gpu_free(&vc8);
+  gpu_free(&kb);
+  gpu_free(&vb);
+  gpu_free(&part);
+  gpu_free(&out_ref);
+  gpu_free(&out_blk);
+  gpu_free(&uw);
+  gpu_free(&hout);
+  gpu_free(&hbias);
+  gpu_free(&u_unit);
+  gpu_free(&u_norm);
+  gpu_free(&hfin);
+  gpu_free(&hbase);
+  gpu_free(&blog);
+  gpu_free(&bparts);
+  gpu_free(&bbest);
+  gpu_free(&rproj);
+  gpu_free(&rbias);
+  gpu_free(&frnn);
+  gpu_free(&mw1);
+  gpu_free(&pstat);
+  gpu_free(&pout);
+  gpu_free(&rstate);
+  gpu_free(&lat);
+  gpu_free(&sbound);
+  gpu_free(&mk_parts);
+  gpu_free(&tok);
+}
+
 int main(void) {
   Memory *mem = memory_new();
   MemorySlot *slot = memory_shared(mem);
@@ -1524,6 +1946,7 @@ int main(void) {
   test_paged_global_mtp(gpu, slot);
   test_swiglu_and_markov(gpu, slot);
   test_unembed_argmax(gpu, slot);
+  test_fast_mtp_kernels(gpu, slot);
   gpu_return_freed_memory(gpu);
 
   return failures != 0;
