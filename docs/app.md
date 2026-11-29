@@ -538,7 +538,9 @@ settings file again, as the server does at its start, and the window then
 reads the status at the address and with the key that the file gives. Stop
 server asks the server to stop (`POST /v1/control/stop`, `docs/server.md`);
 a server that the app started and that has not answered yet ends at once,
-and the run is Stopped.
+and the run is Stopped. A server that the app started may still save its
+states after its address stops answering, so the run is Stopped, and Restart
+server starts the new server, only once that server's process has ended.
 
 While nothing listens at the server's address, a card in the middle of the
 window stands for the views, all but Library:
