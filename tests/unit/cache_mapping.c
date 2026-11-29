@@ -176,6 +176,20 @@ int main(void) {
   check(st->slots[WHERE(0, kept)].used == st->token &&
             st->head == WHERE(0, kept),
         "a use makes the slot recent");
+
+  // Non-scored stage layers check stage_experts and accept pinned slots.
+  st->scored_layers = 1;
+  st->stage_experts = 2;
+  uint64_t gs = 0;
+  check(!expert_store_layer_is_reachable(st, 1, &gs),
+        "a stage layer missing an expert is not ready");
+  WHERE(1, 0) = 4, WHERE(1, 1) = 5;
+  slots[4] = (Slot){.layer = 1, .expert = 0, .pinned = 1};
+  slots[5] = (Slot){.layer = 1, .expert = 1, .pinned = 1};
+  check(expert_store_layer_is_reachable(st, 1, &gs),
+        "a stage layer with all stage_experts pinned is ready");
+  st->scored_layers = 2;
+  st->stage_experts = 0;
   for (int i = 0; i < 8; i++) fixture_free(&slots[i].b);
 
   // A layout's transform runs once an expert's pieces are all read, before the
