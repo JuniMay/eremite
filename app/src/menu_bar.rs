@@ -1,4 +1,4 @@
-//! The app's item in the menu bar: the lantern's glyph, and a menu that says
+//! The app's item in the menu bar: the arch's glyph, and a menu that says
 //! what the server does and how much GPU memory is in use, and that opens the
 //! window or its Memory tab, starts or stops the server, opens the Settings
 //! window and quits the app. The item stays while the window is hidden, so
@@ -13,8 +13,8 @@ use objc2_foundation::NSString;
 
 use crate::appkit::read_svg_image;
 
-/// The item's glyph: the lantern of the app's icon, in black, which macOS
-/// draws in the menu bar's color.
+/// The item's glyph: the arch and the flame of the app's icon, a template that
+/// macOS draws in the menu bar's color.
 const GLYPH: &[u8] = include_bytes!("../icon/menu-bar.svg");
 /// The title of the memory's row: the title of Overview's tile of the same
 /// figure.

@@ -1,14 +1,123 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <!-- The tile: a macOS icon's 824-pixel square with smooth corners, white, with a faint edge. -->
-  <path d="M382.80 100.00 L641.20 100.00 C653.60 100.00 665.84 99.92 678.41 100.12 C690.99 100.31 703.66 100.41 716.66 101.18 C729.65 101.95 743.00 102.75 756.38 104.74 C769.75 106.72 783.65 109.05 796.92 113.09 C810.19 117.12 823.83 122.10 835.98 128.95 C848.13 135.80 859.97 144.34 869.81 154.19 C879.66 164.03 888.20 175.87 895.05 188.02 C901.90 200.17 906.88 213.81 910.91 227.08 C914.95 240.35 917.28 254.25 919.26 267.62 C921.25 281.00 922.05 294.35 922.82 307.34 C923.59 320.34 923.69 333.01 923.88 345.59 C924.08 358.16 924.00 370.40 924.00 382.80 L924.00 641.20 C924.00 653.60 924.08 665.84 923.88 678.41 C923.69 690.99 923.59 703.66 922.82 716.66 C922.05 729.65 921.25 743.00 919.26 756.38 C917.28 769.75 914.95 783.65 910.91 796.92 C906.88 810.19 901.90 823.83 895.05 835.98 C888.20 848.13 879.66 859.97 869.81 869.81 C859.97 879.66 848.13 888.20 835.98 895.05 C823.83 901.90 810.19 906.88 796.92 910.91 C783.65 914.95 769.75 917.28 756.38 919.26 C743.00 921.25 729.65 922.05 716.66 922.82 C703.66 923.59 690.99 923.69 678.41 923.88 C665.84 924.08 653.60 924.00 641.20 924.00 L382.80 924.00 C370.40 924.00 358.16 924.08 345.59 923.88 C333.01 923.69 320.34 923.59 307.34 922.82 C294.35 922.05 281.00 921.25 267.62 919.26 C254.25 917.28 240.35 914.95 227.08 910.91 C213.81 906.88 200.17 901.90 188.02 895.05 C175.87 888.20 164.03 879.66 154.19 869.81 C144.34 859.97 135.80 848.13 128.95 835.98 C122.10 823.83 117.12 810.19 113.09 796.92 C109.05 783.65 106.72 769.75 104.74 756.38 C102.75 743.00 101.95 729.65 101.18 716.66 C100.41 703.66 100.31 690.99 100.12 678.41 C99.92 665.84 100.00 653.60 100.00 641.20 L100.00 382.80 C100.00 370.40 99.92 358.16 100.12 345.59 C100.31 333.01 100.41 320.34 101.18 307.34 C101.95 294.35 102.75 281.00 104.74 267.62 C106.72 254.25 109.05 240.35 113.09 227.08 C117.12 213.81 122.10 200.17 128.95 188.02 C135.80 175.87 144.34 164.03 154.19 154.19 C164.03 144.34 175.87 135.80 188.02 128.95 C200.17 122.10 213.81 117.12 227.08 113.09 C240.35 109.05 254.25 106.72 267.62 104.74 C281.00 102.75 294.35 101.95 307.34 101.18 C320.34 100.41 333.01 100.31 345.59 100.12 C358.16 99.92 370.40 100.00 382.80 100.00 Z" fill="#FFFFFF" stroke="#000000" stroke-opacity="0.08" stroke-width="3"/>
-  <!-- The lantern in a fine line: its ring, its glass as a square with smooth corners, a line for its foot. -->
-  <g fill="none" stroke="#1C3F94" stroke-width="22" stroke-linecap="round" stroke-linejoin="round">
-    <circle cx="512" cy="346" r="26"/>
-    <path d="M463.72 384.00 L560.28 384.00 C564.30 384.00 568.27 383.97 572.35 384.04 C576.43 384.10 580.54 384.13 584.75 384.38 C588.97 384.63 593.30 384.89 597.64 385.54 C601.97 386.18 606.48 386.93 610.78 388.24 C615.09 389.55 619.51 391.17 623.45 393.39 C627.39 395.61 631.23 398.38 634.43 401.57 C637.62 404.77 640.39 408.61 642.61 412.55 C644.83 416.49 646.45 420.91 647.76 425.22 C649.07 429.52 649.82 434.03 650.46 438.36 C651.11 442.70 651.37 447.03 651.62 451.25 C651.87 455.46 651.90 459.57 651.96 463.65 C652.03 467.73 652.00 471.70 652.00 475.72 L652.00 572.28 C652.00 576.30 652.03 580.27 651.96 584.35 C651.90 588.43 651.87 592.54 651.62 596.75 C651.37 600.97 651.11 605.30 650.46 609.64 C649.82 613.97 649.07 618.48 647.76 622.78 C646.45 627.09 644.83 631.51 642.61 635.45 C640.39 639.39 637.62 643.23 634.43 646.43 C631.23 649.62 627.39 652.39 623.45 654.61 C619.51 656.83 615.09 658.45 610.78 659.76 C606.48 661.07 601.97 661.82 597.64 662.46 C593.30 663.11 588.97 663.37 584.75 663.62 C580.54 663.87 576.43 663.90 572.35 663.96 C568.27 664.03 564.30 664.00 560.28 664.00 L463.72 664.00 C459.70 664.00 455.73 664.03 451.65 663.96 C447.57 663.90 443.46 663.87 439.25 663.62 C435.03 663.37 430.70 663.11 426.36 662.46 C422.03 661.82 417.52 661.07 413.22 659.76 C408.91 658.45 404.49 656.83 400.55 654.61 C396.61 652.39 392.77 649.62 389.57 646.43 C386.38 643.23 383.61 639.39 381.39 635.45 C379.17 631.51 377.55 627.09 376.24 622.78 C374.93 618.48 374.18 613.97 373.54 609.64 C372.89 605.30 372.63 600.97 372.38 596.75 C372.13 592.54 372.10 588.43 372.04 584.35 C371.97 580.27 372.00 576.30 372.00 572.28 L372.00 475.72 C372.00 471.70 371.97 467.73 372.04 463.65 C372.10 459.57 372.13 455.46 372.38 451.25 C372.63 447.03 372.89 442.70 373.54 438.36 C374.18 434.03 374.93 429.52 376.24 425.22 C377.55 420.91 379.17 416.49 381.39 412.55 C383.61 408.61 386.38 404.77 389.57 401.57 C392.77 398.38 396.61 395.61 400.55 393.39 C404.49 391.17 408.91 389.55 413.22 388.24 C417.52 386.93 422.03 386.18 426.36 385.54 C430.70 384.89 435.03 384.63 439.25 384.38 C443.46 384.13 447.57 384.10 451.65 384.04 C455.73 383.97 459.70 384.00 463.72 384.00 Z"/>
-    <path d="M340 704 H684"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="-62.136 -62.136 636.272 636.272" fill="none">
+  <!-- On macOS's icon grid: the 512-unit tile spans 824 of the 1024-point canvas, 100 points from each edge. -->
+  <title>Eremite — Sandstone Arch Portal App Icon</title>
+  <defs>
+    <!-- Apple continuous-curvature macOS squircle -->
+    <clipPath id="sq">
+      <path d="M156 0H356C418 0 454 8 479 33C504 58 512 94 512 156V356C512 418 504 454 479 479C454 504 418 512 356 512H156C94 512 58 504 33 479C8 454 0 418 0 356V156C0 94 8 58 33 33C58 8 94 0 156 0Z"/>
+    </clipPath>
+
+    <!-- Full-Span Arch Opening (424px wide, sleek 44px sandstone jambs and crown) -->
+    <clipPath id="portalClip">
+      <path d="M44 512V280C44 162.916 138.916 68 256 68C373.084 68 468 162.916 468 280V512H44Z"/>
+    </clipPath>
+
+    <!-- Warm Travertine Desert Sandstone Outer Arch -->
+    <linearGradient id="sandstone" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F7F1E7"/>
+      <stop offset="48%" stop-color="#E5D8C5"/>
+      <stop offset="100%" stop-color="#C8B79E"/>
+    </linearGradient>
+    <radialGradient id="sandstoneSheen" cx="256" cy="24" r="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFDF9" stop-opacity="0.58"/>
+      <stop offset="58%" stop-color="#F5ECE0" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#B09C82" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Recessed Carved Stone Reveal / Soffit -->
+    <linearGradient id="soffitGrad" x1="256" y1="54" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#876A4D"/>
+      <stop offset="42%" stop-color="#70563C"/>
+      <stop offset="82%" stop-color="#9A7C5D"/>
+      <stop offset="100%" stop-color="#5E4630"/>
+    </linearGradient>
+
+    <!-- Deep Roasted Umber Sanctuary Interior -->
+    <linearGradient id="caveDepth" x1="256" y1="68" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#120D0A"/>
+      <stop offset="42%" stop-color="#1E1610"/>
+      <stop offset="84%" stop-color="#2B1E14"/>
+      <stop offset="100%" stop-color="#22170F"/>
+    </linearGradient>
+
+    <!-- Restrained Ambient Firelight on Cave Walls -->
+    <radialGradient id="caveGlow" cx="256" cy="316" r="235" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9F2E" stop-opacity="0.22"/>
+      <stop offset="48%" stop-color="#C46210" stop-opacity="0.10"/>
+      <stop offset="82%" stop-color="#572604" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#140F0B" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Curved Lit Cave Floor -->
+    <radialGradient id="caveFloor" cx="256" cy="470" r="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E8A555" stop-opacity="0.65"/>
+      <stop offset="50%" stop-color="#7A5230" stop-opacity="0.74"/>
+      <stop offset="100%" stop-color="#2B1E15" stop-opacity="0.96"/>
+    </radialGradient>
+
+    <!-- Heroic Hovering Ember Flame -->
+    <linearGradient id="flameOuter" x1="256" y1="176" x2="256" y2="398" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE07A"/>
+      <stop offset="46%" stop-color="#F79B22"/>
+      <stop offset="100%" stop-color="#CE560C"/>
+    </linearGradient>
+    <linearGradient id="flameInner" x1="256" y1="268" x2="256" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFDF6"/>
+      <stop offset="60%" stop-color="#FFF1BD"/>
+      <stop offset="100%" stop-color="#FFD063"/>
+    </linearGradient>
+
+    <!-- Outer Squircle Specular Bevel -->
+    <linearGradient id="outerRim" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/>
+      <stop offset="32%" stop-color="#EFE4D4" stop-opacity="0.32"/>
+      <stop offset="78%" stop-color="#8A775F" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#4A3A28" stop-opacity="0.58"/>
+    </linearGradient>
+
+    <filter id="overhangBlur" x="0" y="20" width="512" height="512" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="15"/>
+    </filter>
+    <filter id="softAura" x="120" y="130" width="272" height="310" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="24"/>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#sq)">
+    <!-- Outer Sandstone Arch Structure -->
+    <rect width="512" height="512" fill="url(#sandstone)"/>
+    <rect width="512" height="512" fill="url(#sandstoneSheen)"/>
+
+    <!-- Recessed Stone Reveal / Soffit Ring -->
+    <path d="M32 512V280C32 156.288 132.288 56 256 56C379.712 56 480 156.288 480 280V512H32Z"
+          fill="url(#soffitGrad)"/>
+
+    <!-- Deep Full-Span Sanctuary Cave -->
+    <g clip-path="url(#portalClip)">
+      <rect x="44" y="68" width="424" height="444" fill="url(#caveDepth)"/>
+      <rect x="44" y="68" width="424" height="444" fill="url(#caveGlow)"/>
+
+      <!-- Deep Top Vault Shadow -->
+      <path d="M44 512V280C44 162.916 138.916 68 256 68C373.084 68 468 162.916 468 280V512"
+            stroke="#060403" stroke-width="32" stroke-opacity="0.76" fill="none" filter="url(#overhangBlur)"/>
+
+      <!-- Sweeping Curved Stone Floor -->
+      <path d="M44 470C132 426 380 426 468 470V512H44V470Z" fill="url(#caveFloor)"/>
+      <path d="M44 470C132 426 380 426 468 470" stroke="#FFE7AE" stroke-opacity="0.24" stroke-width="1.8" fill="none"/>
+
+      <!-- Restrained Soft Aura & Heroic Crisp Flame -->
+      <ellipse cx="256" cy="316" rx="64" ry="76" fill="#F5931D" fill-opacity="0.14" filter="url(#softAura)"/>
+      <path d="M245 176C253 216 327 262 327 326C327 368.5 295.2 398 256 398C216.8 398 185 368.5 185 326C185 280 230 240 245 176Z"
+            fill="url(#flameOuter)"/>
+      <path d="M251.5 268C258.5 292 292.5 314 292.5 343C292.5 363.8 276.2 380 256 380C235.8 380 219.5 363.8 219.5 343C219.5 316 241.5 296 251.5 268Z"
+            fill="url(#flameInner)"/>
+    </g>
+
+    <!-- Subtle Rim Light Along Carved Stone Edge -->
+    <path d="M44 512V280C44 162.916 138.916 68 256 68C373.084 68 468 162.916 468 280V512"
+          stroke="#FFE6B5" stroke-opacity="0.18" stroke-width="1.6" fill="none"/>
+
+    <path d="M156 2.5H356C416.8 2.5 452.2 10.5 477.1 34.9C501.5 59.8 509.5 95.2 509.5 156V356C509.5 416.8 501.5 452.2 477.1 477.1C452.2 501.5 416.8 509.5 356 509.5H156C95.2 509.5 59.8 501.5 34.9 477.1C10.5 452.2 2.5 416.8 2.5 356V156C2.5 95.2 10.5 59.8 34.9 34.9C59.8 10.5 95.2 2.5 156 2.5Z"
+          stroke="url(#outerRim)" stroke-width="5" fill="none"/>
   </g>
-  <!-- The flame, in the middle of the glass. -->
-  <path d="M512 450 C541 493 559 522 559 551 A47 47 0 0 1 465 551 C465 522 483 493 512 450 Z" fill="#E9A23B"/>
-  <!-- The flame's white core. -->
-  <path d="M512 504 C525 523 534 536 534 554 A22 22 0 0 1 490 554 C490 536 499 523 512 504 Z" fill="#FFFFFF"/>
 </svg>

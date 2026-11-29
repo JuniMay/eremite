@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <title>Eremite — Sandstone Arch Portal Brand Mark (Flat Vector)</title>
+  <defs>
+    <clipPath id="markPortal">
+      <path d="M22 256V140C22 81.458 69.458 34 128 34C186.542 34 234 81.458 234 140V256H22Z"/>
+    </clipPath>
+    <clipPath id="markSq">
+      <path d="M78 0H178C209 0 227 4 239.5 16.5C252 29 256 47 256 78V178C256 209 252 227 239.5 239.5C227 252 209 256 178 256H78C47 256 29 252 16.5 239.5C4 227 0 209 0 178V78C0 47 4 29 16.5 16.5C29 4 47 0 78 0Z"/>
+    </clipPath>
+    <linearGradient id="mSand" x1="128" y1="0" x2="128" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F6F0E6"/>
+      <stop offset="100%" stop-color="#CEBEA6"/>
+    </linearGradient>
+    <linearGradient id="mCave" x1="128" y1="34" x2="128" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#140F0B"/>
+      <stop offset="100%" stop-color="#281C13"/>
+    </linearGradient>
+    <radialGradient id="mGlow" cx="128" cy="158" r="115" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9F2E" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#C46210" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#140F0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mFlame" x1="128" y1="88" x2="128" y2="199" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE07A"/>
+      <stop offset="48%" stop-color="#F79B22"/>
+      <stop offset="100%" stop-color="#CE560C"/>
+    </linearGradient>
+    <linearGradient id="mCore" x1="128" y1="134" x2="128" y2="190" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFDF6"/>
+      <stop offset="100%" stop-color="#FFD46E"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Zero-filter flat vector version for resvg, GPUI, web, and Figma -->
+  <g clip-path="url(#markSq)">
+    <rect width="256" height="256" fill="url(#mSand)"/>
+    <path d="M16 256V140C16 78.144 66.144 28 128 28C189.856 28 240 78.144 240 140V256H16Z" fill="#7D6044"/>
+    <g clip-path="url(#markPortal)">
+      <rect x="22" y="34" width="212" height="222" fill="url(#mCave)"/>
+      <rect x="22" y="34" width="212" height="222" fill="url(#mGlow)"/>
+      <path d="M22 235C66 213 190 213 234 235V256H22V235Z" fill="#6E4B2E" fill-opacity="0.72"/>
+      <path d="M122.5 88C126.5 108 163.5 131 163.5 163C163.5 184.25 147.6 199 128 199C108.4 199 92.5 184.25 92.5 163C92.5 140 115 120 122.5 88Z"
+            fill="url(#mFlame)"/>
+      <path d="M125.8 134C129.3 146 146.2 157 146.2 171.5C146.2 181.9 138.1 190 128 190C117.9 190 109.8 181.9 109.8 171.5C109.8 158 120.8 148 125.8 134Z"
+            fill="url(#mCore)"/>
+    </g>
+  </g>
+</svg>

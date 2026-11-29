@@ -51,19 +51,20 @@ error, or a settings file that it cannot read; or Connecting, before its first
 answer. The footer gives the server's address, and why the server gives no
 status while it gives none, and holds Settings and the button that starts or
 stops the server (Running the
-server). The accent, for the chosen tab and for what is on, is a deep blue.
+server). The accent, for the chosen tab and for what is on, is a warm brown.
 Tiles, cards, groups, lists, the boxes of the logs and the code's box have
 smooth corners:
 each corner eases in from its straight edges, as the app's icon and a Mac's
 windows do, rather than bending at once as a circle's quarter does. Fields,
 segments and pills keep plain round corners, at their small radii.
 
-The app's icon, `app/icon/eremite.svg`, is a lantern in a fine line in the
-accent, on a white tile with smooth corners, with a gold flame inside its glass;
-the Dock shows it while the app runs. The menu bar glyph,
-`app/icon/menu-bar.svg`, is the same lantern alone, in black, which macOS tints
-as the menu bar's text, with a line thick enough for the menu bar.
-`app/icon/make_icon.py` writes both.
+The app's icon, `app/icon/eremite.svg`, is a sandstone tile with smooth corners
+and a wide arch, with a flame in the dark cave inside it. It sits on macOS's
+icon grid: the tile spans 824 of the canvas's 1024 points. The Dock shows it
+while the app runs. The menu bar glyph, `app/icon/menu-bar.svg`, is the arch's
+outline and the flame alone, 18 points wide, a template that macOS draws in the
+menu bar's color. The brand mark, `app/icon/eremite-mark.svg`, is the icon in
+flat shapes, without blurs, for places that draw SVG without filters.
 
 The app's menu in the menu bar holds Settings (⌘,), which opens the Settings
 window or brings it forward, Services, and Quit eremite (⌘Q). Its Edit menu
@@ -107,7 +108,7 @@ and the Settings window's pages and list of models.
 
 ## The menu bar item
 
-The app keeps an item in the menu bar, with the lantern's glyph, while it runs,
+The app keeps an item in the menu bar, with the arch's glyph, while it runs,
 whether or not its window shows. Its menu first says what the header says of the
 server: its state, over what the header adds; a click on it shows the window.
 GPU memory follows, while the server answers: the memory in use of its limit, as
