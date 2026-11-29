@@ -1,6 +1,6 @@
 # Inkling-2-Mini: speed
 
-Measured on 2026-11-21 on an Apple M5 Max with 128 GiB of unified memory,
+Measured on 2026-11-29 on an Apple M5 Max with 128 GiB of unified memory,
 under macOS 27.2.1.
 
 ## Setup
@@ -9,62 +9,61 @@ under macOS 27.2.1.
   24-layer MoE checkpoint (48 logical layer visits, NVFP4 experts on layers
   0 to 19, MXFP8 experts on layers 20 to 23), with its multi-token prediction
   draft head (`mtp.safetensors`) enabled when `draft` is nonzero.
-- All weights stay resident in GPU memory. The server's footprint was 18.5 to
-  19.3 GiB with `draft` 0, and 19.2 to 20.3 GiB with `draft` 7.
-- Settings: `ctx` 32,768, `lookup` 15, `max_cached_states` 1, `state_disk` 0,
-  `reserve` 2.
-- One request at a time, greedy (temperature 0), with `reasoning_effort` set
-  to `"none"`.
-- Each run started a fresh server and answered one short warm-up prompt first
-  so that all weights were loaded.
-- Prompt reading: an 8,784-token source code prompt answered with one token,
-  two runs per setting.
-- Decoding: three prompts asking for prose, new C code, and a C-to-Rust
-  rewrite, two runs each, with replies of 400 tokens. Each speed is the
-  reply's tokens divided by its decoding time from the server's log.
+- All 3,072 routed experts stay resident in GPU memory (15.0 GiB across
+  per-layer-sized slots). Total process footprint is 18.7 to 19.8 GiB.
+- Command-line runs use `build/eremite` with `ctx` 16,384, `reserve` 2,
+  greedy decoding (temperature 0), and a raw 13,299-token source-code prompt
+  (`src/engine/memory.c`) generating 128 tokens.
+- Model-test runs use `build/tests/model-inkling2` with `draft` 7, `lookup` 0,
+  and greedy decoding on a 512-token prefill, 32-token plain decode, and
+  256-token adaptive MTP decode (`DraftChoice`).
 
 ## Results
 
-| Drafts (`draft`) | Prefill of 8,784 tokens | Prose | New C code | C-to-Rust rewrite | Footprint |
+### Long-prompt CLI (`src/engine/memory.c`, 13,299 prompt tokens, 128 decoded)
+
+| Mode | Prefill | Decode | Footprint |
+|---|---|---|---|
+| BF16 (`draft` 0, `lookup` 0) | 2,252.9 token/s (5.90 s, GPU 5.68 s) | 60.1 token/s (2.13 s, GPU 2.08 s) | 19.0 GiB |
+| FP8 KV (`draft` 0, `lookup` 0, `fp8_kv`) | 2,267.7 token/s (5.86 s, GPU 5.72 s) | 60.5 token/s (2.12 s, GPU 2.07 s) | 18.7 GiB |
+| BF16 + MTP (`draft` 7, `lookup` 15) | 2,297.2 token/s (5.79 s, GPU 5.63 s) | 104.0 token/s (1.23 s, GPU 1.20 s) | 19.8 GiB |
+
+- With `draft` 7 and `lookup` 15, speculative decoding kept an average of
+  2.88 of up to 15 drafts per pass (32 speculative passes, including 17
+  tokens accepted from 3 context-lookup passes).
+
+### Model test (`build/tests/model-inkling2`, `draft` 7, `lookup` 0)
+
+| KV cache | 512-token prefill | 32-token plain decode | 256-token MTP (`DraftChoice`) | MTP propose / verify | State at 4,096 tokens |
 |---|---|---|---|---|---|
-| 0 (`lookup` 15) | 1,146 token/s (1,146 and 1,145), 7.66 s | 48.1 token/s (48.1, 48.1) | 49.6 token/s (49.5, 49.6) | 46.4~61.5 token/s (61.5, 46.4) | 18.5~19.3 GiB |
-| 7 (`lookup` 15) | 1,132 token/s (1,144 and 1,120), 7.76 s | 50.0 token/s (51.1, 48.8) | 59.7 token/s (59.8, 59.6) | 59.4 token/s (60.9, 57.9) | 19.2~20.3 GiB |
+| BF16 (default) | 2,348.9 token/s (0.218 s) | 64.7 token/s (0.494 s) | 91.2 token/s (2.807 s, 1.30 kept/pass) | 3.6 ms / 28.2 ms | 338.08 MiB (snapshot 194.06 MiB) |
+| FP8 E4M3 (`fp8_kv`) | 2,336.7 token/s (0.219 s) | 63.6 token/s (0.503 s) | 95.4 token/s (2.682 s, 1.48 kept/pass) | 3.7 ms / 28.9 ms | 183.38 MiB (snapshot 110.08 MiB) |
 
-- Each setting's prefill figure is the mean of two runs, with both runs in
-  parentheses. With `draft` 7, prefill also updates the draft head's context
-  caches and Markov feature ring.
-- On new code, `draft` 7 raised decoding speed from 49.6 to 59.7 token/s
-  (+20%). On the second C-to-Rust rewrite run (where context lookup accepted
-  only 1 token), `draft` 7 raised decoding speed from 46.4 to 57.9 token/s
-  (+25%). On the first rewrite run, context lookup accepted 129 tokens under
-  `draft` 0 because the run's prompt prefix led the model to copy more text
-  verbatim.
-- On prose, adaptive draft-count selection kept `draft` 7 slightly above
-  `draft` 0 (48.8 to 51.1 token/s vs 48.1 token/s).
+- Vision encoding (160 x 160 PNG, 16 visual tokens) ran in 0.189 s (BF16) and
+  0.193 s (FP8 KV).
 
-## Limits
+### Micro-benchmark (`build/eremite --bench --draft 7 --reserve 2`, `pos=512`)
 
-- One request at a time. Concurrent batched decoding (up to 8 requests per
-  call) was not included in this table.
-- Greedy decoding only. Non-zero temperature changes draft acceptance rates.
-- Vision encoding (160 x 160 PNG, 16 visual tokens) was measured separately
-  in `build/tests/model-inkling2` at 0.19 s.
+- Full forward pass: `m=1` 15.28 ms (65.4 token/s), `m=8` 28.51 ms (1.87x of
+  `m=1`), `m=512` 217.98 ms (2,348.8 token/s), `m=1024` 393.32 ms (2,603.5
+  token/s, sync gap 1.05 ms).
+- MTP draft proposal (`draft` 7): 4.02 ms wall (3.79 ms GPU).
 
 ## FP8 KV cache (`fp8_kv`)
 
-Measured separately with `build/eremite` on the same Apple M5 Max (128 GiB,
-`ctx` 16,384, `draft` 0, `lookup` 0, `reserve` 2, greedy, raw prompt of
-11,072 tokens from `src/engine/memory.c`):
-
-| KV cache | Prefill of 11,072 tokens | Decode of 128 tokens | Perplexity (572 tokens after 10,500) | State at 4,096 tokens (`draft` 7) |
-|---|---|---|---|---|
-| BF16 (default) | 1,318.8 token/s (8.40 s) | 44.0 token/s (2.91 s) | 1.2572 (535/572 top-1) | 338.06 MiB (snapshot 194.06 MiB) |
-| FP8 E4M3 (`fp8_kv`) | 1,357.3 token/s (8.16 s) | 45.6 token/s (2.81 s) | 1.2479 (534/572 top-1) | 183.23 MiB (snapshot 110.08 MiB) |
-
-- `fp8_kv` is approximate: global, sliding-window and draft-head KV rows use
+- `fp8_kv` is approximate: global, sliding-window, and draft-head KV rows use
   1,040 bytes per token (1,024 FP8 E4M3 codes and 8 FP16 per-head scales)
   instead of 2,048 bytes in BF16 (50.8% of BF16 KV bytes). Short-convolution
   and draft-head feature rings remain in FP32.
-- During prefill, `fp8_kv` uses an 8 MiB reusable BF16 dequantization slab
-  (2,048 rows) so FlashAttention runs at full 16 KiB occupancy while reading
-  half the KV cache bytes from memory.
+- During prefill, `fp8_kv` uses a reusable BF16 dequantization slab so
+  FlashAttention runs at full threadgroup occupancy while reading half the KV
+  cache bytes from memory.
+- Perplexity on `src/engine/memory.c` (`--perplexity --prefill 10500`, 2,799
+  scored tokens, `draft` 0, `lookup` off): BF16 `1.4925` (2,524/2,799 top-1,
+  59.64 token/s) vs `fp8_kv` `1.4929` (2,520/2,799 top-1, 59.75 token/s).
+
+## Limits
+
+- Single-request throughput is reported above. Concurrent batched decoding
+  scales up to 8 requests per call (`m=8` takes 1.87x of `m=1` at `pos=512`).
+- Greedy decoding only. Non-zero temperature changes draft acceptance rates.

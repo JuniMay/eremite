@@ -40,6 +40,12 @@ static constexpr uint32_t MTP_BF16_MV_ROWS_PER_SG = 4;
 static constexpr uint32_t MTP_RNN_SPLIT_K = 2;
 static constexpr uint32_t MTP_UNEMBED_PARTS =
     ((uint32_t)INK2_VOCAB + MTP_BF16_ROWS_PER_TG - 1u) / MTP_BF16_ROWS_PER_TG;
+static constexpr uint32_t MTP_ATTEND_BLOCK_TILES =
+    (uint32_t)INK2_HEADS * 2u;  // 24 query heads x 2 4-row halves.
+static constexpr uint32_t MTP_BUILD_M = 16;
+static constexpr uint32_t MTP_BUILD_THREADS = 128;
+static constexpr uint32_t MTP_RNN_SPLIT_ROWS_PER_TG = 16;
+static constexpr uint32_t MTP_STEP_BOUND_FLOATS = 2;
 
 // Kernel parameter structs matching src/kernels/kernels.metal.
 typedef struct {
@@ -142,6 +148,31 @@ typedef struct {
   int32_t idx;
 } MtpArgmaxPair;
 
+typedef struct {
+  // Unpadded vocabulary size, hidden width and Markov rank.
+  uint32_t vocab, dim, rank;
+} MtpBuildMarkovParam;
+
+typedef struct {
+  // Draft step count (2..7), unpadded vocabulary size, hidden width and
+  // threadgroup partition count.
+  uint32_t m, vocab, k, nparts;
+} MtpBaseUnembedParam;
+
+typedef struct {
+  // Total draft steps, current 1-based step index, block start position,
+  // f_rnn ring capacity, hidden width, Markov rank, RNN output width and input
+  // width.
+  uint32_t steps, step_idx, pos0, frnn_ring, dim, rank, rnn_out, rnn_in;
+} MtpRnnParam;
+
+typedef struct {
+  // 1-based step index, unpadded vocabulary size and Markov rank.
+  uint32_t step_idx, vocab, rank;
+  // Final logit softcap bound.
+  float cap;
+} MtpMarkovArgmaxParam;
+
 // One BF16 linear projection weight matrix [n, k].
 typedef struct {
   // Raw BF16 weight buffer in GPU memory.
@@ -175,6 +206,7 @@ static MtpLayer mtp_layers[INK2_MTP_LAYERS];
 static Buf mask_embed, final_norm;
 static Buf markov_dflare_norm, markov_w1, rnn_bias, hidden_bias;
 static MtpBf16Lin rnn_proj, hidden_out;
+static Buf u_markov_unit, u_markov_norm;
 
 // Compiled Metal kernel handles.
 static int K_mv_bf16, K_mv_bf16_2, K_mvm_bf16, K_mvm_bf16_2, K_mvm_bf16_3,
@@ -182,9 +214,13 @@ static int K_mv_bf16, K_mv_bf16_2, K_mvm_bf16, K_mvm_bf16_2, K_mvm_bf16_3,
 static int K_rmsnorm, K_copy, K_add;
 static int K_fuse_norm, K_ctx_kv_store, K_ctx_kv_store_fp8, K_block_init,
     K_block_qk_prep;
-static int K_attend_part, K_attend_part_fp8, K_attend_combine, K_swiglu;
+static int K_attend_part, K_attend_part_fp8, K_attend_part_block,
+    K_attend_part_fp8_block, K_attend_combine, K_swiglu;
 static int K_markov_concat, K_markov_gru, K_markov_add;
 static int K_unembed_argmax_part, K_unembed_argmax_final;
+static int K_build_markov_unembed, K_h_add_bias, K_base_unembed_part,
+    K_base_argmax_final, K_rnn_static, K_rnn_dyn, K_markov_gru_bound,
+    K_markov_argmax_part;
 
 // Reads all bytes of a small safetensors tensor directly via pread.
 static void read_exact(Tensor t, void *dst) {
@@ -319,6 +355,13 @@ static void add_bf16_lin(WeightGroup *weights, MtpBf16Lin *lin, Tensor t, int n,
   add_raw(weights, &lin->w, t);
 }
 
+// No-op weight-group filler for GPU-computed derived buffers populated after
+// the shared weight group finishes loading.
+static void fill_noop(Buf *buf, const void *ctx) {
+  (void)buf;
+  (void)ctx;
+}
+
 // Reads fuse_weight [4, 4] BF16 and precomputes per-row FP32 softmax weights.
 static void load_fuse_probs(Tensor t) {
   if (t.dtype != 'b' || t.ndim != 2 || t.shape[0] != INK2_MTP_LAYERS + 1 ||
@@ -448,6 +491,13 @@ int inkling2_mtp_init(Gpu *gpu, WeightGroup *weights, const char *dir,
   weight_group_add_vector(
       weights, &hidden_bias,
       tensor_index_get(mtp_index, "markov_head.hidden_out.bias"), 0.0f, 0);
+  weight_group_add_generated(weights, &u_markov_unit,
+                             (size_t)INK2_VOCAB * INK2_MTP_MARKOV_RANK *
+                                 sizeof(uint16_t),
+                             fill_noop, NULL, 0);
+  weight_group_add_generated(weights, &u_markov_norm,
+                             (size_t)INK2_VOCAB * sizeof(float), fill_noop,
+                             NULL, 0);
 
 #define K(field, name) field = gpu_find_kernel(gpu, name)
   K(K_mv_bf16, "mv_bf16");
@@ -466,6 +516,8 @@ int inkling2_mtp_init(Gpu *gpu, WeightGroup *weights, const char *dir,
   K(K_block_qk_prep, "ink2_mtp_block_qk_prep");
   K(K_attend_part, "ink2_mtp_attend_part");
   K(K_attend_part_fp8, "ink2_mtp_attend_part_fp8");
+  K(K_attend_part_block, "ink2_mtp_attend_part_block");
+  K(K_attend_part_fp8_block, "ink2_mtp_attend_part_fp8_block");
   K(K_attend_combine, "ink2_mtp_attend_combine");
   K(K_swiglu, "ink2_mtp_swiglu");
   K(K_markov_concat, "ink2_mtp_markov_concat");
@@ -473,11 +525,36 @@ int inkling2_mtp_init(Gpu *gpu, WeightGroup *weights, const char *dir,
   K(K_markov_add, "ink2_mtp_markov_add");
   K(K_unembed_argmax_part, "ink2_mtp_unembed_argmax_part");
   K(K_unembed_argmax_final, "ink2_mtp_unembed_argmax_final");
+  K(K_build_markov_unembed, "ink2_mtp_build_markov_unembed");
+  K(K_h_add_bias, "ink2_mtp_h_add_bias");
+  K(K_base_unembed_part, "ink2_mtp_base_unembed_part");
+  K(K_base_argmax_final, "ink2_mtp_base_argmax_final");
+  K(K_rnn_static, "ink2_mtp_rnn_static");
+  K(K_rnn_dyn, "ink2_mtp_rnn_dyn");
+  K(K_markov_gru_bound, "ink2_mtp_markov_gru_bound");
+  K(K_markov_argmax_part, "ink2_mtp_markov_argmax_part");
 #undef K
 
   active_drafts = requested_drafts < INK2_MTP_MAX_DRAFTS ? requested_drafts
                                                          : INK2_MTP_MAX_DRAFTS;
   return active_drafts;
+}
+
+void inkling2_mtp_prepare_weights(Gpu *gpu, const Buf *unembed_w) {
+  if (!active_drafts || !u_markov_unit.obj || !u_markov_norm.obj) return;
+  MtpBuildMarkovParam p = {(uint32_t)INK2_VOCAB, (uint32_t)INK2_DIM,
+                           (uint32_t)INK2_MTP_MARKOV_RANK};
+  GpuCommandBuffer cmd = gpu_begin(gpu);
+  gpu_select_kernel(&cmd, K_build_markov_unembed);
+  gpu_bind_buffer(&cmd, 0, unembed_w, 0);
+  gpu_bind_buffer(&cmd, 1, &hidden_out.w, 0);
+  gpu_bind_buffer(&cmd, 2, &u_markov_unit, 0);
+  gpu_bind_buffer(&cmd, 3, &u_markov_norm, 0);
+  gpu_copy_bytes(&cmd, 4, &p, sizeof p);
+  gpu_run_kernel(&cmd, ((uint32_t)INK2_VOCAB + MTP_BUILD_M - 1u) / MTP_BUILD_M,
+                 1, 1, MTP_BUILD_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
 }
 
 int inkling2_mtp_active_drafts(void) { return active_drafts; }
@@ -509,17 +586,52 @@ uint64_t inkling2_mtp_estimate_work_bytes(int rows) {
                                      INK2_MTP_INTER * sizeof(float));
   bytes +=
       gpu_round_up_to_pages((size_t)MTP_UNEMBED_PARTS * sizeof(MtpArgmaxPair));
+  bytes += gpu_round_up_to_pages((size_t)INK2_MTP_MAX_DRAFTS * INK2_DIM *
+                                 sizeof(float));
+  bytes += gpu_round_up_to_pages((size_t)INK2_MTP_MAX_DRAFTS * INK2_VOCAB *
+                                 sizeof(float));
+  bytes += gpu_round_up_to_pages((size_t)INK2_MTP_MAX_DRAFTS *
+                                 MTP_UNEMBED_PARTS * sizeof(MtpArgmaxPair));
+  bytes += gpu_round_up_to_pages((size_t)INK2_MTP_MAX_DRAFTS * sizeof(int32_t));
+  bytes += gpu_round_up_to_pages((size_t)INK2_MTP_MAX_DRAFTS *
+                                 INK2_MTP_RNN_OUT * sizeof(float));
+  bytes += gpu_round_up_to_pages((size_t)MTP_STEP_BOUND_FLOATS * sizeof(float));
+  return bytes;
+}
+
+uint64_t inkling2_mtp_work_bytes(const Ink2MtpWork *w) {
+  const Buf *list[] = {
+      &w->taps,         &w->ctx,          &w->k_ctx_raw,
+      &w->v_ctx_raw,    &w->kv_tgt,       &w->frnn_tgt,
+      &w->cur,          &w->xn,           &w->q_raw,
+      &w->k_raw,        &w->v_raw,        &w->q_blk,
+      &w->k_blk,        &w->v_blk,        &w->part,
+      &w->attn_out,     &w->o_out,        &w->gate,
+      &w->up,           &w->h_mlp,        &w->mlp_out,
+      &w->h_final,      &w->rnn_state,    &w->joint,
+      &w->proj,         &w->latent,       &w->corr,
+      &w->h_eff,        &w->argmax_parts, &w->tok,
+      &w->h_base,       &w->base_logits,  &w->base_argmax_parts,
+      &w->best_base_id, &w->proj_static,  &w->step_bound};
+  uint64_t bytes = 0;
+  for (size_t i = 0; i < sizeof list / sizeof *list; i++)
+    bytes += list[i]->allocated;
   return bytes;
 }
 
 void inkling2_mtp_free_work(Ink2MtpWork *w) {
-  Buf *list[] = {
-      &w->taps,     &w->ctx,     &w->k_ctx_raw, &w->v_ctx_raw,    &w->kv_tgt,
-      &w->frnn_tgt, &w->cur,     &w->xn,        &w->q_raw,        &w->k_raw,
-      &w->v_raw,    &w->q_blk,   &w->k_blk,     &w->v_blk,        &w->part,
-      &w->attn_out, &w->o_out,   &w->gate,      &w->up,           &w->h_mlp,
-      &w->mlp_out,  &w->h_final, &w->rnn_state, &w->joint,        &w->proj,
-      &w->latent,   &w->corr,    &w->h_eff,     &w->argmax_parts, &w->tok};
+  Buf *list[] = {&w->taps,         &w->ctx,          &w->k_ctx_raw,
+                 &w->v_ctx_raw,    &w->kv_tgt,       &w->frnn_tgt,
+                 &w->cur,          &w->xn,           &w->q_raw,
+                 &w->k_raw,        &w->v_raw,        &w->q_blk,
+                 &w->k_blk,        &w->v_blk,        &w->part,
+                 &w->attn_out,     &w->o_out,        &w->gate,
+                 &w->up,           &w->h_mlp,        &w->mlp_out,
+                 &w->h_final,      &w->rnn_state,    &w->joint,
+                 &w->proj,         &w->latent,       &w->corr,
+                 &w->h_eff,        &w->argmax_parts, &w->tok,
+                 &w->h_base,       &w->base_logits,  &w->base_argmax_parts,
+                 &w->best_base_id, &w->proj_static,  &w->step_bound};
   for (size_t i = 0; i < sizeof list / sizeof *list; i++)
     if (list[i]->obj) gpu_mark_to_free(list[i]);
   *w = (Ink2MtpWork){0};
@@ -592,6 +704,22 @@ void inkling2_mtp_ensure_work(Gpu *gpu, MemorySlot *work_slot, Ink2MtpWork *w,
         gpu, work_slot, (size_t)MTP_UNEMBED_PARTS * sizeof(MtpArgmaxPair));
     w->tok = mtp_work_alloc(gpu, work_slot,
                             (size_t)INK2_MTP_BLOCK_SIZE * sizeof(int32_t));
+    w->h_base = mtp_work_alloc(
+        gpu, work_slot, (size_t)INK2_MTP_MAX_DRAFTS * INK2_DIM * sizeof(float));
+    w->base_logits = mtp_work_alloc(gpu, work_slot,
+                                    (size_t)INK2_MTP_MAX_DRAFTS * INK2_VOCAB *
+                                        sizeof(float));
+    w->base_argmax_parts =
+        mtp_work_alloc(gpu, work_slot,
+                       (size_t)INK2_MTP_MAX_DRAFTS * MTP_UNEMBED_PARTS *
+                           sizeof(MtpArgmaxPair));
+    w->best_base_id = mtp_work_alloc(
+        gpu, work_slot, (size_t)INK2_MTP_MAX_DRAFTS * sizeof(int32_t));
+    w->proj_static = mtp_work_alloc(gpu, work_slot,
+                                    (size_t)INK2_MTP_MAX_DRAFTS *
+                                        INK2_MTP_RNN_OUT * sizeof(float));
+    w->step_bound = mtp_work_alloc(
+        gpu, work_slot, (size_t)MTP_STEP_BOUND_FLOATS * sizeof(float));
   }
   if (rows > w->cap_rows) {
     if (w->taps.obj) gpu_mark_to_free(&w->taps);
@@ -798,7 +926,7 @@ void inkling2_mtp_capture_tap(GpuCommandBuffer *cmd, const Buf *src,
 
 void inkling2_mtp_inject(GpuCommandBuffer *cmd, Ink2MtpWork *w,
                          Ink2MtpState *const *states, const int *pos, int rows,
-                         int batched, int is_prefill) {
+                         int batched, int is_prefill, int rem_after) {
   if (!active_drafts) return;
   if (batched) {
     MtpKvTarget *kt = (MtpKvTarget *)w->kv_tgt.ptr;
@@ -829,12 +957,16 @@ void inkling2_mtp_inject(GpuCommandBuffer *cmd, Ink2MtpWork *w,
   int pos0 = pos[0];
   for (int l = 0; l < INK2_MTP_LAYERS; l++) {
     const MtpLayer *ml = &mtp_layers[l];
-    // For single-sequence SWA chunks exceeding the ring size, only the final
-    // INK2_MTP_SLIDE_RING rows survive in the ring; slice to avoid slot races.
+    // For single-sequence SWA chunks, only rows within INK2_MTP_SLIDE_RING of
+    // the next read or snapshot survive in the rolling ring.
     int row_off = 0, run_rows = rows;
-    if (!batched && !ml->is_global && rows > INK2_MTP_SLIDE_RING) {
-      row_off = rows - INK2_MTP_SLIDE_RING;
-      run_rows = INK2_MTP_SLIDE_RING;
+    if (!batched && !ml->is_global) {
+      int keep = INK2_MTP_SLIDE_RING - (is_prefill ? rem_after : 0);
+      if (keep <= 0) continue;
+      if (rows > keep) {
+        row_off = rows - keep;
+        run_rows = keep;
+      }
     }
     size_t tap_off = (size_t)row_off * INK2_DIM * sizeof(float);
     MtpFuseParam fp = {fuse_probs[l][0],
@@ -893,12 +1025,16 @@ void inkling2_mtp_inject(GpuCommandBuffer *cmd, Ink2MtpWork *w,
                    MTP_HEAD_THREADS, 1, 1);
   }
 
-  // Write f_rnn into the rolling ring. For single-sequence chunks larger than
-  // INK2_MTP_FRNN_RING, slice to the trailing rows so no slot collides.
+  // Write f_rnn into the rolling ring. Skip rows that will be overwritten
+  // before the next read or snapshot capture.
   int fr_off = 0, fr_rows = rows;
-  if (!batched && rows > INK2_MTP_FRNN_RING) {
-    fr_off = rows - INK2_MTP_FRNN_RING;
-    fr_rows = INK2_MTP_FRNN_RING;
+  if (!batched) {
+    int keep = INK2_MTP_FRNN_RING - (is_prefill ? rem_after : 0);
+    if (keep <= 0) return;
+    if (rows > keep) {
+      fr_off = rows - keep;
+      fr_rows = keep;
+    }
   }
   size_t fr_tap_off = (size_t)fr_off * INK2_DIM * sizeof(float);
   MtpFuseParam ffp = {fuse_probs[INK2_MTP_LAYERS][0],
@@ -1001,7 +1137,8 @@ void inkling2_mtp_propose(Gpu *gpu, MemorySlot *work_slot, Ink2MtpWork *w,
                          page_shift,       k_slice_off,
                          v_slice_off};
 
-    gpu_select_kernel(&cmd, use_fp8_kv ? K_attend_part_fp8 : K_attend_part);
+    gpu_select_kernel(&cmd, use_fp8_kv ? K_attend_part_fp8_block
+                                       : K_attend_part_block);
     gpu_bind_buffer(&cmd, 0, &w->q_blk, 0);
     gpu_bind_buffer(&cmd, 1, k_ctx, k_off);
     gpu_bind_buffer(&cmd, 2, v_ctx, v_off);
@@ -1009,8 +1146,8 @@ void inkling2_mtp_propose(Gpu *gpu, MemorySlot *work_slot, Ink2MtpWork *w,
     gpu_bind_buffer(&cmd, 4, &w->v_blk, 0);
     gpu_bind_buffer(&cmd, 5, &w->part, 0);
     gpu_copy_bytes(&cmd, 6, &ap, sizeof ap);
-    gpu_run_kernel(&cmd, (uint32_t)INK2_KV_HEADS, (uint32_t)nparts,
-                   (uint32_t)INK2_MTP_BLOCK_SIZE, MTP_ATTEND_THREADS, 1, 1);
+    gpu_run_kernel(&cmd, MTP_ATTEND_BLOCK_TILES, (uint32_t)nparts, 1,
+                   MTP_ATTEND_THREADS, 1, 1);
 
     gpu_select_kernel(&cmd, K_attend_combine);
     gpu_bind_buffer(&cmd, 0, &w->part, 0);
@@ -1045,16 +1182,17 @@ void inkling2_mtp_propose(Gpu *gpu, MemorySlot *work_slot, Ink2MtpWork *w,
 
   run_rmsnorm(&cmd, &w->cur, &final_norm, &w->h_final, INK2_MTP_BLOCK_SIZE);
 
-  // Sequential Markov RNN head over draft slots 1..n. Combines h[step] + corr
-  // before the fused unembed + softcap + argmax so each slot reads unembed_w
-  // once and avoids writing full vocabulary logits to DRAM.
-  MtpUnembedParam up = {(uint32_t)INK2_VOCAB, (uint32_t)INK2_DIM,
-                        MTP_LOGIT_SOFTCAP};
+  // Sequential Markov RNN head over draft slots 1..n. For a single draft slot,
+  // fold corr directly into h_eff and read unembed_w once. For n >= 2, read
+  // unembed_w once for all n base logit rows, precompute the static RNN
+  // projection once, and evaluate each step's rank-256 Markov correction with
+  // exact Cauchy-Schwarz row pruning on u_markov_norm.
   uint32_t nparts = MTP_UNEMBED_PARTS;
-  for (int step = 1; step <= n; step++) {
-    MtpMarkovParam mp = {(uint32_t)step, (uint32_t)pos,
-                         (uint32_t)INK2_MTP_FRNN_RING, (uint32_t)INK2_DIM,
-                         (uint32_t)INK2_MTP_MARKOV_RANK};
+  if (n == 1) {
+    MtpUnembedParam up = {(uint32_t)INK2_VOCAB, (uint32_t)INK2_DIM,
+                          MTP_LOGIT_SOFTCAP};
+    MtpMarkovParam mp = {1u, (uint32_t)pos, (uint32_t)INK2_MTP_FRNN_RING,
+                         (uint32_t)INK2_DIM, (uint32_t)INK2_MTP_MARKOV_RANK};
 
     gpu_select_kernel(&cmd, K_markov_concat);
     gpu_bind_buffer(&cmd, 0, &w->rnn_state, 0);
@@ -1102,9 +1240,99 @@ void inkling2_mtp_propose(Gpu *gpu, MemorySlot *work_slot, Ink2MtpWork *w,
 
     gpu_select_kernel(&cmd, K_unembed_argmax_final);
     gpu_bind_buffer(&cmd, 0, &w->argmax_parts, 0);
-    gpu_bind_buffer(&cmd, 1, &w->tok, (size_t)step * sizeof(int32_t));
+    gpu_bind_buffer(&cmd, 1, &w->tok, sizeof(int32_t));
     gpu_copy_bytes(&cmd, 2, &nparts, sizeof nparts);
     gpu_run_kernel(&cmd, 1, 1, 1, MTP_ROW_THREADS, 1, 1);
+  } else {
+    uint32_t n_dim[2] = {(uint32_t)n, (uint32_t)INK2_DIM};
+    uint32_t h_total = (uint32_t)n * (uint32_t)INK2_DIM;
+    gpu_select_kernel(&cmd, K_h_add_bias);
+    gpu_bind_buffer(&cmd, 0, &w->h_final, 0);
+    gpu_bind_buffer(&cmd, 1, &hidden_bias, 0);
+    gpu_bind_buffer(&cmd, 2, &w->h_base, 0);
+    gpu_copy_bytes(&cmd, 3, n_dim, sizeof n_dim);
+    gpu_run_kernel(&cmd, (h_total + MTP_ELEM_THREADS - 1u) / MTP_ELEM_THREADS,
+                   1, 1, MTP_ELEM_THREADS, 1, 1);
+
+    MtpBaseUnembedParam bup = {(uint32_t)n, (uint32_t)INK2_VOCAB,
+                               (uint32_t)INK2_DIM, nparts};
+    gpu_select_kernel(&cmd, K_base_unembed_part);
+    gpu_bind_buffer(&cmd, 0, unembed_w, 0);
+    gpu_bind_buffer(&cmd, 1, &w->h_base, 0);
+    gpu_bind_buffer(&cmd, 2, &w->base_logits, 0);
+    gpu_bind_buffer(&cmd, 3, &w->base_argmax_parts, 0);
+    gpu_copy_bytes(&cmd, 4, &bup, sizeof bup);
+    gpu_run_kernel(&cmd, nparts, 1, 1, MTP_MV_THREADS, 1, 1);
+
+    gpu_select_kernel(&cmd, K_base_argmax_final);
+    gpu_bind_buffer(&cmd, 0, &w->base_argmax_parts, 0);
+    gpu_bind_buffer(&cmd, 1, &w->best_base_id, 0);
+    gpu_copy_bytes(&cmd, 2, &nparts, sizeof nparts);
+    gpu_run_kernel(&cmd, (uint32_t)n, 1, 1, MTP_ROW_THREADS, 1, 1);
+
+    uint32_t rnn_tgs =
+        ((uint32_t)INK2_MTP_RNN_OUT + MTP_RNN_SPLIT_ROWS_PER_TG - 1u) /
+        MTP_RNN_SPLIT_ROWS_PER_TG;
+    MtpRnnParam rp = {(uint32_t)n,
+                      0u,
+                      (uint32_t)pos,
+                      (uint32_t)INK2_MTP_FRNN_RING,
+                      (uint32_t)INK2_DIM,
+                      (uint32_t)INK2_MTP_MARKOV_RANK,
+                      (uint32_t)INK2_MTP_RNN_OUT,
+                      (uint32_t)INK2_MTP_RNN_IN};
+    gpu_select_kernel(&cmd, K_rnn_static);
+    gpu_bind_buffer(&cmd, 0, &rnn_proj.w, 0);
+    gpu_bind_buffer(&cmd, 1, &rnn_bias, 0);
+    gpu_bind_buffer(&cmd, 2, &w->h_final, 0);
+    gpu_bind_buffer(&cmd, 3, &ms->frnn, 0);
+    gpu_bind_buffer(&cmd, 4, &w->proj_static, 0);
+    gpu_copy_bytes(&cmd, 5, &rp, sizeof rp);
+    gpu_run_kernel(&cmd, rnn_tgs, 1, 1, MTP_MV_THREADS, 1, 1);
+
+    for (int step = 1; step <= n; step++) {
+      rp.step_idx = (uint32_t)step;
+      gpu_select_kernel(&cmd, K_rnn_dyn);
+      gpu_bind_buffer(&cmd, 0, &rnn_proj.w, 0);
+      gpu_bind_buffer(&cmd, 1, &w->rnn_state, 0);
+      gpu_bind_buffer(&cmd, 2, &markov_w1, 0);
+      gpu_bind_buffer(&cmd, 3, &w->tok, 0);
+      gpu_bind_buffer(&cmd, 4, &w->proj_static, 0);
+      gpu_bind_buffer(&cmd, 5, &w->proj, 0);
+      gpu_copy_bytes(&cmd, 6, &rp, sizeof rp);
+      gpu_run_kernel(&cmd, rnn_tgs, 1, 1, MTP_MV_THREADS, 1, 1);
+
+      MtpMarkovArgmaxParam map = {(uint32_t)step, (uint32_t)INK2_VOCAB,
+                                  (uint32_t)INK2_MTP_MARKOV_RANK,
+                                  MTP_LOGIT_SOFTCAP};
+      gpu_select_kernel(&cmd, K_markov_gru_bound);
+      gpu_bind_buffer(&cmd, 0, &w->proj, 0);
+      gpu_bind_buffer(&cmd, 1, &w->rnn_state, 0);
+      gpu_bind_buffer(&cmd, 2, &w->latent, 0);
+      gpu_bind_buffer(&cmd, 3, &w->base_logits, 0);
+      gpu_bind_buffer(&cmd, 4, &w->best_base_id, 0);
+      gpu_bind_buffer(&cmd, 5, &u_markov_unit, 0);
+      gpu_bind_buffer(&cmd, 6, &u_markov_norm, 0);
+      gpu_bind_buffer(&cmd, 7, &w->step_bound, 0);
+      gpu_copy_bytes(&cmd, 8, &map, sizeof map);
+      gpu_run_kernel(&cmd, 1, 1, 1, (uint32_t)INK2_MTP_MARKOV_RANK, 1, 1);
+
+      gpu_select_kernel(&cmd, K_markov_argmax_part);
+      gpu_bind_buffer(&cmd, 0, &w->base_logits, 0);
+      gpu_bind_buffer(&cmd, 1, &u_markov_unit, 0);
+      gpu_bind_buffer(&cmd, 2, &u_markov_norm, 0);
+      gpu_bind_buffer(&cmd, 3, &w->latent, 0);
+      gpu_bind_buffer(&cmd, 4, &w->step_bound, 0);
+      gpu_bind_buffer(&cmd, 5, &w->argmax_parts, 0);
+      gpu_copy_bytes(&cmd, 6, &map, sizeof map);
+      gpu_run_kernel(&cmd, nparts, 1, 1, MTP_MV_THREADS, 1, 1);
+
+      gpu_select_kernel(&cmd, K_unembed_argmax_final);
+      gpu_bind_buffer(&cmd, 0, &w->argmax_parts, 0);
+      gpu_bind_buffer(&cmd, 1, &w->tok, (size_t)step * sizeof(int32_t));
+      gpu_copy_bytes(&cmd, 2, &nparts, sizeof nparts);
+      gpu_run_kernel(&cmd, 1, 1, 1, MTP_ROW_THREADS, 1, 1);
+    }
   }
 
   *last_committed = cmd.number;

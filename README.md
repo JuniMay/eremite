@@ -23,13 +23,14 @@ Decoding generates 256 tokens of C code.
 multi-request results, and measured runs.
 
 Inkling-2-Mini on the same Apple M5 Max with 128 GiB, all weights resident
-(~18.5 to 20.3 GiB footprint), `lookup` 15, and one request at a time. Prefill
-reads a prompt of 8,784 tokens of source code.
+(~18.7 to 19.8 GiB footprint), and one request at a time. Prefill reads
+13,299 tokens of source code (`src/engine/memory.c`).
 
-| Mode | Prefill | Decoding |
+| Mode | Prefill (13,299 tokens) | Decoding (128 tokens) |
 |---|---|---|
-| Plain (`draft` 0) | 1,146 token/s | 46.4~61.5 token/s |
-| MTP draft head (`draft` 7) | 1,132 token/s | 48.8~60.9 token/s |
+| Plain BF16 (`draft` 0, `lookup` 0) | 2,252.9 token/s | 60.1 token/s |
+| Plain FP8 KV (`draft` 0, `lookup` 0, `fp8_kv`) | 2,267.7 token/s | 60.5 token/s |
+| MTP + lookup (`draft` 7, `lookup` 15) | 2,297.2 token/s | 104.0 token/s |
 
 `docs/performance/inkling-2-mini.md` gives the setup and the measured runs.
 
