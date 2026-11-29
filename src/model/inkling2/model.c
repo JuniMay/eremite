@@ -47,7 +47,7 @@ static constexpr double REL_L2_CLIP = 8.0;
 
 // Prefill chunk size, KV page-table growth, FlashDecoding split bounds and
 // aligned direct-read threshold.
-static constexpr int PREFILL_CHUNK = 512;
+static constexpr int PREFILL_CHUNK = 1024;
 // Initial, maximum linear step, and alignment (in pages) for the GPU KV
 // page-address table growth policy.
 static constexpr int KV_TABLE_START_PAGES = 16;
@@ -62,11 +62,14 @@ static constexpr int SCONV_INPLACE_MAX_ROWS =
     INK2_SCONV_RING - (INK2_SCONV_K - 1);
 static constexpr int PREFILL_Q_PAD = 64;
 static constexpr int PREFILL_Q_GROUP = 64;
-// Rows dequantized per FP8 prefill slab: 2,048 rows of BF16 K and V take 8 MiB
-// total (hot in SLC/L2) and hold an entire 1,040-row sliding ring in one pass.
-static constexpr int FP8_PREFILL_SLAB_ROWS = 2048;
+// Rows dequantized per FP8 prefill slab: 4,096 rows of BF16 K and V take 16 MiB
+// total (hot in SLC/L2) and hold any sliding history + chunk (<= 2,048 rows).
+static constexpr int FP8_PREFILL_SLAB_ROWS = 4096;
 static constexpr int MM_TILE_M = 64;
 static constexpr int MM_TILE_N = 64;
+static constexpr int MM_NARROW_TILE_M = 32;
+static constexpr int MM_NARROW_MAX_N = 128;
+static constexpr int MSG_GATE_MM_MIN_ROWS = 32;
 static constexpr int MOE_MM_TILE = 64;
 static constexpr int MOE_MV_MAX_M = 8;
 static constexpr int MOE_MV_ROWS_PER_TG = 32;
@@ -231,6 +234,17 @@ typedef struct {
   uint32_t rows, q_stride, pos0, ring_rows, window, nparts, part_stride,
       batched, page_shift, k_slice_off, v_slice_off;
 } AttendDecodeParam;
+
+typedef struct {
+  // First historical token position, history row count, and ring capacity.
+  uint32_t hist_lo, hist_n, ring_rows;
+} SlideStageParam;
+
+typedef struct {
+  // Active rows, head-major stride, chunk pos0, history rows in slab, ring
+  // rows.
+  uint32_t rows, q_stride, pos0, hist_n, ring_rows;
+} SlidePrepParam;
 
 typedef struct {
   // Active rows, Q stride, row-0 pos, ring capacity, sliding window, page shift
@@ -485,20 +499,23 @@ static HeldExperts held;
 static uint32_t held_layers;
 
 // Compiled Metal kernel handles.
-static int K_mv_bf16, K_mv_bf16_2, K_mvm_bf16, K_mvm_bf16_2, K_mm_bf16;
+static int K_mv_bf16, K_mv_bf16_2, K_mvm_bf16, K_mvm_bf16_2, K_mm_bf16,
+    K_mm_bf16_narrow;
 static int K_qgrs_mv, K_qgrs_mvm, K_qgrs_mm, K_kv_dual_mvm, K_kv_dyn_mvm,
     K_kv_dyn_mm;
 static int K_embed_norm, K_rmsnorm, K_rmsnorm_3, K_attn_res, K_attn_res_rmsnorm,
-    K_msg_cat_norm, K_msg_cat_norm_3, K_msg_down_3, K_msg_gate_apply,
-    K_msg_gate_apply_3;
+    K_msg_cat_norm, K_msg_cat_norm_3, K_msg_down_3, K_msg_down_3_mm,
+    K_msg_gate_apply, K_msg_gate_apply_3, K_msg_gate_apply_mm,
+    K_msg_gate_apply_3_mm;
 static int K_sconv_static, K_sconv_static_batched, K_sconv_static_post,
     K_sconv_static_post_batched, K_sconv_static_add, K_sconv_dynamic,
     K_sconv_dynamic_batched, K_sconv_ring_save;
 static int K_qkvr_prep, K_qkvr_prep_fp8, K_sconv_qkvr_m1, K_sconv_qkvr_fp8_m1,
-    K_sconv_qkvr_batched, K_sconv_qkvr_fp8_batched, K_attend_part_rel,
-    K_attend_part_fp8_rel, K_attend_part_rel_multi, K_attend_part_fp8_rel_multi,
-    K_attend_combine, K_attend_prefill_rel, K_fp8_dequant_kv,
-    K_attend_prefill_slab_rel;
+    K_sconv_qkvr_batched, K_sconv_qkvr_fp8_batched, K_slide_kv_stage,
+    K_slide_kv_stage_fp8, K_qkvr_prep_slide_prefill,
+    K_qkvr_prep_fp8_slide_prefill, K_attend_part_rel, K_attend_part_fp8_rel,
+    K_attend_part_rel_multi, K_attend_part_fp8_rel_multi, K_attend_combine,
+    K_attend_prefill_rel, K_fp8_dequant_kv, K_attend_prefill_slab_rel;
 static int K_route_topk, K_route_topk_m1, K_moe_group_indirect,
     K_moe_gather_bf16;
 static int K_nv_up_m1, K_nv_up_mv, K_nv_dn_mv, K_nv_dn_comb_m1, K_nv_up_mm,
@@ -2007,6 +2024,7 @@ static void run_bf16_linear_offs(GpuCommandBuffer *c, const Buf *w,
               (m <= INK2_MAX_VERIFY && n <= BF16_NARROW_MVM_N))) {
     uint32_t split = pick_mv_split(n, k);
     uint32_t rows_per_tg = (BF16_MV_SGS / split) * BF16_MV_ROWS_PER_SG;
+    uint32_t gx = ((uint32_t)n + rows_per_tg - 1u) / rows_per_tg;
     for (int r0 = 0; r0 < m; r0 += INK2_MAX_BATCH_ROWS) {
       int chunk = m - r0 < INK2_MAX_BATCH_ROWS ? m - r0 : INK2_MAX_BATCH_ROWS;
       MvmParam p = {
@@ -2020,9 +2038,19 @@ static void run_bf16_linear_offs(GpuCommandBuffer *c, const Buf *w,
       gpu_bind_buffer(c, 3, y,
                       y_off + (size_t)r0 * (size_t)ldy * sizeof(float));
       gpu_copy_bytes(c, 4, &p, sizeof p);
-      gpu_run_kernel(c, ((uint32_t)n + rows_per_tg - 1u) / rows_per_tg, 1, 1,
-                     MV_THREADS, 1, 1);
+      gpu_run_kernel(c, gx, 1, 1, MV_THREADS, 1, 1);
     }
+  } else if (is_prefill && n <= MM_NARROW_MAX_N && m >= MM_NARROW_TILE_M) {
+    MmParam p = {(uint32_t)m,     (uint32_t)n, (uint32_t)k,
+                 (uint32_t)round, (uint32_t)k, (uint32_t)ldy};
+    gpu_select_kernel(c, K_mm_bf16_narrow);
+    gpu_bind_buffer(c, 0, w, 0);
+    gpu_bind_buffer(c, 1, x, x_off);
+    gpu_bind_buffer(c, 2, y, y_off);
+    gpu_copy_bytes(c, 3, &p, sizeof p);
+    uint32_t tiles_n = ((uint32_t)n + MM_TILE_N - 1u) / MM_TILE_N;
+    uint32_t tiles_m = ((uint32_t)m + MM_NARROW_TILE_M - 1u) / MM_NARROW_TILE_M;
+    gpu_run_kernel(c, tiles_n * tiles_m, 1, 1, MM_THREADS, 1, 1);
   } else {
     MmParam p = {(uint32_t)m,     (uint32_t)n, (uint32_t)k,
                  (uint32_t)round, (uint32_t)k, (uint32_t)ldy};
@@ -2350,44 +2378,63 @@ static void run_msg_gate_3_rmsnorm(GpuCommandBuffer *c, const Buf *h,
     gpu_copy_bytes(c, 5, &mp, sizeof mp);
     gpu_run_kernel(c, ((uint32_t)cq->down.n + rows_per_tg - 1u) / rows_per_tg,
                    3, 1, MV_THREADS, 1, 1);
+  } else if (is_prefill && rows >= MSG_GATE_MM_MIN_ROWS) {
+    uint32_t mk[2] = {(uint32_t)rows, (uint32_t)cq->down.k};
+    uint32_t tm = ((uint32_t)rows + MM_NARROW_TILE_M - 1u) / MM_NARROW_TILE_M;
+    gpu_select_kernel(c, K_msg_down_3_mm);
+    gpu_bind_buffer(c, 0, &cq->down.w, 0);
+    gpu_bind_buffer(c, 1, &ck->down.w, 0);
+    gpu_bind_buffer(c, 2, &cv->down.w, 0);
+    gpu_bind_buffer(c, 3, &work.msg_cat, 0);
+    gpu_bind_buffer(c, 4, &work.msg_g, 0);
+    gpu_copy_bytes(c, 5, mk, sizeof mk);
+    gpu_run_kernel(c, tm, 3, 1, MM_THREADS, 1, 1);
   } else {
     size_t cat_bytes = (size_t)rows * 2 * INK2_DIM * sizeof(float);
     size_t g_bytes = (size_t)rows * INK2_GATE_RANK * sizeof(float);
     const MsgController *ctrls[3] = {cq, ck, cv};
     for (int s = 0; s < 3; s++) {
-      MmParam mp = {(uint32_t)rows,
-                    (uint32_t)ctrls[s]->down.n,
-                    (uint32_t)ctrls[s]->down.k,
-                    1u,
-                    (uint32_t)ctrls[s]->down.k,
-                    (uint32_t)ctrls[s]->down.n};
-      gpu_select_kernel(c, K_mm_bf16);
-      gpu_bind_buffer(c, 0, &ctrls[s]->down.w, 0);
-      gpu_bind_buffer(c, 2, &work.msg_cat, (size_t)s * cat_bytes);
-      gpu_bind_buffer(c, 3, &work.msg_g, (size_t)s * g_bytes);
-      gpu_copy_bytes(c, 4, &mp, sizeof mp);
-      uint32_t tn = ((uint32_t)ctrls[s]->down.n + MM_TILE_N - 1u) / MM_TILE_N;
-      uint32_t tm = ((uint32_t)rows + MM_TILE_M - 1u) / MM_TILE_M;
-      gpu_run_kernel(c, tn * tm, 1, 1, MM_THREADS, 1, 1);
+      run_bf16_linear_offs(c, &ctrls[s]->down.w, &work.msg_cat,
+                           (size_t)s * cat_bytes, &work.msg_g,
+                           (size_t)s * g_bytes, rows, ctrls[s]->down.n,
+                           ctrls[s]->down.k, ctrls[s]->down.n, 1, is_prefill);
     }
   }
 
-  gpu_select_kernel(c, K_msg_gate_apply_3);
-  gpu_bind_buffer(c, 0, h, 0);
-  gpu_bind_buffer(c, 1, m, 0);
-  gpu_bind_buffer(c, 2, &work.msg_g, 0);
-  gpu_bind_buffer(c, 3, &cq->forget_w, 0);
-  gpu_bind_buffer(c, 4, &cq->gain_w, 0);
-  gpu_bind_buffer(c, 5, &ck->forget_w, 0);
-  gpu_bind_buffer(c, 6, &ck->gain_w, 0);
-  gpu_bind_buffer(c, 7, &cv->forget_w, 0);
-  gpu_bind_buffer(c, 8, &cv->gain_w, 0);
-  gpu_bind_buffer(c, 9, &work.msg_gated, 0);
-  gpu_copy_bytes(c, 10, &p, sizeof p);
-  gpu_run_kernel(
-      c, ((uint32_t)INK2_DIM + MOE_MV_ROWS_PER_TG - 1u) / MOE_MV_ROWS_PER_TG,
-      ((uint32_t)rows + MOE_MV_MAX_M - 1u) / MOE_MV_MAX_M, 3, ROW_THREADS, 1,
-      1);
+  if (is_prefill && rows >= MSG_GATE_MM_MIN_ROWS) {
+    gpu_select_kernel(c, K_msg_gate_apply_3_mm);
+    gpu_bind_buffer(c, 0, h, 0);
+    gpu_bind_buffer(c, 1, m, 0);
+    gpu_bind_buffer(c, 2, &work.msg_g, 0);
+    gpu_bind_buffer(c, 3, &cq->forget_w, 0);
+    gpu_bind_buffer(c, 4, &cq->gain_w, 0);
+    gpu_bind_buffer(c, 5, &ck->forget_w, 0);
+    gpu_bind_buffer(c, 6, &ck->gain_w, 0);
+    gpu_bind_buffer(c, 7, &cv->forget_w, 0);
+    gpu_bind_buffer(c, 8, &cv->gain_w, 0);
+    gpu_bind_buffer(c, 9, &work.msg_gated, 0);
+    gpu_copy_bytes(c, 10, &p, sizeof p);
+    gpu_run_kernel(c, ((uint32_t)INK2_DIM + MM_TILE_N - 1u) / MM_TILE_N,
+                   ((uint32_t)rows + MM_TILE_M - 1u) / MM_TILE_M, 3, MM_THREADS,
+                   1, 1);
+  } else {
+    gpu_select_kernel(c, K_msg_gate_apply_3);
+    gpu_bind_buffer(c, 0, h, 0);
+    gpu_bind_buffer(c, 1, m, 0);
+    gpu_bind_buffer(c, 2, &work.msg_g, 0);
+    gpu_bind_buffer(c, 3, &cq->forget_w, 0);
+    gpu_bind_buffer(c, 4, &cq->gain_w, 0);
+    gpu_bind_buffer(c, 5, &ck->forget_w, 0);
+    gpu_bind_buffer(c, 6, &ck->gain_w, 0);
+    gpu_bind_buffer(c, 7, &cv->forget_w, 0);
+    gpu_bind_buffer(c, 8, &cv->gain_w, 0);
+    gpu_bind_buffer(c, 9, &work.msg_gated, 0);
+    gpu_copy_bytes(c, 10, &p, sizeof p);
+    gpu_run_kernel(
+        c, ((uint32_t)INK2_DIM + MOE_MV_ROWS_PER_TG - 1u) / MOE_MV_ROWS_PER_TG,
+        ((uint32_t)rows + MOE_MV_MAX_M - 1u) / MOE_MV_MAX_M, 3, ROW_THREADS, 1,
+        1);
+  }
 
   size_t mg_bytes = (size_t)rows * INK2_DIM * sizeof(float);
   NormParam np = {(uint32_t)INK2_DIM, 1u, RMS_EPS};
@@ -2495,18 +2542,32 @@ static void run_msg_gate(GpuCommandBuffer *c, const Buf *h, size_t h_off,
   run_bf16_linear(c, &ctrl->down.w, &work.msg_cat, &work.msg_g, rows,
                   ctrl->down.n, ctrl->down.k, ctrl->down.n, 1, is_prefill);
 
-  gpu_select_kernel(c, K_msg_gate_apply);
-  gpu_bind_buffer(c, 0, h, h_off);
-  gpu_bind_buffer(c, 1, m, m_off);
-  gpu_bind_buffer(c, 2, &work.msg_g, 0);
-  gpu_bind_buffer(c, 3, &ctrl->forget_w, 0);
-  gpu_bind_buffer(c, 4, &ctrl->gain_w, 0);
-  gpu_bind_buffer(c, 5, out, 0);
-  gpu_copy_bytes(c, 6, &p, sizeof p);
-  gpu_run_kernel(
-      c, ((uint32_t)INK2_DIM + MOE_MV_ROWS_PER_TG - 1u) / MOE_MV_ROWS_PER_TG,
-      ((uint32_t)rows + MOE_MV_MAX_M - 1u) / MOE_MV_MAX_M, 1, ROW_THREADS, 1,
-      1);
+  if (is_prefill && rows >= MSG_GATE_MM_MIN_ROWS) {
+    gpu_select_kernel(c, K_msg_gate_apply_mm);
+    gpu_bind_buffer(c, 0, h, h_off);
+    gpu_bind_buffer(c, 1, m, m_off);
+    gpu_bind_buffer(c, 2, &work.msg_g, 0);
+    gpu_bind_buffer(c, 3, &ctrl->forget_w, 0);
+    gpu_bind_buffer(c, 4, &ctrl->gain_w, 0);
+    gpu_bind_buffer(c, 5, out, 0);
+    gpu_copy_bytes(c, 6, &p, sizeof p);
+    gpu_run_kernel(c, ((uint32_t)INK2_DIM + MM_TILE_N - 1u) / MM_TILE_N,
+                   ((uint32_t)rows + MM_TILE_M - 1u) / MM_TILE_M, 1, MM_THREADS,
+                   1, 1);
+  } else {
+    gpu_select_kernel(c, K_msg_gate_apply);
+    gpu_bind_buffer(c, 0, h, h_off);
+    gpu_bind_buffer(c, 1, m, m_off);
+    gpu_bind_buffer(c, 2, &work.msg_g, 0);
+    gpu_bind_buffer(c, 3, &ctrl->forget_w, 0);
+    gpu_bind_buffer(c, 4, &ctrl->gain_w, 0);
+    gpu_bind_buffer(c, 5, out, 0);
+    gpu_copy_bytes(c, 6, &p, sizeof p);
+    gpu_run_kernel(
+        c, ((uint32_t)INK2_DIM + MOE_MV_ROWS_PER_TG - 1u) / MOE_MV_ROWS_PER_TG,
+        ((uint32_t)rows + MOE_MV_MAX_M - 1u) / MOE_MV_MAX_M, 1, ROW_THREADS, 1,
+        1);
+  }
 }
 
 // Dispatches a float buffer copy of `count` floats on the GPU.
@@ -3044,7 +3105,42 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
                   page_shift,
                   k_slice_off,
                   v_slice_off};
-  if (fuse_kv_prep_m1) {
+  uint32_t slide_hist_n = 0u;
+  if (is_prefill && !pl->is_global) {
+    uint32_t hist_lo =
+        (pos0 + 1 > INK2_WINDOW) ? (uint32_t)(pos0 + 1 - INK2_WINDOW) : 0u;
+    slide_hist_n = (uint32_t)pos0 - hist_lo;
+    if (slide_hist_n > 0u) {
+      SlideStageParam ssp = {hist_lo, slide_hist_n, (uint32_t)INK2_SLIDE_RING};
+      gpu_select_kernel(cmd, opt.inkling2.fp8_kv ? K_slide_kv_stage_fp8
+                                                 : K_slide_kv_stage);
+      gpu_bind_buffer(cmd, 0, k_buf, k_off);
+      gpu_bind_buffer(cmd, 1, v_buf, v_off);
+      gpu_bind_buffer(cmd, 2, &work.deq_k, 0);
+      gpu_bind_buffer(cmd, 3, &work.deq_v, 0);
+      gpu_copy_bytes(cmd, 4, &ssp, sizeof ssp);
+      gpu_run_kernel(cmd, slide_hist_n, 1, 1, ROW_THREADS, 1, 1);
+    }
+    SlidePrepParam spp = {(uint32_t)rows, (uint32_t)work.q_stride,
+                          (uint32_t)pos0, slide_hist_n,
+                          (uint32_t)INK2_SLIDE_RING};
+    gpu_select_kernel(cmd, opt.inkling2.fp8_kv ? K_qkvr_prep_fp8_slide_prefill
+                                               : K_qkvr_prep_slide_prefill);
+    gpu_bind_buffer(cmd, 0, &work.q_raw, 0);
+    gpu_bind_buffer(cmd, 1, &work.k_conv, 0);
+    gpu_bind_buffer(cmd, 2, &work.v_conv, 0);
+    gpu_bind_buffer(cmd, 3, &work.r_raw, 0);
+    gpu_bind_buffer(cmd, 4, &pl->q_clip_scale, 0);
+    gpu_bind_buffer(cmd, 5, &pl->rel_clip_scale, 0);
+    gpu_bind_buffer(cmd, 6, &work.q_hm, 0);
+    gpu_bind_buffer(cmd, 7, k_buf, k_off);
+    gpu_bind_buffer(cmd, 8, v_buf, v_off);
+    gpu_bind_buffer(cmd, 9, &work.deq_k, 0);
+    gpu_bind_buffer(cmd, 10, &work.deq_v, 0);
+    gpu_bind_buffer(cmd, 11, &work.r_out, 0);
+    gpu_copy_bytes(cmd, 12, &spp, sizeof spp);
+    gpu_run_kernel(cmd, QKVR_HEADS, (uint32_t)rows, 1, QKVR_THREADS, 1, 1);
+  } else if (fuse_kv_prep_m1) {
     gpu_select_kernel(cmd, opt.inkling2.fp8_kv ? K_sconv_qkvr_fp8_m1
                                                : K_sconv_qkvr_m1);
     gpu_bind_buffer(cmd, 0, &work.q_raw, 0);
@@ -3108,7 +3204,29 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
   if (is_prefill) {
     uint32_t q_tiles =
         ((uint32_t)rows + PREFILL_Q_GROUP - 1u) / PREFILL_Q_GROUP;
-    if (!opt.inkling2.fp8_kv) {
+    if (!pl->is_global) {
+      // Sliding K/V were staged contiguously into work.deq_k/v[0..hist+rows-1].
+      AttendPrefillParam app = {(uint32_t)rows,
+                                (uint32_t)work.q_stride,
+                                slide_hist_n,
+                                0u,
+                                window,
+                                0u,
+                                0u,
+                                0u};
+      gpu_select_kernel(cmd, K_attend_prefill_rel);
+      gpu_bind_buffer(cmd, 0, &work.q_hm, 0);
+      gpu_bind_buffer(cmd, 1, &work.deq_k, 0);
+      gpu_bind_buffer(cmd, 2, &work.deq_v, 0);
+      gpu_bind_buffer(cmd, 3, &work.r_out, 0);
+      gpu_bind_buffer(cmd, 4, &pl->rel_proj_t, 0);
+      gpu_bind_buffer(cmd, 5, &work.sink, 0);
+      gpu_bind_buffer(cmd, 6, &work.gate, 0);
+      gpu_bind_buffer(cmd, 7, &work.attn_out, 0);
+      gpu_copy_bytes(cmd, 8, &app, sizeof app);
+      gpu_run_kernel(cmd, q_tiles * (uint32_t)INK2_HEADS, 1, 1, PREFILL_THREADS,
+                     1, 1);
+    } else if (!opt.inkling2.fp8_kv) {
       AttendPrefillParam app = {(uint32_t)rows, (uint32_t)work.q_stride,
                                 (uint32_t)pos0, ring_rows,
                                 window,         page_shift,
@@ -3703,6 +3821,7 @@ static int ink2_load(Gpu *model_gpu, MemorySlot *work_mem, const char *dir,
     K(K_mvm_bf16, "mvm_bf16");
     K(K_mvm_bf16_2, "mvm_bf16_2");
     K(K_mm_bf16, "mm_bf16");
+    K(K_mm_bf16_narrow, "ink2_mm_bf16_narrow");
     K(K_qgrs_mv, "ink2_qgrs_mv");
     K(K_qgrs_mvm, "ink2_qgrs_mvm");
     K(K_qgrs_mm, "ink2_qgrs_mm");
@@ -3717,8 +3836,11 @@ static int ink2_load(Gpu *model_gpu, MemorySlot *work_mem, const char *dir,
     K(K_msg_cat_norm, "ink2_msg_cat_norm");
     K(K_msg_cat_norm_3, "ink2_msg_cat_norm_3");
     K(K_msg_down_3, "ink2_msg_down_3");
+    K(K_msg_down_3_mm, "ink2_msg_down_3_mm");
     K(K_msg_gate_apply, "ink2_msg_gate_apply");
     K(K_msg_gate_apply_3, "ink2_msg_gate_apply_3");
+    K(K_msg_gate_apply_mm, "ink2_msg_gate_apply_mm");
+    K(K_msg_gate_apply_3_mm, "ink2_msg_gate_apply_3_mm");
     K(K_sconv_static, "ink2_sconv_static");
     K(K_sconv_static_batched, "ink2_sconv_static_batched");
     K(K_sconv_static_post, "ink2_sconv_static_post");
@@ -3733,6 +3855,10 @@ static int ink2_load(Gpu *model_gpu, MemorySlot *work_mem, const char *dir,
     K(K_sconv_qkvr_fp8_m1, "ink2_sconv_qkvr_prep_fp8_m1");
     K(K_sconv_qkvr_batched, "ink2_sconv_qkvr_prep_batched");
     K(K_sconv_qkvr_fp8_batched, "ink2_sconv_qkvr_prep_fp8_batched");
+    K(K_slide_kv_stage, "ink2_slide_kv_stage");
+    K(K_slide_kv_stage_fp8, "ink2_slide_kv_stage_fp8");
+    K(K_qkvr_prep_slide_prefill, "ink2_qkvr_prep_slide_prefill");
+    K(K_qkvr_prep_fp8_slide_prefill, "ink2_qkvr_prep_fp8_slide_prefill");
     K(K_attend_part_rel, "ink2_attend_part_rel");
     K(K_attend_part_fp8_rel, "ink2_attend_part_fp8_rel");
     K(K_attend_part_rel_multi, "ink2_attend_part_rel_multi");

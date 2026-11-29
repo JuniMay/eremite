@@ -5366,3 +5366,445 @@ kernel void ink2_loop_reset_copy(device const float *blk_src [[buffer(0)]],
   cur[i] = pre_loop_cur[i];
 }
 
+
+// ---- optimized prefill kernels ----
+
+// Parameters for staging past sliding-window KV rows into a contiguous BF16 slab.
+struct Ink2SlideStageParam {
+  // First historical token position, number of history rows, ring capacity.
+  uint hist_lo, hist_n, ring_rows;
+};
+
+// Copies past BF16 sliding-window K and V rows [hist_lo .. hist_lo + hist_n - 1]
+// from the rolling ring into contiguous BF16 slabs before chunked prefill writes
+// new rows into the ring. Grid: hist_n, TG: 256 threads (4 bfloat values/thread).
+kernel void ink2_slide_kv_stage(device const bfloat *k_ring [[buffer(0)]],
+                                device const bfloat *v_ring [[buffer(1)]],
+                                device bfloat *k_slab [[buffer(2)]],
+                                device bfloat *v_slab [[buffer(3)]],
+                                constant Ink2SlideStageParam &p [[buffer(4)]],
+                                uint row [[threadgroup_position_in_grid]],
+                                uint t [[thread_index_in_threadgroup]]) {
+  if (row >= p.hist_n) return;
+  uint slot = (p.hist_lo + row) % p.ring_rows;
+  uint kv_dim4 = INK2_KV_DIM / 4u;
+  ((device bfloat4 *)(k_slab + (ulong)row * INK2_KV_DIM))[t] =
+      ((device const bfloat4 *)(k_ring + (ulong)slot * INK2_KV_DIM))[t];
+  ((device bfloat4 *)(v_slab + (ulong)row * INK2_KV_DIM))[t] =
+      ((device const bfloat4 *)(v_ring + (ulong)slot * INK2_KV_DIM))[t];
+  (void)kv_dim4;
+}
+
+// Dequantizes past packed-FP8 sliding-window K and V rows into contiguous BF16
+// slabs before chunked prefill writes new rows into the ring. Grid: hist_n, TG: 256.
+kernel void ink2_slide_kv_stage_fp8(device const uchar *k_ring [[buffer(0)]],
+                                    device const uchar *v_ring [[buffer(1)]],
+                                    device bfloat *k_slab [[buffer(2)]],
+                                    device bfloat *v_slab [[buffer(3)]],
+                                    constant Ink2SlideStageParam &p [[buffer(4)]],
+                                    uint row [[threadgroup_position_in_grid]],
+                                    uint t [[thread_index_in_threadgroup]]) {
+  if (row >= p.hist_n) return;
+  uint slot = (p.hist_lo + row) % p.ring_rows;
+  uint kv_h = t >> 5u;
+  device const uchar *ksrc = k_ring + (ulong)slot * INK2_FP8_KV_ROW_BYTES;
+  device const uchar *vsrc = v_ring + (ulong)slot * INK2_FP8_KV_ROW_BYTES;
+  float ksc = float(((device const half *)(ksrc + INK2_FP8_KV_SCALES_OFF))[kv_h]);
+  float vsc = float(((device const half *)(vsrc + INK2_FP8_KV_SCALES_OFF))[kv_h]);
+  uint kq = ((device const uint *)ksrc)[t];
+  uint vq = ((device const uint *)vsrc)[t];
+  ((device bfloat4 *)(k_slab + (ulong)row * INK2_KV_DIM))[t] = bfloat4(fp8x4(kq) * ksc);
+  ((device bfloat4 *)(v_slab + (ulong)row * INK2_KV_DIM))[t] = bfloat4(fp8x4(vq) * vsc);
+}
+
+// Parameters for sliding-window prefill Q/K/V/R head prep writing both the
+// rolling state ring and contiguous BF16 prefill slabs plus head-major BF16 R.
+struct Ink2SlidePrepParam {
+  // Active rows, Q/R head-major stride, chunk pos0, history rows in slab, ring rows.
+  uint rows, q_stride, pos0, hist_n, ring_rows;
+};
+
+// Sliding-window prefill head prep (BF16 KV): writes BF16 Q (head-major), BF16
+// K/V to both the rolling ring and contiguous slab[hist_n + row], and FP32 R.
+// Grid: (64, rows, 1), TG: 128.
+kernel void ink2_qkvr_prep_slide_prefill(device const float *q_in [[buffer(0)]],
+                                         device const float *k_in [[buffer(1)]],
+                                         device const float *v_in [[buffer(2)]],
+                                         device const float *r_in [[buffer(3)]],
+                                         device const float *q_scale [[buffer(4)]],
+                                         device const float *r_scale [[buffer(5)]],
+                                         device bfloat *q_out [[buffer(6)]],
+                                         device bfloat *k_ring [[buffer(7)]],
+                                         device bfloat *v_ring [[buffer(8)]],
+                                         device bfloat *k_slab [[buffer(9)]],
+                                         device bfloat *v_slab [[buffer(10)]],
+                                         device float *r_out [[buffer(11)]],
+                                         constant Ink2SlidePrepParam &p [[buffer(12)]],
+                                         uint2 tg [[threadgroup_position_in_grid]],
+                                         uint t [[thread_index_in_threadgroup]]) {
+  threadgroup float tmp[INK2_SIMD];
+  uint head = tg.x, row = tg.y;
+  if (row >= p.rows) return;
+  uint pos = p.pos0 + row;
+  uint slot = pos % p.ring_rows;
+  uint slab_row = p.hist_n + row;
+
+  if (head < INK2_HEADS) {
+    uint h = head;
+    float v = q_in[(ulong)row * INK2_Q_DIM + h * INK2_HEAD_DIM + t] *
+              q_scale[h * INK2_HEAD_DIM + t];
+    float norm = sqrt(tg_sum(v * v, tmp, t, INK2_HEAD_DIM));
+    float clipped = bf(v * min(INK2_QK_CLIP / (norm + INK2_CLIP_EPS), 1.0f));
+    q_out[((ulong)h * p.q_stride + row) * INK2_HEAD_DIM + t] = bfloat(clipped);
+    return;
+  }
+  if (head < INK2_HEADS + INK2_KV_HEADS) {
+    uint h = head - INK2_HEADS;
+    uint c = h * INK2_HEAD_DIM + t;
+    float v = k_in[(ulong)row * INK2_KV_DIM + c];
+    float norm = sqrt(tg_sum(v * v, tmp, t, INK2_HEAD_DIM));
+    bfloat out_v = bfloat(bf(v * min(INK2_QK_CLIP / (norm + INK2_CLIP_EPS), 1.0f)));
+    k_ring[(ulong)slot * INK2_KV_DIM + c] = out_v;
+    k_slab[(ulong)slab_row * INK2_KV_DIM + c] = out_v;
+    return;
+  }
+  if (head < INK2_HEADS + 2u * INK2_KV_HEADS) {
+    uint h = head - INK2_HEADS - INK2_KV_HEADS;
+    uint c = h * INK2_HEAD_DIM + t;
+    float v = v_in[(ulong)row * INK2_KV_DIM + c];
+    float inv = rsqrt(tg_sum(v * v, tmp, t, INK2_HEAD_DIM) / float(INK2_HEAD_DIM) + INK2_RMS_EPS);
+    bfloat out_v = bfloat(bf(v * inv));
+    v_ring[(ulong)slot * INK2_KV_DIM + c] = out_v;
+    v_slab[(ulong)slab_row * INK2_KV_DIM + c] = out_v;
+    return;
+  }
+  uint h = head - INK2_HEADS - 2u * INK2_KV_HEADS;
+  if (t >= INK2_D_REL) return;
+  float v = r_in[((ulong)row * INK2_HEADS + h) * INK2_D_REL + t] *
+            r_scale[h * INK2_D_REL + t];
+  float sq = v * v;
+  for (uint off = INK2_D_REL / 2u; off > 0u; off >>= 1u) sq += simd_shuffle_xor(sq, off);
+  r_out[((ulong)row * INK2_HEADS + h) * INK2_D_REL + t] =
+      bf(v * min(INK2_REL_CLIP / (sqrt(sq) + INK2_CLIP_EPS), 1.0f));
+}
+
+// Sliding-window prefill head prep (FP8 KV): encodes K/V to packed FP8 in the
+// rolling ring and writes the FP8-dequantized BF16 directly into slab[hist_n + row].
+// Grid: (64, rows, 1), TG: 128.
+kernel void ink2_qkvr_prep_fp8_slide_prefill(device const float *q_in [[buffer(0)]],
+                                             device const float *k_in [[buffer(1)]],
+                                             device const float *v_in [[buffer(2)]],
+                                             device const float *r_in [[buffer(3)]],
+                                             device const float *q_scale [[buffer(4)]],
+                                             device const float *r_scale [[buffer(5)]],
+                                             device bfloat *q_out [[buffer(6)]],
+                                             device uchar *k_ring [[buffer(7)]],
+                                             device uchar *v_ring [[buffer(8)]],
+                                             device bfloat *k_slab [[buffer(9)]],
+                                             device bfloat *v_slab [[buffer(10)]],
+                                             device float *r_out [[buffer(11)]],
+                                             constant Ink2SlidePrepParam &p [[buffer(12)]],
+                                             uint2 tg [[threadgroup_position_in_grid]],
+                                             uint t [[thread_index_in_threadgroup]]) {
+  threadgroup float tmp[INK2_SIMD];
+  uint head = tg.x, row = tg.y;
+  if (row >= p.rows) return;
+  uint pos = p.pos0 + row;
+  uint slot = pos % p.ring_rows;
+  uint slab_row = p.hist_n + row;
+
+  if (head < INK2_HEADS) {
+    uint h = head;
+    float v = q_in[(ulong)row * INK2_Q_DIM + h * INK2_HEAD_DIM + t] *
+              q_scale[h * INK2_HEAD_DIM + t];
+    float norm = sqrt(tg_sum(v * v, tmp, t, INK2_HEAD_DIM));
+    float clipped = bf(v * min(INK2_QK_CLIP / (norm + INK2_CLIP_EPS), 1.0f));
+    q_out[((ulong)h * p.q_stride + row) * INK2_HEAD_DIM + t] = bfloat(clipped);
+    return;
+  }
+  if (head < INK2_HEADS + INK2_KV_HEADS) {
+    uint h = head - INK2_HEADS;
+    uint c = h * INK2_HEAD_DIM + t;
+    float v = k_in[(ulong)row * INK2_KV_DIM + c];
+    float norm = sqrt(tg_sum(v * v, tmp, t, INK2_HEAD_DIM));
+    float clipped = v * min(INK2_QK_CLIP / (norm + INK2_CLIP_EPS), 1.0f);
+    float amax = tg_max(fabs(clipped), tmp, t, INK2_HEAD_DIM);
+    half h_s256 = ink2_fp8_head_scale256(amax);
+    uchar code = amax > 0.0f ? ink2_fp8_encode(clipped * (INK2_FP8_SCALE / float(h_s256))) : 0u;
+    device uchar *dst = k_ring + (ulong)slot * INK2_FP8_KV_ROW_BYTES;
+    dst[c] = code;
+    if (t == 0u) ((device half *)(dst + INK2_FP8_KV_SCALES_OFF))[h] = h_s256;
+    k_slab[(ulong)slab_row * INK2_KV_DIM + c] = bfloat(ink2_fp8_raw(code) * float(h_s256));
+    return;
+  }
+  if (head < INK2_HEADS + 2u * INK2_KV_HEADS) {
+    uint h = head - INK2_HEADS - INK2_KV_HEADS;
+    uint c = h * INK2_HEAD_DIM + t;
+    float v = v_in[(ulong)row * INK2_KV_DIM + c];
+    float inv = rsqrt(tg_sum(v * v, tmp, t, INK2_HEAD_DIM) / float(INK2_HEAD_DIM) + INK2_RMS_EPS);
+    float normed = v * inv;
+    float amax = tg_max(fabs(normed), tmp, t, INK2_HEAD_DIM);
+    half h_s256 = ink2_fp8_head_scale256(amax);
+    uchar code = amax > 0.0f ? ink2_fp8_encode(normed * (INK2_FP8_SCALE / float(h_s256))) : 0u;
+    device uchar *dst = v_ring + (ulong)slot * INK2_FP8_KV_ROW_BYTES;
+    dst[c] = code;
+    if (t == 0u) ((device half *)(dst + INK2_FP8_KV_SCALES_OFF))[h] = h_s256;
+    v_slab[(ulong)slab_row * INK2_KV_DIM + c] = bfloat(ink2_fp8_raw(code) * float(h_s256));
+    return;
+  }
+  uint h = head - INK2_HEADS - 2u * INK2_KV_HEADS;
+  if (t >= INK2_D_REL) return;
+  float v = r_in[((ulong)row * INK2_HEADS + h) * INK2_D_REL + t] *
+            r_scale[h * INK2_D_REL + t];
+  float sq = v * v;
+  for (uint off = INK2_D_REL / 2u; off > 0u; off >>= 1u) sq += simd_shuffle_xor(sq, off);
+  r_out[((ulong)row * INK2_HEADS + h) * INK2_D_REL + t] =
+      bf(v * min(INK2_REL_CLIP / (sqrt(sq) + INK2_CLIP_EPS), 1.0f));
+}
+
+
+// Hardware matmul2d message gate apply for prefill (rank == 64):
+// out = (1 - tanh(g @ forget_w^T)) * h + tanh(g @ gain_w^T) * m.
+// Grid: (ceil(dim / 64), ceil(rows / 64), 1), TG: 128 threads.
+kernel void ink2_msg_gate_apply_mm(device const float *h [[buffer(0)]],
+                                   device const float *m [[buffer(1)]],
+                                   device const float *g [[buffer(2)]],
+                                   device const bfloat *forget_w [[buffer(3)]],
+                                   device const bfloat *gain_w [[buffer(4)]],
+                                   device float *out [[buffer(5)]],
+                                   constant Ink2MsgGateParam &p [[buffer(6)]],
+                                   uint2 tg [[threadgroup_position_in_grid]],
+                                   uint t [[thread_index_in_threadgroup]]) {
+  constexpr uint TM = 64u, TN = 64u, TK = 64u;
+  threadgroup bfloat gs[TM * TK];
+  uint n0 = tg.x * TN, m0 = tg.y * TM;
+  if (n0 >= p.dim || m0 >= p.rows) return;
+
+  // Cooperatively load g[m0..m0+63, 0..63] into BF16 threadgroup memory (1024 float4s / 128 = 8).
+  for (uint idx = t; idx < (TM * TK) / 4u; idx += 128u) {
+    uint lr = idx >> 4u;
+    uint lc4 = idx & 15u;
+    uint gr = m0 + lr;
+    float4 v = gr < p.rows ? ((device const float4 *)(g + (ulong)gr * TK))[lc4] : float4(0.0f);
+    ((threadgroup bfloat4 *)gs)[idx] = bfloat4(v);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr auto desc =
+      matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  tensor<threadgroup bfloat, extents<int32_t, TK, TM>, tensor_inline> txg(
+      gs, extents<int32_t, TK, TM>());
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> twf(
+      (device bfloat *)forget_w, dextents<int32_t, 2>(TK, p.dim));
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> twg(
+      (device bfloat *)gain_w, dextents<int32_t, 2>(TK, p.dim));
+  auto wf = twf.slice(0, n0);
+  auto wg = twg.slice(0, n0);
+  auto cf = op.get_destination_cooperative_tensor<decltype(txg), decltype(wf), float>();
+  auto cg = op.get_destination_cooperative_tensor<decltype(txg), decltype(wg), float>();
+  op.run(txg, wf, cf);
+  op.run(txg, wg, cg);
+
+  for (uint16_t i = 0; i < cf.get_capacity(); i++) {
+    if (cf.is_valid_element(i)) {
+      auto at = cf.get_multidimensional_index(i);
+      uint col = n0 + at[0], row = m0 + at[1];
+      if (row < p.rows && col < p.dim) {
+        ulong off = (ulong)row * p.dim + col;
+        out[off] = (1.0f - tanh(cf[i])) * h[off] + tanh(cg[i]) * m[off];
+      }
+    }
+  }
+}
+
+// 3-way hardware matmul2d message gate apply for prefill (Q/K/V streams on tg.z).
+// Grid: (ceil(dim / 64), ceil(rows / 64), 3), TG: 128 threads.
+kernel void ink2_msg_gate_apply_3_mm(device const float *h [[buffer(0)]],
+                                     device const float *m [[buffer(1)]],
+                                     device const float *g [[buffer(2)]],
+                                     device const bfloat *f0 [[buffer(3)]],
+                                     device const bfloat *g0 [[buffer(4)]],
+                                     device const bfloat *f1 [[buffer(5)]],
+                                     device const bfloat *g1 [[buffer(6)]],
+                                     device const bfloat *f2 [[buffer(7)]],
+                                     device const bfloat *g2 [[buffer(8)]],
+                                     device float *out [[buffer(9)]],
+                                     constant Ink2Msg3Param &p [[buffer(10)]],
+                                     uint3 tg [[threadgroup_position_in_grid]],
+                                     uint t [[thread_index_in_threadgroup]]) {
+  constexpr uint TM = 64u, TN = 64u, TK = 64u;
+  threadgroup bfloat gs[TM * TK];
+  uint n0 = tg.x * TN, m0 = tg.y * TM, s = tg.z;
+  if (n0 >= p.dim || m0 >= p.rows) return;
+
+  device const float *hs = p.distinct_h ? (h + (ulong)s * p.h_stride_rows * p.dim) : h;
+  device const float *ms = m + (ulong)s * p.m_stride_rows * p.dim;
+  device const float *g_in = g + (ulong)s * p.rows * TK;
+  device const bfloat *fw = s == 0u ? f0 : (s == 1u ? f1 : f2);
+  device const bfloat *gw = s == 0u ? g0 : (s == 1u ? g1 : g2);
+  device float *os = out + (ulong)s * p.rows * p.dim;
+
+  for (uint idx = t; idx < (TM * TK) / 4u; idx += 128u) {
+    uint lr = idx >> 4u;
+    uint lc4 = idx & 15u;
+    uint gr = m0 + lr;
+    float4 v = gr < p.rows ? ((device const float4 *)(g_in + (ulong)gr * TK))[lc4] : float4(0.0f);
+    ((threadgroup bfloat4 *)gs)[idx] = bfloat4(v);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr auto desc =
+      matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  tensor<threadgroup bfloat, extents<int32_t, TK, TM>, tensor_inline> txg(
+      gs, extents<int32_t, TK, TM>());
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> twf(
+      (device bfloat *)fw, dextents<int32_t, 2>(TK, p.dim));
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> twg(
+      (device bfloat *)gw, dextents<int32_t, 2>(TK, p.dim));
+  auto wf = twf.slice(0, n0);
+  auto wg = twg.slice(0, n0);
+  auto cf = op.get_destination_cooperative_tensor<decltype(txg), decltype(wf), float>();
+  auto cg = op.get_destination_cooperative_tensor<decltype(txg), decltype(wg), float>();
+  op.run(txg, wf, cf);
+  op.run(txg, wg, cg);
+
+  for (uint16_t i = 0; i < cf.get_capacity(); i++) {
+    if (cf.is_valid_element(i)) {
+      auto at = cf.get_multidimensional_index(i);
+      uint col = n0 + at[0], row = m0 + at[1];
+      if (row < p.rows && col < p.dim) {
+        ulong off = (ulong)row * p.dim + col;
+        os[off] = (1.0f - tanh(cf[i])) * hs[off] + tanh(cg[i]) * ms[off];
+      }
+    }
+  }
+}
+
+// Helper for 32x64 BF16 activation tile loading (128 threads -> 4 float4s/thread).
+struct Ink2X4 {
+  float4 v0, v1, v2, v3;
+};
+
+inline Ink2X4 ink2_x32_load(device const float *x, uint m0, uint m, uint k, uint k0, uint t) {
+  uint lr = t >> 2u;
+  uint lc4 = (t & 3u) * 4u;
+  uint gr = m0 + lr;
+  Ink2X4 r;
+  if (gr < m) {
+    device const float4 *xp = (device const float4 *)(x + (ulong)gr * k + k0) + lc4;
+    r.v0 = xp[0];
+    r.v1 = xp[1];
+    r.v2 = xp[2];
+    r.v3 = xp[3];
+  } else {
+    r.v0 = r.v1 = r.v2 = r.v3 = float4(0.0f);
+  }
+  return r;
+}
+
+inline void ink2_x32_store(threadgroup bfloat *xs, Ink2X4 r, uint t) {
+  uint lr = t >> 2u;
+  uint lc4 = (t & 3u) * 4u;
+  threadgroup bfloat4 *dst = (threadgroup bfloat4 *)(xs + lr * 64u) + lc4;
+  dst[0] = bfloat4(r.v0);
+  dst[1] = bfloat4(r.v1);
+  dst[2] = bfloat4(r.v2);
+  dst[3] = bfloat4(r.v3);
+}
+
+// 3-way fused narrow BF16 matmul for loop controller down projections
+// (64 x 4608) using 32x64x64 tiles to saturate all GPU cores during prefill.
+// Grid: (ceil(m / 32), 3, 1), TG: 128 threads.
+kernel void ink2_msg_down_3_mm(device const bfloat *w0 [[buffer(0)]],
+                               device const bfloat *w1 [[buffer(1)]],
+                               device const bfloat *w2 [[buffer(2)]],
+                               device const float *x [[buffer(3)]],
+                               device float *y [[buffer(4)]],
+                               constant uint2 &mk [[buffer(5)]],
+                               uint2 tg [[threadgroup_position_in_grid]],
+                               uint t [[thread_index_in_threadgroup]]) {
+  constexpr uint TM = 32u, TN = 64u, TK = 64u;
+  uint m = mk.x, k = mk.y, s = tg.y;
+  uint m0 = tg.x * TM;
+  if (m0 >= m) return;
+  device const bfloat *w = s == 0u ? w0 : (s == 1u ? w1 : w2);
+  device const float *xs_in = x + (ulong)s * m * k;
+  device float *ys_out = y + (ulong)s * m * TN;
+
+  threadgroup bfloat xs[TM * TK];
+  constexpr auto desc = matmul2d_descriptor(
+      TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  tensor<threadgroup bfloat, extents<int32_t, TK, TM>, tensor_inline> tx(
+      xs, extents<int32_t, TK, TM>());
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tw(
+      (device bfloat *)w, dextents<int32_t, 2>(k, TN));
+  auto c = op.get_destination_cooperative_tensor<decltype(tx), decltype(tw.slice(0, 0)), float>();
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) c[i] = 0.0f;
+
+  Ink2X4 xc = ink2_x32_load(xs_in, m0, m, k, 0u, t);
+  for (uint k0 = 0u; k0 < k; k0 += TK) {
+    ink2_x32_store(xs, xc, t);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k0 + TK < k) xc = ink2_x32_load(xs_in, m0, m, k, k0 + TK, t);
+    auto wb = tw.slice(k0, 0);
+    op.run(tx, wb, c);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) {
+      auto at = c.get_multidimensional_index(i);
+      uint col = at[0], row = m0 + at[1];
+      if (row < m && col < TN) ys_out[(ulong)row * TN + col] = bf(c[i]);
+    }
+}
+
+// Narrow BF16 matmul (n <= 128, e.g. ctrl_mlp.down 64x4608 and router 128x2304)
+// using 32x64x64 tiles to double threadgroup parallelism during prefill.
+// Grid: (ceil(n / 64) * ceil(m / 32), 1, 1), TG: 128 threads.
+kernel void ink2_mm_bf16_narrow(device const bfloat *w [[buffer(0)]],
+                                device const float *x [[buffer(1)]],
+                                device float *y [[buffer(2)]],
+                                constant MM &p [[buffer(3)]],
+                                uint tg [[threadgroup_position_in_grid]],
+                                uint t [[thread_index_in_threadgroup]]) {
+  constexpr uint TM = 32u, TN = 64u, TK = 64u;
+  uint tiles_n = (p.n + TN - 1u) / TN;
+  uint tm = tg / tiles_n, tn = tg - tm * tiles_n;
+  uint m0 = tm * TM, n0 = tn * TN;
+  if (m0 >= p.m || n0 >= p.n) return;
+
+  threadgroup bfloat xs[TM * TK];
+  constexpr auto desc = matmul2d_descriptor(
+      TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  tensor<threadgroup bfloat, extents<int32_t, TK, TM>, tensor_inline> tx(
+      xs, extents<int32_t, TK, TM>());
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tw(
+      (device bfloat *)w, dextents<int32_t, 2>(p.k, p.n));
+  auto c = op.get_destination_cooperative_tensor<decltype(tx), decltype(tw.slice(0, 0)), float>();
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) c[i] = 0.0f;
+
+  Ink2X4 xc = ink2_x32_load(x, m0, p.m, p.k, 0u, t);
+  for (uint k0 = 0u; k0 < p.k; k0 += TK) {
+    ink2_x32_store(xs, xc, t);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k0 + TK < p.k) xc = ink2_x32_load(x, m0, p.m, p.k, k0 + TK, t);
+    auto wb = tw.slice(k0, n0);
+    op.run(tx, wb, c);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) {
+      auto at = c.get_multidimensional_index(i);
+      uint col = n0 + at[0], row = m0 + at[1];
+      if (row < p.m && col < p.n)
+        y[(ulong)row * p.ldy + col] = p.round ? bf(c[i]) : c[i];
+    }
+}

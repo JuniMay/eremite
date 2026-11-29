@@ -236,6 +236,149 @@ int main(int argc, char **argv) {
   free(step_copy);
   free(cap_copy);
 
+  // 3b. Sliding-window ring wrap-around during chunked prefill (pos > 1024):
+  // prefill 1024 tokens, then compare a 512-token chunked prefill
+  // (pos 1024..1535) against 64x8-token safe verify steps through pos 1535,
+  // checking determinism, logit agreement, and 8-token greedy continuation.
+  // Also verify a 64-token wrap chunk (pos 1024..1087, exceeding the 16-slot
+  // rewind margin) against safe steps within EQUIV_TOL.
+  {
+    constexpr int LONG_PREFIX = 1024;
+    constexpr int SHORT_WRAP = 64;
+    constexpr int LONG_CHUNK = 512;
+    constexpr int SAFE_STEP = 8;
+    constexpr int WRAP_CONT_STEPS = 8;
+    const char *wrap_text =
+        "The sky looks blue because molecules in the atmosphere scatter "
+        "shorter wavelengths of sunlight more strongly than longer red "
+        "wavelengths. At sunset light travels through more air, leaving red "
+        "and orange tones across the horizon. ";
+    int32_t wrap_toks[256];
+    int n_wrap =
+        eremite_tokenize(tk, wrap_text, strlen(wrap_text), 0, wrap_toks,
+                         (int)(sizeof wrap_toks / sizeof *wrap_toks));
+    int32_t long_ids[LONG_PREFIX + LONG_CHUNK];
+    for (int i = 0; i < LONG_PREFIX; i++)
+      long_ids[i] = prompt_ids[i % n_prompt];
+    for (int i = 0; i < LONG_CHUNK; i++)
+      long_ids[LONG_PREFIX + i] = wrap_toks[i % n_wrap];
+
+    eremite_state *s_long_a = eremite_state_new(m);
+    eremite_state *s_long_b = eremite_state_new(m);
+    eremite_prefill(m, s_long_a, long_ids, LONG_PREFIX, 0, 0, -1, NULL, NULL,
+                    NULL);
+    eremite_snapshot *snap_1024 =
+        eremite_snapshot_take(m, s_long_a, LONG_PREFIX, NULL);
+    eremite_state_copy(m, s_long_b, s_long_a, LONG_PREFIX);
+    eremite_snapshot_restore(m, s_long_b, snap_1024);
+
+    // 64-token wrap chunk (exceeds 16-slot rewind margin, short enough for
+    // tight per-logit EQUIV_TOL check).
+    eremite_state *s_short_a = eremite_state_new(m);
+    eremite_state *s_short_b = eremite_state_new(m);
+    eremite_state_copy(m, s_short_a, s_long_a, LONG_PREFIX);
+    eremite_snapshot_restore(m, s_short_a, snap_1024);
+    eremite_state_copy(m, s_short_b, s_long_a, LONG_PREFIX);
+    eremite_snapshot_restore(m, s_short_b, snap_1024);
+    const float *short_ref_last = NULL;
+    for (int off = 0; off < SHORT_WRAP; off += SAFE_STEP) {
+      const float *vl =
+          eremite_verify(m, s_short_a, &long_ids[LONG_PREFIX + off], SAFE_STEP,
+                         LONG_PREFIX + off);
+      short_ref_last = vl + (size_t)(SAFE_STEP - 1) * vocab;
+    }
+    float *short_ref = xmalloc((size_t)vocab * sizeof(float));
+    memcpy(short_ref, short_ref_last, (size_t)vocab * sizeof(float));
+    const float *short_pref =
+        eremite_prefill(m, s_short_b, long_ids, LONG_PREFIX + SHORT_WRAP,
+                        LONG_PREFIX, 0, -1, NULL, NULL, NULL);
+    float short_diff = max_abs_diff(short_ref, short_pref, vocab);
+    int32_t short_arg_ref = argmax(short_ref, vocab);
+    int32_t short_arg_pref = argmax(short_pref, vocab);
+    float short_tol = fp8_kv ? 2.5f : EQUIV_TOL;
+    snprintf(msg, sizeof msg,
+             "64-tok wrap prefill matches safe steps (%.4f < %.4f)", short_diff,
+             short_tol);
+    check(short_diff < short_tol && short_arg_pref == short_arg_ref, msg);
+    free(short_ref);
+    eremite_state_free(m, s_short_a);
+    eremite_state_free(m, s_short_b);
+
+    // 64x8-token safe verify steps across 1024..1535, plus 8 greedy steps.
+    const float *ref_last = NULL;
+    for (int off = 0; off < LONG_CHUNK; off += SAFE_STEP) {
+      const float *vl =
+          eremite_verify(m, s_long_a, &long_ids[LONG_PREFIX + off], SAFE_STEP,
+                         LONG_PREFIX + off);
+      ref_last = vl + (size_t)(SAFE_STEP - 1) * vocab;
+    }
+    float *ref_copy = xmalloc((size_t)vocab * sizeof(float));
+    memcpy(ref_copy, ref_last, (size_t)vocab * sizeof(float));
+    int32_t ref_cont[WRAP_CONT_STEPS];
+    ref_cont[0] = argmax(ref_copy, vocab);
+    for (int step = 1; step < WRAP_CONT_STEPS; step++) {
+      int32_t p = LONG_PREFIX + LONG_CHUNK + step - 1;
+      const float *dl =
+          eremite_decode_rows(m, &s_long_a, &ref_cont[step - 1], &p, 1);
+      ref_cont[step] = argmax(dl, vocab);
+    }
+
+    // One 512-token chunked prefill across 1024..1535, plus a second identical
+    // prefill to verify determinism, plus 8 greedy decode steps.
+    eremite_state *s_long_c = eremite_state_new(m);
+    eremite_state_copy(m, s_long_c, s_long_b, LONG_PREFIX);
+    eremite_snapshot_restore(m, s_long_c, snap_1024);
+    const float *pref_last_ptr =
+        eremite_prefill(m, s_long_b, long_ids, LONG_PREFIX + LONG_CHUNK,
+                        LONG_PREFIX, 0, -1, NULL, NULL, NULL);
+    float *pref_copy = xmalloc((size_t)vocab * sizeof(float));
+    memcpy(pref_copy, pref_last_ptr, (size_t)vocab * sizeof(float));
+    const float *pref_c_ptr =
+        eremite_prefill(m, s_long_c, long_ids, LONG_PREFIX + LONG_CHUNK,
+                        LONG_PREFIX, 0, -1, NULL, NULL, NULL);
+    float diff_det = max_abs_diff(pref_copy, pref_c_ptr, vocab);
+    eremite_state_free(m, s_long_c);
+
+    double sum_abs = 0.0;
+    for (int i = 0; i < vocab; i++)
+      sum_abs += fabsf(ref_copy[i] - pref_copy[i]);
+    double mean_wrap = sum_abs / vocab;
+    int32_t arg_ref = ref_cont[0];
+    int32_t arg_pref = argmax(pref_copy, vocab);
+    float top_diff = fabsf(pref_copy[arg_ref] - ref_copy[arg_ref]);
+    int32_t pref_cont[WRAP_CONT_STEPS];
+    pref_cont[0] = arg_pref;
+    for (int step = 1; step < WRAP_CONT_STEPS; step++) {
+      int32_t p = LONG_PREFIX + LONG_CHUNK + step - 1;
+      const float *dl =
+          eremite_decode_rows(m, &s_long_b, &pref_cont[step - 1], &p, 1);
+      pref_cont[step] = argmax(dl, vocab);
+    }
+    int cont_match = !memcmp(ref_cont, pref_cont, sizeof ref_cont);
+    printf("sliding wrap pos=1024..1535: det %.6f, mean %.4f, top diff %.4f "
+           "(%.4f vs %.4f), 8-tok greedy match=%d\n",
+           diff_det, mean_wrap, top_diff, pref_copy[arg_ref], ref_copy[arg_ref],
+           cont_match);
+    free(pref_copy);
+    snprintf(msg, sizeof msg,
+             "512-tok wrap prefill is deterministic (%.6f < %.6f)", diff_det,
+             EXACT_TOL);
+    check(diff_det < EXACT_TOL, msg);
+    float mean_tol = fp8_kv ? 1.0f : 0.75f;
+    snprintf(msg, sizeof msg,
+             "512-tok wrap prefill matches safe steps (mean %.4f < %.4f, top "
+             "%.4f < %.4f)",
+             mean_wrap, mean_tol, top_diff, EQUIV_TOL);
+    check(mean_wrap < mean_tol && top_diff < EQUIV_TOL && arg_pref == arg_ref,
+          msg);
+    check(cont_match,
+          "8-token greedy continuation after 512-tok wrap matches safe steps");
+    free(ref_copy);
+    eremite_snapshot_free(m, snap_1024);
+    eremite_state_free(m, s_long_a);
+    eremite_state_free(m, s_long_b);
+  }
+
   // 4. Batched multi-state decode (m = 2) vs single-state decode.
   eremite_state *pair[BATCH_M] = {s_step, s_fork};
   int32_t pair_tok[BATCH_M] = {gen[0], gen[0]};
