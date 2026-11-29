@@ -404,6 +404,216 @@ static void test_gg_head(Gpu *gpu, MemorySlot *slot) {
 
 // Tests kv_window_batch, attend_*_batch, and attn_out_batch against single-row
 // kernels across distinct states and positions.
+static void test_batched_attention(Gpu *gpu, MemorySlot *slot) {
+  static constexpr uint32_t M = 4, COMP_ROWS = 256, POS_MAX = 400;
+  int k_kv = gpu_find_kernel(gpu, "kv_window");
+  int k_kv_b = gpu_find_kernel(gpu, "kv_window_batch");
+  int k_sc = gpu_find_kernel(gpu, "attend_scores");
+  int k_vl = gpu_find_kernel(gpu, "attend_values");
+  int k_cb = gpu_find_kernel(gpu, "attend_combine");
+  int k_sc_b = gpu_find_kernel(gpu, "attend_scores_batch");
+  int k_vl_b = gpu_find_kernel(gpu, "attend_values_batch");
+  int k_cb_b = gpu_find_kernel(gpu, "attend_combine_batch");
+  int k_out = gpu_find_kernel(gpu, "attn_out");
+  int k_out_b = gpu_find_kernel(gpu, "attn_out_batch");
+
+  Buf kv = gpu_alloc(gpu, slot, (size_t)M * HEAD_DIM * sizeof(float));
+  Buf kv_norm = gpu_alloc(gpu, slot, HEAD_DIM * sizeof(float));
+  Buf cs = gpu_alloc(gpu, slot, (size_t)POS_MAX * 32u * 2u * sizeof(float));
+  Buf q = gpu_alloc(gpu, slot, (size_t)M * HEADS * HEAD_DIM * sizeof(float));
+  Buf sink = gpu_alloc(gpu, slot, HEADS * sizeof(float));
+  Buf comp =
+      gpu_alloc(gpu, slot, (size_t)COMP_ROWS * HEAD_DIM * sizeof(uint16_t));
+  Buf sel = gpu_alloc(gpu, slot, (size_t)M * 513u * sizeof(int));
+  Buf ring_ref[M], ring_got[M];
+  Buf o_ref =
+      gpu_alloc(gpu, slot, (size_t)M * HEADS * HEAD_DIM * sizeof(float));
+  Buf o_got =
+      gpu_alloc(gpu, slot, (size_t)M * HEADS * HEAD_DIM * sizeof(float));
+  Buf sc = gpu_alloc(gpu, slot, (size_t)M * HEADS * ATT_ROWS * sizeof(float));
+  Buf cmax = gpu_alloc(
+      gpu, slot, (size_t)M * (ATT_ROWS / ATT_CHUNK) * HEADS * sizeof(float));
+  Buf part = gpu_alloc(gpu, slot,
+                       (size_t)M * (ATT_ROWS / ATT_CHUNK) * HEADS * 514u *
+                           sizeof(float));
+  Buf kwtgt = gpu_alloc(gpu, slot, M * sizeof(KvWinTarget));
+  Buf atgt = gpu_alloc(gpu, slot, M * sizeof(AttTarget));
+
+  gpu_set_resident(&q, 1);
+  gpu_set_resident(&comp, 1);
+  gpu_set_resident(&sel, 1);
+  gpu_set_resident(&cs, 1);
+  gpu_set_resident(&o_got, 1);
+  for (uint32_t r = 0; r < M; r++) {
+    ring_ref[r] =
+        gpu_alloc(gpu, slot, (size_t)RING * HEAD_DIM * sizeof(uint16_t));
+    ring_got[r] =
+        gpu_alloc(gpu, slot, (size_t)RING * HEAD_DIM * sizeof(uint16_t));
+    gpu_set_resident(&ring_got[r], 1);
+    for (size_t i = 0; i < (size_t)RING * HEAD_DIM; i++) {
+      uint16_t v = to_bf16(next_f32() * 0.25f);
+      ((uint16_t *)ring_ref[r].ptr)[i] = v;
+      ((uint16_t *)ring_got[r].ptr)[i] = v;
+    }
+  }
+  gpu_commit_residency(gpu);
+
+  fill_floats(kv.ptr, (size_t)M * HEAD_DIM, 0.5f);
+  fill_floats(kv_norm.ptr, HEAD_DIM, 1.0f);
+  fill_floats(q.ptr, (size_t)M * HEADS * HEAD_DIM, 0.25f);
+  fill_floats(sink.ptr, HEADS, 0.5f);
+  for (size_t i = 0; i < (size_t)COMP_ROWS * HEAD_DIM; i++)
+    ((uint16_t *)comp.ptr)[i] = to_bf16(next_f32() * 0.25f);
+  for (uint32_t p = 0; p < POS_MAX; p++)
+    for (uint32_t i = 0; i < 32u; i++) {
+      float a = (float)p * powf(10000.0f, -(float)i / 32.0f);
+      ((float *)cs.ptr)[(p * 32u + i) * 2u] = cosf(a);
+      ((float *)cs.ptr)[(p * 32u + i) * 2u + 1u] = sinf(a);
+    }
+
+  uint32_t pos[M] = {15u, 130u, 220u, 310u};
+  uint32_t sel_n[M] = {0u, 45u, 128u, 200u};
+  for (uint32_t r = 0; r < M; r++) {
+    int *sr = (int *)sel.ptr + r * 513u;
+    sr[0] = (int)sel_n[r];
+    for (uint32_t i = 0; i < sel_n[r]; i++) sr[1u + i] = (int)(i % COMP_ROWS);
+    ((KvWinTarget *)kwtgt.ptr)[r] = (KvWinTarget){
+        .ring = ring_got[r].address, .win = {pos[r], 0u, RING}, .pad = 0u};
+    AttParams ar = {{pos[r], 0u, RING}, 0u, sel_n[r] > 0u, 0u, 0u, 0u, 0u};
+    size_t qr = (size_t)r * HEADS * HEAD_DIM * sizeof(float);
+    size_t so = (size_t)r * 513u * sizeof(int);
+    ((AttTarget *)atgt.ptr)[r] = (AttTarget){.q = q.address + qr,
+                                             .ring = ring_got[r].address,
+                                             .comp = comp.address,
+                                             .sel = sel.address + so,
+                                             .cs = cs.address,
+                                             .o = o_got.address + qr,
+                                             .at = ar};
+  }
+
+  GpuCommandBuffer cmd = gpu_begin(gpu);
+  for (uint32_t r = 0; r < M; r++) {
+    WinParams wp = {pos[r], 0u, RING};
+    gpu_select_kernel(&cmd, k_kv);
+    gpu_bind_buffer(&cmd, 0, &kv, (size_t)r * HEAD_DIM * sizeof(float));
+    gpu_bind_buffer(&cmd, 1, &kv_norm, 0);
+    gpu_bind_buffer(&cmd, 2, &cs, 0);
+    gpu_bind_buffer(&cmd, 3, &ring_ref[r], 0);
+    gpu_copy_bytes(&cmd, 4, &wp, sizeof wp);
+    gpu_run_kernel(&cmd, 1, 1, 1, 512, 1, 1);
+
+    AttParams ar = {{pos[r], 0u, RING}, 0u, sel_n[r] > 0u, 0u, 0u, 0u, 0u};
+    size_t qr = (size_t)r * HEADS * HEAD_DIM * sizeof(float);
+    size_t so = (size_t)r * 513u * sizeof(int);
+    gpu_select_kernel(&cmd, k_sc);
+    gpu_bind_buffer(&cmd, 0, &q, qr);
+    gpu_bind_buffer(&cmd, 1, &ring_ref[r], 0);
+    gpu_bind_buffer(&cmd, 2, &comp, 0);
+    gpu_bind_buffer(&cmd, 3, &sel, so);
+    gpu_bind_buffer(&cmd, 4, &cs, 0);
+    gpu_bind_buffer(&cmd, 5, &sc, 0);
+    gpu_bind_buffer(&cmd, 6, &cmax, 0);
+    gpu_copy_bytes(&cmd, 7, &ar, sizeof ar);
+    gpu_run_kernel(&cmd, HEADS / 4u, ATT_ROWS / (2u * ATT_CHUNK), 1, 512, 1, 1);
+
+    gpu_select_kernel(&cmd, k_vl);
+    gpu_bind_buffer(&cmd, 0, &ring_ref[r], 0);
+    gpu_bind_buffer(&cmd, 1, &comp, 0);
+    gpu_bind_buffer(&cmd, 2, &sel, so);
+    gpu_bind_buffer(&cmd, 3, &sc, 0);
+    gpu_bind_buffer(&cmd, 4, &cmax, 0);
+    gpu_bind_buffer(&cmd, 5, &part, 0);
+    gpu_copy_bytes(&cmd, 6, &ar, sizeof ar);
+    gpu_run_kernel(&cmd, HEADS / 8u, ATT_ROWS / (2u * ATT_CHUNK), 1, 512, 1, 1);
+
+    gpu_select_kernel(&cmd, k_cb);
+    gpu_bind_buffer(&cmd, 0, &part, 0);
+    gpu_bind_buffer(&cmd, 1, &cmax, 0);
+    gpu_bind_buffer(&cmd, 2, &sink, 0);
+    gpu_bind_buffer(&cmd, 3, &o_ref, qr);
+    gpu_bind_buffer(&cmd, 4, &sel, so);
+    gpu_copy_bytes(&cmd, 5, &ar, sizeof ar);
+    gpu_run_kernel(&cmd, HEADS, 2, 1, 128, 1, 1);
+
+    gpu_select_kernel(&cmd, k_out);
+    gpu_bind_buffer(&cmd, 0, &o_ref, qr);
+    gpu_bind_buffer(&cmd, 1, &cs, 0);
+    gpu_bind_buffer(&cmd, 2, &o_ref, qr);
+    gpu_copy_bytes(&cmd, 3, &pos[r], sizeof pos[r]);
+    gpu_run_kernel(&cmd, HEADS * HEAD_DIM / 256u, 1, 1, 256, 1, 1);
+  }
+
+  gpu_select_kernel(&cmd, k_kv_b);
+  gpu_bind_buffer(&cmd, 0, &kv, 0);
+  gpu_bind_buffer(&cmd, 1, &kv_norm, 0);
+  gpu_bind_buffer(&cmd, 2, &cs, 0);
+  gpu_bind_buffer(&cmd, 3, &kwtgt, 0);
+  gpu_run_kernel(&cmd, M, 1, 1, 512, 1, 1);
+
+  gpu_select_kernel(&cmd, k_sc_b);
+  gpu_bind_buffer(&cmd, 0, &atgt, 0);
+  gpu_bind_buffer(&cmd, 1, &sc, 0);
+  gpu_bind_buffer(&cmd, 2, &cmax, 0);
+  gpu_run_kernel(&cmd, HEADS / 4u, ATT_ROWS / (2u * ATT_CHUNK), M, 512, 1, 1);
+
+  gpu_select_kernel(&cmd, k_vl_b);
+  gpu_bind_buffer(&cmd, 0, &atgt, 0);
+  gpu_bind_buffer(&cmd, 1, &sc, 0);
+  gpu_bind_buffer(&cmd, 2, &cmax, 0);
+  gpu_bind_buffer(&cmd, 3, &part, 0);
+  gpu_run_kernel(&cmd, HEADS / 8u, ATT_ROWS / (2u * ATT_CHUNK), M, 512, 1, 1);
+
+  gpu_select_kernel(&cmd, k_cb_b);
+  gpu_bind_buffer(&cmd, 0, &atgt, 0);
+  gpu_bind_buffer(&cmd, 1, &part, 0);
+  gpu_bind_buffer(&cmd, 2, &cmax, 0);
+  gpu_bind_buffer(&cmd, 3, &sink, 0);
+  gpu_run_kernel(&cmd, HEADS, 2, M, 128, 1, 1);
+
+  gpu_select_kernel(&cmd, k_out_b);
+  gpu_bind_buffer(&cmd, 0, &o_got, 0);
+  gpu_bind_buffer(&cmd, 1, &cs, 0);
+  gpu_bind_buffer(&cmd, 2, &o_got, 0);
+  gpu_copy_bytes(&cmd, 3, pos, sizeof pos);
+  gpu_run_kernel(&cmd, HEADS * HEAD_DIM / 256u, M, 1, 256, 1, 1);
+  gpu_commit(&cmd), gpu_sync(gpu);
+
+  int rings_eq = 1;
+  for (uint32_t r = 0; r < M; r++)
+    rings_eq &= !memcmp(ring_ref[r].ptr, ring_got[r].ptr, ring_ref[r].size);
+  check(rings_eq, "kv_window_batch matches kv_window bit-for-bit");
+  check(!memcmp(o_ref.ptr, o_got.ptr, o_ref.size),
+        "attend_*_batch and attn_out_batch match single-row kernels "
+        "bit-for-bit");
+}
+
+// Matrix product parameters matching kernels.metal.
+typedef struct {
+  // Input row count.
+  uint32_t m;
+  // Output column count.
+  uint32_t n;
+  // Inner dimension.
+  uint32_t k;
+  // Whether outputs round to BF16.
+  uint32_t round;
+  // Input row stride in floats.
+  uint32_t lda;
+  // Output row stride in floats.
+  uint32_t ldy;
+} MmParams;
+
+// Routed expert prefill tile descriptor matching kernels.metal.
+typedef struct {
+  // Device addresses of the expert weight parts.
+  uint64_t p[3];
+  // First pair index in the tile.
+  uint32_t start;
+  // Number of pairs in the tile.
+  uint32_t count;
+} MoeTile;
+
+// Tests moe_up_m_q against moe_up_m + act_quant_mxfp4 for bit-for-bit equality
 
 int main(void) {
   Memory *memory = memory_new();
@@ -413,5 +623,6 @@ int main(void) {
   Gpu *gpu = gpu_new(source, source_bytes);
   test_mvm(gpu, slot);
   test_gg_head(gpu, slot);
+  test_batched_attention(gpu, slot);
   return failures != 0;
 }

@@ -13,7 +13,7 @@ static int allocations, pending, unsafe_frees, damaged;
 static int cache_clock_advances, cache_maintenance;
 
 static Buf fixture_alloc(size_t n) {
-  if (n > (32u << 20) || live_bytes + n > (128u << 20))
+  if (n > (32u << 20) || live_bytes + n > (256u << 20))
     die("workspace fixture exceeded its memory limit");
   unsigned char *p = xmalloc(n + 32);
   memset(p, 0xA5, n + 32);
@@ -35,7 +35,7 @@ static void fixture_free(Buf *b) {
 }
 
 // As gpu_mark_to_free: a buffer stays until the submitted work has finished.
-static Buf later[256];
+static Buf later[512];
 static int nlater;
 
 static void fixture_free_later(Buf *b) {
@@ -44,7 +44,7 @@ static void fixture_free_later(Buf *b) {
     fixture_free(b);
     return;
   }
-  if (nlater == 256) die("too many deferred frees");
+  if (nlater == 512) die("too many deferred frees");
   later[nlater++] = *b;
   *b = (Buf){0};
 }
@@ -61,6 +61,31 @@ static void fixture_sync(Gpu *gpu) {
   while (nlater) fixture_free(&later[--nlater]);
 }
 
+static void fixture_check_finished(Gpu *gpu) { (void)gpu; }
+
+static void fixture_notify_finished(Gpu *gpu, uint64_t number,
+                                    ThreadsEvent *target) {
+  (void)gpu, (void)number;
+  threads_event_signal(target);
+}
+
+static void fixture_event_notify(GpuEvent *ev, uint64_t value,
+                                 ThreadsEvent *target) {
+  (void)ev, (void)value;
+  threads_event_signal(target);
+}
+
+static GpuEvent *fixture_event_new(Gpu *gpu) {
+  (void)gpu;
+  return NULL;
+}
+
+static void fixture_event_free(GpuEvent *ev) { (void)ev; }
+
+static void fixture_set_prompt_layer(ExpertStore *store, int layer) {
+  (void)store, (void)layer;
+}
+
 static void fixture_adapt(ExpertStore *store) {
   (void)store, cache_clock_advances++, cache_maintenance++;
 }
@@ -75,16 +100,97 @@ static void fixture_idle(ExpertStore *store) {
 #define gpu_free fixture_free
 #define gpu_mark_to_free fixture_free_later
 #define gpu_sync fixture_sync
+#define gpu_check_finished fixture_check_finished
+#define gpu_notify_finished fixture_notify_finished
+#define gpu_event_notify fixture_event_notify
+#define gpu_event_new fixture_event_new
+#define gpu_event_free fixture_event_free
 #define expert_store_age_and_resize fixture_adapt
 #define expert_store_resize_when_idle fixture_idle
+#define expert_store_set_prompt_layer fixture_set_prompt_layer
 #include "model/deepseek/model.c"
 #undef gpu_alloc
 #undef gpu_try_alloc_required
 #undef gpu_free
 #undef gpu_mark_to_free
 #undef gpu_sync
+#undef gpu_check_finished
+#undef gpu_notify_finished
+#undef gpu_event_notify
+#undef gpu_event_new
+#undef gpu_event_free
 #undef expert_store_age_and_resize
 #undef expert_store_resize_when_idle
+#undef expert_store_set_prompt_layer
+
+// Context for pass-mode workspace shrinking checks.
+typedef struct {
+  int allow_resume;
+  int small;
+} PassFixture;
+
+// Returns whether the paused prefill pass may continue.
+static int pass_may_resume(void *context) {
+  return ((PassFixture *)context)->allow_resume;
+}
+
+// Runs a prompt capacity growth followed by a decode shrink inside one pass.
+static void pass_same_shrink_body(void *argument) {
+  PassFixture *fx = argument;
+  deepseek_pass_begin();
+  request_capacity(64);
+  check(work_rows == 64, "pass prompt grows shared workspace");
+  request_capacity(1);
+  check(work_rows == fx->small,
+        "same pass decoding releases prompt shared workspace");
+  check(Q.size == (size_t)fx->small * HEADS * HEAD_DIM * sizeof(float),
+        "same pass decoding releases prompt query workspace");
+  deepseek_pass_end();
+}
+
+// Grows shared workspace in a prefill pass, yields while another pass decodes,
+// then releases its workspace between calls.
+static void pass_prefill_yield_body(void *argument) {
+  PassFixture *fx = argument;
+  deepseek_pass_begin();
+  request_capacity(64);
+  check(work_rows == 64, "concurrent prefill pass grows shared workspace");
+  pass_wait(&(PassWait){pass_may_resume, NULL, fx, PASS_WAIT_OTHER, NULL});
+  check(work_rows == 64,
+        "shared workspace stays sized while prefill pass is paused");
+  deepseek_pass_release();
+  check(work_rows == fx->small,
+        "pass release shrinks shared workspace when no prefill remains");
+  check(pass_work_rows == fx->small && request_rows == fx->small,
+        "pass release shrinks per-pass prompt buffers");
+  deepseek_pass_end();
+}
+
+// Runs decode inside a second pass while a prefill pass is paused.
+static void pass_decode_during_prefill_body(void *argument) {
+  (void)argument;
+  deepseek_pass_begin();
+  request_capacity(1);
+  check(work_rows == 64,
+        "decode pass keeps shared workspace sized for paused prefill pass");
+  deepseek_pass_end();
+}
+
+// Grows shared workspace in a pass and ends without calling pass_release.
+static void pass_end_shrink_body(void *argument) {
+  (void)argument;
+  deepseek_pass_begin();
+  request_capacity(64);
+  check(work_rows == 64, "ended prefill pass grows shared workspace");
+  deepseek_pass_end();
+}
+
+// Creates a pass owning DeepSeek's pass variables for host-only testing.
+static Pass *make_test_pass(void (*body)(void *), void *argument) {
+  Pass *p = pass_new(body, argument, 1u << 20);
+  pass_set_variables(p, pass_own, sizeof pass_own / sizeof *pass_own);
+  return p;
+}
 
 int main(void) {
   opt.ctx = 4096;
@@ -147,6 +253,34 @@ int main(void) {
   check(cache_clock_advances == 0,
         "workspace maintenance does not advance the cache-use clock");
   fixture_sync(NULL);
+
+  // Pass-mode shrinking: shared workspace follows live passes' peak demand.
+  int pass_small =
+      replay_margin() + 1 > BATCH_ROWS ? replay_margin() + 1 : BATCH_ROWS;
+  PassFixture fx = {.allow_resume = 0, .small = pass_small};
+  Pass *p_same = make_test_pass(pass_same_shrink_body, &fx);
+  check(pass_resume(p_same) == 1, "same-pass shrink completes");
+  pass_free(p_same);
+  fixture_sync(NULL);
+
+  Pass *p_pre = make_test_pass(pass_prefill_yield_body, &fx);
+  check(pass_resume(p_pre) == 0, "prefill pass yields while active");
+  Pass *p_dec = make_test_pass(pass_decode_during_prefill_body, &fx);
+  check(pass_resume(p_dec) == 1,
+        "decode pass completes during paused prefill pass");
+  pass_free(p_dec);
+  fx.allow_resume = 1;
+  check(pass_resume(p_pre) == 1, "prefill pass completes after resume");
+  pass_free(p_pre);
+  fixture_sync(NULL);
+
+  Pass *p_end = make_test_pass(pass_end_shrink_body, &fx);
+  check(pass_resume(p_end) == 1, "ended prefill pass completes");
+  pass_free(p_end);
+  check(work_rows == pass_small,
+        "ending the last prefill pass shrinks shared workspace");
+  fixture_sync(NULL);
+
   Buf *all[] = {&HS, &MF, &SEL, &CAND, &IMG, &EC[0], &ES[0], &EC[1], &ES[1]};
   for (size_t i = 0; i < sizeof all / sizeof *all; i++) fixture_free(all[i]);
   Buf *work[] = {&H1,  &MA,   &PART, &X,   &XQ, &QA, &QR,    &QRQ, &Q,

@@ -90,6 +90,11 @@ static void committed_wait(void *number) {
   gpu_wait_until_finished(gpu, (uint64_t)(uintptr_t)number);
 }
 
+// Has command buffer completion signal target when number finishes.
+static void committed_notify(void *number, ThreadsEvent *target) {
+  gpu_notify_finished(gpu, (uint64_t)(uintptr_t)number, target);
+}
+
 // Waits for the GPU work that the running pass committed. Inside a pass, it
 // yields until that work has finished, so that the engine runs other passes
 // meanwhile. Outside passes, it waits for all GPU work.
@@ -101,7 +106,7 @@ static void model_sync(void) {
   if (last_committed)
     pass_wait(&(PassWait){committed_finished, committed_wait,
                           (void *)(uintptr_t)last_committed, PASS_WAIT_GPU,
-                          NULL});
+                          committed_notify});
   gpu_check_finished(gpu);
 }
 
@@ -121,13 +126,19 @@ static void signal_block(void *context) {
   gpu_wait_signal(wait->event, wait->value);
 }
 
+// Has the GPU shared event signal target when value is reached.
+static void signal_notify(void *context, ThreadsEvent *target) {
+  const SignalWait *wait = context;
+  gpu_event_notify(wait->event, wait->value, target);
+}
+
 // Waits until the GPU has signaled value on the running pass's event: inside a
 // pass, by yielding.
 static void model_wait_signal(uint64_t value) {
   SignalWait wait = {event, value};
   if (pass_current())
-    pass_wait(
-        &(PassWait){signal_ready, signal_block, &wait, PASS_WAIT_GPU, NULL});
+    pass_wait(&(PassWait){signal_ready, signal_block, &wait, PASS_WAIT_GPU,
+                          signal_notify});
   else
     signal_block(&wait);
 }
@@ -327,8 +338,10 @@ static Buf MAINH, MXA, MXN, MXQ, DHS, DMF, BLK, DSEL, DLOG, DTOK, DEROW;
 static Buf XP, PT, PC, GP, GPR;  // GP: predicted logits, so that GL keeps the
                                  // router's; GPR: the residual's
 // A decoded row's attention: scores, chunk maxima and chunk parts (see
-// attend_one).
+// attend_one). Sized for FEW rows so multi-row decode and verify batch them.
 static Buf ASC, AMAX, APART;
+// Per-layer batched attention target descriptors and window target descriptors.
+static Buf ATGT, KWTGT;
 static Buf PARTS;  // decoded rows' experts' down products, row r's at 8 DIM r,
                    // of expert e at 8 i + e
 
@@ -337,12 +350,14 @@ static int K_mm_fp8, K_mm_bf16, K_mv_fp8, K_mv_bf16, K_mvm_fp8, K_mvm_fp8_8,
     K_mvm_bf16_3, K_moe_up, K_moe_down, K_moe_up_m, K_moe_down_m, K_gg_gather,
     K_act_quant_h, K_gather_mxfp4, K_act_quant_mxfp4, K_moe_combine,
     K_moe_parts, K_act_quant, K_embed, K_rmsnorm, K_hc_mix, K_hc_pre_norm,
-    K_hc_post, K_swiglu, K_kv_window, K_compress, K_index_key, K_index_score,
-    K_index_topk, K_attend_scores, K_attend_values, K_attend_combine,
-    K_attn_out, K_route, K_engram_rows, K_engram_gate, K_copy_rows, K_copy_keys,
-    K_attend_m, K_hc_mean, K_markov, K_argmax, K_cand_topk, K_x_bf16, K_q_rope,
-    K_vit_bias, K_vit_norm, K_vit_rope, K_vit_heads, K_vit_attn, K_vit_swiglu,
-    K_vit_add, K_vit_unfold;
+    K_hc_post, K_swiglu, K_kv_window, K_kv_window_batch, K_compress,
+    K_index_key, K_index_score, K_index_topk, K_attend_scores, K_attend_values,
+    K_attend_combine, K_attend_scores_batch, K_attend_values_batch,
+    K_attend_combine_batch, K_attn_out, K_attn_out_batch, K_route,
+    K_engram_rows, K_engram_gate, K_copy_rows, K_copy_keys, K_attend_m,
+    K_hc_mean, K_markov, K_argmax, K_cand_topk, K_x_bf16, K_q_rope, K_vit_bias,
+    K_vit_norm, K_vit_rope, K_vit_heads, K_vit_attn, K_vit_swiglu, K_vit_add,
+    K_vit_unfold;
 
 static uint64_t dense_bytes;
 // The least memory that a full prompt pass needs, as the last load noted it.
@@ -639,10 +654,90 @@ static uint64_t work_bytes(int rows) {
   return work_plan(rows, 0, 0) + work_plan(rows, 0, 1);
 }
 
-// The shared buffers follow the largest pass: inside a pass they only grow,
-// since another pass may need them larger.
-static void work_capacity(int rows) {
+// Shared workspace row demand of one active pass.
+typedef struct {
+  // Pass owning this demand entry.
+  const Pass *pass;
+  // Rows currently needed by this pass in shared work buffers.
+  int rows;
+} PassWorkDemand;
+
+// Active passes' shared workspace demands.
+static PassWorkDemand *pass_work_demands;
+// Number of active entries in pass_work_demands.
+static int pass_work_demand_count;
+// Allocated capacity of pass_work_demands.
+static int pass_work_demand_cap;
+// Shared workspace row demand of callers outside any pass.
+static int outer_work_demand;
+
+// Returns the minimum workspace row count that fits decode, verify, and batch
+// passes without reallocating between small steps.
+static int small_work_rows(void) {
   int small = replay_margin() + 1;
+  return small > BATCH_ROWS ? small : BATCH_ROWS;
+}
+
+// Records the shared workspace row demand for pass, or clears it when rows <=
+// 0.
+static void set_shared_work_demand(const Pass *pass, int rows) {
+  if (!pass) {
+    outer_work_demand = rows;
+    return;
+  }
+  for (int i = 0; i < pass_work_demand_count; i++) {
+    if (pass_work_demands[i].pass != pass) continue;
+    if (rows <= 0)
+      pass_work_demands[i] = pass_work_demands[--pass_work_demand_count];
+    else
+      pass_work_demands[i].rows = rows;
+    return;
+  }
+  if (rows <= 0) return;
+  if (pass_work_demand_count == pass_work_demand_cap) {
+    static constexpr int INITIAL_DEMAND_CAP = 8;
+    int next =
+        pass_work_demand_cap ? pass_work_demand_cap * 2 : INITIAL_DEMAND_CAP;
+    PassWorkDemand *grown =
+        realloc(pass_work_demands, (size_t)next * sizeof *pass_work_demands);
+    if (!grown) die("out of memory");
+    pass_work_demands = grown;
+    pass_work_demand_cap = next;
+  }
+  pass_work_demands[pass_work_demand_count++] =
+      (PassWorkDemand){.pass = pass, .rows = rows};
+}
+
+// Returns the peak shared workspace row count needed across all active passes
+// and outer callers, at least small.
+static int shared_work_target(int small) {
+  int target = outer_work_demand > small ? outer_work_demand : small;
+  for (int i = 0; i < pass_work_demand_count; i++)
+    if (pass_work_demands[i].rows > target) target = pass_work_demands[i].rows;
+  return target;
+}
+
+// Resizes shared work buffers to target rows when growing, when returning to
+// small, or when force_shrink requests reclaiming space after a pass ends.
+static void resize_shared_work(int target, int small, int force_shrink) {
+  if (target <= work_rows &&
+      !(target < work_rows && (target == small || force_shrink)))
+    return;
+  int resize_cache = work_rows != 0;
+  for (size_t i = 0; i < sizeof work_buffers / sizeof *work_buffers; i++)
+    if (!is_pass_work(work_buffers[i])) gpu_mark_to_free(work_buffers[i]);
+  work_plan(target, 1, 0);
+  work_rows = target;
+  if (resize_cache)
+    expert_store_resize_when_idle(
+        experts_store);  // capacity maintenance does not represent
+                         // another token or pass
+}
+
+// Sizes the current pass's work buffers and the shared work buffers to follow
+// the peak demand across all live passes.
+static void work_capacity(int rows) {
+  int small = small_work_rows();
   if (rows > MB) rows = MB;
   if (rows < small) rows = small;
   if (rows > pass_work_rows || (rows == small && pass_work_rows > small)) {
@@ -652,18 +747,9 @@ static void work_capacity(int rows) {
     work_plan(rows, 1, 1);
     pass_work_rows = rows;
   }
-  if (rows <= work_rows &&
-      !(rows == small && work_rows > small && !pass_current()))
-    return;
-  int resize_cache = work_rows != 0;
-  for (size_t i = 0; i < sizeof work_buffers / sizeof *work_buffers; i++)
-    if (!is_pass_work(work_buffers[i])) gpu_mark_to_free(work_buffers[i]);
-  work_plan(rows, 1, 0);
-  work_rows = rows;
-  if (resize_cache)
-    expert_store_resize_when_idle(
-        experts_store);  // capacity maintenance does not represent
-                         // another token or pass
+  set_shared_work_demand(pass_current(), rows);
+  int target = shared_work_target(small);
+  resize_shared_work(target, small, 0);
 }
 
 // RoPE angles: (cos, sin) for 32 frequencies per position; YaRN for the
@@ -768,6 +854,57 @@ static void load_block(Layer *y, const char *prefix) {
       VEC(hc_ffn_scale, "hc_ffn_scale");
 }
 
+// Window coordinates of a layer's sliding ring or linear prefill staging.
+typedef struct {
+  // Position of the first row written or read.
+  uint32_t pos;
+  // Base position subtracted before modulo indexing.
+  uint32_t base;
+  // Modulus of the ring buffer.
+  uint32_t mod;
+} Win;
+
+// Per-row attention parameters matching Metal's Att layout.
+typedef struct {
+  // Sliding window coordinates for this row.
+  Win win;
+  // Lower position bound of the sliding window.
+  uint32_t first;
+  // Whether this row attends compressed global KV rows.
+  uint32_t comp_rows;
+  // Whether compressed rows are stored packed rather than BF16.
+  uint32_t packed;
+  // Byte offset of this layer's compressed-row slice in a page.
+  uint64_t slice_off;
+  // Log2 of compressed rows per page, or 0 for flat addressing.
+  uint32_t page_shift;
+  // Alignment padding.
+  uint32_t pad;
+} Att;
+
+// Target ring and window coordinates for one row of kv_window_batch.
+typedef struct {
+  // GPU address of the target window ring buffer.
+  uint64_t ring;
+  // Window coordinates for this row.
+  Win win;
+  // Alignment padding.
+  uint32_t pad;
+} KvWinTarget;
+
+static_assert(sizeof(KvWinTarget) == 24, "Metal KvWinTarget layout");
+
+// Per-row buffers and window parameters for batched decode/verify attention.
+typedef struct {
+  // GPU addresses of query, window ring, compressed KV, index selections, RoPE,
+  // and attention output.
+  uint64_t q, ring, comp, sel, cs, o;
+  // Window and compressed-row addressing metadata.
+  Att at;
+} AttTarget;
+
+static_assert(sizeof(AttTarget) == 88, "Metal AttTarget layout");
+
 static uint64_t fixed_plan(int allocate) {
   uint64_t bytes = 2 * gpu_round_up_to_pages((size_t)opt.ctx * 32 * 8);
   if (allocate) {
@@ -788,9 +925,11 @@ static uint64_t fixed_plan(int allocate) {
   W(PT, PREDICT * 4);
   W(PC, FEW * PREDICT * 4);
   W(GPR, FEW * EXPERTS * 4);
-  W(ASC, HEADS * ATT_ROWS * 4);
-  W(AMAX, ATT_CHUNKS * HEADS * 4);
-  W(APART, ATT_CHUNKS * HEADS * 514 * 4);
+  W(ASC, (size_t)FEW * HEADS * ATT_ROWS * 4);
+  W(AMAX, (size_t)FEW * ATT_CHUNKS * HEADS * 4);
+  W(APART, (size_t)FEW * ATT_CHUNKS * HEADS * 514 * 4);
+  W(ATGT, (size_t)(LAYERS + DRAFTS) * FEW * sizeof(AttTarget));
+  W(KWTGT, (size_t)LAYERS * FEW * sizeof(KvWinTarget));
   if (opt.draft) {
     W(MAINH, WINDOW * 3 * DIM * 4);
     W(MXA, WINDOW * DIM * 4);
@@ -842,9 +981,10 @@ static void prepare_weights(const char *dir, const Options *options) {
   K(gather_mxfp4), K(act_quant_mxfp4);
   K(moe_combine), K(moe_parts), K(act_quant), K(embed), K(rmsnorm), K(hc_mix),
       K(hc_pre_norm), K(hc_post);
-  K(swiglu), K(kv_window), K(compress), K(index_key), K(index_score),
-      K(index_topk), K(attn_out);
-  K(attend_scores), K(attend_values), K(attend_combine);
+  K(swiglu), K(kv_window), K(kv_window_batch), K(compress), K(index_key),
+      K(index_score), K(index_topk), K(attn_out), K(attn_out_batch);
+  K(attend_scores), K(attend_values), K(attend_combine), K(attend_scores_batch),
+      K(attend_values_batch), K(attend_combine_batch);
   K(route), K(engram_rows), K(engram_gate), K(copy_rows), K(copy_keys),
       K(attend_m), K(hc_mean), K(markov), K(argmax);
   K(cand_topk), K(x_bf16), K(q_rope);
@@ -1246,16 +1386,40 @@ static void engram_hash(int token, int pos, int64_t rows[2][ENGRAM_ROWS]) {
   history[0] = dead ? -1 : (int32_t)t[0];
 }
 
+// Arguments for reading Engram scale rows in parallel with code rows.
+typedef struct {
+  // File descriptor of the scale tensor.
+  int fd;
+  // Byte offset of the scale tensor in the file.
+  uint64_t off;
+  // Row indices to read.
+  const int64_t *rows;
+  // Total row count to read.
+  int count;
+  // Destination buffer for the scale rows.
+  uint8_t *dst;
+} EngramScaleTask;
+
+// Worker body reading Engram scale rows concurrently with Engram code rows.
+static void read_engram_scales_task(void *ctx) {
+  EngramScaleTask *t = ctx;
+  io_read_rows(t->fd, t->off, 8, t->rows, t->count, t->dst);
+}
+
 // Reads the m tokens' table rows of Engram layer e into EC[e] and ES[e].
 static void engram_read(int e, const int64_t (*rows)[2][ENGRAM_ROWS], int m,
                         uint8_t *codes, uint8_t *scales) {
   Layer *y = &L[e ? 14 : 1];
-  int64_t *r = xmalloc((size_t)m * ENGRAM_ROWS * 8);  // counted by rows_begin
+  int count = m * ENGRAM_ROWS;
+  int64_t *r = xmalloc((size_t)count * sizeof *r);  // counted by rows_begin
   for (int i = 0; i < m; i++)
-    memcpy(r + i * ENGRAM_ROWS, rows[i][e], ENGRAM_ROWS * 8);
-  io_read_rows(y->e_codes.fd, y->e_codes.off, ENGRAM_DIM, r, m * ENGRAM_ROWS,
-               codes);
-  io_read_rows(y->e_scales.fd, y->e_scales.off, 8, r, m * ENGRAM_ROWS, scales);
+    memcpy(r + i * ENGRAM_ROWS, rows[i][e], ENGRAM_ROWS * sizeof *r);
+  EngramScaleTask task = {y->e_scales.fd, y->e_scales.off, r, count, scales};
+  ThreadsGroup *g = threads_group_new();
+  threads_async(g, THREADS_INITIATED, &task, read_engram_scales_task);
+  io_read_rows(y->e_codes.fd, y->e_codes.off, ENGRAM_DIM, r, count, codes);
+  threads_group_wait(g);
+  threads_group_free(g);
   free(r);
 }
 
@@ -1291,10 +1455,6 @@ static void engram(GpuCommandBuffer *c, const Batch *b, int l) {
   gpu_run_kernel(c, HC, m, 1, 1024, 1, 1);
 }
 
-typedef struct {
-  uint32_t pos, base, mod;
-} Win;
-
 // packed: whether the compressor writes the rows, and index_key the keys,
 // packed, not BF16. slice_off and page_shift select paged addressing when
 // page_shift > 0.
@@ -1314,17 +1474,6 @@ typedef struct {
 // inference/config.json: candidate_source_layer, candidate_topk_blocks (of
 // candidate_block_size 8 positions). Up to CAND_TOP blocks, all are candidates.
 static constexpr int CAND_LAYER = 20, CAND_TOP = 2048;
-
-typedef struct {
-  Win win;
-  // comp_rows: whether the row attends selected compressed rows; packed:
-  // whether those rows are a state's packed ones, not BF16.
-  uint32_t first, comp_rows, packed;
-  // Byte offset of this layer's compressed-row slice in a page, and
-  // log2(page_rows) (0: flat).
-  uint64_t slice_off;
-  uint32_t page_shift, pad;
-} Att;
 
 // Of the experts predicted for each of the next two layers, the top 3 are
 // read ahead unless resident, while fewer than INFLIGHT prefetches are
@@ -1427,6 +1576,31 @@ static void attend_one(GpuCommandBuffer *c, const Buf *q, size_t q_off,
       gpu_bind_buffer(c, 4, sel, sel_off);
   gpu_copy_bytes(c, 5, at, sizeof *at);
   gpu_run_kernel(c, HEADS, 2, 1, 128, 1, 1);
+}
+
+// Dispatches batched decode/verify attention over m AttTarget descriptors
+// stored at ATGT slot `slot` (0..LAYERS + DRAFTS - 1).
+static void attend_batch(GpuCommandBuffer *c, int slot, int m,
+                         const Buf *sink) {
+  size_t toff = (size_t)slot * FEW * sizeof(AttTarget);
+  gpu_select_kernel(c, K_attend_scores_batch);
+  gpu_bind_buffer(c, 0, &ATGT, toff);
+  gpu_bind_buffer(c, 1, &ASC, 0);
+  gpu_bind_buffer(c, 2, &AMAX, 0);
+  gpu_run_kernel(c, HEADS / 4, (ATT_CHUNKS + 1) / 2, (uint32_t)m, 512, 1, 1);
+  gpu_select_kernel(c, K_attend_values_batch);
+  gpu_bind_buffer(c, 0, &ATGT, toff);
+  gpu_bind_buffer(c, 1, &ASC, 0);
+  gpu_bind_buffer(c, 2, &AMAX, 0);
+  gpu_bind_buffer(c, 3, &APART, 0);
+  gpu_run_kernel(c, HEADS / 16 * 2, (ATT_CHUNKS + 1) / 2, (uint32_t)m, 512, 1,
+                 1);
+  gpu_select_kernel(c, K_attend_combine_batch);
+  gpu_bind_buffer(c, 0, &ATGT, toff);
+  gpu_bind_buffer(c, 1, &APART, 0);
+  gpu_bind_buffer(c, 2, &AMAX, 0);
+  gpu_bind_buffer(c, 3, sink, 0);
+  gpu_run_kernel(c, HEADS, 2, (uint32_t)m, 128, 1, 1);
 }
 
 // Rows of several sequences at once (deepseek_decode_rows): row r is the token
@@ -1570,14 +1744,30 @@ static void attend_rows(GpuCommandBuffer *c, int l, int m, int pos, int r0,
   uint64_t comp_off = y->ratio ? src->comp_off : 0;
   uint32_t comp_shift = y->ratio ? src->kv_page_shift : 0;
   if (small_rows(m)) {  // one row or a verify pass, each as decoding runs it
-    for (int r = 0; r < m; r++) {
-      Att ar = {{p32 + r, base, mod}, 0, visible > 0, packed, comp_off,
-                comp_shift,           0};
-      ar.first = window_lower(l, p32 + r);
-      attend_one(c, &Q, q + (size_t)r * HEADS * HEAD_DIM * 4, win,
-                 y->ratio ? kv_addrs : win, &SEL,
-                 sel_off + (size_t)r * (IDX_TOPK + 1) * 4, &y->sink, cs, 0, &O,
-                 q + (size_t)r * HEADS * HEAD_DIM * 4, &ar);
+    if (m == 1) {
+      Att ar = {{p32, base, mod}, 0, visible > 0, packed, comp_off,
+                comp_shift,       0};
+      ar.first = window_lower(l, p32);
+      attend_one(c, &Q, q, win, y->ratio ? kv_addrs : win, &SEL, sel_off,
+                 &y->sink, cs, 0, &O, q, &ar);
+    } else {
+      AttTarget *tgt = (AttTarget *)ATGT.ptr + (size_t)l * FEW;
+      const Buf *comp = y->ratio ? kv_addrs : win;
+      for (int r = 0; r < m; r++) {
+        Att ar = {{p32 + r, base, mod}, 0, visible > 0, packed, comp_off,
+                  comp_shift,           0};
+        ar.first = window_lower(l, p32 + r);
+        size_t qr = q + (size_t)r * HEADS * HEAD_DIM * 4;
+        size_t sr = sel_off + (size_t)r * (IDX_TOPK + 1) * 4;
+        tgt[r] = (AttTarget){.q = Q.address + qr,
+                             .ring = win->address,
+                             .comp = comp->address,
+                             .sel = SEL.address + sr,
+                             .cs = cs->address,
+                             .o = O.address + qr,
+                             .at = ar};
+      }
+      attend_batch(c, l, m, &y->sink);
     }
   } else {  // many rows: on the matrix units, 32 heads per threadgroup, QB_ROWS
             // rows at a time
@@ -1618,6 +1808,194 @@ static void attend_rows(GpuCommandBuffer *c, int l, int m, int pos, int r0,
   gpu_run_kernel(c, m * HEADS * HEAD_DIM / 256, 1, 1, 256, 1, 1);
 }
 
+// Batched attention across m distinct sequences (deepseek_decode_rows): hoists
+// compressor projections (c_wkv, c_wgate, i_wk) across all m rows and batches
+// kv_window, sparse attention, and inverse RoPE across states.
+static void attend_multi_states(GpuCommandBuffer *c, int l, int m, int srow) {
+  Layer *y = &L[l], *src = &L[y->src];
+  uint32_t packed = y->ratio && opt.deepseek.packed_state_rows;
+  const Buf *cs = y->ratio ? &cs_comp : &cs_base;
+  KvWinTarget *kwt = (KvWinTarget *)KWTGT.ptr + (size_t)l * FEW;
+  uint32_t positions[FEW];
+  for (int r = 0; r < m; r++) {
+    positions[r] = (uint32_t)row_pos[r];
+    kwt[r] = (KvWinTarget){.ring = row_state[r]->ring[l].address,
+                           .win = {positions[r], 0, (uint32_t)RING},
+                           .pad = 0};
+  }
+  gpu_select_kernel(c, K_kv_window_batch);
+  gpu_bind_buffer(c, 0, &KV, 0);
+  gpu_bind_buffer(c, 1, &y->kv_norm, 0);
+  gpu_bind_buffer(c, 2, cs, 0);
+  gpu_bind_buffer(c, 3, &KWTGT, (size_t)l * FEW * sizeof(KvWinTarget));
+  gpu_run_kernel(c, (uint32_t)m, 1, 1, 512, 1, 1);
+
+  if (y->kv_source) {
+    size_t row2 = 2u * HEAD_DIM * 4;
+    size_t half = (size_t)PENDING * HEAD_DIM * 4;
+    if (y->ratio == 2) {
+      products(c, 2,
+               (Prod[]){{&y->c_wkv, &CK, row2, HEAD_DIM},
+                        {&y->c_wgate, &CS, row2, HEAD_DIM}},
+               m, &X, 0, DIM, 0);
+    } else {
+      linear(c, &y->c_wkv, m, &X, 0, DIM, &CK, row2, HEAD_DIM, 1);
+    }
+    int comp_rows[FEW];
+    uint32_t comp_g0[FEW];
+    int ncomp = 0;
+    for (int r = 0; r < m; r++) {
+      uint32_t p = positions[r];
+      const Buf *cstate = &row_state[r]->cstate[l];
+      const Buf *kv_addrs = &row_state[r]->kv.gpu_addrs;
+      if (y->ratio == 2) {
+        size_t src_off = (size_t)(2 + r) * HEAD_DIM * 4;
+        Copy save = {p, 1, p, 1, 0, (uint32_t)PENDING};
+        copy_rows(c, &CK, src_off, cstate, 0, save, K_copy_rows);
+        copy_rows(c, &CS, src_off, cstate, half, save, K_copy_rows);
+        if ((p & 1u) == 0) continue;
+        Copy prev = {p - 1, 1, 0, (uint32_t)PENDING, p - 1, 1};
+        copy_rows(c, cstate, 0, &CK, 0, prev, K_copy_rows);
+        copy_rows(c, cstate, half, &CS, 0, prev, K_copy_rows);
+        Copy curr = {0, 1, 0, 1, 0, 1};
+        copy_rows(c, &CK, src_off, &CK, HEAD_DIM * 4, curr, K_copy_rows);
+        copy_rows(c, &CS, src_off, &CS, HEAD_DIM * 4, curr, K_copy_rows);
+        Groups gc = {2u,
+                     p - 1,
+                     0u,
+                     opt.deepseek.packed_state_rows != 0,
+                     y->comp_off,
+                     y->kv_page_shift,
+                     0};
+        gpu_select_kernel(c, K_compress);
+        gpu_bind_buffer(c, 0, &CK, 0);
+        gpu_bind_buffer(c, 1, &CS, 0);
+        gpu_bind_buffer(c, 2, &y->c_norm, 0);
+        gpu_bind_buffer(c, 3, cs, 0);
+        gpu_bind_buffer(c, 4, &LAT, (size_t)ncomp * HEAD_DIM * 4);
+        gpu_bind_buffer(c, 5, kv_addrs, 0);
+        gpu_copy_bytes(c, 6, &gc, sizeof gc);
+        gpu_run_kernel(c, 1, 1, 1, 512, 1, 1);
+        comp_rows[ncomp] = r;
+        comp_g0[ncomp++] = p - 1;
+      } else {
+        Groups gc = {1u,
+                     p,
+                     (uint32_t)(2 + r),
+                     opt.deepseek.packed_state_rows != 0,
+                     y->comp_off,
+                     y->kv_page_shift,
+                     0};
+        gpu_select_kernel(c, K_compress);
+        gpu_bind_buffer(c, 0, &CK, 0);
+        gpu_bind_buffer(c, 1, &CS, 0);
+        gpu_bind_buffer(c, 2, &y->c_norm, 0);
+        gpu_bind_buffer(c, 3, cs, 0);
+        gpu_bind_buffer(c, 4, &LAT, (size_t)ncomp * HEAD_DIM * 4);
+        gpu_bind_buffer(c, 5, kv_addrs, 0);
+        gpu_copy_bytes(c, 6, &gc, sizeof gc);
+        gpu_run_kernel(c, 1, 1, 1, 512, 1, 1);
+        comp_rows[ncomp] = r;
+        comp_g0[ncomp++] = p;
+      }
+    }
+    if (ncomp > 0) {
+      linear(c, &y->i_wk, ncomp, &LAT, 0, HEAD_DIM, &IK, 0, IDX_DIM, 1);
+      for (int k = 0; k < ncomp; k++) {
+        int r = comp_rows[k];
+        Groups gk = {(uint32_t)y->ratio,
+                     comp_g0[k],
+                     0u,
+                     opt.deepseek.packed_state_rows != 0,
+                     y->key_off,
+                     y->kv_page_shift,
+                     0};
+        gpu_select_kernel(c, K_index_key);
+        gpu_bind_buffer(c, 0, &IK, (size_t)k * IDX_DIM * 4);
+        gpu_bind_buffer(c, 1, &y->i_knorm, 0);
+        gpu_bind_buffer(c, 2, cs, 0);
+        gpu_bind_buffer(c, 3, &row_state[r]->kv.gpu_addrs, 0);
+        gpu_copy_bytes(c, 4, &gk, sizeof gk);
+        gpu_run_kernel(c, 1, 1, 1, 128, 1, 1);
+      }
+    }
+  }
+
+  if (y->index_source) {
+    for (int r = 0; r < m; r++) {
+      int visible = y->ratio ? (row_pos[r] + 1) / y->ratio : 0;
+      if (visible <= 0) continue;
+      int cand = y->ratio == 1 && visible > CAND_TOP * 8;
+      size_t sel_off = (size_t)(srow + r) * (IDX_TOPK + 1) * 4;
+      size_t cand_off = (size_t)(srow + r) * cand_words * 4;
+      const Buf *kv_addrs = &row_state[r]->kv.gpu_addrs;
+      Index ix = {positions[r],
+                  (uint32_t)y->ratio,
+                  (uint32_t)opt.ctx,
+                  cand && l > CAND_LAYER ? (uint32_t)cand_words : 0u,
+                  opt.deepseek.packed_state_rows != 0,
+                  src->kv_page_shift,
+                  src->key_off};
+      gpu_select_kernel(c, K_index_score);
+      gpu_bind_buffer(c, 0, &QI, (size_t)r * IDX_HEADS * IDX_DIM * 4);
+      gpu_bind_buffer(c, 1, &IW, (size_t)r * IDX_HEADS * 4);
+      gpu_bind_buffer(c, 2, kv_addrs, 0);
+      gpu_bind_buffer(c, 3, cs, 0);
+      gpu_bind_buffer(c, 4, &SC, 0);
+      gpu_copy_bytes(c, 5, &ix, sizeof ix);
+      gpu_bind_buffer(c, 6, &CAND, cand_off);
+      gpu_run_kernel(c, ((uint32_t)visible + 255u) / 256u, 1, 1, 256, 1, 1);
+      if (cand && l == CAND_LAYER) {
+        Index cx = ix;
+        cx.cand = (uint32_t)cand_words;
+        gpu_select_kernel(c, K_cand_topk);
+        gpu_bind_buffer(c, 0, &SC, 0);
+        gpu_bind_buffer(c, 1, &CAND, cand_off);
+        gpu_copy_bytes(c, 2, &cx, sizeof cx);
+        gpu_run_kernel(c, 1, 1, 1, 1024, 1, 1);
+      }
+      gpu_select_kernel(c, K_index_topk);
+      gpu_bind_buffer(c, 0, &SC, 0);
+      gpu_bind_buffer(c, 1, &SEL, sel_off);
+      gpu_copy_bytes(c, 2, &ix, sizeof ix);
+      gpu_bind_buffer(c, 3, &CAND, cand_off);
+      gpu_run_kernel(c, 1, 1, 1, 1024, 1, 1);
+    }
+  }
+
+  uint64_t comp_off = y->ratio ? src->comp_off : 0;
+  uint32_t comp_shift = y->ratio ? src->kv_page_shift : 0;
+  AttTarget *tgt = (AttTarget *)ATGT.ptr + (size_t)l * FEW;
+  for (int r = 0; r < m; r++) {
+    int visible = y->ratio ? (row_pos[r] + 1) / y->ratio : 0;
+    const Buf *ring = &row_state[r]->ring[l];
+    const Buf *comp = y->ratio ? &row_state[r]->kv.gpu_addrs : ring;
+    Att ar = {{positions[r], 0u, (uint32_t)RING},
+              window_lower(l, positions[r]),
+              visible > 0,
+              packed,
+              comp_off,
+              comp_shift,
+              0};
+    size_t qr = (size_t)r * HEADS * HEAD_DIM * 4;
+    size_t sr = (size_t)(srow + r) * (IDX_TOPK + 1) * 4;
+    tgt[r] = (AttTarget){.q = Q.address + qr,
+                         .ring = ring->address,
+                         .comp = comp->address,
+                         .sel = SEL.address + sr,
+                         .cs = cs->address,
+                         .o = O.address + qr,
+                         .at = ar};
+  }
+  attend_batch(c, l, m, &y->sink);
+  gpu_select_kernel(c, K_attn_out_batch);
+  gpu_bind_buffer(c, 0, &O, 0);
+  gpu_bind_buffer(c, 1, cs, 0);
+  gpu_bind_buffer(c, 2, &O, 0);
+  gpu_copy_bytes(c, 3, positions, (size_t)m * sizeof(uint32_t));
+  gpu_run_kernel(c, HEADS * HEAD_DIM / 256, (uint32_t)m, 1, 256, 1, 1);
+}
+
 static void attention(GpuCommandBuffer *c, const Batch *b, int l) {
   Layer *y = &L[l];
   int m = b->m;
@@ -1644,9 +2022,7 @@ static void attention(GpuCommandBuffer *c, const Batch *b, int l) {
   if (y->index_source)
     linear(c, &y->i_wproj, m, &X, 0, DIM, &IW, 0, IDX_HEADS, 1);
   if (nrows) {  // each row with its own sequence's state
-    for (int r = 0; r < m; r++)
-      bind(row_state[r]), attend_rows(c, l, 1, row_pos[r], r, b->row + r);
-    bind(active);
+    attend_multi_states(c, l, m, b->row);
   } else {
     attend_rows(c, l, m, b->pos, 0, b->row);
   }
@@ -3286,11 +3662,18 @@ static void draft_stage(GpuCommandBuffer *c, int d, int pos) {
             0,
             0,
             0};  // the draft's BF16 rows
-  for (int r = 0; r < m; r++)  // the window up to pos - 1; the angle table from
-                               // row r's position pos + r
-    attend_one(c, &Q, (size_t)r * HEADS * HEAD_DIM * 4, &y->ring, &BLK, &DSEL,
-               0, &y->sink, &cs_base, (size_t)(r + 1) * 32 * 8, &O,
-               (size_t)r * HEADS * HEAD_DIM * 4, &at);
+  AttTarget *tgt = (AttTarget *)ATGT.ptr + (size_t)(LAYERS + d) * FEW;
+  for (int r = 0; r < m; r++) {
+    size_t qr = (size_t)r * HEADS * HEAD_DIM * 4;
+    tgt[r] = (AttTarget){.q = Q.address + qr,
+                         .ring = y->ring.address,
+                         .comp = BLK.address,
+                         .sel = DSEL.address,
+                         .cs = cs_base.address + (size_t)(r + 1) * 32 * 8,
+                         .o = O.address + qr,
+                         .at = at};
+  }
+  attend_batch(c, LAYERS + d, m, &y->sink);
   uint32_t p32 = pos;
   gpu_select_kernel(c, K_attn_out);
   gpu_bind_buffer(c, 0, &O, 0), gpu_bind_buffer(c, 1, &cs_base, 0),
@@ -4498,6 +4881,8 @@ static const PassVariable pass_own[] = {
     V(PR),
     V(PC),
     V(ETAB),
+    V(ATGT),
+    V(KWTGT),
     V(PARTS),
     V(logits),
     V(EROW),
@@ -4543,8 +4928,8 @@ Pass *deepseek_pass_new(void (*body)(void *), void *argument) {
 }
 
 static Buf *const pass_fixed_buffers[] = {
-    &PC,  &GPR, &ETAB, &PARTS, &logits, &MAINH, &MXA,  &MXN,
-    &MXQ, &DHS, &DMF,  &BLK,   &DSEL,   &DLOG,  &DTOK, &DEROW};
+    &PC,  &GPR, &ETAB, &ATGT, &KWTGT, &PARTS, &logits, &MAINH, &MXA,
+    &MXN, &MXQ, &DHS,  &DMF,  &BLK,   &DSEL,  &DLOG,   &DTOK,  &DEROW};
 static Buf *const pass_request_buffers[] = {&HS,    &MF,    &SEL,   &CAND, &IMG,
                                             &EC[0], &EC[1], &ES[0], &ES[1]};
 
@@ -4574,16 +4959,26 @@ void deepseek_pass_begin(void) {
   }
 }
 
-// Inside a pass, between two calls: no state stays bound to the pass, so that
-// the server may read, copy or restore the state the pass last used.
+// Inside a pass, between two calls: no state stays bound to the pass, and any
+// prompt-sized per-pass or shared workspace no longer needed is released so
+// other calls and the expert cache can reclaim that memory.
 static void deepseek_pass_release(void) {
   if (active != &parked) deepseek_set_state_in_use(&parked);
+  int small = small_work_rows();
+  if (request_rows > small || pass_work_rows > small) request_capacity(small);
+  set_shared_work_demand(pass_current(), 0);
+  if (work_rows > small) {
+    int target = shared_work_target(small);
+    resize_shared_work(target, small, 1);
+  }
 }
 
-// Inside the pass, after its work has been waited for: frees what it owned.
+// Inside the pass, after its work has been waited for: frees what it owned and
+// shrinks shared work buffers to the remaining active passes' peak demand.
 void deepseek_pass_end(void) {
   model_sync();
   held_release();
+  set_shared_work_demand(pass_current(), 0);
   for (size_t i = 0;
        i < sizeof pass_request_buffers / sizeof *pass_request_buffers; i++)
     gpu_mark_to_free(pass_request_buffers[i]);
@@ -4594,6 +4989,11 @@ void deepseek_pass_end(void) {
        i++)
     gpu_mark_to_free(pass_fixed_buffers[i]);
   gpu_event_free(event);
+  int small = small_work_rows();
+  if (work_rows > small) {
+    int target = shared_work_target(small);
+    resize_shared_work(target, small, 1);
+  }
 }
 
 static void ds_set_other_passes(int passes) {
