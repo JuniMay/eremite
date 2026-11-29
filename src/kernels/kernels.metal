@@ -981,6 +981,26 @@ kernel void kv_window(device const float *kv [[buffer(0)]], device const float *
   ring[win_row(pos, p) * 512 + t] = bfloat(fp8_act(v));
 }
 
+// Target ring and window coordinates for one row in kv_window_batch.
+struct KvWinTarget {
+  ulong ring;
+  Win win;
+  uint pad;
+};
+
+// Batched window key writer for m rows targeting distinct states/positions.
+kernel void kv_window_batch(device const float *kv [[buffer(0)]], device const float *w [[buffer(1)]],
+                            device const float2 *cs [[buffer(2)]], constant KvWinTarget *targets [[buffer(3)]],
+                            uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+  threadgroup float tmp[32];
+  KvWinTarget tgt = targets[row];
+  uint pos = tgt.win.pos;
+  float v = kv[row * 512 + t];
+  float r = rsqrt(tg_sum(v * v, tmp, t, 512) / 512 + 1e-20f);
+  v = rope1(bf(w[t] * (v * r)), t, 512, cs + pos * 32, false);
+  ((device bfloat *)tgt.ring)[((pos - tgt.win.base) % tgt.win.mod) * 512 + t] = bfloat(fp8_act(v));
+}
+
 // Compressor: pools a group (ratio 2: softmax-gated over its two rows),
 // normalizes, and writes the latent before RoPE (for the index keys) and the
 // compressed key after RoPE and FP4 quantization (16 per E4M3 scale), packed
@@ -1436,6 +1456,165 @@ kernel void attend_combine(device const float *part [[buffer(0)]], device const 
   o[h * 512 + col] = bf(acc.x / den), o[h * 512 + col + 1] = bf(acc.y / den);
 }
 
+// Per-row buffers and window metadata for batched decoding/verification attention.
+struct AttTarget {
+  ulong q, ring, comp, sel, cs, o;
+  Att at;
+};
+
+// Helper computing window start, window row count, and total attended rows.
+inline uint att_rows_val(Att at, device const int *sel, thread uint &lo, thread uint &nwin) {
+  uint pos = at.win.pos;
+  lo = max(pos >= 127 ? pos - 127 : 0u, at.first);
+  nwin = pos + 1 - lo;
+  return nwin + (at.comp_rows ? uint(sel[0]) : 0);
+}
+
+// Helper computing the buffer row index for row r.
+inline uint att_index_val(uint r, uint lo, uint nwin, Att at, device const int *sel) {
+  return r < nwin ? (lo + r - at.win.base) % at.win.mod : uint(sel[1 + r - nwin]);
+}
+
+// Batched scores pass for m rows (grid.z = row), bit-exact with attend_scores.
+kernel void attend_scores_batch(constant AttTarget *targets [[buffer(0)]], device float *sc [[buffer(1)]],
+                                device float *cmax [[buffer(2)]], uint3 gr [[threadgroup_position_in_grid]],
+                                uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float4 qs[4][128];
+  threadgroup float s[4][2 * ATT_CHUNK], tmp[16];
+  threadgroup ulong row_ptrs[2 * ATT_CHUNK];
+  AttTarget tgt = targets[gr.z];
+  device const float *q = (device const float *)tgt.q;
+  device const bfloat *ring = (device const bfloat *)tgt.ring;
+  device const uchar *comp = (device const uchar *)tgt.comp;
+  device const int *sel = (device const int *)tgt.sel;
+  device const float2 *cs = (device const float2 *)tgt.cs;
+  sc += (ulong)gr.z * 64 * ATT_ROWS;
+  cmax += (ulong)gr.z * (ATT_ROWS / ATT_CHUNK) * 64;
+  uint g = gr.x, pos = tgt.at.win.pos, lo, nwin;
+  uint n = att_rows_val(tgt.at, sel, lo, nwin), r0 = gr.y * 2 * ATT_CHUNK, r1 = min(n, r0 + 2 * ATT_CHUNK);
+  if (r0 >= n) return;
+  if (t < r1 - r0) {
+    uint r = r0 + t;
+    uint idx = att_index_val(r, lo, nwin, tgt.at, sel);
+    row_ptrs[t] = ulong(r < nwin ? ((device const uchar *)(ring + (ulong)idx * 512ul))
+                                 : comp_row_ptr(comp, idx, tgt.at.packed, tgt.at.slice_off, tgt.at.page_shift));
+  }
+  for (uint i = t; i < 2048; i += 512) {
+    uint h = i / 512, d = i % 512;
+    ((threadgroup float *)qs)[i] = rope1(q[(g * 4 + h) * 512 + d], d, 512, cs + pos * 32, false);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint r = r0 + 2 * sg; r < r1; r += 32) {
+    uint r2 = min(r + 1, r1 - 1);
+    device const uchar *p0 = (device const uchar *)row_ptrs[r - r0];
+    device const uchar *p1 = (device const uchar *)row_ptrs[r2 - r0];
+    uint pk0 = r < nwin ? 0u : tgt.at.packed;
+    uint pk1 = r2 < nwin ? 0u : tgt.at.packed;
+    float4 d0 = 0, d1 = 0;
+    for (uint i = lane; i < 128; i += 32) {
+      float4 q0 = qs[0][i], q1 = qs[1][i], q2 = qs[2][i], q3 = qs[3][i];
+      float4 a = comp_row_values(p0, i, pk0);
+      float4 b = comp_row_values(p1, i, pk1);
+      d0 += float4(dot(q0, a), dot(q1, a), dot(q2, a), dot(q3, a));
+      d1 += float4(dot(q0, b), dot(q1, b), dot(q2, b), dot(q3, b));
+    }
+    d0 = float4(simd_sum(d0.x), simd_sum(d0.y), simd_sum(d0.z), simd_sum(d0.w)) * 0.044194173824159216f;
+    d1 = float4(simd_sum(d1.x), simd_sum(d1.y), simd_sum(d1.z), simd_sum(d1.w)) * 0.044194173824159216f;
+    if (lane < 4) s[lane][r - r0] = d0[lane], sc[(g * 4 + lane) * ATT_ROWS + r] = d0[lane];
+    if (lane < 4 && r + 1 < r1) s[lane][r + 1 - r0] = d1[lane], sc[(g * 4 + lane) * ATT_ROWS + r + 1] = d1[lane];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint k = t / 256, h = t / 64 % 4, r = k * ATT_CHUNK + t % 64;
+  float v = simd_max(r0 + r < r1 ? s[h][r] : -INFINITY);
+  if (lane == 0) tmp[sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t < 8 && r0 + t / 4 * ATT_CHUNK < r1)
+    cmax[(gr.y * 2 + t / 4) * 64 + g * 4 + t % 4] = max(tmp[t / 4 * 8 + t % 4 * 2], tmp[t / 4 * 8 + t % 4 * 2 + 1]);
+}
+
+// Batched values pass for m rows (grid.z = row), bit-exact with attend_values.
+kernel void attend_values_batch(constant AttTarget *targets [[buffer(0)]], device const float *sc [[buffer(1)]],
+                                device const float *cmax [[buffer(2)]], device float *part [[buffer(3)]],
+                                uint3 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float4 p[2][ATT_CHUNK][4];
+  threadgroup float tmp[2][32], mxs[16];
+  threadgroup ulong row_ptrs[2 * ATT_CHUNK];
+  AttTarget tgt = targets[gr.z];
+  device const uchar *ring = (device const uchar *)tgt.ring;
+  device const uchar *comp = (device const uchar *)tgt.comp;
+  device const int *sel = (device const int *)tgt.sel;
+  sc += (ulong)gr.z * 64 * ATT_ROWS;
+  cmax += (ulong)gr.z * (ATT_ROWS / ATT_CHUNK) * 64;
+  part += (ulong)gr.z * (ATT_ROWS / ATT_CHUNK) * 64 * 514;
+  uint g = gr.x / 2, lo, nwin, n = att_rows_val(tgt.at, sel, lo, nwin), nc = (n + ATT_CHUNK - 1) / ATT_CHUNK;
+  uint rc = gr.y * 2 * ATT_CHUNK;
+  if (rc >= n) return;
+  if (t < min(n - rc, 2u * ATT_CHUNK)) {
+    uint r = rc + t;
+    uint idx = att_index_val(r, lo, nwin, tgt.at, sel);
+    row_ptrs[t] = ulong(r < nwin ? (ring + (ulong)idx * 1024ul)
+                                 : comp_row_ptr(comp, idx, tgt.at.packed, tgt.at.slice_off, tgt.at.page_shift));
+  }
+  if (t < 16) {
+    float m[ATT_ROWS / ATT_CHUNK], mx = -INFINITY;
+    for (uint k = 0; k < ATT_ROWS / ATT_CHUNK; k++) m[k] = cmax[min(k, nc - 1) * 64 + g * 16 + t];
+    for (uint k = 0; k < nc; k++) mx = max(mx, m[k]);
+    mxs[t] = mx;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = sg; i < 64; i += 16) {
+    uint c = i / 32, h = i % 32 / 2, r = i % 2 * 32 + lane, row = rc + c * ATT_CHUNK + r;
+    float e = 0;
+    if (row < n) e = exp(sc[(g * 16 + h) * ATT_ROWS + row] - mxs[h]);
+    ((threadgroup float *)p[c])[r * 16 + h] = bf(e);
+    float v = simd_sum(e);
+    if (lane == 0) tmp[c][i % 32] = v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint c = t / 256, hq = t % 256 / 64, col = gr.x % 2 * 256 + t % 64 * 4;
+  uint r0 = rc + c * ATT_CHUNK, r1 = min(n, r0 + ATT_CHUNK);
+  if (r0 >= n) return;
+  float4 acc[4] = {0, 0, 0, 0};
+  att_values(0, row_ptrs + c * ATT_CHUNK, r0, min(r1, nwin), r0, p[c], hq, col, acc);
+  att_values(tgt.at.packed, row_ptrs + c * ATT_CHUNK, max(r0, nwin), r1, r0, p[c], hq, col, acc);
+  device float *out = part + ((gr.y * 2 + c) * 64 + g * 16 + hq * 4) * 514 + col;
+  for (uint k = 0; k < 4; k++)
+    *(device float2 *)(out + k * 514) = acc[k].xy, *(device float2 *)(out + k * 514 + 2) = acc[k].zw;
+  if (gr.x % 2 == 0 && t % 256 < 16)
+    part[((gr.y * 2 + c) * 64 + g * 16 + t % 256) * 514 + 512] = tmp[c][t % 256 * 2] + tmp[c][t % 256 * 2 + 1];
+}
+
+// Batched combine pass for m rows (grid.z = row), bit-exact with attend_combine.
+kernel void attend_combine_batch(constant AttTarget *targets [[buffer(0)]], device const float *part [[buffer(1)]],
+                                 device const float *cmax [[buffer(2)]], device const float *sink [[buffer(3)]],
+                                 uint3 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+  threadgroup float den;
+  AttTarget tgt = targets[gr.z];
+  device const int *sel = (device const int *)tgt.sel;
+  device float *o = (device float *)tgt.o;
+  part += (ulong)gr.z * (ATT_ROWS / ATT_CHUNK) * 64 * 514;
+  cmax += (ulong)gr.z * (ATT_ROWS / ATT_CHUNK) * 64;
+  uint h = gr.x, col = gr.y * 256 + 2 * t, lo, nwin, n = att_rows_val(tgt.at, sel, lo, nwin);
+  uint nc = (n + ATT_CHUNK - 1) / ATT_CHUNK;
+  float2 v[ATT_ROWS / ATT_CHUNK], acc = 0;
+  for (uint k = 0; k < ATT_ROWS / ATT_CHUNK; k++)
+    v[k] = *(device const float2 *)(part + (min(k, nc - 1) * 64 + h) * 514 + col);
+  if (t == 0) {
+    float m[ATT_ROWS / ATT_CHUNK], s[ATT_ROWS / ATT_CHUNK], mx = -INFINITY, sum = 0;
+    for (uint k = 0; k < ATT_ROWS / ATT_CHUNK; k++) {
+      uint i = min(k, nc - 1) * 64 + h;
+      m[k] = cmax[i], s[k] = part[i * 514 + 512];
+    }
+    for (uint k = 0; k < nc; k++) mx = max(mx, m[k]), sum += s[k];
+    den = sum + exp(sink[h] - mx);
+  }
+  for (uint k = 0; k < nc; k++) acc += v[k];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  o[h * 512 + col] = bf(acc.x / den), o[h * 512 + col + 1] = bf(acc.y / den);
+}
+
 // Attention of many query rows (prefill) on the matrix units: a threadgroup
 // of 256 threads takes one row and 32 heads and runs over the row's rows of
 // keys in chunks of 32 with an online softmax. The matrix units read the
@@ -1580,6 +1759,15 @@ kernel void attn_out(device const float *o [[buffer(0)]], device const float2 *c
                      uint i [[thread_position_in_grid]]) {
   float v = rope1(o[i], i % 512, 512, cs + (pos + i / 32768) * 32, true);
   q[i] = fp8_act(v);
+}
+
+// Batched attention output for m rows at arbitrary per-row positions.
+kernel void attn_out_batch(device const float *o [[buffer(0)]], device const float2 *cs [[buffer(1)]],
+                           device float *q [[buffer(2)]], constant uint *positions [[buffer(3)]],
+                           uint2 gi [[thread_position_in_grid]]) {
+  uint idx = gi.y * 32768 + gi.x;
+  float v = rope1(o[idx], gi.x % 512, 512, cs + positions[gi.y] * 32, true);
+  q[idx] = fp8_act(v);
 }
 
 // ---- routing ----
