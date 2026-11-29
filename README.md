@@ -1,3 +1,5 @@
+<p align="center"><img src="app/icon/eremite-mark.svg" width="128" alt=""></p>
+
 # eremite
 
 eremite runs large language models locally on Apple silicon. It streams the
@@ -33,8 +35,9 @@ reads a prompt of 8,784 tokens of source code.
 
 ## Build
 
-Requirements: macOS 27 with Xcode 27, and `pkgconf`, `yyjson`, `jpeg-turbo`
-and `webp` from Homebrew. The GPU code compiles its kernels at run time as
+Requirements: macOS 27 with Xcode 27; Rust's stable toolchain from rustup, for
+the server and the desktop app; and `pkgconf`, `yyjson`, `jpeg-turbo` and
+`webp` from Homebrew. The GPU code compiles its kernels at run time as
 Metal 4.1, which needs macOS 27. JPEG images are decoded with jpeg-turbo, and
 images in other formats with ImageIO. WebP images are encoded with libwebp,
 because ImageIO does not write them.
@@ -178,7 +181,9 @@ downloads about 100 MB.
 `make app` builds `build/eremite-app`, eremite's desktop app: a window with
 the views of the server's terminal UI, and an item in the menu bar.
 `make bundle` builds `build/eremite.app`, the same app as a Mac app with the
-server inside, which Finder and the Dock open. `docs/app.md` describes it.
+server inside, which Finder and the Dock open. It is signed ad hoc, for the
+Mac that builds it, and its server loads Homebrew's `yyjson`, `jpeg-turbo` and
+`webp` from where Homebrew keeps them. `docs/app.md` describes it.
 
 ## Credits
 
