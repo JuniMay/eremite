@@ -142,7 +142,8 @@ run or wait, and the server's log, with the terminal UI's figures:
   Five rows show, and the list scrolls past them.
 - Log: the server's log lines, the newest at the bottom, each with its time,
   what it is about (a model's id in a shade of its color, or "server") and its
-  text, which wraps onto more lines where it is longer than the row. Chips
+  text, which wraps onto more lines where it is longer than the row. Lines
+  that do not fill the box start at its top. Chips
   choose whose lines show: all, one model's
   or the server's own; when they do not all fit, their row scrolls sideways
   with round arrows at its ends, as the Models tab's chips do. A search
