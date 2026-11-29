@@ -286,9 +286,14 @@ the terminal UI's tree (`status-view/`):
   a label, what the session's request does or how long it has been idle, and
   its tokens.
 - The positions' axis takes the smallest step of 1, 2 or 5 times a power of
-  ten that leaves at most five steps and room for each mark's number before
-  the next mark, as the app measures the numbers' text. The tree scrolls when
-  its rows are more than the room holds.
+  ten that leaves at most five steps among the positions that show, and room
+  for each mark's number before the next mark, as the app measures the
+  numbers' text. The tree scrolls when its rows are more than the room holds.
+- A scroll with ⌘ over the tree or its axis zooms the positions around the
+  pointer: up zooms in, until a token is 8 points wide, and down zooms out,
+  until every position fits the room again. Zoomed in, the tree scrolls
+  sideways too, and the axis names the marks that show. Another model's tree
+  fits its room again.
 
 Beside the tree, a panel shows the chosen session, as its state holds it
 (`GET /v1/models/{id}/sessions/{session}`, in `docs/server.md`). The app asks
