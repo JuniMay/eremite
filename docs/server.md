@@ -1,7 +1,7 @@
 # The server
 
 `build/eremite-server` serves the models that its models file lists, with the
-settings of its settings file (README.md, Serve). This document lists every
+settings of its settings file (README.md, Server). This document lists every
 setting, and explains how the server handles requests, memory, decision
 models, image models, video models and audio transcription models.
 `docs/codex.md` describes Codex configuration, the Codex model catalog,

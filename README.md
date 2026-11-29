@@ -43,30 +43,74 @@ images in other formats with ImageIO. WebP images are encoded with libwebp,
 because ImageIO does not write them.
 
 ```sh
-make            # the library, the command-line program and the test programs
-make test       # tests that need neither a GPU nor model files
-make gpu-test   # tests that need a GPU but no model files
+make bundle
+open build/eremite.app
+```
+
+`make bundle` builds `build/eremite.app`, eremite's desktop app, with the
+server inside it. Finder and the Dock open it, and it moves to Applications
+whole. It is signed ad hoc, for the Mac that builds it, and its server loads
+Homebrew's `yyjson`, `jpeg-turbo` and `webp` from where Homebrew keeps them.
+`docs/app.md` describes the app.
+
+The tests:
+
+```sh
+make test         # tests that need neither a GPU nor model files
+make gpu-test     # tests that need a GPU but no model files
+make server-test  # the server's tests
+make app-test     # the desktop app's tests
 ```
 
 `make THREADS=pthread` builds the threads layer on POSIX threads instead of
 Grand Central Dispatch. `make SANITIZE=1` builds with AddressSanitizer and
 UndefinedBehaviorSanitizer. Each test ends after `TEST_SECONDS` (default 600),
-so that a hang fails the run; `TEST_SECONDS=0` sets no limit.
+so that a hang fails the run; `TEST_SECONDS=0` sets no limit. The tests in
+`tests/model` need a checkpoint's files and the GPU, and run by hand; each
+one's usage is at the top of its source.
 
-The tests in `tests/model` need a checkpoint's files and the GPU, and run by
-hand. Each one's usage is at the top of its source. For example,
-`build/tests/model-tokenizer CHECKPOINT` checks DeepSeek V4.1 Flash's tokenizer
-against the reference tokenizer's ids.
+## First start
+
+At its first start, the app makes what the server needs in `~/.eremite`,
+eremite's own folder: `server.json`, the server's settings, with port 8000;
+`api-key`, a new random API key; and `models.json`, the models that the server
+serves, with none yet. It never writes over a file that is there. Then:
+
+1. Library downloads models (Models, below).
+2. In Settings, the Models page turns on Serve for each model to serve.
+3. Start server, in the window's footer or in the menu bar item's menu,
+   starts the server. Settings writes `server.json` and `models.json`;
+   Restart server starts the server again with them.
+
+The app keeps running with its window closed, from its item in the menu bar.
+Quit eremite stops the server too.
+
+## API key
+
+Each request to the server sends the API key: `Authorization: Bearer KEY`.
+The app's first start makes one: 32 random hex characters in
+`~/.eremite/api-key`, which only its owner reads. The server takes a key of 16
+to 256 characters. To make a new key:
+
+```sh
+openssl rand -hex 16 > ~/.eremite/api-key
+chmod 600 ~/.eremite/api-key
+```
+
+Then Restart server, in Settings, so that the server reads it. For a client
+that asks for the key, `cat ~/.eremite/api-key` shows it. Codex reads it from
+the environment variable `EREMITE_API_KEY`. The app's Clients page adds a
+shell function, `codex-eremite`, that sets it from the key file and starts
+Codex (`docs/app.md`, Clients).
 
 ## Models
 
-The desktop app's Library downloads the models from Hugging Face into a
-models folder, a part at a time: a checkpoint, a quantization's routed
-experts, or a model's other files. From the command line,
-`build/eremite-app --download FAMILY PART --models FOLDER` downloads one part,
-such as `--download "DeepSeek V4.1 Flash" checkpoint`; the catalog,
-`scripts/models.json`, names the families and their parts, and `docs/app.md`
-describes both ways. Each part goes into its repository's folder under FOLDER:
+The app's Library downloads the models from Hugging Face into the models
+folder, a part at a time: a checkpoint, a quantization's routed experts, or a
+model's other files. The models folder is the one that already holds a served
+model's parts, else `~/.eremite/models`. The catalog, `scripts/models.json`,
+names the families and their parts. Each part goes into its repository's
+folder under the models folder, FOLDER:
 
 - DeepSeek V4.1 Flash's checkpoint (510 GB) into
   `FOLDER/deepseek-ai/DeepSeek-V4.1-Flash-1017`, and the routed experts of its
@@ -87,107 +131,32 @@ describes both ways. Each part goes into its repository's folder under FOLDER:
 A download goes on where a stopped one ended: it keeps the files that are
 whole, and fetches the rest.
 
-## Run
+## Server
 
-`build/eremite -m CHECKPOINT -p PROMPT` generates a reply with DeepSeek V4.1
-Flash or Inkling-2-Mini, whose checkpoint is the directory CHECKPOINT. For
-DeepSeek, `--experts GGUF` reads the routed experts from a GGUF file set
-instead. `--draft N` turns on the model's draft head (up to 5 for DeepSeek, up
-to 7 for Inkling-2-Mini), `--fp8-kv` stores Inkling-2-Mini's KV caches in
-approximate FP8 E4M3 instead of BF16, and `--memory GB` limits the model
-memory, state memory included. `build/eremite` alone lists the options.
-
-## Serve
-
-`make server` builds `build/eremite-server`. It serves the OpenAI Chat
-Completions and Responses APIs at `http://HOST:PORT/v1`, OpenAI's Decisions API
-at `POST /v1/decisions`, OpenAI's Images API at `POST /v1/images/generations`
-and `POST /v1/images/edits`, OpenAI's Videos API at `/v1/videos`, OpenAI's
-Audio API at `POST /v1/audio/transcriptions` and `POST /v1/audio/translations`,
+The server serves the OpenAI Chat Completions and Responses APIs at
+`http://HOST:PORT/v1`, OpenAI's Decisions API at `POST /v1/decisions`,
+OpenAI's Images API at `POST /v1/images/generations` and
+`POST /v1/images/edits`, OpenAI's Videos API at `/v1/videos`, OpenAI's Audio
+API at `POST /v1/audio/transcriptions` and `POST /v1/audio/translations`,
 Codex's model catalog at `/v1/codex/models`, and standalone web search at
 `POST /v1/alpha/search`.
 
-Its settings are in a JSON file: `build/eremite-server --config FILE`, or
-`~/.eremite/server.json` without `--config`. For example:
-
-```json
-{
-  "port": 8000,
-  "api_key_file": "/path/to/api-key"
-}
-```
-
-The models that it serves are in `models.json` beside that file. For
-example:
-
-```json
-{
-  "models": [
-    {
-      "model": "/path/to/DeepSeek-V4.1-Flash-1017",
-      "experts": "/path/to/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf"
-    },
-    {
-      "model": "/path/to/Inkling-2-Mini",
-      "draft": 7
-    },
-    {
-      "model": "/path/to/d1-2B"
-    },
-    {
-      "model": "/path/to/MiniMax-H3-Image",
-      "text_encoder": "/path/to/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
-      "dit": "/path/to/minimax_h3_image_pruned_int8_convrot.safetensors",
-      "vae": "/path/to/minimax_h3_image_vae_fp16.safetensors"
-    },
-    {
-      "model": "/path/to/MiniMax-H3",
-      "text_encoder": "/path/to/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
-      "dit": "/path/to/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
-      "vae": "/path/to/minimax_h3_video_vae_int8_convrot.safetensors",
-      "audio_vae": "/path/to/minimax_h3_audio_vae_fp32.safetensors",
-      "variant": "fl2va"
-    },
-    {
-      "model": "/path/to/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4",
-      "memory": 6,
-      "draft": 7
-    }
-  ]
-}
-```
-
-The API key file holds the key that clients send, 16 to 256 characters.
-Without `api_key_file`, the server takes the key from the environment variable
-`EREMITE_API_KEY`.
-
-The desktop app makes these files in `~/.eremite` at its first start, while
-they are missing: `server.json` with port 8000 and the key file, `api-key`,
-which holds a new random key, and `models.json` with no models.
+Its settings are in `~/.eremite/server.json`, and the models that it serves in
+`models.json` beside it; the app's Settings window edits both.
+`docs/server.md` lists every setting, and explains how the server handles
+requests, memory, decision models, image models, video models and audio
+transcription models. `docs/codex.md` explains how to use eremite with Codex:
+its configuration, model catalog, image tool and web search.
+`skills/README.md` describes eremite's agent skills.
 
 `~/.eremite` is eremite's own folder. By default it holds the settings file
 and the models file, the saved states, SearXNG, the web search's turn
 counters and the videos that the server makes, and the app's log and models
 folder.
 
-`docs/server.md` lists every setting, and explains how the server handles
-requests, memory, decision models, image models, video models and audio
-transcription models. `docs/codex.md` explains
-how to use eremite with Codex: its configuration, model catalog, image tool
-and web search. `skills/README.md` describes eremite's agent skills.
-
 `scripts/setup-searxng.sh` installs SearXNG in `~/.eremite/searxng`, the
 server's default `searxng_dir`. It needs git and Python 3.10 or later, and
 downloads about 100 MB.
-
-## App
-
-`make app` builds `build/eremite-app`, eremite's desktop app: a window with
-the views of the server's terminal UI, and an item in the menu bar.
-`make bundle` builds `build/eremite.app`, the same app as a Mac app with the
-server inside, which Finder and the Dock open. It is signed ad hoc, for the
-Mac that builds it, and its server loads Homebrew's `yyjson`, `jpeg-turbo` and
-`webp` from where Homebrew keeps them. `docs/app.md` describes it.
 
 ## Credits
 
