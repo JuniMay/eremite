@@ -9,18 +9,18 @@ on one GPU, and serves an OpenAI- and Codex-compatible API.
 
 ## Performance
 
-DeepSeek V4.1 Flash on an Apple M5 Max with 128 GiB, with 64 GiB of its own
-memory, the default settings and one request at a time. Prefill reads a prompt
-of 8,921 tokens. Decoding speed depends on the text, so it is a range.
+DeepSeek V4.1 Flash on an Apple M5 Max with 128 GiB, `memory` 64 GiB,
+`reserve` 2 GiB, `lookup` 15, and one request at a time from a cold expert
+cache. Prefill reads 11,216 tokens of source code (`src/engine/memory.c`).
+Decoding generates 256 tokens of C code.
 
-| Experts | Prefill | Decoding |
-|---|---|---|
-| UD-IQ1_M | 688 token/s | 23~27 token/s |
-| UD-IQ2_XXS | 664 token/s | 21~25 token/s |
-| MXFP4 | 448 token/s | 10~15 token/s |
+| Experts | Prefill (11,216 tokens) | Decoding (`draft` 0) | Decoding (`draft` 3) |
+|---|---|---|---|
+| UD-IQ1_M | 857.5 token/s | 24.1 token/s | 28.8 token/s |
+| MXFP4 | 492.0 token/s | — | — |
 
-`docs/performance/deepseek-v4.1-flash.md` gives the setup and the measured
-runs.
+`docs/performance/deepseek-v4.1-flash.md` gives the setup, kernel scaling,
+multi-request results, and measured runs.
 
 Inkling-2-Mini on the same Apple M5 Max with 128 GiB, all weights resident
 (~18.5 to 20.3 GiB footprint), `lookup` 15, and one request at a time. Prefill

@@ -258,7 +258,7 @@ static void ced_check_routes(int layer, int row, int rows, const int *routes);
 static constexpr int MB = 8192;
 // Dependency-pruned prefill keeps or skips decoder rows in groups of this
 // many (prefill_prune_plan's block), independently of MB.
-static constexpr int PRUNE_ROWS = 2048;
+static constexpr int PRUNE_ROWS = 256;
 // A layer whose next layer takes more rows than this reads all of the next
 // layer's experts ahead: so many rows choose nearly every expert.
 static constexpr int BULK_ROWS = 4096;
@@ -353,12 +353,12 @@ static Buf PARTS;  // decoded rows' experts' down products, row r's at 8 DIM r,
 static int K_mm_fp8, K_mm_bf16, K_mv_fp8, K_mv_bf16, K_mvm_fp8, K_mvm_fp8_8,
     K_mvm_bf16, K_mv_fp8_3, K_mv_bf16_3, K_mvm_fp8_3, K_mvm_fp8_8_3,
     K_mvm_bf16_3, K_moe_up, K_moe_down, K_moe_up_g, K_moe_down_g, K_moe_up_m,
-    K_moe_down_m, K_gg_gather, K_act_quant_h, K_gather_mxfp4, K_act_quant_mxfp4,
-    K_moe_combine, K_moe_parts, K_moe_parts_m, K_resolve_experts_row,
-    K_resolve_expert_groups, K_act_quant, K_embed, K_rmsnorm, K_hc_mix,
-    K_hc_pre_norm, K_hc_post, K_swiglu, K_kv_window, K_kv_window_batch,
-    K_compress, K_index_key, K_index_score, K_index_topk, K_attend_scores,
-    K_attend_values, K_attend_combine, K_attend_scores_batch,
+    K_moe_up_m_q, K_moe_down_m, K_gg_gather, K_act_quant_h, K_gather_mxfp4,
+    K_act_quant_mxfp4, K_moe_combine, K_moe_parts, K_moe_parts_m,
+    K_resolve_experts_row, K_resolve_expert_groups, K_act_quant, K_embed,
+    K_rmsnorm, K_hc_mix, K_hc_pre_norm, K_hc_post, K_swiglu, K_kv_window,
+    K_kv_window_batch, K_compress, K_index_key, K_index_score, K_index_topk,
+    K_attend_scores, K_attend_values, K_attend_combine, K_attend_scores_batch,
     K_attend_values_batch, K_attend_combine_batch, K_attn_out, K_attn_out_batch,
     K_route, K_engram_rows, K_engram_gate, K_copy_rows, K_copy_keys, K_attend_m,
     K_hc_mean, K_markov, K_argmax, K_cand_topk, K_x_bf16, K_q_rope, K_vit_bias,
@@ -642,7 +642,8 @@ static uint64_t work_plan(int rows, int allocate, int pass_part) {
   P(EROW, m * DIM * 2);
   W(EX, m * ENGRAM_ROWS * ENGRAM_DIM * 4);
   W(EKV, m * (HC + 1) * DIM * 4);
-  W(MH, p * INTER * 4);
+  size_t mh_rows = m < (size_t)FEW ? m : (size_t)FEW;
+  W(MH, mh_rows * TOPK * INTER * 4);
   W(YK, p * DIM * 4);
   P(TILES, (p / 32 + EXPERTS) * 32);
   W(XH, (p + 64) * DIM * 2);
@@ -1035,7 +1036,7 @@ static void prepare_weights(const char *dir, const Options *options) {
   K(mm_fp8), K(mm_bf16), K(mv_fp8), K(mv_bf16), K(mvm_fp8), K(mvm_fp8_8),
       K(mvm_bf16), K(mv_fp8_3), K(mv_bf16_3), K(mvm_fp8_3), K(mvm_fp8_8_3);
   K(mvm_bf16_3), K(moe_up), K(moe_down), K(moe_up_g), K(moe_down_g),
-      K(moe_up_m), K(moe_down_m), K(gg_gather), K(act_quant_h);
+      K(moe_up_m), K(moe_up_m_q), K(moe_down_m), K(gg_gather), K(act_quant_h);
   K(gather_mxfp4), K(act_quant_mxfp4);
   K(moe_combine), K(moe_parts), K(moe_parts_m), K(resolve_experts_row),
       K(resolve_expert_groups), K(act_quant), K(embed), K(rmsnorm), K(hc_mix),
@@ -1241,6 +1242,39 @@ static void linear(GpuCommandBuffer *c, const Lin *w, int m, const Buf *in,
 static void products(GpuCommandBuffer *c, int count, const Prod *p, int m,
                      const Buf *in, size_t in_off, uint32_t lda, int round) {
   if (!small_rows(m)) {
+    // When multiple ungrouped FP8 products share one input, convert x to BF16
+    // once in XB and reuse it across all products.
+    int shared_fp8 = count > 1 && p[0].w->s.obj != 0 && !p[0].w->group;
+    for (int j = 1; shared_fp8 && j < count; j++)
+      shared_fp8 &=
+          p[j].w->s.obj != 0 && !p[j].w->group && p[j].w->k == p[0].w->k;
+    if (shared_fp8) {
+      int k = p[0].w->k;
+      uint32_t m_pad = ((uint32_t)m + 127u) / 128u * 128u;
+      if ((size_t)m_pad * (size_t)k * 2 > XB.size)
+        die("products: %d rows of %d", m, k);
+      uint32_t klm[3] = {(uint32_t)k, lda, m_pad};
+      gpu_select_kernel(c, K_x_bf16);
+      gpu_bind_buffer(c, 0, in, in_off);
+      gpu_bind_buffer(c, 1, &XB, 0);
+      gpu_copy_bytes(c, 2, klm, sizeof klm);
+      gpu_run_kernel(c, (uint32_t)(k / 256), (uint32_t)m, 1, 64, 1, 1);
+      uint32_t tiles_m = ((uint32_t)m + 127u) / 128u;
+      for (int j = 0; j < count; j++) {
+        const Lin *w = p[j].w;
+        MM mp = {(uint32_t)m,     (uint32_t)w->n, (uint32_t)w->k,
+                 (uint32_t)round, (uint32_t)w->k, p[j].ldy};
+        gpu_select_kernel(c, K_mm_fp8);
+        gpu_bind_buffer(c, 0, &w->w, 0);
+        gpu_bind_buffer(c, 1, &w->s, 0);
+        gpu_bind_buffer(c, 2, &XB, 0);
+        gpu_bind_buffer(c, 3, p[j].out, p[j].off);
+        gpu_copy_bytes(c, 4, &mp, sizeof mp);
+        uint32_t tiles_n = ((uint32_t)w->n + 63u) / 64u;
+        gpu_run_kernel(c, tiles_n * tiles_m, 1, 1, 128, 1, 1);
+      }
+      return;
+    }
     for (int j = 0; j < count; j++)
       linear(c, p[j].w, m, in, in_off, lda, p[j].out, p[j].off, p[j].ldy,
              round);
@@ -1302,37 +1336,49 @@ static void linear(GpuCommandBuffer *c, const Lin *w, int m, const Buf *in,
   }
   int groups = w->group ? w->n / w->group : 1, n = w->n / groups,
       fp8 = w->s.obj != 0;
-  if (fp8 && (size_t)(m + 127) / 128 * 128 * w->k * 2 > XB.size)
-    die("linear: %d rows of %d", m, w->k);
-  for (int g = 0; g < groups; g++) {
-    MM p = {(uint32_t)m,
-            (uint32_t)n,
-            (uint32_t)w->k,
-            (uint32_t)round,
-            fp8 ? (uint32_t)w->k : lda,
-            ldy};
-    size_t row0 = (size_t)g * n, x = in_off + (size_t)g * w->k * 4;
-    if (fp8) {  // the group's input as BF16 rows, which mm_fp8 reads from
-                // device memory
-      uint32_t kl[2] = {(uint32_t)w->k, lda};
+  uint32_t m_pad = ((uint32_t)m + 127u) / 128u * 128u;
+  size_t grp_xb = (size_t)m_pad * (size_t)w->k * 2;
+  if (fp8 && grp_xb > XB.size) die("linear: %d rows of %d", m, w->k);
+  if (fp8) {
+    int max_g = (int)(XB.size / grp_xb);
+    if (max_g < 1) max_g = 1;
+    if (max_g > groups) max_g = groups;
+    uint32_t tiles_n = ((uint32_t)n + 63u) / 64u;
+    uint32_t tiles_m = ((uint32_t)m + 127u) / 128u;
+    for (int g = 0; g < groups; g += max_g) {
+      int gb = groups - g < max_g ? groups - g : max_g;
+      MM p = {(uint32_t)m,     (uint32_t)n,    (uint32_t)w->k,
+              (uint32_t)round, (uint32_t)w->k, ldy};
+      size_t row0 = (size_t)g * n, x = in_off + (size_t)g * (size_t)w->k * 4;
+      uint32_t klm[3] = {(uint32_t)w->k, lda, m_pad};
       gpu_select_kernel(c, K_x_bf16);
-      gpu_bind_buffer(c, 0, in, x), gpu_bind_buffer(c, 1, &XB, 0),
-          gpu_copy_bytes(c, 2, kl, sizeof kl);
-      gpu_run_kernel(c, w->k / 256, m, 1, 64, 1, 1);
+      gpu_bind_buffer(c, 0, in, x);
+      gpu_bind_buffer(c, 1, &XB, 0);
+      gpu_copy_bytes(c, 2, klm, sizeof klm);
+      gpu_run_kernel(c, (uint32_t)(w->k / 256), (uint32_t)m, (uint32_t)gb, 64,
+                     1, 1);
+      gpu_select_kernel(c, K_mm_fp8);
+      gpu_bind_buffer(c, 0, &w->w, row0 * (size_t)w->k);
+      gpu_bind_buffer(c, 1, &w->s, row0 / 32 * (size_t)(w->k / 32));
+      gpu_bind_buffer(c, 2, &XB, 0);
+      gpu_bind_buffer(c, 3, out, out_off + row0 * 4);
+      gpu_copy_bytes(c, 4, &p, sizeof p);
+      gpu_run_kernel(c, tiles_n * tiles_m, (uint32_t)gb, 1, 128, 1, 1);
     }
-    gpu_select_kernel(c, fp8 ? K_mm_fp8 : K_mm_bf16);
-    gpu_bind_buffer(c, 0, &w->w, row0 * w->k * (fp8 ? 1 : 2));
-    if (fp8) gpu_bind_buffer(c, 1, &w->s, row0 / 32 * (w->k / 32));
-    gpu_bind_buffer(c, 2, fp8 ? &XB : in, fp8 ? 0 : x);
+    return;
+  }
+  for (int g = 0; g < groups; g++) {
+    MM p = {(uint32_t)m,     (uint32_t)n, (uint32_t)w->k,
+            (uint32_t)round, lda,         ldy};
+    size_t row0 = (size_t)g * n, x = in_off + (size_t)g * (size_t)w->k * 4;
+    gpu_select_kernel(c, K_mm_bf16);
+    gpu_bind_buffer(c, 0, &w->w, row0 * (size_t)w->k * 2);
+    gpu_bind_buffer(c, 2, in, x);
     gpu_bind_buffer(c, 3, out, out_off + row0 * 4);
     gpu_copy_bytes(c, 4, &p, sizeof p);
-    if (fp8) {
-      gpu_run_kernel(c, (n + 63) / 64, (m + 127) / 128, 1, 128, 1, 1);
-    } else {
-      uint32_t tiles_n = ((uint32_t)n + 63u) / 64u;
-      uint32_t tiles_m = ((uint32_t)m + 63u) / 64u;
-      gpu_run_kernel(c, tiles_n * tiles_m, 1, 1, 128, 1, 1);
-    }
+    uint32_t tiles_n = ((uint32_t)n + 63u) / 64u;
+    uint32_t tiles_m = ((uint32_t)m + 63u) / 64u;
+    gpu_run_kernel(c, tiles_n * tiles_m, 1, 1, 128, 1, 1);
   }
 }
 
@@ -2744,7 +2790,8 @@ static void routed_batch(GpuCommandBuffer *c, const Batch *b, int l, int ahead,
     return;
   }
   int m = b->m, count[EXPERTS] = {0}, start[EXPERTS], fill[EXPERTS] = {0},
-      need[EXPERTS], nn = 0;
+      need[EXPERTS], nn = 0, nready = 0;
+  char ready[EXPERTS] = {0};
   const int *rt = (const int *)RT.ptr;
   const float *rw = (const float *)RT.ptr;
   if (approx) substitute_batch(l, m, b->row);
@@ -2768,10 +2815,7 @@ static void routed_batch(GpuCommandBuffer *c, const Batch *b, int l, int ahead,
       read_ahead_rows(m - skip, l, (const int *)PR.ptr + skip * PREDICT, ahead,
                       inflight);
   }
-  double t1 = now();
-  expert_store_wait_for_reads(experts_store, l, need, nn);
-  phase_s[3] += t1 - t0, phase_s[2] += now() - t1, phase_s[4] -= now() - t0;
-  *c = gpu_begin(gpu);
+  // Pack pair tables on CPU while SSD reads run in the background.
   int *ptok = (int *)PTOK.ptr, *tp = (int *)TP.ptr;
   float *pw = (float *)PW.ptr;
   for (int r = 0; r < m; r++) {
@@ -2790,37 +2834,82 @@ static void routed_batch(GpuCommandBuffer *c, const Batch *b, int l, int ahead,
       }
     memcpy(tp + r * TOPK, qk, sizeof qk);
   }
+  for (int i = 0; i < nn; i++)
+    nready += ready[need[i]] = expert_store_is_ready(experts_store, l, need[i]);
+  // Two-wave execution overlaps ready experts on GPU with remaining SSD reads
+  // when no other pass can overwrite shared XH/MHH/YK across the wait.
+  int split = !other_passes && nready > 0 && nready < nn;
   MoeTile *tiles = (MoeTile *)TILES.ptr;
-  int nt = 0, gg = gk[l].up != 0, per = gg ? 64 : 32;
+  int nt1 = 0, gg = gk[l].up != 0, per = gg ? 64 : 32;
+  uint32_t np = (uint32_t)m * TOPK;
+  if (split) {
+    *c = gpu_begin(gpu);
+    for (int i = 0; i < nn; i++) {
+      int e = need[i], fresh;
+      if (!ready[e]) continue;
+      uint32_t at[EXPERT_STORE_PARTS];
+      const Buf *slot =
+          expert_store_get_buffer(experts_store, l, e, at, &fresh);
+      if (fresh) gpu_declare_read(c, slot);
+      for (int off = 0; off < count[e]; off += per)
+        tiles[nt1++] =
+            (MoeTile){{slot->address + at[0], slot->address + at[1],
+                       slot->address + at[2]},
+                      (uint32_t)(start[e] + off),
+                      (uint32_t)(count[e] - off < per ? count[e] - off : per)};
+    }
+    gpu_select_kernel(c, gg ? K_gg_gather : K_gather_mxfp4);
+    gpu_bind_buffer(c, 0, &XQ, 0), gpu_bind_buffer(c, 1, &PTOK, 0),
+        gpu_bind_buffer(c, 2, &XH, 0);
+    gpu_run_kernel(c, DIM / 4 / 256, np, 1, 256, 1, 1);
+    gpu_select_kernel(c, gg ? gk[l].up_m : K_moe_up_m_q);
+    gpu_bind_buffer(c, 0, &TILES, 0), gpu_bind_buffer(c, 1, &XH, 0),
+        gpu_bind_buffer(c, 2, &PW, 0), gpu_bind_buffer(c, 3, &MHH, 0),
+        gpu_copy_bytes(c, 4, &np, 4);
+    gpu_run_kernel(c, (uint32_t)nt1, INTER / 64, 1, 128, 1, 1);
+    gpu_select_kernel(c, gg ? gk[l].down_m : K_moe_down_m);
+    gpu_bind_buffer(c, 0, &TILES, 0), gpu_bind_buffer(c, 1, &MHH, 0),
+        gpu_bind_buffer(c, 2, &YK, 0), gpu_copy_bytes(c, 3, &np, 4);
+    gpu_run_kernel(c, (uint32_t)nt1, DIM / 128, 1, 128, 1, 1);
+    model_commit(c);
+  }
+  double t1 = now();
+  expert_store_wait_for_reads(experts_store, l, need, nn);
+  phase_s[3] += t1 - t0, phase_s[2] += now() - t1, phase_s[4] -= now() - t0;
+  *c = gpu_begin(gpu);
+  int nt2 = 0;
+  MoeTile *tiles2 = tiles + nt1;
+  size_t tiles_off = (size_t)nt1 * sizeof(MoeTile);
   for (int i = 0; i < nn; i++) {
     int e = need[i], fresh;
+    if (split && ready[e]) continue;
     uint32_t at[EXPERT_STORE_PARTS];
     const Buf *slot = expert_store_get_buffer(experts_store, l, e, at, &fresh);
     if (fresh) gpu_declare_read(c, slot);
-    for (int c = 0; c < count[e]; c += per)
-      tiles[nt++] = (MoeTile){
+    for (int off = 0; off < count[e]; off += per)
+      tiles2[nt2++] = (MoeTile){
           {slot->address + at[0], slot->address + at[1], slot->address + at[2]},
-          (uint32_t)(start[e] + c),
-          (uint32_t)(count[e] - c < per ? count[e] - c : per)};
+          (uint32_t)(start[e] + off),
+          (uint32_t)(count[e] - off < per ? count[e] - off : per)};
   }
-  // Native MXFP4 scales by 128 for exact FP16 storage of small activations.
-  uint32_t np = m * TOPK;
-  gpu_select_kernel(c, gg ? K_gg_gather : K_gather_mxfp4);
-  gpu_bind_buffer(c, 0, &XQ, 0), gpu_bind_buffer(c, 1, &PTOK, 0),
-      gpu_bind_buffer(c, 2, &XH, 0);
-  gpu_run_kernel(c, DIM / 4 / 256, np, 1, 256, 1, 1);
-  gpu_select_kernel(c, gg ? gk[l].up_m : K_moe_up_m);
-  gpu_bind_buffer(c, 0, &TILES, 0), gpu_bind_buffer(c, 1, &XH, 0),
-      gpu_bind_buffer(c, 2, &PW, 0), gpu_bind_buffer(c, 3, &MH, 0),
-      gpu_copy_bytes(c, 4, &np, 4);
-  gpu_run_kernel(c, nt, INTER / 64, 1, 128, 1, 1);
-  gpu_select_kernel(c, gg ? K_act_quant_h : K_act_quant_mxfp4);
-  gpu_bind_buffer(c, 0, &MH, 0), gpu_bind_buffer(c, 1, &MHH, 0);
-  gpu_run_kernel(c, np * INTER / 256, 1, 1, 256, 1, 1);
-  gpu_select_kernel(c, gg ? gk[l].down_m : K_moe_down_m);
-  gpu_bind_buffer(c, 0, &TILES, 0), gpu_bind_buffer(c, 1, &MHH, 0),
-      gpu_bind_buffer(c, 2, &YK, 0), gpu_copy_bytes(c, 3, &np, 4);
-  gpu_run_kernel(c, nt, DIM / 128, 1, 128, 1, 1);
+  if (!split) {
+    // Native MXFP4 scales by 128 for exact FP16 storage of small activations.
+    gpu_select_kernel(c, gg ? K_gg_gather : K_gather_mxfp4);
+    gpu_bind_buffer(c, 0, &XQ, 0), gpu_bind_buffer(c, 1, &PTOK, 0),
+        gpu_bind_buffer(c, 2, &XH, 0);
+    gpu_run_kernel(c, DIM / 4 / 256, np, 1, 256, 1, 1);
+  }
+  if (nt2 > 0) {
+    gpu_select_kernel(c, gg ? gk[l].up_m : K_moe_up_m_q);
+    gpu_bind_buffer(c, 0, &TILES, tiles_off), gpu_bind_buffer(c, 1, &XH, 0),
+        gpu_bind_buffer(c, 2, &PW, 0), gpu_bind_buffer(c, 3, &MHH, 0),
+        gpu_copy_bytes(c, 4, &np, 4);
+    gpu_run_kernel(c, (uint32_t)nt2, INTER / 64, 1, 128, 1, 1);
+    gpu_select_kernel(c, gg ? gk[l].down_m : K_moe_down_m);
+    gpu_bind_buffer(c, 0, &TILES, tiles_off), gpu_bind_buffer(c, 1, &MHH, 0),
+        gpu_bind_buffer(c, 2, &YK, 0), gpu_copy_bytes(c, 3, &np, 4);
+    gpu_run_kernel(c, (uint32_t)nt2, DIM / 128, 1, 128, 1, 1);
+  }
   gpu_select_kernel(c, K_moe_combine);
   gpu_bind_buffer(c, 0, &YK, 0), gpu_bind_buffer(c, 1, &TP, 0),
       gpu_bind_buffer(c, 2, &SHO, 0), gpu_bind_buffer(c, 3, &MF, mf_off(b));
@@ -2933,12 +3022,12 @@ static void embed_encode(GpuCommandBuffer *c, int m, int row) {
 }
 
 static void embed_rows(GpuCommandBuffer *c, const int *tokens, int m, int row,
-                       int pos) {
+                       int pos, int sync_after) {
   embed_read(tokens, m, row, pos);
   *c = gpu_begin(gpu);
   embed_encode(c, m, row);
   model_commit(c);
-  model_sync();
+  if (sync_after) model_sync();
 }
 
 // A prompt's or a step's Engram rows, read in the background, layer 1's
@@ -3456,8 +3545,9 @@ static int decoder_begin(int n, int pos) {
   return ced_first - pos < (uint32_t)n ? (int)ced_first - pos : n;
 }
 
-static PrefillPrune decoder_plan(int pos, int count) {
-  int remaining = LAYERS - 21;
+static PrefillPrune decoder_plan(int pos, int count, int layer) {
+  int remaining = LAYERS - 1 - layer;
+  if (remaining < 0) remaining = 0;
   return prefill_prune_plan(pos, count, prefill_prune_end, prefix_capture.at,
                             remaining, WINDOW, replay_margin(), PRUNE_ROWS);
 }
@@ -3474,8 +3564,8 @@ static int prefill(GpuCommandBuffer *c, const int *tokens, int n, int pos0,
   int retained = n - decoder_begin(n, pos0);
   PrefillPrune plan = {.kept = n, .suffix_rows = n};
   if (prefill_prune_active) {
-    plan = decoder_plan(pos0, n);
-    retained = plan.suffix_rows;
+    plan = decoder_plan(pos0, n, 21);
+    retained = decoder_plan(pos0, n, LAYERS - 1).suffix_rows;
   }
   forward_info.chunks++, forward_info.decoder_tokens +=
                          prefill_prune_active ? plan.kept : retained;
@@ -3500,18 +3590,18 @@ static int prefill(GpuCommandBuffer *c, const int *tokens, int n, int pos0,
   rows_begin(&rr);
   for (int e = 0; e < 2; e++) threads_group_enter(rr.read[e]);
   threads_async(NULL, THREADS_INITIATED, &rr, read_rows);
-  for (int s = 0; s < n; s += MB)
-    embed_rows(c, tokens + s, n - s < MB ? n - s : MB, s, pos0 + s);
   if (n >= 256 && opt.deepseek.substitute <=
-                      0) {  // a large batch needs nearly every expert: read
-                            // layer 0's, after the embedding's rows
+                      0) {  // a large batch needs nearly every expert: start
+                            // reading layer 0's ahead during embedding
     int all[EXPERTS];
     for (int e = 0; e < EXPERTS; e++) all[e] = e;
     expert_store_read_ahead(experts_store, 0, all, EXPERTS, 2 * EXPERTS);
   }
+  for (int s = 0; s < n; s += MB)
+    embed_rows(c, tokens + s, n - s < MB ? n - s : MB, s, pos0 + s, s + MB < n);
   int stopped = 0;
   for (int l = 0; l < LAYERS && !stopped; l++) {
-    if (prefill_prune_active && l > 20) plan = decoder_plan(pos0, n);
+    if (prefill_prune_active && l > 20) plan = decoder_plan(pos0, n, l);
     expert_store_set_prompt_layer(experts_store, l);
     if (l == 1 || l == 14) pass_wait_group(rr.read[l == 14]);
     int begin = 0, next_rows = n;
@@ -3523,7 +3613,7 @@ static int prefill(GpuCommandBuffer *c, const int *tokens, int n, int pos0,
       if (l > 20) begin = first;
       if (l + 1 > 20) next_rows = n - first;
     } else if (prefill_prune_active && l + 1 > 20) {
-      next_rows = decoder_plan(pos0, n).kept;
+      next_rows = l + 1 < LAYERS ? decoder_plan(pos0, n, l + 1).kept : 0;
     }
     if (replaying && replay_first[l] - pos0 > begin)
       begin = replay_first[l] - pos0 < n ? replay_first[l] - pos0 : n;
@@ -3551,6 +3641,8 @@ static int prefill(GpuCommandBuffer *c, const int *tokens, int n, int pos0,
       prefix_inputs(c, &b, l);
       attention(c, &b, l);
       ffn_front(c, &b, l);
+      int overlap_shared = !wait && !other_passes;
+      uint64_t sig = overlap_shared ? gpu_signal(c, event) : 0;
       shared_expert(c, b.m, &L[l]);
       model_commit(c);
       if (first_batch)
@@ -3558,7 +3650,10 @@ static int prefill(GpuCommandBuffer *c, const int *tokens, int n, int pos0,
             experts_store,
             l);  // layer l - 1's experts may still be in use
       first_batch = 0;
-      model_sync();
+      if (overlap_shared)
+        model_wait_signal(sig);
+      else
+        model_sync();
       held_release();  // the batch before has run
       prefix_after(&b, l);
 #ifdef EREMITE_CED_CHECK

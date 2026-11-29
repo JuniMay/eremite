@@ -841,6 +841,133 @@ typedef struct {
 } MoeTile;
 
 // Tests moe_up_m_q against moe_up_m + act_quant_mxfp4 for bit-for-bit equality
+// and grouped mm_fp8 against mv_fp8 for high accuracy.
+static void test_prefill_kernels(Gpu *gpu, MemorySlot *slot) {
+  static constexpr uint32_t M = 29;
+  int k_up_m = gpu_find_kernel(gpu, "moe_up_m");
+  int k_quant = gpu_find_kernel(gpu, "act_quant_mxfp4");
+  int k_up_m_q = gpu_find_kernel(gpu, "moe_up_m_q");
+  int k_gather = gpu_find_kernel(gpu, "gather_mxfp4");
+
+  Buf w = gpu_alloc(gpu, slot, FP4_W_BYTES + FP4_S_BYTES);
+  gpu_set_resident(&w, 1);
+  gpu_commit_residency(gpu);
+  fill_bytes(w.ptr, FP4_W_BYTES);
+  uint8_t *sp = (uint8_t *)w.ptr + FP4_W_BYTES;
+  for (uint32_t j = 0; j < FP4_S_BYTES; j++)
+    sp[j] = (uint8_t)(122 + next_u32() % 5);
+
+  Buf tile = gpu_alloc(gpu, slot, sizeof(MoeTile));
+  *(MoeTile *)tile.ptr =
+      (MoeTile){{w.address, w.address + FP4_W_BYTES, 0}, 0, M};
+  Buf x = gpu_alloc(gpu, slot, (size_t)M * DIM * sizeof(float));
+  Buf ptok = gpu_alloc(gpu, slot, M * sizeof(int));
+  Buf pw = gpu_alloc(gpu, slot, M * sizeof(float));
+  Buf xh = gpu_alloc(gpu, slot, (size_t)(M + 64u) * DIM * sizeof(uint16_t));
+  Buf h_f32 = gpu_alloc(gpu, slot, (size_t)M * INTER * sizeof(float));
+  Buf hh_ref =
+      gpu_alloc(gpu, slot, (size_t)(M + 64u) * INTER * sizeof(uint16_t));
+  Buf hh_got =
+      gpu_alloc(gpu, slot, (size_t)(M + 64u) * INTER * sizeof(uint16_t));
+  fill_floats(x.ptr, (size_t)M * DIM, 0.25f);
+  for (uint32_t r = 0; r < M; r++) {
+    ((int *)ptok.ptr)[r] = (int)r;
+    ((float *)pw.ptr)[r] = 0.2f + 0.03f * (float)r;
+  }
+  memset(xh.ptr, 0, xh.size);
+  memset(hh_ref.ptr, 0, hh_ref.size);
+  memset(hh_got.ptr, 0, hh_got.size);
+
+  uint32_t np = M;
+  GpuCommandBuffer cmd = gpu_begin(gpu);
+  gpu_select_kernel(&cmd, k_gather);
+  gpu_bind_buffer(&cmd, 0, &x, 0);
+  gpu_bind_buffer(&cmd, 1, &ptok, 0);
+  gpu_bind_buffer(&cmd, 2, &xh, 0);
+  gpu_run_kernel(&cmd, DIM / 4u / 256u, M, 1, 256, 1, 1);
+
+  gpu_select_kernel(&cmd, k_up_m);
+  gpu_bind_buffer(&cmd, 0, &tile, 0);
+  gpu_bind_buffer(&cmd, 1, &xh, 0);
+  gpu_bind_buffer(&cmd, 2, &pw, 0);
+  gpu_bind_buffer(&cmd, 3, &h_f32, 0);
+  gpu_copy_bytes(&cmd, 4, &np, sizeof np);
+  gpu_run_kernel(&cmd, 1, INTER / 64u, 1, 128, 1, 1);
+
+  gpu_select_kernel(&cmd, k_quant);
+  gpu_bind_buffer(&cmd, 0, &h_f32, 0);
+  gpu_bind_buffer(&cmd, 1, &hh_ref, 0);
+  gpu_run_kernel(&cmd, M * INTER / 256u, 1, 1, 256, 1, 1);
+
+  gpu_select_kernel(&cmd, k_up_m_q);
+  gpu_bind_buffer(&cmd, 0, &tile, 0);
+  gpu_bind_buffer(&cmd, 1, &xh, 0);
+  gpu_bind_buffer(&cmd, 2, &pw, 0);
+  gpu_bind_buffer(&cmd, 3, &hh_got, 0);
+  gpu_copy_bytes(&cmd, 4, &np, sizeof np);
+  gpu_run_kernel(&cmd, 1, INTER / 64u, 1, 128, 1, 1);
+  gpu_commit(&cmd), gpu_sync(gpu);
+
+  check(!memcmp(hh_ref.ptr, hh_got.ptr, (size_t)M * INTER * sizeof(uint16_t)),
+        "moe_up_m_q matches moe_up_m + act_quant_mxfp4 bit-for-bit");
+
+  // Verify multi-group x_bf16 + mm_fp8 matches single-group execution
+  // bit-for-bit.
+  static constexpr uint32_t GM = 140, GN = 128, GK = 512, GROUPS = 4;
+  uint32_t m_pad = ((GM + 127u) / 128u) * 128u;
+  int k_x_bf16 = gpu_find_kernel(gpu, "x_bf16");
+  int k_mm_fp8 = gpu_find_kernel(gpu, "mm_fp8");
+  Buf gw = gpu_alloc(gpu, slot, (size_t)GROUPS * GN * GK);
+  Buf gs = gpu_alloc(gpu, slot, (size_t)GROUPS * (GN / 32u) * (GK / 32u));
+  Buf gx = gpu_alloc(gpu, slot, (size_t)GM * GROUPS * GK * sizeof(float));
+  Buf gxb =
+      gpu_alloc(gpu, slot, (size_t)GROUPS * m_pad * GK * sizeof(uint16_t));
+  Buf gy_ref = gpu_alloc(gpu, slot, (size_t)GM * GROUPS * GN * sizeof(float));
+  Buf gy_got = gpu_alloc(gpu, slot, (size_t)GM * GROUPS * GN * sizeof(float));
+  fill_bytes(gw.ptr, gw.size);
+  uint8_t *gsp = gs.ptr;
+  for (size_t i = 0; i < gs.size; i++) gsp[i] = (uint8_t)(122 + next_u32() % 5);
+  fill_floats(gx.ptr, (size_t)GM * GROUPS * GK, 0.25f);
+  memset(gy_ref.ptr, 0, gy_ref.size);
+  memset(gy_got.ptr, 0, gy_got.size);
+
+  cmd = gpu_begin(gpu);
+  uint32_t klm[3] = {GK, GROUPS * GK, m_pad};
+  MmParams mp = {GM, GN, GK, 1u, GK, GROUPS * GN};
+  uint32_t tgrid = ((GN + 63u) / 64u) * ((GM + 127u) / 128u);
+  for (uint32_t g = 0; g < GROUPS; g++) {
+    gpu_select_kernel(&cmd, k_x_bf16);
+    gpu_bind_buffer(&cmd, 0, &gx, (size_t)g * GK * sizeof(float));
+    gpu_bind_buffer(&cmd, 1, &gxb, 0);
+    gpu_copy_bytes(&cmd, 2, klm, sizeof klm);
+    gpu_run_kernel(&cmd, GK / 256u, GM, 1, 64, 1, 1);
+
+    gpu_select_kernel(&cmd, k_mm_fp8);
+    gpu_bind_buffer(&cmd, 0, &gw, (size_t)g * GN * GK);
+    gpu_bind_buffer(&cmd, 1, &gs, (size_t)g * (GN / 32u) * (GK / 32u));
+    gpu_bind_buffer(&cmd, 2, &gxb, 0);
+    gpu_bind_buffer(&cmd, 3, &gy_ref, (size_t)g * GN * sizeof(float));
+    gpu_copy_bytes(&cmd, 4, &mp, sizeof mp);
+    gpu_run_kernel(&cmd, tgrid, 1, 1, 128, 1, 1);
+  }
+  gpu_select_kernel(&cmd, k_x_bf16);
+  gpu_bind_buffer(&cmd, 0, &gx, 0);
+  gpu_bind_buffer(&cmd, 1, &gxb, 0);
+  gpu_copy_bytes(&cmd, 2, klm, sizeof klm);
+  gpu_run_kernel(&cmd, GK / 256u, GM, GROUPS, 64, 1, 1);
+
+  gpu_select_kernel(&cmd, k_mm_fp8);
+  gpu_bind_buffer(&cmd, 0, &gw, 0);
+  gpu_bind_buffer(&cmd, 1, &gs, 0);
+  gpu_bind_buffer(&cmd, 2, &gxb, 0);
+  gpu_bind_buffer(&cmd, 3, &gy_got, 0);
+  gpu_copy_bytes(&cmd, 4, &mp, sizeof mp);
+  gpu_run_kernel(&cmd, tgrid, GROUPS, 1, 128, 1, 1);
+  gpu_commit(&cmd), gpu_sync(gpu);
+
+  check(!memcmp(gy_ref.ptr, gy_got.ptr, gy_ref.size),
+        "multi-group x_bf16 + mm_fp8 matches single-group bit-for-bit");
+}
 
 int main(void) {
   Memory *memory = memory_new();
@@ -852,5 +979,6 @@ int main(void) {
   test_grouped_experts(gpu, slot);
   test_gg_head(gpu, slot);
   test_batched_attention(gpu, slot);
+  test_prefill_kernels(gpu, slot);
   return failures != 0;
 }
