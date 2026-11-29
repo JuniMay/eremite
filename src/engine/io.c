@@ -36,85 +36,212 @@ void io_read(int fd, uint64_t off, uint64_t len, Buf *dst) {
   free(p);
 }
 
+// One unique row to read from the shared file descriptor.
 typedef struct {
-  int fd;
+  // Byte offset of the row in the file.
   uint64_t off;
-  uint32_t len;
+  // Destination pointer for the row's bytes.
   uint8_t *dst;
 } Row;
+
+// A run of sorted unique rows whose 4 KiB blocks overlap or touch.
+typedef struct {
+  // Index of the first row in the sorted unique row array.
+  uint32_t first;
+  // Number of consecutive unique rows read together.
+  uint32_t count;
+} RowSpan;
 
 // A row is read in whole 4 KiB blocks (the file system's block size), which
 // uncached reads also take past the page cache.
 static constexpr uint64_t FILE_BLOCK = 4096;
 
-static void read_row(void *ctx, size_t i) {
-  Row *r = (Row *)ctx + i;
-  _Alignas(16384) uint8_t tmp[3 * IO_SECTOR];
-  uint64_t a = r->off & ~(FILE_BLOCK - 1),
-           e = (r->off + r->len + FILE_BLOCK - 1) & ~(FILE_BLOCK - 1);
+// Maximum coalesced read size per span (64 KiB, four 16 KiB sectors).
+static constexpr uint64_t COALESCE_MAX = 4 * IO_SECTOR;
+
+// Bit shift separating the row index from its original position inside key[].
+static constexpr int KEY_ROW_SHIFT = 20;
+
+// Bit mask extracting the original position (below 2^20) from key[].
+static constexpr uint64_t KEY_POS_MASK = (1ull << KEY_ROW_SHIFT) - 1;
+
+// Maximum row count supported by the 20-bit position packing in key[].
+static constexpr int MAX_ROW_BATCH = 1 << KEY_ROW_SHIFT;
+
+// Radix digit width in bits for LSD radix sort of row keys.
+static constexpr int RADIX_BITS = 8;
+
+// Number of buckets per LSD radix sort pass.
+static constexpr int RADIX_BUCKETS = 1 << RADIX_BITS;
+
+// Reads one coalesced span of sorted unique rows with a single aligned pread.
+static void read_span(int fd, uint32_t rowbytes, const Row *rows,
+                      RowSpan span) {
+  _Alignas(16384) uint8_t tmp[COALESCE_MAX];
+  const Row *first = &rows[span.first];
+  const Row *last = &rows[span.first + span.count - 1];
+  uint64_t a = first->off & ~(FILE_BLOCK - 1);
+  uint64_t end_byte = last->off + rowbytes;
+  uint64_t e = (end_byte + FILE_BLOCK - 1) & ~(FILE_BLOCK - 1);
   if (e - a > sizeof tmp) die("io_read_rows: row too long");
-  if (pread(r->fd, tmp, e - a, a) < (ssize_t)(r->off + r->len - a))
-    die("read failed at offset %llu", a);
-  memcpy(r->dst, tmp + (r->off - a), r->len);
+  uint64_t need = end_byte - a;
+  uint64_t got = 0;
+  while (got < need) {
+    ssize_t nread = pread(fd, tmp + got, (size_t)(e - a - got), a + got);
+    if (nread <= 0) die("read failed at offset %llu", a + got);
+    got += (uint64_t)nread;
+  }
+  for (uint32_t j = 0; j < span.count; j++) {
+    const Row *row = &rows[span.first + j];
+    memcpy(row->dst, tmp + (row->off - a), rowbytes);
+  }
 }
 
 // Rows are small random reads, whose speed is the number in flight: 64 lanes
 // read them, and the threads layer adds threads while lanes wait in pread.
 static constexpr int LANES = 64;
 
+// Per-worker slice of coalesced row spans.
 typedef struct {
-  Row *r;
+  // File descriptor shared by every row in the batch.
+  int fd;
+  // Byte length of each row.
+  uint32_t rowbytes;
+  // Sorted unique rows array.
+  const Row *rows;
+  // Coalesced spans array.
+  const RowSpan *spans;
+  // Total coalesced spans, this worker's first span, and worker stride.
   int n, lane, lanes;
 } Lane;
 
 uint64_t io_read_rows_memory(int rows) {
-  return (uint64_t)rows * (sizeof(uint64_t) + sizeof(Row));
+  return (uint64_t)rows * (sizeof(uint64_t) + sizeof(Row) + sizeof(RowSpan));
 }
 
+// Reads every span assigned to one worker lane.
 static void read_lane(void *ctx) {
   Lane *l = ctx;
-  for (int i = l->lane; i < l->n; i += l->lanes) read_row(l->r, i);
+  for (int i = l->lane; i < l->n; i += l->lanes)
+    read_span(l->fd, l->rowbytes, l->rows, l->spans[i]);
 }
 
-static int cmp_u64(const void *a, const void *b) {
-  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-  return (x > y) - (x < y);
+// Rows up to this count avoid heap allocation and use insertion sort.
+static constexpr int SMALL_ROW_BATCH = 64;
+
+// Sorts small key arrays in ascending order in place.
+static void sort_small(uint64_t *key, int n) {
+  for (int i = 1; i < n; i++) {
+    uint64_t v = key[i];
+    int j = i;
+    while (j > 0 && key[j - 1] > v) key[j] = key[j - 1], j--;
+    key[j] = v;
+  }
+}
+
+// Stably sorts key[0..n-1] by the row index stored above KEY_ROW_SHIFT using
+// scratch[0..n-1]. Since input positions below KEY_ROW_SHIFT are ascending,
+// equal rows keep ascending positions.
+static void sort_keys(uint64_t *key, uint64_t *scratch, int n,
+                      uint64_t key_or) {
+  uint64_t *src = key, *dst = scratch;
+  for (int shift = KEY_ROW_SHIFT; shift < 64; shift += RADIX_BITS) {
+    if (!((key_or >> shift) & (RADIX_BUCKETS - 1))) continue;
+    int count[RADIX_BUCKETS] = {0};
+    for (int i = 0; i < n; i++)
+      count[(src[i] >> shift) & (RADIX_BUCKETS - 1)]++;
+    int sum = 0;
+    for (int b = 0; b < RADIX_BUCKETS; b++) {
+      int c = count[b];
+      count[b] = sum;
+      sum += c;
+    }
+    for (int i = 0; i < n; i++)
+      dst[count[(src[i] >> shift) & (RADIX_BUCKETS - 1)]++] = src[i];
+    uint64_t *tmp = src;
+    src = dst;
+    dst = tmp;
+  }
+  if (src != key) memcpy(key, src, (size_t)n * sizeof *key);
 }
 
 // A row requested more than once is read once and copied: a prompt repeats
 // many of its n-grams.
 void io_read_rows(int fd, uint64_t base, uint32_t rowbytes, const int64_t *rows,
                   int n, uint8_t *dst) {
-  if (n >= 1 << 20) die("io_read_rows: too many rows");
+  if (n <= 0) return;
+  if (n == 1) {
+    Row single = {base + (uint64_t)rows[0] * rowbytes, dst};
+    read_span(fd, rowbytes, &single, (RowSpan){0, 1});
+    return;
+  }
+  if (n >= MAX_ROW_BATCH) die("io_read_rows: too many rows");
+  static_assert(sizeof(Row) >= sizeof(uint64_t),
+                "Row storage holds radix sort scratch keys");
+  uint64_t key_stack[SMALL_ROW_BATCH];
+  Row row_stack[SMALL_ROW_BATCH];
+  RowSpan span_stack[SMALL_ROW_BATCH];
   uint64_t *key =
-      xmalloc((size_t)n * 8);  // row, then request index in the low 20 bits
-  for (int i = 0; i < n; i++) key[i] = (uint64_t)rows[i] << 20 | i;
-  qsort(key, n, 8, cmp_u64);
-  Row *r = xmalloc((size_t)n * sizeof *r);
+      n <= SMALL_ROW_BATCH ? key_stack : xmalloc((size_t)n * sizeof *key);
+  Row *r = n <= SMALL_ROW_BATCH ? row_stack : xmalloc((size_t)n * sizeof *r);
+  uint64_t key_or = 0;
+  for (int i = 0; i < n; i++) {
+    uint64_t k = (uint64_t)rows[i] << KEY_ROW_SHIFT | (uint64_t)i;
+    key[i] = k;
+    key_or |= k;
+  }
+  if (n <= SMALL_ROW_BATCH)
+    sort_small(key, n);
+  else
+    sort_keys(key, (uint64_t *)r, n, key_or);
   int u = 0;
   for (int i = 0; i < n; i++)
-    if (!i || key[i] >> 20 != key[i - 1] >> 20) {
-      uint64_t at = key[i] & 0xfffff;
-      r[u++] = (Row){fd, base + rows[at] * (uint64_t)rowbytes, rowbytes,
-                     dst + at * rowbytes};
+    if (!i || key[i] >> KEY_ROW_SHIFT != key[i - 1] >> KEY_ROW_SHIFT) {
+      uint64_t at = key[i] & KEY_POS_MASK;
+      r[u++] = (Row){base + (uint64_t)rows[at] * rowbytes, dst + at * rowbytes};
     }
-  Lane lane[LANES];
-  int k = u < LANES ? u : LANES;
-  ThreadsGroup *g = threads_group_new();
-  for (int j = 0; j < k; j++) {
-    lane[j] = (Lane){r, u, j, k};
-    threads_async(g, THREADS_INITIATED, &lane[j], read_lane);
+  RowSpan *spans =
+      u <= SMALL_ROW_BATCH ? span_stack : xmalloc((size_t)u * sizeof *spans);
+  int nspan = 0;
+  for (int i = 0; i < u;) {
+    uint64_t a = r[i].off & ~(FILE_BLOCK - 1);
+    uint64_t e = (r[i].off + rowbytes + FILE_BLOCK - 1) & ~(FILE_BLOCK - 1);
+    if (e - a > COALESCE_MAX) die("io_read_rows: row too long");
+    int j = i + 1;
+    while (j < u) {
+      uint64_t na = r[j].off & ~(FILE_BLOCK - 1);
+      uint64_t ne = (r[j].off + rowbytes + FILE_BLOCK - 1) & ~(FILE_BLOCK - 1);
+      if (na > e || ne - a > COALESCE_MAX) break;
+      if (ne > e) e = ne;
+      j++;
+    }
+    spans[nspan++] = (RowSpan){(uint32_t)i, (uint32_t)(j - i)};
+    i = j;
   }
-  threads_group_wait(g);
-  threads_group_free(g);
-  for (int i = 1, first = key[0] & 0xfffff; i < n; i++) {
-    int at = key[i] & 0xfffff;
-    if (key[i] >> 20 == key[i - 1] >> 20)
+  if (nspan == 1) {
+    read_span(fd, rowbytes, r, spans[0]);
+  } else {
+    Lane lane[LANES];
+    int k = nspan < LANES ? nspan : LANES;
+    ThreadsGroup *g = threads_group_new();
+    for (int j = 0; j < k; j++) {
+      lane[j] = (Lane){fd, rowbytes, r, spans, nspan, j, k};
+      threads_async(g, THREADS_INITIATED, &lane[j], read_lane);
+    }
+    threads_group_wait(g);
+    threads_group_free(g);
+  }
+  for (int i = 1, first = (int)(key[0] & KEY_POS_MASK); i < n; i++) {
+    int at = (int)(key[i] & KEY_POS_MASK);
+    if (key[i] >> KEY_ROW_SHIFT == key[i - 1] >> KEY_ROW_SHIFT)
       memcpy(dst + (uint64_t)at * rowbytes, dst + (uint64_t)first * rowbytes,
              rowbytes);
     else
       first = at;
   }
-  free(key);
-  free(r);
+  if (u > SMALL_ROW_BATCH) free(spans);
+  if (n > SMALL_ROW_BATCH) {
+    free(key);
+    free(r);
+  }
 }
