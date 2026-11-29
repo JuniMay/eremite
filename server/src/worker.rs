@@ -1149,6 +1149,13 @@ pub async fn wait_for_stop() {
     }
 }
 
+/// Waits until the worker has ended after a stop: it ended its requests,
+/// saved its states, released their folder and freed its models.
+pub async fn wait_for_end() {
+    wait_for_stop().await;
+    let _ = tokio::task::spawn_blocking(stop).await;
+}
+
 /// Wakes the worker, once it has started.
 fn wake_worker() {
     if let Some(shared) = SHARED.lock().unwrap().clone() {

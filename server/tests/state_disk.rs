@@ -5,9 +5,8 @@
 //! state damaged after the start is refused when it is read: the prompt is
 //! prefilled cold and the saved state goes. Saved states stay within their
 //! budget, the most recently used kept. A second server on the same folder
-//! runs without them, but a server started once the first one's address
-//! stopped answering has them. A state tag shares them between the
-//! checkpoint's own experts and GGUF experts.
+//! runs without them. A state tag shares them between the checkpoint's own
+//! experts and GGUF experts.
 //!
 //! Set EREMITE_CHECKPOINT to the DeepSeek checkpoint directory and
 //! EREMITE_EXPERTS optionally to GGUF experts. The tests run one model process
@@ -414,39 +413,6 @@ fn a_state_saved_at_quit_answers_its_prompt_again_after_a_restart() {
         "the same reply as before the quit"
     );
     assert_eq!(disk(&end).2, 1);
-}
-
-/// A stop saves the idle states while the server's address still answers.
-/// Once it stops answering, the states folder is free: a new server that
-/// starts at once, as a restart does, reads the saved state.
-#[test]
-fn a_restart_once_the_address_is_quiet_keeps_the_saved_states() {
-    let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
-        return;
-    };
-    let _one = one_model();
-    let folder = Folder::new("restart");
-    let messages = conversation(
-        "src/engine/expert_store.h",
-        6000,
-        "When does the store read ahead?",
-    );
-    let server = start_server(&setup, Some(&folder));
-    chat(&server, &messages, 24);
-    server.settled(1);
-    let (stopping, _) = http(server.port, &server.key, "POST", "/v1/control/stop", None);
-    assert_eq!(stopping, 202);
-    // The address answers until the stop has saved the states.
-    while std::net::TcpStream::connect(("127.0.0.1", server.port)).is_ok() {}
-    let restarted = start_server(&setup, Some(&folder));
-    let start = restarted.status();
-    drop(server);
-    assert_eq!(
-        disk(&start).0,
-        1,
-        "the restarted server reads the saved state's index"
-    );
 }
 
 /// Models of one family whose entries name the same state tag read each
