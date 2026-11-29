@@ -9,9 +9,9 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, ListAlignment, ListOffset,
-    ListState, ParentElement, Pixels, ScrollHandle, SharedString, Styled, div, list, prelude::*,
-    px, rgb, rgba, transparent_black,
+    AnyElement, ClickEvent, Context, Entity, Font, FontWeight, IntoElement, ListAlignment,
+    ListOffset, ListState, ParentElement, Pixels, ScrollHandle, SharedString, Styled, Window, div,
+    font, list, prelude::*, px, rgb, rgba, transparent_black,
 };
 
 use crate::chip_row::render_chip_row;
@@ -269,9 +269,9 @@ pub fn render_log<V: 'static>(
         .collect();
     let ids: Vec<String> = status.models.iter().map(|model| model.id.clone()).collect();
     let shown: Rc<Vec<LogLine>> = Rc::new(log.list_shown());
-    let lines = list(log.list.clone(), move |index, _, _| {
+    let lines = list(log.list.clone(), move |index, window, _| {
         match shown.get(index) {
-            Some(line) => render_line(index, line, &ids),
+            Some(line) => render_line(index, line, &ids, measure_time_drop(window)),
             None => div().into_any_element(),
         }
     })
@@ -334,11 +334,29 @@ pub fn render_log<V: 'static>(
         )
 }
 
+/// Returns how far a line's time stands below its row's top, so that it
+/// stands on the baseline of the line's text. Both are centered in the same
+/// line height by their font's ascent and descent, and the time's font is
+/// smaller.
+fn measure_time_drop(window: &Window) -> Pixels {
+    let text_system = window.text_system();
+    // A font's ascent plus its descent, which the text system gives below
+    // zero: a line's baseline stands half of it below the line's middle.
+    let rise = |font: &Font, size: Pixels| {
+        let id = text_system.resolve_font(font);
+        text_system.ascent(id, size) + text_system.descent(id, size)
+    };
+    let text = rise(&window.text_style().font(), theme::SMALL_TEXT_SIZE);
+    let time = rise(&font(theme::CODE_FONT), theme::LABEL_SIZE);
+    (text - time) / 2.0
+}
+
 /// Returns `line`, the list's row `row`, as a row: its time, what it is
 /// about, and its text, which wraps within the row, each of its lines
-/// LINE_HEIGHT high. `ids` names the served models, in their order, for their
+/// LINE_HEIGHT high. The time stands `time_drop` below the row's top, on the
+/// text's baseline. `ids` names the served models, in their order, for their
 /// colors.
-fn render_line(row: usize, line: &LogLine, ids: &[String]) -> AnyElement {
+fn render_line(row: usize, line: &LogLine, ids: &[String], time_drop: Pixels) -> AnyElement {
     let index = line
         .model
         .as_ref()
@@ -366,6 +384,9 @@ fn render_line(row: usize, line: &LogLine, ids: &[String]) -> AnyElement {
         .line_height(px(LINE_HEIGHT))
         .child(
             div()
+                .debug_selector(move || format!("log-time-{row}"))
+                .relative()
+                .top(time_drop)
                 .flex_none()
                 .w(px(TIME_WIDTH))
                 .font_family(theme::CODE_FONT)
@@ -476,10 +497,11 @@ mod tests {
     struct LongRow;
 
     impl gpui::Render for LongRow {
-        fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+            let line = line(None, LONG_LINE);
             div()
                 .w(px(ROW_WIDTH))
-                .child(render_line(0, &line(None, LONG_LINE), &[]))
+                .child(render_line(0, &line, &[], measure_time_drop(window)))
         }
     }
 
@@ -674,5 +696,34 @@ mod tests {
             find_row(count + 1, cx).is_none(),
             "the new line waits below"
         );
+    }
+
+    /// Returns where a line of `font` at `size` has its baseline, in a line
+    /// LINE_HEIGHT high that starts at `top`, as the text system puts it:
+    /// centered by its ascent and descent, the descent below zero.
+    fn find_baseline(top: Pixels, (font, size): (Font, Pixels), window: &gpui::Window) -> Pixels {
+        let text_system = window.text_system();
+        let id = text_system.resolve_font(&font);
+        let rise = text_system.ascent(id, size) + text_system.descent(id, size);
+        top + (px(LINE_HEIGHT) + rise) / 2.0
+    }
+
+    /// A line's time stands on its text's baseline, though its font is
+    /// smaller.
+    #[gpui::test]
+    fn a_lines_time_stands_on_its_texts_baseline(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = open_log(vec![line(None, "listening on 127.0.0.1:8008")], cx);
+        let time = cx.debug_bounds("log-time-0").expect("the time showed");
+        let text = cx.debug_bounds("log-text-0").expect("the text showed");
+        let (gap, scale) = cx.update(|window, _| {
+            let time_font = (font(theme::CODE_FONT), theme::LABEL_SIZE);
+            let text_font = (window.text_style().font(), theme::SMALL_TEXT_SIZE);
+            let time = find_baseline(time.top(), time_font, window);
+            let text = find_baseline(text.top(), text_font, window);
+            ((time - text).abs(), window.scale_factor())
+        });
+        // The layout puts each box on whole device pixels, so half of one is
+        // as near as two baselines can stand.
+        assert!(gap <= px(0.5 / scale), "the baselines stand {gap:?} apart");
     }
 }
