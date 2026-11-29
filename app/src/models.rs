@@ -275,7 +275,6 @@ fn render_view_switch<V: 'static>(
     let labels = ModelView::ALL.map(|choice| SharedString::from(choice.name()));
     let look = SegmentedLook {
         chosen: ModelView::ALL.iter().position(|&choice| choice == view),
-        armed: None,
     };
     let pick: SegmentPick<V> = Rc::new(move |window_view, place, _, cx| {
         if let Some(&choice) = ModelView::ALL.get(place) {

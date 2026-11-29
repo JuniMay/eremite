@@ -271,7 +271,6 @@ pub fn render_experts<V: 'static>(
             let ids: Vec<u64> = requests.iter().map(|request| request.id).collect();
             let look = SegmentedLook {
                 chosen: shown.and_then(|shown| ids.iter().position(|&id| id == shown.id)),
-                armed: None,
             };
             let pick: SegmentPick<V> = Rc::new(move |view, place, _, cx| {
                 if let Some(&id) = ids.get(place) {

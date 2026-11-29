@@ -291,7 +291,6 @@ fn render_switch<V: 'static>(
     let labels = TextMode::ALL.map(|choice| SharedString::from(choice.name()));
     let look = SegmentedLook {
         chosen: TextMode::ALL.iter().position(|&choice| choice == mode),
-        armed: None,
     };
     let scroll = scroll.clone();
     let pick: SegmentPick<V> = Rc::new(move |view, place, _, cx| {
