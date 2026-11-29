@@ -43,7 +43,7 @@ in its object:
 | `tui_now_window` | seconds that the terminal UI's "now" figures average | 5 |
 | `tui_recent_window` | seconds that its "recent" figures average | 60 |
 | `tui_history_window` | seconds that its history charts span, one sample a column | 60 |
-| `tui_expert_map_tokens` | the latest tokens of a decoding request whose experts its expert map shows | 12 |
+| `tui_expert_map_tokens` | the latest tokens of a decoding request whose experts the status keeps, for the expert maps of the terminal UI and the desktop app | 12 |
 
 The models file, `models.json` beside the settings file, holds the models
 that the server serves, in a list under `models`, its only key; a list of

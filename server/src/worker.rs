@@ -405,7 +405,8 @@ pub struct ModelSettings {
     pub default_size: Option<(i32, i32)>,
 }
 
-/// What the terminal UI asks of the worker. The default asks for nothing.
+/// What the views of the server's status ask of the worker: the terminal UI
+/// and the desktop app. The default asks for nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ViewOptions {
     /// The number of tokens whose experts the status keeps for each decoding
@@ -5347,7 +5348,11 @@ impl WorkerModel {
         if self.view.kept_route_tokens == 0 || self.experts_per_row == 0 || other_decoding_call {
             return;
         }
-        let Some((experts, sources)) = self.model.read_routes(row) else {
+        // Safety: experts_per_row is the model's own, from its stats; a
+        // model's experts per row never change.
+        let Some((experts, sources)) =
+            (unsafe { self.model.read_routes(row, self.experts_per_row) })
+        else {
             return;
         };
         let routes = &mut self.generations[index].routes;

@@ -1796,18 +1796,11 @@ fn main() {
     };
     // The log keeps its lines, each with its model, for GET /v1/log with the
     // terminal UI or without it; without it, each line also goes to stderr.
-    let (on_die, kept_route_tokens) = match opened {
-        Some(_) => (
-            Some(ui::terminal::leave_before_fatal_error as extern "C" fn()),
-            settings.tui_expert_map_tokens,
-        ),
-        None => (None, 0),
-    };
+    let on_die = opened
+        .as_ref()
+        .map(|_| ui::terminal::leave_before_fatal_error as extern "C" fn());
     let on_log = Some(ui::log::ENGINE_LOG_HOOK);
-    let view_options = worker::ViewOptions {
-        kept_route_tokens,
-        on_model_log: Some(ui::log::keep_model_line),
-    };
+    let view_options = make_view_options(settings);
     if !worker::start(
         served.clone(),
         configuration.budgets.clone(),
@@ -2185,5 +2178,30 @@ fn main() {
     worker::stop();
     if let Some(view) = view {
         view.finish();
+    }
+}
+
+/// Returns what the views of the server's status ask of the worker, with the
+/// server's `settings`: the experts of each decoding request's latest tokens,
+/// for the expert maps, and the lines of the log about each model.
+fn make_view_options(settings: &config::Server) -> worker::ViewOptions {
+    worker::ViewOptions {
+        kept_route_tokens: settings.tui_expert_map_tokens,
+        on_model_log: Some(ui::log::keep_model_line),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The status keeps the experts of each decoding request's latest tokens
+    /// without the terminal UI too, for the desktop app's Experts view.
+    #[test]
+    fn the_status_keeps_experts_without_the_terminal_ui() {
+        let settings = config::Server::default();
+        assert!(!settings.tui);
+        let options = make_view_options(&settings);
+        assert_eq!(options.kept_route_tokens, settings.tui_expert_map_tokens);
     }
 }
