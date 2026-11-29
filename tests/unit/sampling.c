@@ -100,6 +100,20 @@ int main(void) {
   expect("greedy chooses the lower ID on a tie", sample_token(tie, 4, &s) == 1);
   expect("greedy consumes no random draw",
          !memcmp(s.seed, before.seed, sizeof s.seed));
+  float wide[37];
+  for (int i = 0; i < 37; i++) wide[i] = -1.0f;
+  wide[17] = 3.5f, wide[35] = 3.5f;
+  expect("wide greedy breaks ties to the lower ID",
+         sample_greedy(wide, 37) == 17);
+  wide[36] = 4.0f;
+  expect("wide greedy finds a maximum in the scalar tail",
+         sample_greedy(wide, 37) == 36);
+  wide[20] = NAN;
+  expect("wide greedy ignores NaN after a finite value",
+         sample_greedy(wide, 37) == 36);
+  wide[0] = NAN;
+  expect("wide greedy keeps index 0 when index 0 is NaN",
+         sample_greedy(wide, 37) == 0);
   s.temperature = 1;
   s.top_p = 1;
   sampler_set_seed(&s, 0);
