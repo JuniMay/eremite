@@ -595,9 +595,10 @@ async fn report_session_text(
 }
 
 /// Answers DELETE /v1/models/{id}/sessions/{session}: asks the worker to
-/// delete the session's state from memory, without saving it to the SSD, and
-/// answers 202. The worker deletes no state that a request runs in, and logs
-/// what it did.
+/// delete the session's state, and answers 202. The worker deletes it from
+/// memory, without saving it to the SSD, while memory keeps it; else it
+/// deletes the session's saved state on the SSD. It deletes no state that a
+/// request runs in, and logs what it did.
 async fn delete_session_state(
     State(shared): App,
     Path((id, session)): Path<(String, u64)>,
