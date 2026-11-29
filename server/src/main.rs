@@ -2168,12 +2168,18 @@ fn main() {
     runtime.block_on(async move {
         let listener = tokio::net::TcpListener::from_std(listener)
             .unwrap_or_else(|error| die(&error.to_string()));
-        // The engine owns the stop on SIGINT or SIGTERM. The server then stops
-        // accepting, and the engine ends every open response.
-        let stopped = worker::wait_for_stop();
+        // The engine owns the stop on SIGINT or SIGTERM. The engine then ends
+        // every open response, and the worker saves the states. The server
+        // stops accepting only once the worker has ended: while the states
+        // are saved, with their folder locked, the address still answers, so
+        // a new server started once nothing answers finds the folder free.
+        let ended = async {
+            worker::wait_for_stop().await;
+            let _ = tokio::task::spawn_blocking(worker::stop).await;
+        };
         // SearXNG, if the web tool started it, stops when idle.
         tokio::spawn(async move { idle.search.stop_searxng_when_idle().await });
-        http::serve(listener, app, stopped, limits).await;
+        http::serve(listener, app, ended, limits).await;
     });
     stopper.search.stop_searxng();
     worker::stop();

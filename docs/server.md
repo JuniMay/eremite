@@ -142,7 +142,9 @@ terminal UI, each line also goes to stderr.
 
 `POST /v1/control/stop` asks the server to stop, as SIGINT does, and answers
 202 at once: the server saves its idle states on the SSD when `state_disk` is
-on, and ends. The desktop app's Stop server sends it.
+on, and ends. Its address answers until the states are saved, so a new server
+started once nothing answers there finds the states folder free. The desktop
+app's Stop server sends it.
 
 A model's status lists its `sessions` in the order of their tokens, each with
 its `session` number, its `place`, its `tokens`, its `idle_seconds`, its
