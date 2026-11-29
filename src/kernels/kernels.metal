@@ -2102,16 +2102,27 @@ kernel void attend_m(device const bfloat *qb [[buffer(0)]], device const bfloat 
         ss[a[1] * 32 + a[0]] = r0 + a[0] < n ? sc[i] * 0.044194173824159216f : -INFINITY;
       }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t < 32) {  // the online softmax of head t over the chunk
-      float m = mx[t];
-      for (uint j = 0; j < 32; j++) m = max(m, ss[t * 32 + j]);
-      float f = exp(mx[t] - m), s2 = sum[t] * f;
-      for (uint j = 0; j < 32; j++) {
-        float e = exp(ss[t * 32 + j] - m);
-        s2 += e;
-        ps[t * 32 + j] = bfloat(e);
+    // Parallel online softmax across all 8 simdgroups (4 heads per simdgroup,
+    // 32 lanes per head) preserving bit-exact sequential sum order per head.
+    uint sg = t >> 5, lane = t & 31u;
+    for (uint hd = sg; hd < 32u; hd += 8u) {
+      float sv = ss[hd * 32u + lane];
+      float m = max(mx[hd], simd_max(sv));
+      float e = exp(sv - m);
+      ps[hd * 32u + lane] = bfloat(e);
+      ss[hd * 32u + lane] = e;
+      if (lane == 0u) {
+        float f = exp(mx[hd] - m);
+        rescale[hd] = f;
+        mx[hd] = m;
+        sum[hd] *= f;
       }
-      mx[t] = m, sum[t] = s2, rescale[t] = f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < 32u) {
+      float s2 = sum[t];
+      for (uint j = 0; j < 32u; j++) s2 += ss[t * 32u + j];
+      sum[t] = s2;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint16_t i = 0; i < acc0.get_capacity(); i++)
@@ -2379,34 +2390,57 @@ inline void fp8_store(threadgroup bfloat *ws, W8 c, uint t) {
   }
 }
 
-// The matrix units read x as BF16 from device memory, rows of k (x_bf16,
-// rows padded to 128), and the dequantized weights from threadgroup memory:
-// a threadgroup takes 128 rows (two products of 64) and 64 columns, so that
-// each K step's weights serve 128 rows. The products and the staging take
-// turns on the GPU's cores rather than overlap, so staging less is faster.
+// Tile dimensions and L2 swizzle width for FP8 matrix products.
+constant constexpr uint MM_FP8_TILE_M = 128, MM_FP8_TILE_N = 64,
+                        MM_FP8_TILE_K = 64, MM_FP8_SWIZZLE_N = 8;
+
+// The matrix units read x as BF16 from device memory (x_bf16, rows padded to
+// 128), and the dequantized weights from an 8 KiB threadgroup tile (4 TGs/core)
+// with 1D N-grouped L2 swizzling in grid.x and optional group index in grid.y.
 kernel void mm_fp8(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
                    device const bfloat *x [[buffer(2)]], device float *y [[buffer(3)]],
                    constant MM &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
                    uint t [[thread_index_in_threadgroup]]) {
   threadgroup bfloat ws[64 * 64];
-  constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto desc = matmul2d_descriptor(
+      64, MM_FP8_TILE_N, MM_FP8_TILE_K, false, true, false,
+      matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<4>> op;
-  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tx((device bfloat *)x, dextents<int32_t, 2>(p.k, (p.m + 127) / 128 * 128));
-  tensor<threadgroup bfloat, extents<int32_t, 64, 64>, tensor_inline> tw(ws, extents<int32_t, 64, 64>());
+  uint tiles_m = (p.m + MM_FP8_TILE_M - 1u) / MM_FP8_TILE_M;
+  uint tiles_n = (p.n + MM_FP8_TILE_N - 1u) / MM_FP8_TILE_N;
+  uint group_tiles = tiles_m * MM_FP8_SWIZZLE_N;
+  uint g_idx = tg.x / group_tiles;
+  uint rem = tg.x - g_idx * group_tiles;
+  uint gn0 = g_idx * MM_FP8_SWIZZLE_N;
+  uint gwidth = min(MM_FP8_SWIZZLE_N, tiles_n - gn0);
+  uint tn = gn0 + (rem % gwidth);
+  uint tm = rem / gwidth;
+  uint m0 = tm * MM_FP8_TILE_M, n0 = tn * MM_FP8_TILE_N;
+  uint m_pad = tiles_m * MM_FP8_TILE_M;
+
+  uint grp = tg.y;
+  w += (ulong)grp * p.n * p.k;
+  s += (ulong)grp * (p.n / 32u) * (p.k / 32u);
+  x += (ulong)grp * m_pad * p.k;
+  y += (ulong)grp * p.n;
+
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tx(
+      (device bfloat *)x, dextents<int32_t, 2>(p.k, m_pad));
+  tensor<threadgroup bfloat, extents<int32_t, 64, 64>, tensor_inline> tw(
+      ws, extents<int32_t, 64, 64>());
   auto c0 = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)), decltype(tw), float>();
   auto c1 = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)), decltype(tw), float>();
   for (uint16_t i = 0; i < c0.get_capacity(); i++)
     if (c0.is_valid_element(i)) c0[i] = 0, c1[i] = 0;
-  uint m0 = tg.y * 128, n0 = tg.x * 64;
   W8 wc = fp8_load(w, s, n0, p.n, p.k, 0, t);
-  for (uint k0 = 0; k0 < p.k; k0 += 64) {
+  for (uint k0 = 0; k0 < p.k; k0 += MM_FP8_TILE_K) {
     fp8_store(ws, wc, t);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (k0 + 64 < p.k) wc = fp8_load(w, s, n0, p.n, p.k, k0 + 64, t);
+    if (k0 + MM_FP8_TILE_K < p.k) wc = fp8_load(w, s, n0, p.n, p.k, k0 + MM_FP8_TILE_K, t);
     auto a = tx.slice(k0, m0);
     op.run(a, tw, c0);
-    if (m0 + 64 < p.m) {
-      auto b = tx.slice(k0, m0 + 64);
+    if (m0 + 64u < p.m) {
+      auto b = tx.slice(k0, m0 + 64u);
       op.run(b, tw, c1);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2415,18 +2449,19 @@ kernel void mm_fp8(device const uchar *w [[buffer(0)]], device const uchar *s [[
     if (c0.is_valid_element(i)) {
       auto at = c0.get_multidimensional_index(i);
       uint col = n0 + at[0];
-      for (uint h = 0; h < 2; h++) {
-        uint row = m0 + 64 * h + at[1];
+      for (uint h = 0; h < 2u; h++) {
+        uint row = m0 + 64u * h + at[1];
         float v = h ? c1[i] : c0[i];
-        if (row < p.m && col < p.n) y[row * p.ldy + col] = p.round ? bf(v) : v;
+        if (row < p.m && col < p.n) y[(ulong)row * p.ldy + col] = p.round ? bf(v) : v;
       }
     }
 }
-// m rows of k values (row stride lda) as BF16, in rows of k: the quantized
-// activations that the FP8 products take are exact in BF16.
+// m rows of k values (row stride lda) as BF16, in groups along grid.z (group
+// stride m_pad rows in y, k floats in x).
 kernel void x_bf16(device const float4 *x [[buffer(0)]], device bfloat4 *y [[buffer(1)]],
-                   constant uint2 &kl [[buffer(2)]], uint2 i [[thread_position_in_grid]]) {
-  y[i.y * (kl.x / 4) + i.x] = bfloat4(x[i.y * (kl.y / 4) + i.x]);
+                   constant uint3 &klm [[buffer(2)]], uint3 i [[thread_position_in_grid]]) {
+  ulong k4 = klm.x / 4u, lda4 = klm.y / 4u, m_pad = klm.z;
+  y[((ulong)i.z * m_pad + i.y) * k4 + i.x] = bfloat4(x[(ulong)i.y * lda4 + (ulong)i.z * k4 + i.x]);
 }
 
 // BF16 matrix product: y[m, n] = x[m, k] @ w[n, k]^T with optional BF16
@@ -2554,6 +2589,50 @@ kernel void moe_up_m(device const MoeTile *tiles [[buffer(0)]], device const hal
           h[q * 2304 + n0 + col] = bf(g / (1.0f + exp(-g)) * u * pw[q]);
         }
       }
+}
+
+// Fused moe_up_m + act_quant_mxfp4: writes FP8-quantized SwiGLU activations
+// scaled by 128 directly as half into hh, eliminating the FP32 MH buffer and
+// separate act_quant_mxfp4 pass. Bit-exact with moe_up_m + act_quant_mxfp4.
+kernel void moe_up_m_q(device const MoeTile *tiles [[buffer(0)]], device const half *xh [[buffer(1)]],
+                       device const float *pw [[buffer(2)]], device half *hh [[buffer(3)]],
+                       constant uint &npairs [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint K = 5120, W = K / 2 * 2304, S = K / 32 * 2304;
+  MOE_SETUP(K)
+  bool three = sg >= 2;
+  uint j = sg & 1, n0 = tg.y * 64 + 32 * j;
+  Mxfp4 w = mxfp4(tl.p[0] + (three ? 2 * W : 0), tl.p[1] + (three ? 2 * S : 0), K, 2304);
+  auto c = op.get_destination_cooperative_tensor<decltype(tx.slice(0, 0)), decltype(w.slice(0, 0)), float>();
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) c[i] = 0;
+  for (uint k0 = 0; k0 < K; k0 += MOE_K) {
+    auto x = tx.slice(k0, tl.start);
+    auto b = w.slice(k0, n0);
+    op.run(x, b, c);
+  }
+  threadgroup float acc[2][32 * 32];
+  tensor<threadgroup float, extents<int32_t, 32, 32>, tensor_inline> ta(acc[j], extents<int32_t, 32, 32>());
+  if (three) c.store(ta);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!three)
+    for (uint16_t i = 0; i < c.get_capacity(); i++)
+      if (c.is_valid_element(i)) {
+        auto at = c.get_multidimensional_index(i);
+        uint col = at[0], r = at[1];
+        if (r < tl.count) {
+          uint q = tl.start + r;
+          float g = min(bf(c[i] * 0x1p-7f), 10.0f), u = clamp(bf(acc[j][32 * r + col] * 0x1p-7f), -10.0f, 10.0f);
+          acc[j][32 * r + col] = bf(g / (1.0f + exp(-g)) * u * pw[q]);
+        }
+      }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint blk = sg; blk < tl.count * 2u; blk += 4u) {
+    uint r = blk >> 1, b = blk & 1u;
+    uint q = tl.start + r;
+    float v = acc[b][32u * r + lane];
+    hh[(ulong)q * 2304u + tg.y * 64u + b * 32u + lane] = half(fp8_act(v) * 128.0f);
+  }
 }
 
 // y[q] = bf16(w2 h[q]) for the quantized h. A threadgroup takes 128

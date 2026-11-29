@@ -422,7 +422,7 @@ inline void gg_store(threadgroup half *ws, GgW o, bool up, uint t) {
 
 template <typename B>
 kernel void gg_up_m(device const MoeTile *tiles [[buffer(0)]], device const half *xh [[buffer(1)]],
-                    device const float *pw [[buffer(2)]], device float *h [[buffer(3)]],
+                    device const float *pw [[buffer(2)]], device half *hh [[buffer(3)]],
                     constant uint &npairs [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
                     uint t [[thread_index_in_threadgroup]]) {
   constexpr uint K = 5120;
@@ -441,7 +441,8 @@ kernel void gg_up_m(device const MoeTile *tiles [[buffer(0)]], device const half
     if (k0 + 64 < K) wr = gg_load(w1, w3, true, K / 256, n0, k0 + 64, t, tab);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  // w1's and w3's column c of 16 pairs meet through threadgroup memory
+  // w1's and w3's column c of 16 pairs meet through threadgroup memory; each
+  // simdgroup handles one 32-column block of one pair, fusing fp8_act -> half.
   threadgroup float *acc = (threadgroup float *)ws;
   tensor<threadgroup float, extents<int32_t, 128, 16>, tensor_inline> ta(acc, extents<int32_t, 128, 16>());
   for (uint s = 0; s < 4 && 16 * s < tl.count; s++) {
@@ -452,11 +453,14 @@ kernel void gg_up_m(device const MoeTile *tiles [[buffer(0)]], device const half
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = t; i < 16 * 64; i += 128) {
       uint r = 16 * s + i / 64, col = i % 64;
+      float v = 0.0f;
       if (r < tl.count) {
         uint q = tl.start + r;
         float g = min(bf(acc[i / 64 * 128 + col]), 10.0f), u = clamp(bf(acc[i / 64 * 128 + 64 + col]), -10.0f, 10.0f);
-        h[q * 2304 + n0 + col] = bf(g / (1.0f + exp(-g)) * u * pw[q]);
+        v = bf(g / (1.0f + exp(-g)) * u * pw[q]);
       }
+      float qv = fp8_act(v);
+      if (r < tl.count) hh[(ulong)(tl.start + r) * 2304u + n0 + col] = half(qv);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
