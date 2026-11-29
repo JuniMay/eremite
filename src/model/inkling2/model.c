@@ -71,6 +71,7 @@ static constexpr int MM_NARROW_TILE_M = 32;
 static constexpr int MM_NARROW_MAX_N = 128;
 static constexpr int MSG_GATE_MM_MIN_ROWS = 32;
 static constexpr int MOE_MM_TILE = 64;
+static constexpr int MOE_MM_GROUP_MAX = 64;
 static constexpr int MOE_MV_MAX_M = 8;
 static constexpr int MOE_MV_ROWS_PER_TG = 32;
 static constexpr int MOE_INDIRECT_UINTS = 15;
@@ -517,11 +518,11 @@ static int K_qkvr_prep, K_qkvr_prep_fp8, K_sconv_qkvr_m1, K_sconv_qkvr_fp8_m1,
     K_attend_part_rel_multi, K_attend_part_fp8_rel_multi, K_attend_combine,
     K_attend_prefill_rel, K_fp8_dequant_kv, K_attend_prefill_slab_rel;
 static int K_route_topk, K_route_topk_m1, K_moe_group_indirect,
-    K_moe_gather_bf16;
-static int K_nv_up_m1, K_nv_up_mv, K_nv_dn_mv, K_nv_dn_comb_m1, K_nv_up_mm,
-    K_nv_dn_mm;
-static int K_mx_up_m1, K_mx_up_mv, K_mx_dn_mv, K_mx_dn_comb_m1, K_mx_up_mm,
-    K_mx_dn_mm;
+    K_moe_group_prefill, K_moe_gather_f16;
+static int K_nv_up_m1, K_nv_up_mv, K_nv_dn_mv, K_nv_dn_comb_m1, K_nv_up_mm_f16,
+    K_nv_dn_mm_f16;
+static int K_mx_up_m1, K_mx_up_mv, K_mx_dn_mv, K_mx_dn_comb_m1, K_mx_up_mm_f16,
+    K_mx_dn_mm_f16;
 static int K_moe_combine, K_moe_combine_sconv_add_batched, K_copy,
     K_loop_reset_copy, K_unembed_softcap_m1, K_unembed_softcap, K_logit_softcap;
 
@@ -1227,10 +1228,10 @@ static uint64_t estimate_work_bytes(int rows) {
   bytes += 2 * gpu_round_up_to_pages((size_t)max_tiles * sizeof(Ink2MoeTile));
   bytes += gpu_round_up_to_pages((size_t)MOE_INDIRECT_UINTS * sizeof(uint32_t));
   bytes += gpu_round_up_to_pages((size_t)INK2_EXPERTS * sizeof(ExpertRef));
-  bytes += gpu_round_up_to_pages((size_t)(npairs + MOE_MM_TILE) * INK2_DIM *
-                                 sizeof(uint16_t));
-  bytes += gpu_round_up_to_pages((size_t)(npairs + MOE_MM_TILE) * INK2_INTER *
-                                 sizeof(uint16_t));
+  bytes += gpu_round_up_to_pages((size_t)(npairs + MOE_MM_GROUP_MAX) *
+                                 INK2_DIM * sizeof(uint16_t));
+  bytes += gpu_round_up_to_pages((size_t)(npairs + MOE_MM_GROUP_MAX) *
+                                 INK2_INTER * sizeof(uint16_t));
   bytes += gpu_round_up_to_pages((size_t)npairs * INK2_DIM * sizeof(float));
   bytes +=
       gpu_round_up_to_pages((size_t)INK2_TOTAL_LAYERS * SCONV_RINGS_PER_LAYER *
@@ -1436,9 +1437,9 @@ static void ensure_work(int rows, int logits_rows) {
     work.moe_indirect =
         work_alloc((size_t)MOE_INDIRECT_UINTS * sizeof(uint32_t));
     work.expert_table = work_alloc((size_t)INK2_EXPERTS * sizeof(ExpertRef));
-    work.x_bf16 = work_alloc((size_t)(npairs + MOE_MM_TILE) * INK2_DIM *
+    work.x_bf16 = work_alloc((size_t)(npairs + MOE_MM_GROUP_MAX) * INK2_DIM *
                              sizeof(uint16_t));
-    work.h_bf16 = work_alloc((size_t)(npairs + MOE_MM_TILE) * INK2_INTER *
+    work.h_bf16 = work_alloc((size_t)(npairs + MOE_MM_GROUP_MAX) * INK2_INTER *
                              sizeof(uint16_t));
     work.y_pair = work_alloc((size_t)npairs * INK2_DIM * sizeof(float));
     work.sconv_tgt =
@@ -1669,6 +1670,18 @@ static void flush_fast_visits(uint8_t fast_visits[INK2_TOTAL_LAYERS],
       if (used[e]) need[nn++] = e;
     st->row_unique += (uint64_t)nn;
     expert_store_count_use(experts_store, l, need, nn);
+  }
+}
+
+// Records hit counts for every resident prefill visit executed on GPU without
+// per-layer CPU-GPU syncs.
+static void flush_fast_prefill_visits(uint8_t fast_visits[INK2_TOTAL_LAYERS]) {
+  int all[INK2_EXPERTS];
+  for (int e = 0; e < INK2_EXPERTS; e++) all[e] = e;
+  for (int v = 0; v < INK2_TOTAL_LAYERS; v++) {
+    if (!fast_visits[v]) continue;
+    fast_visits[v] = 0;
+    expert_store_count_use(experts_store, schedule[v].phys, all, INK2_EXPERTS);
   }
 }
 
@@ -2673,7 +2686,7 @@ static void encode_moe_experts(GpuCommandBuffer *c, const PhysLayer *pl,
   int npairs = rows * INK2_TOPK;
   if (run_mm) {
     uint32_t dim4 = INK2_DIM / VEC4_WIDTH;
-    gpu_select_kernel(c, K_moe_gather_bf16);
+    gpu_select_kernel(c, K_moe_gather_f16);
     gpu_bind_buffer(c, 0, &work.q_in, 0);
     gpu_bind_buffer(c, 1, &work.ptok, 0);
     gpu_bind_buffer(c, 2, &work.x_bf16, 0);
@@ -2706,7 +2719,7 @@ static void encode_moe_experts(GpuCommandBuffer *c, const PhysLayer *pl,
       gpu_run_kernel(c, gx13_mv, (uint32_t)ntiles, 1, MV_THREADS, 1, 1);
     }
     if (run_mm) {
-      gpu_select_kernel(c, K_nv_up_mm);
+      gpu_select_kernel(c, K_nv_up_mm_f16);
       gpu_bind_buffer(c, 0, expert_table, 0);
       gpu_bind_buffer(c, 1, &pl->f13, 0);
       gpu_bind_buffer(c, 2, &work.x_bf16, 0);
@@ -2727,7 +2740,7 @@ static void encode_moe_experts(GpuCommandBuffer *c, const PhysLayer *pl,
       gpu_run_kernel(c, gx2_mv, (uint32_t)ntiles, 1, MV_THREADS, 1, 1);
     }
     if (run_mm) {
-      gpu_select_kernel(c, K_nv_dn_mm);
+      gpu_select_kernel(c, K_nv_dn_mm_f16);
       gpu_bind_buffer(c, 0, expert_table, 0);
       gpu_bind_buffer(c, 1, &pl->f2, 0);
       gpu_bind_buffer(c, 2, &work.h_bf16, 0);
@@ -2749,7 +2762,7 @@ static void encode_moe_experts(GpuCommandBuffer *c, const PhysLayer *pl,
       gpu_run_kernel(c, gx13_mv, (uint32_t)ntiles, 1, MV_THREADS, 1, 1);
     }
     if (run_mm) {
-      gpu_select_kernel(c, K_mx_up_mm);
+      gpu_select_kernel(c, K_mx_up_mm_f16);
       gpu_bind_buffer(c, 0, expert_table, 0);
       gpu_bind_buffer(c, 1, &work.x_bf16, 0);
       gpu_bind_buffer(c, 2, &work.tiles, 0);
@@ -2768,7 +2781,7 @@ static void encode_moe_experts(GpuCommandBuffer *c, const PhysLayer *pl,
       gpu_run_kernel(c, gx2_mv, (uint32_t)ntiles, 1, MV_THREADS, 1, 1);
     }
     if (run_mm) {
-      gpu_select_kernel(c, K_mx_dn_mm);
+      gpu_select_kernel(c, K_mx_dn_mm_f16);
       gpu_bind_buffer(c, 0, expert_table, 0);
       gpu_bind_buffer(c, 1, &work.h_bf16, 0);
       gpu_bind_buffer(c, 2, &work.pw, 0);
@@ -2802,7 +2815,7 @@ static void encode_moe_experts_indirect(GpuCommandBuffer *c,
   int maybe_mm = rows > MOE_MV_MAX_M ? 1 : 0;
   if (maybe_mm) {
     uint32_t dim4 = INK2_DIM / VEC4_WIDTH;
-    gpu_select_kernel(c, K_moe_gather_bf16);
+    gpu_select_kernel(c, K_moe_gather_f16);
     gpu_bind_buffer(c, 0, &work.q_in, 0);
     gpu_bind_buffer(c, 1, &work.ptok, 0);
     gpu_bind_buffer(c, 2, &work.x_bf16, 0);
@@ -2832,7 +2845,7 @@ static void encode_moe_experts_indirect(GpuCommandBuffer *c,
     gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_UP_MV,
                             MV_THREADS, 1, 1);
     if (maybe_mm) {
-      gpu_select_kernel(c, K_nv_up_mm);
+      gpu_select_kernel(c, K_nv_up_mm_f16);
       gpu_bind_buffer(c, 0, expert_table, 0);
       gpu_bind_buffer(c, 1, &pl->f13, 0);
       gpu_bind_buffer(c, 2, &work.x_bf16, 0);
@@ -2853,7 +2866,7 @@ static void encode_moe_experts_indirect(GpuCommandBuffer *c,
     gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_DN_MV,
                             MV_THREADS, 1, 1);
     if (maybe_mm) {
-      gpu_select_kernel(c, K_nv_dn_mm);
+      gpu_select_kernel(c, K_nv_dn_mm_f16);
       gpu_bind_buffer(c, 0, expert_table, 0);
       gpu_bind_buffer(c, 1, &pl->f2, 0);
       gpu_bind_buffer(c, 2, &work.h_bf16, 0);
@@ -2875,7 +2888,7 @@ static void encode_moe_experts_indirect(GpuCommandBuffer *c,
     gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_UP_MV,
                             MV_THREADS, 1, 1);
     if (maybe_mm) {
-      gpu_select_kernel(c, K_mx_up_mm);
+      gpu_select_kernel(c, K_mx_up_mm_f16);
       gpu_bind_buffer(c, 0, expert_table, 0);
       gpu_bind_buffer(c, 1, &work.x_bf16, 0);
       gpu_bind_buffer(c, 2, &work.mm_tiles, 0);
@@ -2894,7 +2907,7 @@ static void encode_moe_experts_indirect(GpuCommandBuffer *c,
     gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_DN_MV,
                             MV_THREADS, 1, 1);
     if (maybe_mm) {
-      gpu_select_kernel(c, K_mx_dn_mm);
+      gpu_select_kernel(c, K_mx_dn_mm_f16);
       gpu_bind_buffer(c, 0, expert_table, 0);
       gpu_bind_buffer(c, 1, &work.h_bf16, 0);
       gpu_bind_buffer(c, 2, &work.pw, 0);
@@ -3435,38 +3448,70 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
 
   // Tile grouping and expert execution.
   if (is_prefill) {
-    model_commit(cmd);
-    model_sync();
-    held_release_all();
-    expert_store_resize_in_prompt(experts_store, l);
-    if (wait && wait->ready && !wait->ready(wait->context)) pass_wait(wait);
-    int ntiles = inkling2_group_expert_tiles(
-        (const uint32_t *)work.route_ids.ptr, (const float *)work.route_w.ptr,
-        rows, MOE_MM_TILE, (int *)work.ptok.ptr, (float *)work.pw.ptr,
-        (int *)work.tp.ptr, (Ink2MoeTile *)work.tiles.ptr);
-    int has_mv = 0, has_mm = 0, need[INK2_EXPERTS], nn = 0;
-    uint8_t used[INK2_EXPERTS] = {0};
-    const Ink2MoeTile *tl = (const Ink2MoeTile *)work.tiles.ptr;
-    for (int t = 0; t < ntiles; t++) {
-      used[tl[t].expert] = 1;
-      if (tl[t].count <= (uint32_t)MOE_MV_MAX_M)
-        has_mv = 1;
-      else
-        has_mm = 1;
+    int decoder_waiting = (wait && wait->ready && !wait->ready(wait->context));
+    uint64_t gen = 0;
+    if (!decoder_waiting &&
+        expert_store_layer_is_reachable(experts_store, l, &gen)) {
+      hold_layer_if_needed(l);
+      refresh_layer_table(l, gen);
+      uint32_t dim4 = INK2_DIM / VEC4_WIDTH;
+      MoeGroupIndParam gip = {
+          (uint32_t)rows,
+          (uint32_t)INK2_TOPK,
+          ((uint32_t)INK2_W13_ROWS + MOE_MV_ROWS_PER_TG - 1u) /
+              MOE_MV_ROWS_PER_TG,
+          ((uint32_t)INK2_DIM + MOE_MV_ROWS_PER_TG - 1u) / MOE_MV_ROWS_PER_TG,
+          ((uint32_t)INK2_W13_ROWS + MOE_MM_TILE - 1u) / MOE_MM_TILE,
+          ((uint32_t)INK2_DIM + MOE_MM_TILE - 1u) / MOE_MM_TILE,
+          (dim4 + COMBINE_THREADS - 1u) / COMBINE_THREADS};
+      gpu_select_kernel(cmd, K_moe_group_prefill);
+      gpu_bind_buffer(cmd, 0, &work.route_ids, route_ids_off);
+      gpu_bind_buffer(cmd, 1, &work.route_w, 0);
+      gpu_bind_buffer(cmd, 2, &work.ptok, 0);
+      gpu_bind_buffer(cmd, 3, &work.pw, 0);
+      gpu_bind_buffer(cmd, 4, &work.tp, 0);
+      gpu_bind_buffer(cmd, 5, &work.tiles, 0);
+      gpu_bind_buffer(cmd, 6, &work.mm_tiles, 0);
+      gpu_bind_buffer(cmd, 7, &work.moe_indirect, 0);
+      gpu_copy_bytes(cmd, 8, &gip, sizeof gip);
+      gpu_run_kernel(cmd, 1, 1, 1, ROUTE_THREADS, 1, 1);
+      encode_moe_experts_indirect(cmd, pl, &layer_table[l], rows, !batched);
+      fast_visits[v] = 1;
+    } else {
+      model_commit(cmd);
+      model_sync();
+      flush_fast_prefill_visits(fast_visits);
+      held_release_all();
+      expert_store_resize_in_prompt(experts_store, l);
+      if (decoder_waiting) pass_wait(wait);
+      int ntiles = inkling2_group_expert_tiles(
+          (const uint32_t *)work.route_ids.ptr, (const float *)work.route_w.ptr,
+          rows, MOE_MM_GROUP_MAX, (int *)work.ptok.ptr, (float *)work.pw.ptr,
+          (int *)work.tp.ptr, (Ink2MoeTile *)work.tiles.ptr);
+      int has_mv = 0, has_mm = 0, need[INK2_EXPERTS], nn = 0;
+      uint8_t used[INK2_EXPERTS] = {0};
+      const Ink2MoeTile *tl = (const Ink2MoeTile *)work.tiles.ptr;
+      for (int t = 0; t < ntiles; t++) {
+        used[tl[t].expert] = 1;
+        if (tl[t].count <= (uint32_t)MOE_MV_MAX_M)
+          has_mv = 1;
+        else
+          has_mm = 1;
+      }
+      for (int e = 0; e < INK2_EXPERTS; e++)
+        if (used[e]) need[nn++] = e;
+      hold_experts(l, need, nn);
+      expert_store_cancel_read_aheads(experts_store, l, need, nn);
+      expert_store_unprotect_read_aheads(experts_store, l);
+      if (rows >= PREFILL_BULK_ROWS && v + 1 < INK2_TOTAL_LAYERS &&
+          schedule[v + 1].phys == l + 1)
+        prefetch_all_layer_experts(l + 1);
+      expert_store_wait_for_reads(experts_store, l, need, nn);
+      *cmd = gpu_begin(gpu);
+      fill_streaming_table(cmd, l, need, nn);
+      encode_moe_experts(cmd, pl, &work.expert_table, rows, ntiles, has_mv,
+                         has_mm, !batched);
     }
-    for (int e = 0; e < INK2_EXPERTS; e++)
-      if (used[e]) need[nn++] = e;
-    hold_experts(l, need, nn);
-    expert_store_cancel_read_aheads(experts_store, l, need, nn);
-    expert_store_unprotect_read_aheads(experts_store, l);
-    if (rows >= PREFILL_BULK_ROWS && v + 1 < INK2_TOTAL_LAYERS &&
-        schedule[v + 1].phys == l + 1)
-      prefetch_all_layer_experts(l + 1);
-    expert_store_wait_for_reads(experts_store, l, need, nn);
-    *cmd = gpu_begin(gpu);
-    fill_streaming_table(cmd, l, need, nn);
-    encode_moe_experts(cmd, pl, &work.expert_table, rows, ntiles, has_mv,
-                       has_mm, !batched);
   } else {
     uint64_t gen = 0;
     if (expert_store_layer_is_reachable(experts_store, l, &gen)) {
@@ -3792,7 +3837,10 @@ static int run_forward(Ink2State *const *states, const int *tokens,
   if (is_prefill) expert_store_set_prompt_layer(experts_store, -1);
   model_commit(&cmd);
   model_sync();
-  if (!is_prefill) flush_fast_visits(fast_visits, rows);
+  if (is_prefill)
+    flush_fast_prefill_visits(fast_visits);
+  else
+    flush_fast_visits(fast_visits, rows);
   held_release_all();
   return !stopped;
 }
@@ -3870,19 +3918,20 @@ static int ink2_load(Gpu *model_gpu, MemorySlot *work_mem, const char *dir,
     K(K_route_topk, "ink2_route_topk");
     K(K_route_topk_m1, "ink2_route_topk_m1");
     K(K_moe_group_indirect, "ink2_moe_group_indirect");
-    K(K_moe_gather_bf16, "ink2_moe_gather_bf16");
+    K(K_moe_group_prefill, "ink2_moe_group_prefill");
+    K(K_moe_gather_f16, "ink2_moe_gather_f16");
     K(K_nv_up_m1, "ink2_moe_nvfp4_up_m1");
     K(K_nv_up_mv, "ink2_moe_nvfp4_up_mv");
     K(K_nv_dn_mv, "ink2_moe_nvfp4_down_mv");
     K(K_nv_dn_comb_m1, "ink2_moe_nvfp4_down_combine_m1");
-    K(K_nv_up_mm, "ink2_moe_nvfp4_up_mm");
-    K(K_nv_dn_mm, "ink2_moe_nvfp4_down_mm");
+    K(K_nv_up_mm_f16, "ink2_moe_nvfp4_up_mm_f16");
+    K(K_nv_dn_mm_f16, "ink2_moe_nvfp4_down_mm_f16");
     K(K_mx_up_m1, "ink2_moe_mxfp8_up_m1");
     K(K_mx_up_mv, "ink2_moe_mxfp8_up_mv");
     K(K_mx_dn_mv, "ink2_moe_mxfp8_down_mv");
     K(K_mx_dn_comb_m1, "ink2_moe_mxfp8_down_combine_m1");
-    K(K_mx_up_mm, "ink2_moe_mxfp8_up_mm");
-    K(K_mx_dn_mm, "ink2_moe_mxfp8_down_mm");
+    K(K_mx_up_mm_f16, "ink2_moe_mxfp8_up_mm_f16");
+    K(K_mx_dn_mm_f16, "ink2_moe_mxfp8_down_mm_f16");
     K(K_moe_combine, "ink2_moe_combine");
     K(K_moe_combine_sconv_add_batched, "ink2_moe_combine_sconv_add_batched");
     K(K_copy, "ink2_copy");
@@ -4441,8 +4490,8 @@ static int bench_setup_moe_tiles(int rows, int unique_experts) {
     }
   }
   int ntiles = inkling2_group_expert_tiles(
-      rids, rw, rows, MOE_MM_TILE, (int *)work.ptok.ptr, (float *)work.pw.ptr,
-      (int *)work.tp.ptr, (Ink2MoeTile *)work.tiles.ptr);
+      rids, rw, rows, MOE_MM_GROUP_MAX, (int *)work.ptok.ptr,
+      (float *)work.pw.ptr, (int *)work.tp.ptr, (Ink2MoeTile *)work.tiles.ptr);
   (void)npairs;
   return ntiles;
 }
@@ -4702,6 +4751,16 @@ static void ink2_run_bench(void) {
   double w512 = now() - w0;
   double g512 = gpu_times(gpu).busy_seconds - g0;
 
+  int toks1024[PREFILL_CHUNK];
+  for (int i = 0; i < PREFILL_CHUNK; i++) toks1024[i] = 100 + (i % 1000);
+  int p1024 = BENCH_PREFILL_ROWS;
+  ensure_work(PREFILL_CHUNK, BENCH_VERIFY_ROWS);
+  g0 = gpu_times(gpu).busy_seconds;
+  w0 = now();
+  run_forward(&s, toks1024, &p1024, PREFILL_CHUNK, 0, 1, 1, NULL);
+  double w1024 = now() - w0;
+  double g1024 = gpu_times(gpu).busy_seconds - g0;
+
   fprintf(stderr, "m=1   wall %6.2f ms (gpu %6.2f ms) -> %6.1f tok/s\n",
           w1 * 1e3, g1 * 1e3, 1.0 / w1);
   fprintf(stderr, "m=8   wall %6.2f ms (gpu %6.2f ms) -> %.2fx m=1\n", w8 * 1e3,
@@ -4711,6 +4770,11 @@ static void ink2_run_bench(void) {
           "%6.1f tok/s\n",
           w512 * 1e3, g512 * 1e3, (w512 - g512) * 1e3,
           BENCH_PREFILL_ROWS / w512);
+  fprintf(stderr,
+          "m=1024 wall %5.2f ms (gpu %6.2f ms, sync gap %5.2f ms) -> "
+          "%6.1f tok/s\n",
+          w1024 * 1e3, g1024 * 1e3, (w1024 - g1024) * 1e3,
+          PREFILL_CHUNK / w1024);
 
   if (inkling2_mtp_active_drafts() > 0) {
     int drafts[INK2_MTP_MAX_DRAFTS];
