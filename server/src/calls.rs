@@ -142,14 +142,42 @@ impl CallChooser {
         Self::default()
     }
 
+    /// Returns whether `decoding_count` is at the start of a run (or has no
+    /// recorded rounds yet), so callers can sample per-run SSD activity once
+    /// per run boundary.
+    pub fn at_run_boundary(&self, decoding_count: usize) -> bool {
+        let Some(figures) = self.figures.get(&decoding_count) else {
+            return true;
+        };
+        let [full, split] = &figures.gaps;
+        (full.recorded + split.recorded).is_multiple_of(ROUNDS_PER_RUN)
+    }
+
     /// Begins a round of `decoding_count` requests, with calls of at most
     /// `max_rows_per_call` rows. Chooses the round's arrangement and returns
-    /// whether it splits. The arrangement stays until the next round. A run's
-    /// first round chooses it for the whole run. A run that switches
-    /// arrangements forgets the kept rounds of the arrangement it starts.
-    /// Arrangements that give the same calls are not measured.
-    pub fn begin_round(&mut self, decoding_count: usize, max_rows_per_call: usize) -> bool {
+    /// whether it splits. When `has_ssd_reads` is false (no expert SSD reads
+    /// occurred), full calls run without wasting rounds exploring split calls.
+    /// The arrangement stays until the next round. A run's first round chooses
+    /// it for the whole run. A run that switches arrangements forgets the kept
+    /// rounds of the arrangement it starts. Arrangements that give the same
+    /// calls are not measured.
+    pub fn begin_round(
+        &mut self,
+        decoding_count: usize,
+        max_rows_per_call: usize,
+        has_ssd_reads: bool,
+    ) -> bool {
         if arrangements_match(decoding_count, max_rows_per_call) {
+            self.is_split = false;
+            return false;
+        }
+        if !has_ssd_reads {
+            if let Some(figures) = self.figures.get_mut(&decoding_count)
+                && figures.is_split
+            {
+                figures.gaps[0].forget_rounds();
+                figures.is_split = false;
+            }
             self.is_split = false;
             return false;
         }
@@ -245,7 +273,7 @@ mod tests {
     ) -> usize {
         let mut split_rounds = 0;
         for _ in 0..rounds {
-            let is_split = chooser.begin_round(decoding_count, MAX_ROWS_PER_CALL);
+            let is_split = chooser.begin_round(decoding_count, MAX_ROWS_PER_CALL, true);
             split_rounds += is_split as usize;
             let seconds = if is_split {
                 split_seconds
@@ -290,7 +318,7 @@ mod tests {
         let mut chooser = CallChooser::new();
         // A run of full calls, then a run of split calls.
         for round in 0..2 * ROUNDS_PER_RUN {
-            let is_split = chooser.begin_round(4, MAX_ROWS_PER_CALL);
+            let is_split = chooser.begin_round(4, MAX_ROWS_PER_CALL, true);
             assert_eq!(is_split, round >= ROUNDS_PER_RUN, "round {round}");
             assert_eq!(chooser.is_split(), is_split, "round {round}");
             record(
@@ -316,10 +344,13 @@ mod tests {
         // Split calls run. Full calls become faster during a run of split
         // calls. But the run keeps split calls to its end.
         for round in 0..ROUNDS_PER_RUN {
-            assert!(chooser.begin_round(4, MAX_ROWS_PER_CALL), "round {round}");
+            assert!(
+                chooser.begin_round(4, MAX_ROWS_PER_CALL, true),
+                "round {round}"
+            );
             record(&mut chooser, 4, true, 1.0, 4);
         }
-        assert!(!chooser.begin_round(4, MAX_ROWS_PER_CALL));
+        assert!(!chooser.begin_round(4, MAX_ROWS_PER_CALL, true));
     }
 
     #[test]
@@ -331,7 +362,7 @@ mod tests {
         let rounds = 8 * CYCLE;
         let mut split_rounds = 0;
         for _ in 0..rounds {
-            let is_split = chooser.begin_round(7, MAX_ROWS_PER_CALL);
+            let is_split = chooser.begin_round(7, MAX_ROWS_PER_CALL, true);
             split_rounds += is_split as usize;
             if is_split {
                 record(&mut chooser, 7, true, 0.30, 7);
@@ -393,7 +424,7 @@ mod tests {
             } else {
                 (7, 0.10, 0.20)
             };
-            let is_split = chooser.begin_round(count, MAX_ROWS_PER_CALL);
+            let is_split = chooser.begin_round(count, MAX_ROWS_PER_CALL, true);
             split_rounds[round % 2] += is_split as usize;
             let seconds = if is_split {
                 split_seconds
@@ -418,5 +449,20 @@ mod tests {
         assert_eq!(run_rounds(&mut chooser, 3 * CYCLE, 12, 0.10, 0.05), 0);
         assert_eq!(run_rounds(&mut chooser, 3 * CYCLE, 1, 0.10, 0.05), 0);
         assert!(chooser.figures.is_empty());
+    }
+
+    #[test]
+    fn resident_models_stay_on_full_calls_without_split_exploration() {
+        let mut chooser = CallChooser::new();
+        for _ in 0..4 * CYCLE {
+            assert!(!chooser.begin_round(4, MAX_ROWS_PER_CALL, false));
+            record(&mut chooser, 4, false, 0.02, 4);
+        }
+        assert!(chooser.figures.is_empty());
+        // Once SSD reads appear, exploration starts normally; when SSD reads
+        // stop again, the chooser immediately returns to full calls.
+        assert!(run_rounds(&mut chooser, 2 * CYCLE, 4, 0.08, 0.05) > CYCLE);
+        assert!(!chooser.begin_round(4, MAX_ROWS_PER_CALL, false));
+        assert!(!chooser.is_split());
     }
 }
