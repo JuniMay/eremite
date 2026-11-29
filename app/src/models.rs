@@ -860,6 +860,10 @@ fn render_tree<V: 'static>(
 ) -> impl IntoElement + use<V> {
     let look = lay_out_tree(status);
     let tree_scroll = keep_scroll_handle("session-tree", cx);
+    let zoom = zoom.unwrap_or(1.0);
+    // The room for the positions that the scroller had in the last frame:
+    // less its gutter and the labels' room.
+    let room = find_tree_room(&tree_scroll);
     let span = look.span as f32;
     let row_middle = |row: usize| TREE_PAD + (row as f32 + 0.5) * TREE_ROW_HEIGHT;
     let run_targets: Vec<Stateful<Div>> = look
@@ -878,17 +882,21 @@ fn render_tree<V: 'static>(
                 .on_hover(show_on_hover(describe_run(status, run)))
         })
         .collect();
+    // The positions as the last frame drew them, as wide as the zoom makes
+    // them, so that a tick on a run's curve takes the curve's height.
+    let drawn = Bounds::new(point(px(0.0), px(0.0)), size(px(room * zoom), px(0.0)));
     let tick_targets = look
         .ticks
         .iter()
         .enumerate()
         .map(|(index, &(position, row, kind))| {
+            let middle = place_tick(&look, (position, row), drawn);
             div()
                 .id(("tick", index))
                 .absolute()
                 .left(relative(position as f32 / span))
                 .ml(px(-TICK_HOVER_WIDTH / 2.0))
-                .top(px(row_middle(row) - TICK_SIZE.1 / 2.0))
+                .top(middle.y - px(TICK_SIZE.1 / 2.0))
                 .w(px(TICK_HOVER_WIDTH))
                 .h(px(TICK_SIZE.1))
                 .block_mouse_except_scroll()
@@ -964,7 +972,6 @@ fn render_tree<V: 'static>(
         })
         .collect();
     let height = 2.0 * TREE_PAD + look.rows as f32 * TREE_ROW_HEIGHT;
-    let zoom = zoom.unwrap_or(1.0);
     let step = AxisStep::default();
     let (painted, grid_step, grid_scroll) = (look.clone(), step.clone(), tree_scroll.clone());
     let positions = div()
@@ -988,10 +995,7 @@ fn render_tree<V: 'static>(
         .children(run_targets)
         .children(tick_targets)
         .children(labels);
-    // Zoomed in, the positions take the room times the zoom: the room that
-    // the scroller had in the last frame, less its gutter and the labels'
-    // room.
-    let room = find_tree_room(&tree_scroll);
+    // Zoomed in, the positions take the room times the zoom.
     let content = div().relative().h(px(height));
     let content = if zoom > 1.0 && room > 0.0 {
         content.w(px(TREE_LEFT + room * zoom + LABEL_ROOM))
@@ -1123,18 +1127,10 @@ fn paint_tree(
     }
     for run in &look.runs {
         let (start, end, row_y) = (x(run.start), x(run.end), y(run.row));
-        // The run leaves its parent's row on a curve: its start, its two
-        // control points, and where it meets the run's row.
-        let curve = run.parent_row.filter(|&row| row != run.row).map(|row| {
-            let length = px(CURVE_LENGTH.min(f32::from(end - start) * CURVE_SHARE));
-            let parent_y = y(row);
-            [
-                point(start, parent_y),
-                point(start + length / 2.0, parent_y),
-                point(start + length / 2.0, row_y),
-                point(start + length, row_y),
-            ]
-        });
+        let curve = run
+            .parent_row
+            .filter(|&row| row != run.row)
+            .map(|row| lay_out_curve((start, end), (y(row), row_y)));
         if run.is_on_ssd_only {
             // Dots of one size along the curve and the flat part, so that the
             // run reads as a light line round the bend too, however many
@@ -1187,7 +1183,8 @@ fn paint_tree(
     let (width, height) = (px(TICK_SIZE.0), px(TICK_SIZE.1));
     let halo = px(TICK_HALO);
     for &(position, row, _) in &look.ticks {
-        let corner = point(x(position) - width / 2.0, y(row) - height / 2.0);
+        let middle = place_tick(look, (position, row), bounds);
+        let corner = point(middle.x - width / 2.0, middle.y - height / 2.0);
         let around = Bounds::new(
             point(corner.x - halo, corner.y - halo),
             size(width + halo * 2.0, height + halo * 2.0),
@@ -1196,6 +1193,72 @@ fn paint_tree(
         let tick = Bounds::new(corner, size(width, height));
         window.paint_quad(fill(tick, rgb(theme::INK)).corner_radii(width / 2.0));
     }
+}
+
+/// Returns the curve on which a run that the tree draws from `start` to `end`
+/// across leaves its parent's row, at height `parent_y`, for its own row, at
+/// height `row_y`: the curve's start, its two control points, and where it
+/// meets the run's row. It takes CURVE_SHARE of the run at most, and
+/// CURVE_LENGTH at most.
+fn lay_out_curve(
+    (start, end): (Pixels, Pixels),
+    (parent_y, row_y): (Pixels, Pixels),
+) -> [Point<Pixels>; 4] {
+    let length = px(CURVE_LENGTH.min(f32::from(end - start) * CURVE_SHARE));
+    [
+        point(start, parent_y),
+        point(start + length / 2.0, parent_y),
+        point(start + length / 2.0, row_y),
+        point(start + length, row_y),
+    ]
+}
+
+/// Returns the height at `x` of `path`, points from left to right: on the
+/// line between the two points around `x`, or at the nearest end past them.
+fn find_height_at(path: &[Point<Pixels>], x: Pixels) -> Pixels {
+    let after = path.iter().position(|at| at.x >= x).unwrap_or(path.len());
+    match (
+        after.checked_sub(1).map(|before| path[before]),
+        path.get(after).copied(),
+    ) {
+        (Some(from), Some(to)) if to.x > from.x => {
+            from.y + (to.y - from.y) * ((x - from.x) / (to.x - from.x))
+        }
+        (_, Some(at)) | (Some(at), None) => at.y,
+        (None, None) => px(0.0),
+    }
+}
+
+/// Returns the middle of the tick of a snapshot at `position` on row `row` of
+/// the tree of `look`, drawn in `bounds`, the room of its positions: on the
+/// row, or on the curve where the run that holds `position` still leaves its
+/// parent's row there.
+fn place_tick(
+    look: &TreeLook,
+    (position, row): (u64, usize),
+    bounds: Bounds<Pixels>,
+) -> Point<Pixels> {
+    let x =
+        |position: u64| bounds.origin.x + bounds.size.width * (position as f32 / look.span as f32);
+    let y = |row: usize| bounds.origin.y + px(TREE_PAD + (row as f32 + 0.5) * TREE_ROW_HEIGHT);
+    let at = point(x(position), y(row));
+    let run = look
+        .runs
+        .iter()
+        .find(|run| run.row == row && run.start < position && position <= run.end);
+    let Some((run, parent_row)) =
+        run.and_then(|run| Some((run, run.parent_row.filter(|&parent| parent != run.row)?)))
+    else {
+        return at;
+    };
+    let curve = lay_out_curve((x(run.start), x(run.end)), (y(parent_row), y(run.row)));
+    if at.x >= curve[3].x {
+        return at;
+    }
+    point(
+        at.x,
+        find_height_at(&sample_curve(curve, CURVE_SAMPLES), at.x),
+    )
 }
 
 /// Samples `count` + 1 points along the curve from `curve[0]` to `curve[3]`
@@ -1445,6 +1508,41 @@ mod tests {
             describe_run(&status, &look.runs[0]),
             "Session 5: tokens 2 to 604"
         );
+    }
+
+    /// A snapshot on the bend where a run leaves its parent's row stands on
+    /// the bend, between the two rows; one farther on stands on the run's row.
+    #[test]
+    fn a_snapshot_on_a_bend_stands_on_the_bend() {
+        let status: ModelStatus = serde_json::from_str(
+            r#"{"sessions": [
+                {"session": 1, "place": "memory", "tokens": 1000, "shared_with_next": 400,
+                 "idle_seconds": 5, "bytes": 1048576},
+                {"session": 2, "place": "memory", "tokens": 1000, "shared_with_next": 0,
+                 "idle_seconds": 9, "bytes": 1048576,
+                 "snapshots": [{"position": 410, "kind": "branch"},
+                               {"position": 900, "kind": "prompt_end"}]}]}"#,
+        )
+        .expect("the worker's form");
+        let look = lay_out_tree(&status);
+        // A point a position, 1,000 positions across 1,000 points.
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1000.0), px(400.0)));
+        let bent = look
+            .runs
+            .iter()
+            .find(|run| run.parent_row.is_some_and(|parent| parent != run.row))
+            .expect("a run that leaves its parent's row");
+        let row_y = |row: usize| px(TREE_PAD + (row as f32 + 0.5) * TREE_ROW_HEIGHT);
+        let (parent_y, own_y) = (row_y(bent.parent_row.unwrap()), row_y(bent.row));
+        let on_bend = place_tick(&look, (410, bent.row), bounds);
+        let between = (parent_y.min(own_y), parent_y.max(own_y));
+        assert!(
+            between.0 < on_bend.y && on_bend.y < between.1,
+            "the tick at 410 stands at {:?}, off the bend between {:?}",
+            on_bend.y,
+            between
+        );
+        assert_eq!(place_tick(&look, (900, bent.row), bounds).y, own_y);
     }
 
     /// The height of the tests' tree: room for a few rows and the axis.

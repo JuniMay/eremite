@@ -272,7 +272,8 @@ the terminal UI's tree (`status-view/`):
 - A run that parts from its parent's row leaves it on a curve, and a ring
   marks where runs part. A tick marks each snapshot of a session's state,
   where a prompt can resume: at each prompt's end, at each generation's end,
-  and at each branch point, on the run that holds its position.
+  and at each branch point, on the run that holds its position, and on its
+  curve where the run still leaves its parent's row there.
 - A label at each session's end gives its number, "on the SSD" for a session
   on the SSD only, and its GiB, in memory or on the SSD. While a request runs
   in the session, the label starts with a dot in the accent, and resting the
