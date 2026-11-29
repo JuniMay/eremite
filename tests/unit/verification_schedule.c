@@ -23,7 +23,7 @@ static void spy_buffer(GpuCommandBuffer *c, int index, const Buf *b,
 static void spy_bytes(GpuCommandBuffer *c, int index, const void *bytes,
                       size_t size) {
   (void)c, (void)size;
-  if (index == 4 && kernel == 101)
+  if (index == 4 && (kernel == 101 || kernel == 103 || kernel == 104))
     row_counts[dispatches] = ((const uint32_t *)bytes)[6];
 }
 
@@ -56,24 +56,33 @@ int main(void) {
         "wide verification retains overwritten local history");
   K_mvm_bf16 = 101;
   K_mm_bf16 = 102;
+  K_mvm_fp8 = 103;
+  K_mvm_fp8_8 = 104;
   Lin weights = {.n = EXPERTS, .k = DIM};
   Buf input = {0}, output = {0};
   Prod p = {&weights, &output, 128, EXPERTS};
   GpuCommandBuffer c = {0};
   verifying = 1;
   products(&c, 1, &p, 16, &input, 64, DIM, 0);
-  check(dispatches == 3, "sixteen rows use three bounded vector batches");
-  check(row_counts[0] == 6 && row_counts[1] == 6 && row_counts[2] == 4,
-        "batch row counts are six, six and four");
-  check(kernels[0] == 101 && kernels[1] == 101 && kernels[2] == 101,
+  check(dispatches == 2, "sixteen rows use two bounded vector batches");
+  check(row_counts[0] == 8 && row_counts[1] == 8,
+        "batch row counts are eight and eight");
+  check(kernels[0] == 101 && kernels[1] == 101,
         "all segments use the vector kernel");
-  check(input_offsets[0] == 64 && input_offsets[1] == 64 + 6u * DIM * 4 &&
-            input_offsets[2] == 64 + 12u * DIM * 4,
+  check(input_offsets[0] == 64 && input_offsets[1] == 64 + 8u * DIM * 4,
         "segments read their own input rows");
-  check(output_offsets[0] == 128 &&
-            output_offsets[1] == 128 + 6u * EXPERTS * 4 &&
-            output_offsets[2] == 128 + 12u * EXPERTS * 4,
+  check(output_offsets[0] == 128 && output_offsets[1] == 128 + 8u * EXPERTS * 4,
         "segments write their own output rows");
+  // FP8 wide verification of 11 rows dispatches 8 rows on mvm_fp8_8 then 3 rows
+  // on mvm_fp8.
+  dispatches = 0;
+  weights.s.obj = &weights;
+  products(&c, 1, &p, 11, &input, 64, DIM, 1);
+  check(dispatches == 2 && row_counts[0] == 8 && row_counts[1] == 3 &&
+            kernels[0] == 104 && kernels[1] == 103,
+        "FP8 wide verification splits 11 rows into mvm_fp8_8 (8) and mvm_fp8 "
+        "(3)");
+  weights.s.obj = NULL;
   dispatches = 0;
   verifying = 0;
   products(&c, 1, &p, 16, &input, 64, DIM, 0);

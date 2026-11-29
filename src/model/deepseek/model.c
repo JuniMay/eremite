@@ -253,7 +253,7 @@ static constexpr int PRUNE_ROWS = 2048;
 static constexpr int BULK_ROWS = 4096;
 // The most rows the one-row kernels' multi-row forms (products, the head)
 // take at once.
-static constexpr int KERNEL_ROWS = 6;
+static constexpr int KERNEL_ROWS = 8;
 // The first of the layers whose attention input the draft reads.
 static constexpr int TARGET = 37;
 // A layer's window keys are a ring of RING rows (row p % RING), and a KV
@@ -332,16 +332,17 @@ static Buf ASC, AMAX, APART;
 static Buf PARTS;  // decoded rows' experts' down products, row r's at 8 DIM r,
                    // of expert e at 8 i + e
 
-static int K_mm_fp8, K_mm_bf16, K_mv_fp8, K_mv_bf16, K_mvm_fp8, K_mvm_bf16,
-    K_mv_fp8_3, K_mv_bf16_3, K_mvm_fp8_3, K_mvm_bf16_3, K_moe_up, K_moe_down,
-    K_moe_up_m, K_moe_down_m, K_gg_gather, K_act_quant_h, K_gather_mxfp4,
-    K_act_quant_mxfp4, K_moe_combine, K_moe_parts, K_act_quant, K_embed,
-    K_rmsnorm, K_hc_mix, K_hc_pre_norm, K_hc_post, K_swiglu, K_kv_window,
-    K_compress, K_index_key, K_index_score, K_index_topk, K_attend_scores,
-    K_attend_values, K_attend_combine, K_attn_out, K_route, K_engram_rows,
-    K_engram_gate, K_copy_rows, K_copy_keys, K_attend_m, K_hc_mean, K_markov,
-    K_argmax, K_cand_topk, K_x_bf16, K_q_rope, K_vit_bias, K_vit_norm,
-    K_vit_rope, K_vit_heads, K_vit_attn, K_vit_swiglu, K_vit_add, K_vit_unfold;
+static int K_mm_fp8, K_mm_bf16, K_mv_fp8, K_mv_bf16, K_mvm_fp8, K_mvm_fp8_8,
+    K_mvm_bf16, K_mv_fp8_3, K_mv_bf16_3, K_mvm_fp8_3, K_mvm_fp8_8_3,
+    K_mvm_bf16_3, K_moe_up, K_moe_down, K_moe_up_m, K_moe_down_m, K_gg_gather,
+    K_act_quant_h, K_gather_mxfp4, K_act_quant_mxfp4, K_moe_combine,
+    K_moe_parts, K_act_quant, K_embed, K_rmsnorm, K_hc_mix, K_hc_pre_norm,
+    K_hc_post, K_swiglu, K_kv_window, K_compress, K_index_key, K_index_score,
+    K_index_topk, K_attend_scores, K_attend_values, K_attend_combine,
+    K_attn_out, K_route, K_engram_rows, K_engram_gate, K_copy_rows, K_copy_keys,
+    K_attend_m, K_hc_mean, K_markov, K_argmax, K_cand_topk, K_x_bf16, K_q_rope,
+    K_vit_bias, K_vit_norm, K_vit_rope, K_vit_heads, K_vit_attn, K_vit_swiglu,
+    K_vit_add, K_vit_unfold;
 
 static uint64_t dense_bytes;
 // The least memory that a full prompt pass needs, as the last load noted it.
@@ -460,7 +461,7 @@ static ExpertStoreCounts *expert_stats(void) {
 
 static Buf head_q6;  // the GGUF file's output head in Q6_K, if it has one: used
                      // instead of the checkpoint's
-static int K_gg_head1, K_gg_head6;
+static int K_gg_head1, K_gg_head4, K_gg_head8;
 // A prompt batch's pairs' rows of XQ and MH, in pair order. Native MXFP4
 // keeps half values multiplied by 128; GGUF keeps unscaled half values.
 static Buf XH, MHH;
@@ -525,8 +526,9 @@ static void gguf_experts(const char *path) {
     weight_group_remove(core_weights, &head.w);
     weight_group_add_tensor(core_weights, &head_q6,
                             (Tensor){.fd = h.fd, .off = h.off, .size = len}, 1);
-    K_gg_head1 = gpu_find_kernel(gpu, "gg_head1"),
-    K_gg_head6 = gpu_find_kernel(gpu, "gg_head6");
+    K_gg_head1 = gpu_find_kernel(gpu, "gg_head1");
+    K_gg_head4 = gpu_find_kernel(gpu, "gg_head4");
+    K_gg_head8 = gpu_find_kernel(gpu, "gg_head8");
   }
   gguf_files_free(files);
 }
@@ -833,8 +835,8 @@ static void prepare_weights(const char *dir, const Options *options) {
     die("--ced takes off or 128 to 1048576 replay tokens");
   engram_init(&ngram, dir);
 #define K(name) K_##name = gpu_find_kernel(gpu, #name)
-  K(mm_fp8), K(mm_bf16), K(mv_fp8), K(mv_bf16), K(mvm_fp8), K(mvm_bf16),
-      K(mv_fp8_3), K(mv_bf16_3), K(mvm_fp8_3);
+  K(mm_fp8), K(mm_bf16), K(mv_fp8), K(mv_bf16), K(mvm_fp8), K(mvm_fp8_8),
+      K(mvm_bf16), K(mv_fp8_3), K(mv_bf16_3), K(mvm_fp8_3), K(mvm_fp8_8_3);
   K(mvm_bf16_3), K(moe_up), K(moe_down), K(moe_up_m), K(moe_down_m),
       K(gg_gather), K(act_quant_h);
   K(gather_mxfp4), K(act_quant_mxfp4);
@@ -1064,18 +1066,21 @@ static void products(GpuCommandBuffer *c, int count, const Prod *p, int m,
   uint32_t rows[3][2],
       width = 0;  // each product's rows and output stride, and the grid's width
   int fp8 = p[0].w->s.obj != 0, one = count == 1;
-  gpu_select_kernel(c, m == 1 ? fp8   ? one ? K_mv_fp8 : K_mv_fp8_3
-                                : one ? K_mv_bf16
-                                      : K_mv_bf16_3
-                       : fp8  ? one ? K_mvm_fp8 : K_mvm_fp8_3
-                       : one  ? K_mvm_bf16
-                              : K_mvm_bf16_3);
+  int fp8_wide = fp8 && m > 4;
+  gpu_select_kernel(c, m == 1     ? fp8   ? one ? K_mv_fp8 : K_mv_fp8_3
+                                    : one ? K_mv_bf16
+                                          : K_mv_bf16_3
+                       : fp8_wide ? one ? K_mvm_fp8_8 : K_mvm_fp8_8_3
+                       : fp8      ? one ? K_mvm_fp8 : K_mvm_fp8_3
+                       : one      ? K_mvm_bf16
+                                  : K_mvm_bf16_3);
+  uint32_t rows_per_tg = fp8_wide ? 16u : 32u;
   for (int j = 0; j < count; j++) {  // weights, scales, outputs: buffers 0, 1,
                                      // 3, then 5 to 7 and 8 to 10
     if (mv_params(p[j].w, round).split != q.mv.split)
       die("products of different splits");
     rows[j][0] = p[j].w->n, rows[j][1] = p[j].ldy;
-    uint32_t tgs = (p[j].w->n * q.mv.split + 31) / 32;
+    uint32_t tgs = (p[j].w->n * q.mv.split + rows_per_tg - 1u) / rows_per_tg;
     width = tgs > width ? tgs : width;
     gpu_bind_buffer(c, j ? 3 * j + 2 : 0, &p[j].w->w, 0);
     if (fp8) gpu_bind_buffer(c, j ? 3 * j + 3 : 1, &p[j].w->s, 0);
@@ -1140,7 +1145,9 @@ static void head_out(GpuCommandBuffer *c, int m, const Buf *y) {
   }
   for (int first = 0; first < m; first += KERNEL_ROWS) {
     uint32_t n = m - first < KERNEL_ROWS ? m - first : KERNEL_ROWS;
-    gpu_select_kernel(c, n == 1 ? K_gg_head1 : K_gg_head6);
+    gpu_select_kernel(c, n == 1   ? K_gg_head1
+                         : n <= 4 ? K_gg_head4
+                                  : K_gg_head8);
     gpu_bind_buffer(c, 0, &head_q6, 0),
         gpu_bind_buffer(c, 1, &X, (size_t)first * DIM * 4);
     gpu_bind_buffer(c, 2, y, (size_t)first * VOCAB * 4),

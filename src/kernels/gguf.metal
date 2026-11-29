@@ -111,28 +111,33 @@ inline void dq32(device const block_iq3_xxs *b, uint ib, Tab tab, thread float4 
 inline void dq32(device const block_iq1_s *b, uint ib, Tab tab, thread float4 *v) {
   device const ushort *q = (device const ushort *)(b->qs + 4 * ib);
   uint qs = q[0] | uint(q[1]) << 16, qh = b->qh[ib];
-  float dl = float(b->d) * (2 * ((qh >> 12) & 7) + 1), ml = dl * (qh & 0x8000 ? -1.125f : -0.875f);
+  float dl = float(b->d) * (2 * ((qh >> 12) & 7) + 1), dl24 = dl * 0x1p24f;
+  float ml = dl * (qh & 0x8000 ? -1.125f : -0.875f);
   threadgroup const uint *grid = (threadgroup const uint *)tab;
   for (uint l = 0; l < 4; l++) {  // grid nibbles: values 0..3 low, 4..7 high, each value + 1
     uint g = grid[((qs >> 8 * l) & 255) | (((qh >> 3 * l) & 7) << 8)];
-    v[2 * l] = sub4(g, 0, 0x000f000fu) * (dl * 0x1p24f) + ml;
-    v[2 * l + 1] = sub4(g, 4, 0x000f000fu) * (dl * 0x1p24f) + ml;
+    v[2 * l] = sub4(g, 0, 0x000f000fu) * dl24 + ml;
+    v[2 * l + 1] = sub4(g, 4, 0x000f000fu) * dl24 + ml;
   }
 }
 // IQ1_M has no scale field: the FP16 scale is the top nibbles of the four
 // scale words, whose low 12 bits hold the 3-bit scales of each 16 values.
 // Each 8 values take a nibble of qh: index bits 8 to 10, then the offset's sign.
 inline void dq32(device const block_iq1_m *b, uint ib, Tab tab, thread float4 *v) {
-  device const ushort *sc = (device const ushort *)b->scales, *q = (device const ushort *)(b->qs + 4 * ib);
-  half d = as_type<half>(ushort((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000)));
-  uint s = sc[ib / 2] >> 6 * (ib % 2), qs = q[0] | uint(q[1]) << 16, qh = ((device const ushort *)b->qh)[ib];
-  float dl[2] = {float(d) * (2 * (s & 7) + 1), float(d) * (2 * ((s >> 3) & 7) + 1)};
+  ushort4 sc = *(device const ushort4 *)b->scales;
+  uint qs = *(device const uint *)(b->qs + 4 * ib);
+  uint qh = ((device const ushort *)b->qh)[ib];
+  half d = as_type<half>(ushort((sc.x >> 12) | ((sc.y >> 8) & 0x00f0) | ((sc.z >> 4) & 0x0f00) | (sc.w & 0xf000)));
+  uint sw = (ib < 2 ? sc.x : ib < 4 ? sc.y : ib < 6 ? sc.z : sc.w) >> 6 * (ib & 1);
+  float df = float(d);
+  float dl[2] = {df * (2 * (sw & 7) + 1), df * (2 * ((sw >> 3) & 7) + 1)};
   threadgroup const uint *grid = (threadgroup const uint *)tab;
   for (uint l = 0; l < 4; l++) {
     uint h = qh >> 4 * l, g = grid[((qs >> 8 * l) & 255) | ((h & 7) << 8)];
-    float ml = dl[l / 2] * (h & 8 ? -1.125f : -0.875f);
-    v[2 * l] = sub4(g, 0, 0x000f000fu) * (dl[l / 2] * 0x1p24f) + ml;
-    v[2 * l + 1] = sub4(g, 4, 0x000f000fu) * (dl[l / 2] * 0x1p24f) + ml;
+    float dlv = dl[l / 2];
+    float ml = dlv * (h & 8 ? -1.125f : -0.875f);
+    v[2 * l] = sub4(g, 0, 0x000f000fu) * (dlv * 0x1p24f) + ml;
+    v[2 * l + 1] = sub4(g, 4, 0x000f000fu) * (dlv * 0x1p24f) + ml;
   }
 }
 inline void dq32(device const block_q2_K *b, uint ib, Tab tab, thread float4 *v) {
@@ -166,6 +171,111 @@ inline void dq32(device const block_iq2_s_b *b, uint ib, Tab tab, thread float4 
 template <typename B> struct Tiled { typedef B type; };
 template <> struct Tiled<block_iq2_s> { typedef block_iq2_s_b type; };
 
+// Streaming dot product of sub-block ib against 8 float4 inputs without
+// materializing all 32 dequantized floats in registers simultaneously.
+inline float dq32_dot(device const block_iq2_xxs *b, uint ib, Tab tab, thread const float4 *xc) {
+  device const ushort *q = b->qs + 4 * ib;
+  uint g = q[0] | uint(q[1]) << 16, s = q[2] | uint(q[3]) << 16;
+  float db = float(b->d) * (0.5f + (s >> 28)) * 0.25f, acc = 0;
+#pragma unroll
+  for (uint l = 0; l < 4; l++) {
+    uint4 w = tab[(g >> 8 * l) & 255] ^ tab[256 + ((s >> 7 * l) & 127)];
+    acc += dot(half4x(w.xy) * db, xc[2 * l]);
+    acc += dot(half4x(w.zw) * db, xc[2 * l + 1]);
+  }
+  return acc;
+}
+inline float dq32_dot(device const block_iq2_xs *b, uint ib, Tab tab, thread const float4 *xc) {
+  uint sc = b->scales[ib];
+  float d = float(b->d) * 0.25f, db0 = d * (0.5f + (sc & 15)), db1 = d * (0.5f + (sc >> 4)), acc = 0;
+#pragma unroll
+  for (uint l = 0; l < 4; l++) {
+    uint q = b->qs[4 * ib + l];
+    uint4 w = tab[q & 511] ^ tab[512 + (q >> 9)];
+    float db = l < 2 ? db0 : db1;
+    acc += dot(half4x(w.xy) * db, xc[2 * l]);
+    acc += dot(half4x(w.zw) * db, xc[2 * l + 1]);
+  }
+  return acc;
+}
+inline float dq32_dot(device const block_iq2_s *b, uint ib, Tab tab, thread const float4 *xc) {
+  device const ushort *q = (device const ushort *)(b->qs + 4 * ib), *p = (device const ushort *)(b->qs + 32 + 4 * ib);
+  uint g = q[0] | uint(q[1]) << 16, sg = p[0] | uint(p[1]) << 16, sc = b->scales[ib], qh = b->qh[ib];
+  float d = float(b->d) * 0.25f, db0 = d * (0.5f + (sc & 15)), db1 = d * (0.5f + (sc >> 4)), acc = 0;
+#pragma unroll
+  for (uint l = 0; l < 4; l++) {
+    uint4 w = tab[((g >> 8 * l) & 255) | ((qh << (8 - 2 * l)) & 0x300)] ^ tab[1024 + ((sg >> 8 * l) & 255)];
+    float db = l < 2 ? db0 : db1;
+    acc += dot(half4x(w.xy) * db, xc[2 * l]);
+    acc += dot(half4x(w.zw) * db, xc[2 * l + 1]);
+  }
+  return acc;
+}
+inline float dq32_dot(device const block_iq3_xxs *b, uint ib, Tab tab, thread const float4 *xc) {
+  device const ushort *q = (device const ushort *)(b->qs + 8 * ib), *p = (device const ushort *)(b->qs + 64 + 4 * ib);
+  uint g0 = q[0] | uint(q[1]) << 16, g1 = q[2] | uint(q[3]) << 16, s = p[0] | uint(p[1]) << 16;
+  float db = float(b->d) * (0.5f + (s >> 28)) * 0.5f, acc = 0;
+  threadgroup const uint2 *grid = (threadgroup const uint2 *)tab;
+#pragma unroll
+  for (uint l = 0; l < 4; l++) {
+    uint k = (l < 2 ? g0 : g1) >> 16 * (l & 1);
+    uint4 w = uint4(grid[k & 255], grid[(k >> 8) & 255]) ^ tab[128 + ((s >> 7 * l) & 127)];
+    acc += dot(half4x(w.xy) * db, xc[2 * l]);
+    acc += dot(half4x(w.zw) * db, xc[2 * l + 1]);
+  }
+  return acc;
+}
+inline float dq32_dot(device const block_iq1_s *b, uint ib, Tab tab, thread const float4 *xc) {
+  device const ushort *q = (device const ushort *)(b->qs + 4 * ib);
+  uint qs = q[0] | uint(q[1]) << 16, qh = b->qh[ib];
+  float dl = float(b->d) * (2 * ((qh >> 12) & 7) + 1), dl24 = dl * 0x1p24f;
+  float ml = dl * (qh & 0x8000 ? -1.125f : -0.875f), acc = 0;
+  threadgroup const uint *grid = (threadgroup const uint *)tab;
+#pragma unroll
+  for (uint l = 0; l < 4; l++) {
+    uint g = grid[((qs >> 8 * l) & 255) | (((qh >> 3 * l) & 7) << 8)];
+    acc += dot(sub4(g, 0, 0x000f000fu) * dl24 + ml, xc[2 * l]);
+    acc += dot(sub4(g, 4, 0x000f000fu) * dl24 + ml, xc[2 * l + 1]);
+  }
+  return acc;
+}
+inline float dq32_dot(device const block_iq1_m *b, uint ib, Tab tab, thread const float4 *xc) {
+  ushort4 sc = *(device const ushort4 *)b->scales;
+  uint qs = *(device const uint *)(b->qs + 4 * ib);
+  uint qh = ((device const ushort *)b->qh)[ib];
+  half d = as_type<half>(ushort((sc.x >> 12) | ((sc.y >> 8) & 0x00f0) | ((sc.z >> 4) & 0x0f00) | (sc.w & 0xf000)));
+  uint sw = (ib < 2 ? sc.x : ib < 4 ? sc.y : ib < 6 ? sc.z : sc.w) >> 6 * (ib & 1);
+  float df = float(d);
+  float dl0 = df * (2 * (sw & 7) + 1), dl1 = df * (2 * ((sw >> 3) & 7) + 1);
+  float dl0_24 = dl0 * 0x1p24f, dl1_24 = dl1 * 0x1p24f, acc = 0;
+  threadgroup const uint *grid = (threadgroup const uint *)tab;
+#pragma unroll
+  for (uint l = 0; l < 4; l++) {
+    uint h = qh >> 4 * l, g = grid[((qs >> 8 * l) & 255) | ((h & 7) << 8)];
+    float dl = l < 2 ? dl0 : dl1;
+    float dl24 = l < 2 ? dl0_24 : dl1_24;
+    float ml = dl * (h & 8 ? -1.125f : -0.875f);
+    acc += dot(sub4(g, 0, 0x000f000fu) * dl24 + ml, xc[2 * l]);
+    acc += dot(sub4(g, 4, 0x000f000fu) * dl24 + ml, xc[2 * l + 1]);
+  }
+  return acc;
+}
+inline float dq32_dot(device const block_q2_K *b, uint ib, Tab tab, thread const float4 *xc) {
+  (void)tab;
+  uint n = ib / 4, j = ib % 4;
+  float d = float(b->d), m = float(b->dmin), acc = 0;
+  device const uint *qs = (device const uint *)(b->qs + 32 * n);
+#pragma unroll
+  for (uint h = 0; h < 2; h++) {
+    uint sc = b->scales[8 * n + 2 * j + h];
+    float dl24 = (d * (sc & 15)) * 0x1p24f, ml = m * (sc >> 4);
+#pragma unroll
+    for (uint i = 0; i < 4; i++)
+      acc += dot(sub4(qs[4 * h + i], 2 * j, 0x00030003u) * dl24 - ml, xc[4 * h + i]);
+  }
+  return acc;
+}
+
 // Decoding, as moe_up: a threadgroup takes 32 rows of an expert's w1 and w3,
 // a simdgroup 4 of them, its lanes every 32nd sub-block.
 template <typename B>
@@ -175,23 +285,21 @@ kernel void gg_up(constant Expert *ex [[buffer(0)]], device const float *x [[buf
   threadgroup uint4 tab[Code<B>::tab];
   threadgroup float block[32];
   if (!ex[tg.y].p[0]) return;  // a null entry (see resolve)
-  tables<B>(tab, t, 256);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (Code<B>::tab > 1) {
+    tables<B>(tab, t, 256);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   uint row = (tg.x * 8 + sg) * 4, e = tg.y;
   constexpr uint NB = 5120 / 256;
   device const B *w1 = (device const B *)ex[e].p[0] + row * NB, *w3 = (device const B *)ex[e].p[1] + row * NB;
   device const float4 *xv = (device const float4 *)x;
   float4 a = 0, b = 0;
   for (uint c = lane; c < NB * 8; c += 32) {
-    float4 xc[8], v[8];
+    float4 xc[8];
     for (uint i = 0; i < 8; i++) xc[i] = xv[8 * c + i];
     for (uint r = 0; r < 4; r++) {
-      float s1 = 0, s3 = 0;
-      dq32(w1 + r * NB + c / 8, c % 8, tab, v);
-      for (uint i = 0; i < 8; i++) s1 += dot(v[i], xc[i]);
-      dq32(w3 + r * NB + c / 8, c % 8, tab, v);
-      for (uint i = 0; i < 8; i++) s3 += dot(v[i], xc[i]);
-      a[r] += s1, b[r] += s3;
+      a[r] += dq32_dot(w1 + r * NB + c / 8, c % 8, tab, xc);
+      b[r] += dq32_dot(w3 + r * NB + c / 8, c % 8, tab, xc);
     }
   }
   a = float4(simd_sum(a.x), simd_sum(a.y), simd_sum(a.z), simd_sum(a.w));
@@ -219,28 +327,24 @@ kernel void gg_down(constant Expert *ex [[buffer(0)]], device const float *h [[b
   threadgroup uint4 tab[Code<B>::tab];
   threadgroup float4 part[2][8];
   if (!pm && !ex[0].p[0]) return;  // null entries (see resolve)
-  tables<B>(tab, t, 64 * n);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (Code<B>::tab > 1) {
+    tables<B>(tab, t, 64 * n);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   uint q = sg / n, e = sg % n;
   if (pm && !ex[e].p[0]) return;
   constexpr uint NB = 2304 / 256;
   device const B *w2 = (device const B *)ex[e].p[2] + (tg * 8 + q * 4) * NB;
   device const float4 *hv = (device const float4 *)(h + e * 2304);
-  float4 a = 0, hc[8], v[8];
+  float4 a = 0, hc[8];
   for (uint c = lane; c < 64; c += 32) {
     for (uint i = 0; i < 8; i++) hc[i] = hv[8 * c + i];
-    for (uint r = 0; r < 4; r++) {
-      float s = 0;
-      dq32(w2 + r * NB + c / 8, c % 8, tab, v);
-      for (uint i = 0; i < 8; i++) s += dot(v[i], hc[i]);
-      a[r] += s;
-    }
+    for (uint r = 0; r < 4; r++)
+      a[r] += dq32_dot(w2 + r * NB + c / 8, c % 8, tab, hc);
   }
   uint c = 64 + lane % 8;
   for (uint i = 0; i < 8; i++) hc[i] = hv[8 * c + i];
-  float s = 0;
-  dq32(w2 + lane / 8 * NB + c / 8, c % 8, tab, v);
-  for (uint i = 0; i < 8; i++) s += dot(v[i], hc[i]);
+  float s = dq32_dot(w2 + lane / 8 * NB + c / 8, c % 8, tab, hc);
   for (uint r = 0; r < 4; r++) {
     float o = simd_shuffle(s, 8 * r + lane % 8);
     if (lane < 8) a[r] += o;
@@ -408,14 +512,32 @@ typedef decltype(gg_down_m<block_q2_K>) gg_down_m_t;
 // summed as for one row. A simdgroup takes 4 rows of the head.
 struct block_q6_K { uchar ql[128]; uchar qh[64]; char scales[16]; half d; };
 inline void dq32(device const block_q6_K *b, uint ib, Tab tab, thread float4 *v) {
+  (void)tab;
   uint n = ib / 4, j = ib % 4, shl = 4 * (j / 2), shh = 2 * j;
   device const uchar *ql = b->ql + 64 * n + 32 * (j & 1), *qh = b->qh + 32 * n;
   float d = float(b->d);
+  float s0 = d * float(b->scales[8 * n + 2 * j]);
+  float s1 = d * float(b->scales[8 * n + 2 * j + 1]);
+#pragma unroll
   for (uint i = 0; i < 8; i++) {
     uint4 lo = uint4(*(device const packed_uchar4 *)(ql + 4 * i)), hi = uint4(*(device const packed_uchar4 *)(qh + 4 * i));
     uint4 q = ((lo >> shl) & 15u) | (((hi >> shh) & 3u) << 4);
-    v[i] = (float4(q) - 32.0f) * (d * float(b->scales[8 * n + i / 4 + 2 * j]));
+    v[i] = (float4(q) - 32.0f) * (i < 4 ? s0 : s1);
   }
+}
+inline float dq32_dot(device const block_q6_K *b, uint ib, thread const float4 *xc) {
+  uint n = ib / 4, j = ib % 4, shl = 4 * (j / 2), shh = 2 * j;
+  device const uchar *ql = b->ql + 64 * n + 32 * (j & 1), *qh = b->qh + 32 * n;
+  float d = float(b->d), acc = 0;
+  float s0 = d * float(b->scales[8 * n + 2 * j]);
+  float s1 = d * float(b->scales[8 * n + 2 * j + 1]);
+#pragma unroll
+  for (uint i = 0; i < 8; i++) {
+    uint4 lo = uint4(*(device const packed_uchar4 *)(ql + 4 * i)), hi = uint4(*(device const packed_uchar4 *)(qh + 4 * i));
+    uint4 q = ((lo >> shl) & 15u) | (((hi >> shh) & 3u) << 4);
+    acc += dot((float4(q) - 32.0f) * (i < 4 ? s0 : s1), xc[i]);
+  }
+  return acc;
 }
 template <uint MAXM>
 kernel void gg_head(device const block_q6_K *w [[buffer(0)]], device const float *x [[buffer(1)]], device float *y [[buffer(2)]],
@@ -424,19 +546,34 @@ kernel void gg_head(device const block_q6_K *w [[buffer(0)]], device const float
   constexpr uint NB = 5120 / 256, V = 129280;
   uint row = (tg * 8 + sg) * 4;
   float acc[MAXM][4] = {};
-  for (uint c = lane; c < NB * 8; c += 32)
-    for (uint r = 0; r < 4; r++) {
-      float4 v[8];
-      dq32(w + (row + r) * NB + c / 8, c % 8, nullptr, v);
-      for (uint j = 0; j < MAXM; j++)
-        if (j < m) {
-          device const float4 *xv = (device const float4 *)(x + j * 5120) + 8 * c;
-          float s = 0;
-          for (uint i = 0; i < 8; i++) s += dot(v[i], xv[i]);
-          acc[j][r] += s;
-        }
+  for (uint c = lane; c < NB * 8; c += 32) {
+    if (MAXM == 1) {
+      float4 xv0[8];
+      device const float4 *xp = (device const float4 *)x + 8 * c;
+#pragma unroll
+      for (uint i = 0; i < 8; i++) xv0[i] = xp[i];
+#pragma unroll
+      for (uint r = 0; r < 4; r++)
+        acc[0][r] += dq32_dot(w + (row + r) * NB + c / 8, c % 8, xv0);
+    } else {
+      for (uint r = 0; r < 4; r++) {
+        float4 v[8];
+        dq32(w + (row + r) * NB + c / 8, c % 8, nullptr, v);
+#pragma unroll
+        for (uint j = 0; j < MAXM; j++)
+          if (j < m) {
+            device const float4 *xv = (device const float4 *)(x + j * 5120) + 8 * c;
+            float s = 0;
+#pragma unroll
+            for (uint i = 0; i < 8; i++) s += dot(v[i], xv[i]);
+            acc[j][r] += s;
+          }
+      }
     }
+  }
+#pragma unroll
   for (uint j = 0; j < MAXM; j++)
+#pragma unroll
     for (uint r = 0; r < 4; r++) {
       float t = simd_sum(acc[j][r]);
       if (j < m && lane == 0) y[j * V + row + r] = t;
@@ -444,7 +581,8 @@ kernel void gg_head(device const block_q6_K *w [[buffer(0)]], device const float
 }
 typedef decltype(gg_head<1>) gg_head_t;
 template [[host_name("gg_head1")]] kernel gg_head_t gg_head<1>;
-template [[host_name("gg_head6")]] kernel gg_head_t gg_head<6>;
+template [[host_name("gg_head4")]] kernel gg_head_t gg_head<4>;
+template [[host_name("gg_head8")]] kernel gg_head_t gg_head<8>;
 
 #define GG_KERNELS(B, name)                                                                \
   template [[host_name("gg_up_" name)]] kernel gg_up_t gg_up<B>;                           \
