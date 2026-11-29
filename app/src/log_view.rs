@@ -1,16 +1,17 @@
 //! The log in Overview: the server's newest log lines, the newest at the
 //! bottom, each with its time, what it is about (a model in its color, or the
-//! server) and its text, which wraps within the row. Chips choose whose lines
-//! show, and a field keeps the lines that contain its text. While the list
-//! shows its end, it follows the newest line.
+//! server) and its text, which wraps within the row. Lines that do not fill
+//! the box start at its top. Chips choose whose lines show, and a field keeps
+//! the lines that contain its text. While the list shows its end, it follows
+//! the newest line.
 
 use std::collections::VecDeque;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, ListAlignment, ListState,
-    ParentElement, Pixels, ScrollHandle, SharedString, Styled, div, list, prelude::*, px, rgb,
-    rgba, transparent_black,
+    AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, ListAlignment, ListOffset,
+    ListState, ParentElement, Pixels, ScrollHandle, SharedString, Styled, div, list, prelude::*,
+    px, rgb, rgba, transparent_black,
 };
 
 use crate::chip_row::render_chip_row;
@@ -97,27 +98,33 @@ impl LogView {
             show: LogShow::All,
             query: String::new(),
             search,
-            list: ListState::new(0, ListAlignment::Bottom, px(LIST_OVERDRAW)).measure_all(),
+            list: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)).measure_all(),
             chips: ScrollHandle::new(),
         }
     }
 
     /// Adds `lines`, new lines of the server that keeps `kept` lines. After a
-    /// restart of the server, the lines kept before go. The oldest lines go
-    /// past `kept`. The list keeps the heights of the lines that stay: it
-    /// gains the new shown lines at its end and loses the oldest at its
-    /// start. While it shows its end, it follows the new lines.
+    /// restart of the server, the lines kept before go, and the list shows
+    /// its end. The oldest lines go past `kept`. The list keeps the heights
+    /// of the lines that stay: it gains the new shown lines at its end and
+    /// loses the oldest at its start. While it shows its end, it follows the
+    /// new lines.
     pub fn take(&mut self, lines: Vec<LogLine>, kept: usize, restarted: bool) {
         self.kept = kept;
+        let follows = shows_end(&self.list);
         let added = lines.iter().filter(|line| self.shows(line)).count();
         let dropped = add_lines(&mut self.lines, lines, kept, restarted);
         let dropped = dropped.iter().filter(|line| self.shows(line)).count();
         let count = self.list.item_count();
-        if restarted || dropped > count + added {
+        let reset = restarted || dropped > count + added;
+        if reset {
             self.list.reset(self.list_shown().len());
         } else {
             self.list.splice(count..count, added);
             self.list.splice(0..dropped, 0);
+        }
+        if reset || follows {
+            scroll_to_end(&self.list);
         }
     }
 
@@ -125,12 +132,14 @@ impl LogView {
     pub fn search(&mut self, text: &str) {
         self.query = text.trim().to_lowercase();
         self.list.reset(self.list_shown().len());
+        scroll_to_end(&self.list);
     }
 
     /// Shows the lines that `show` chooses, from the end.
     fn show_lines(&mut self, show: LogShow) {
         self.show = show;
         self.list.reset(self.list_shown().len());
+        scroll_to_end(&self.list);
     }
 
     /// Returns the search field: the field of the text that the shown lines
@@ -169,6 +178,21 @@ fn add_lines(
     lines.extend(new);
     let past = lines.len().saturating_sub(kept);
     lines.drain(..past).collect()
+}
+
+/// Returns whether `list` shows its end: its last line at its bottom, or all
+/// its lines.
+fn shows_end(list: &ListState) -> bool {
+    -list.scroll_px_offset_for_scrollbar().y >= list.max_offset_for_scrollbar().height
+}
+
+/// Scrolls `list` to its end. Its lines then end at its bottom, or start at
+/// its top when they do not fill it.
+fn scroll_to_end(list: &ListState) {
+    list.scroll_to(ListOffset {
+        item_ix: list.item_count(),
+        offset_in_item: px(0.0),
+    });
 }
 
 /// Returns whether the text of `line` contains `query`, a text in lower case,
@@ -561,6 +585,94 @@ mod tests {
             newest.size.height >= px(2.0 * LINE_HEIGHT),
             "{:?} tall",
             newest.size.height
+        );
+    }
+
+    /// Returns the Overview log of a server that serves no model, with
+    /// `lines`.
+    fn open_log(
+        lines: Vec<LogLine>,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<WholeLog>, &mut gpui::VisualTestContext) {
+        let status: ServerStatus =
+            serde_json::from_str(r#"{"models": []}"#).expect("the server's form");
+        let count = lines.len();
+        cx.add_window_view(|window, cx| {
+            let search = cx.new(|cx| TextField::new("", "", window, cx));
+            let mut log = LogView::new(search);
+            log.take(lines, count, false);
+            WholeLog(log, status)
+        })
+    }
+
+    /// A log of fewer lines than its box holds starts at the box's top.
+    #[gpui::test]
+    fn a_short_log_starts_at_the_top_of_its_box(cx: &mut gpui::TestAppContext) {
+        let lines = vec![
+            line(None, "listening on 127.0.0.1:8008"),
+            line(None, "serving d1-2b at http://127.0.0.1:8008/v1"),
+        ];
+        let (_, cx) = open_log(lines, cx);
+        let log_box = cx.debug_bounds("log-box").expect("the log showed");
+        let first = cx
+            .debug_bounds("log-line-0")
+            .expect("the first line showed");
+        assert!(
+            first.top() < log_box.top() + px(LINE_HEIGHT),
+            "the first line starts at {:?}, the box at {:?}",
+            first.top(),
+            log_box.top()
+        );
+    }
+
+    /// Returns where the log's row `row` shows, while it shows.
+    fn find_row(row: usize, cx: &mut gpui::VisualTestContext) -> Option<gpui::Bounds<Pixels>> {
+        cx.debug_bounds(format!("log-line-{row}").leak())
+    }
+
+    /// While the log shows its end, it follows its newest line. Scrolled back,
+    /// it stays where it is as new lines come.
+    #[gpui::test]
+    fn the_log_follows_its_newest_line_while_it_shows_its_end(cx: &mut gpui::TestAppContext) {
+        // Twice as many lines as the box holds.
+        let count = 2 * (LOG_HEIGHT / LINE_HEIGHT) as usize;
+        let lines = (0..count)
+            .map(|index| line(None, &format!("line {index}")))
+            .collect();
+        let (view, cx) = open_log(lines, cx);
+        // Adds the line `index` to the log, and draws the log again.
+        let add = |index: usize, cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |view, cx| {
+                let line = line(None, &format!("line {index}"));
+                view.0.take(vec![line], usize::MAX, false);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let log_box = cx.debug_bounds("log-box").expect("the log showed");
+        let newest = find_row(count - 1, cx).expect("the newest line showed");
+        assert!(
+            newest.bottom() <= log_box.bottom(),
+            "the newest line shows whole"
+        );
+        assert!(find_row(0, cx).is_none(), "the oldest line is past the top");
+        add(count, cx);
+        assert!(
+            find_row(count, cx).is_some(),
+            "the log follows its new line"
+        );
+        view.update(cx, |view, cx| {
+            view.0.list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.0),
+            });
+            cx.notify();
+        });
+        add(count + 1, cx);
+        assert!(find_row(0, cx).is_some(), "the log stays at its top");
+        assert!(
+            find_row(count + 1, cx).is_none(),
+            "the new line waits below"
         );
     }
 }
