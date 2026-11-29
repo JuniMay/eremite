@@ -41,6 +41,8 @@ struct eremite_model {
   Tokenizer *tk;
   Options opt;
   char *dir;
+  // The name that its saved states carry in place of its weights, or null.
+  char *state_tag;
   atomic_int loaded;
   // eremite_state_identity's, once known.
   uint8_t identity[32];
@@ -337,6 +339,9 @@ eremite_model *eremite_open(const eremite_config *c) {
           ? "ced takes off or 128 to 1048576 replay tokens"
       : !isfinite(c->memory_gb) || c->memory_gb < 0
           ? "memory takes 0 (none) or a GiB limit"
+      : (ops->decide || ops->generate_image || ops->generate_video) &&
+              c->state_tag && c->state_tag[0]
+          ? "a decision, image or video model saves no states to tag"
           : NULL;
   if (bad) {
     say("%s: %s", c->model, bad);
@@ -369,6 +374,7 @@ eremite_model *eremite_open(const eremite_config *c) {
   }
   x->tk = open_model_tokenizer(c->model, ops->media_token);
   x->dir = copy(c->model);
+  x->state_tag = c->state_tag && c->state_tag[0] ? copy(c->state_tag) : NULL;
   x->m = model_create(memory, NULL, x->dir, (uint64_t)(c->memory_gb * GiB));
   models[nmodels++] = x;
   say("%s: registered %s; weights load on first inference request", c->model,
@@ -820,7 +826,16 @@ void eremite_state_identity(eremite_model *m, uint8_t out[32]) {
     CC_SHA256_Update(&h, tag, sizeof tag);
     CC_SHA256_Update(&h, m->ops->family, (CC_LONG)strlen(m->ops->family) + 1);
     identity_number(&h, m->ops->state_version);
-    identity_add_folder(&h, m->dir);
+    // A state tag stands in for the weights and the experts' GGUF set; the
+    // config.json still gives the states' shapes.
+    if (m->state_tag) {
+      static constexpr char TAGGED[] = "state tag";
+      CC_SHA256_Update(&h, TAGGED, sizeof TAGGED);
+      CC_SHA256_Update(&h, m->state_tag, (CC_LONG)strlen(m->state_tag) + 1);
+      identity_add_config(&h, m->dir);
+    } else {
+      identity_add_folder(&h, m->dir);
+    }
     identity_number(&h, m->opt.draft);
     identity_number(&h, m->opt.lookup);
     if (m->ops == &inkling2_ops) {
@@ -833,8 +848,10 @@ void eremite_state_identity(eremite_model *m, uint8_t out[32]) {
       identity_number(&h, d->prefill_prune);
       identity_number(&h, d->packed_state_rows != 0);
       identity_number(&h, substitute);
-      identity_number(&h, d->experts != NULL);
-      if (d->experts) identity_add_gguf_set(&h, d->experts);
+      if (!m->state_tag) {
+        identity_number(&h, d->experts != NULL);
+        if (d->experts) identity_add_gguf_set(&h, d->experts);
+      }
     }
     CC_SHA256_Final(m->identity, &h);
     m->identified = 1;

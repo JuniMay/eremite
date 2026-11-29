@@ -13,7 +13,7 @@ use deepseek_recipe::stream::StreamTokenizer;
 
 /// The version of src/eremite.h's interface that these declarations follow
 /// (EREMITE_ABI).
-const ABI: c_int = 16;
+const ABI: c_int = 17;
 
 /// The process's settings and hooks (eremite_process).
 #[repr(C)]
@@ -90,6 +90,7 @@ struct RawConfig {
     ctx: c_int,
     lookup: c_int,
     memory_gb: f64,
+    state_tag: *const c_char,
     deepseek: RawDeepSeekConfig,
     inkling2: RawInkling2Config,
     minimax_h3: RawMinimaxH3Config,
@@ -1007,6 +1008,10 @@ pub struct Options {
     pub ctx: i32,
     /// The model's own memory limit in GiB, its states included; 0: none.
     pub memory_gb: f64,
+    /// The name that the model's saved states carry in place of its weights:
+    /// models of one family that name the same tag read each other's saved
+    /// states, which are then approximate. None: the weights name them.
+    pub state_tag: Option<String>,
     /// The most proposals of the model's draft head that a pass verifies; 0:
     /// none.
     pub draft: i32,
@@ -1546,6 +1551,7 @@ impl Model {
         let inkling2 = o.inkling2().cloned().unwrap_or_default();
         let minimax_h3 = o.minimax_h3().cloned().unwrap_or_default();
         let model = c_string(&o.model);
+        let state_tag = o.state_tag.as_deref().map(c_string);
         let experts = deepseek.experts.as_deref().map(c_string);
         let text_encoder = minimax_h3.text_encoder.as_deref().map(c_string);
         let dit = minimax_h3.dit.as_deref().map(c_string);
@@ -1560,6 +1566,7 @@ impl Model {
             ctx: o.ctx,
             lookup: o.lookup,
             memory_gb: o.memory_gb,
+            state_tag: state_tag.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             deepseek: RawDeepSeekConfig {
                 experts: experts.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                 // The engine's approximate substitution stays off: it is for
