@@ -2949,6 +2949,319 @@ static void test_decode_verify_kernels(Gpu *gpu, MemorySlot *slot) {
     gpu_free(&to_free[i]);
 }
 
+// Parameter structs for Inkling-2-Mini prefill staging and 3-way message gates.
+typedef struct {
+  // First historical position, history row count, ring capacity.
+  uint32_t hist_lo, hist_n, ring_rows;
+} SlideStageParam;
+
+typedef struct {
+  // Active rows, Q/R head-major stride, chunk pos0, history rows, ring
+  // capacity.
+  uint32_t rows, q_stride, pos0, hist_n, ring_rows;
+} SlidePrepParam;
+
+typedef struct {
+  // Active rows, hidden width, gate rank, h/m slice strides, distinct_h flag.
+  uint32_t rows, dim, rank, h_stride_rows, m_stride_rows, distinct_h;
+  // Unweighted RMSNorm epsilon.
+  float eps;
+} Msg3Param;
+
+// Tests sliding-window prefill KV staging, hardware matmul2d message gates,
+// and 32x64 narrow BF16 matmuls.
+static void test_prefill_overhaul_kernels(Gpu *gpu, MemorySlot *slot) {
+  int k_stage = gpu_find_kernel(gpu, "ink2_slide_kv_stage");
+  int k_stage_fp8 = gpu_find_kernel(gpu, "ink2_slide_kv_stage_fp8");
+  int k_sprep = gpu_find_kernel(gpu, "ink2_qkvr_prep_slide_prefill");
+  int k_sprep_fp8 = gpu_find_kernel(gpu, "ink2_qkvr_prep_fp8_slide_prefill");
+  int k_pref = gpu_find_kernel(gpu, "ink2_attend_prefill_rel");
+  int k_mg = gpu_find_kernel(gpu, "ink2_msg_gate_apply");
+  int k_mg_mm = gpu_find_kernel(gpu, "ink2_msg_gate_apply_mm");
+  int k_mg3 = gpu_find_kernel(gpu, "ink2_msg_gate_apply_3");
+  int k_mg3_mm = gpu_find_kernel(gpu, "ink2_msg_gate_apply_3_mm");
+  int k_md3_mm = gpu_find_kernel(gpu, "ink2_msg_down_3_mm");
+  int k_mm_bf16 = gpu_find_kernel(gpu, "mm_bf16");
+  int k_mm_narrow = gpu_find_kernel(gpu, "ink2_mm_bf16_narrow");
+
+  uint32_t rng = 0x77cc3399u;
+
+  // 1. Sliding-window staging + prep across ring wrap-around (ring = 1040,
+  // pos0 = 1024, rows = 128) for both BF16 and FP8 KV.
+  uint32_t ring = WINDOW + 16u, pos0 = WINDOW, rows = 128u;
+  uint32_t hist_lo = pos0 + 1u - WINDOW;
+  uint32_t hist_n = pos0 - hist_lo;
+  uint32_t slab_rows = hist_n + rows;
+  uint32_t q_stride = ((rows + Q_PAD - 1u) / Q_PAD) * Q_PAD;
+  uint32_t q_tiles = (rows + PREFILL_Q_GROUP - 1u) / PREFILL_Q_GROUP;
+
+  Buf q_in = gpu_alloc(gpu, slot, (size_t)rows * Q_DIM * sizeof(float));
+  Buf k_in = gpu_alloc(gpu, slot, (size_t)rows * KV_DIM * sizeof(float));
+  Buf v_in = gpu_alloc(gpu, slot, (size_t)rows * KV_DIM * sizeof(float));
+  Buf r_in = gpu_alloc(gpu, slot, (size_t)rows * HEADS * D_REL * sizeof(float));
+  Buf q_sc = gpu_alloc(gpu, slot, (size_t)Q_DIM * sizeof(float));
+  Buf r_sc = gpu_alloc(gpu, slot, (size_t)HEADS * D_REL * sizeof(float));
+  Buf rel_t =
+      gpu_alloc(gpu, slot, (size_t)REL_EXTENT * D_REL * sizeof(uint16_t));
+  Buf sink = gpu_alloc(gpu, slot, (size_t)rows * HEADS * sizeof(float));
+  Buf gate = gpu_alloc(gpu, slot, (size_t)rows * Q_DIM * sizeof(float));
+  Buf q_hm = gpu_alloc(gpu, slot,
+                       (size_t)HEADS * q_stride * HEAD_DIM * sizeof(uint16_t));
+  Buf r_out =
+      gpu_alloc(gpu, slot, (size_t)rows * HEADS * D_REL * sizeof(float));
+  Buf k_ring = gpu_alloc(gpu, slot, (size_t)ring * KV_DIM * sizeof(uint16_t));
+  Buf v_ring = gpu_alloc(gpu, slot, (size_t)ring * KV_DIM * sizeof(uint16_t));
+  Buf k_ring_f8 = gpu_alloc(gpu, slot, (size_t)ring * FP8_KV_ROW_BYTES);
+  Buf v_ring_f8 = gpu_alloc(gpu, slot, (size_t)ring * FP8_KV_ROW_BYTES);
+  Buf k_slab =
+      gpu_alloc(gpu, slot, (size_t)slab_rows * KV_DIM * sizeof(uint16_t));
+  Buf v_slab =
+      gpu_alloc(gpu, slot, (size_t)slab_rows * KV_DIM * sizeof(uint16_t));
+  Buf k_slab_f8 =
+      gpu_alloc(gpu, slot, (size_t)slab_rows * KV_DIM * sizeof(uint16_t));
+  Buf v_slab_f8 =
+      gpu_alloc(gpu, slot, (size_t)slab_rows * KV_DIM * sizeof(uint16_t));
+  Buf out_ref = gpu_alloc(gpu, slot, (size_t)rows * Q_DIM * sizeof(float));
+
+  for (size_t i = 0; i < (size_t)rows * Q_DIM; i++) {
+    ((float *)q_in.ptr)[i] = rng_f32(&rng) * 2.0f;
+    ((float *)gate.ptr)[i] = rng_f32(&rng);
+  }
+  for (size_t i = 0; i < (size_t)rows * KV_DIM; i++) {
+    ((float *)k_in.ptr)[i] = rng_f32(&rng) * 2.0f;
+    ((float *)v_in.ptr)[i] = rng_f32(&rng) * 2.0f;
+  }
+  for (size_t i = 0; i < (size_t)rows * HEADS * D_REL; i++)
+    ((float *)r_in.ptr)[i] = rng_f32(&rng) * 1.5f;
+  for (size_t i = 0; i < Q_DIM; i++)
+    ((float *)q_sc.ptr)[i] = 0.5f + rng_f32(&rng) * 0.5f;
+  for (size_t i = 0; i < HEADS * D_REL; i++)
+    ((float *)r_sc.ptr)[i] = 0.5f + rng_f32(&rng) * 0.5f;
+  for (size_t i = 0; i < (size_t)REL_EXTENT * D_REL; i++)
+    ((uint16_t *)rel_t.ptr)[i] = f32_to_bf16(rng_f32(&rng) * 0.2f);
+  for (size_t i = 0; i < (size_t)rows * HEADS; i++)
+    ((float *)sink.ptr)[i] = rng_f32(&rng);
+
+  uint16_t *hist_k_orig = xmalloc((size_t)ring * KV_DIM * sizeof(uint16_t));
+  uint16_t *hist_v_orig = xmalloc((size_t)ring * KV_DIM * sizeof(uint16_t));
+  for (uint32_t sl = 0; sl < ring; sl++) {
+    int valid = (sl >= 1u && sl < WINDOW);
+    for (uint32_t kh = 0; kh < KV_HEADS; kh++) {
+      float kv[HEAD_DIM], vv[HEAD_DIM];
+      for (uint32_t d = 0; d < HEAD_DIM; d++) {
+        uint16_t kb = valid ? f32_to_bf16(rng_f32(&rng) * 0.6f) : 0x7FC0u;
+        uint16_t vb = valid ? f32_to_bf16(rng_f32(&rng) * 0.6f) : 0x7FC0u;
+        hist_k_orig[(size_t)sl * KV_DIM + kh * HEAD_DIM + d] = kb;
+        hist_v_orig[(size_t)sl * KV_DIM + kh * HEAD_DIM + d] = vb;
+        kv[d] = valid ? bf16_to_f32(kb) : 0.0f;
+        vv[d] = valid ? bf16_to_f32(vb) : 0.0f;
+      }
+      fp8_kv_pack_head((uint8_t *)k_ring_f8.ptr, sl, kh, kv);
+      fp8_kv_pack_head((uint8_t *)v_ring_f8.ptr, sl, kh, vv);
+    }
+  }
+  memcpy(k_ring.ptr, hist_k_orig, (size_t)ring * KV_DIM * sizeof(uint16_t));
+  memcpy(v_ring.ptr, hist_v_orig, (size_t)ring * KV_DIM * sizeof(uint16_t));
+
+  SlideStageParam ssp = {hist_lo, hist_n, ring};
+  SlidePrepParam spp = {rows, q_stride, pos0, hist_n, ring};
+  AttendPrefillParam app = {rows, q_stride, hist_n, 0u, WINDOW, 0u, 0u, 0u};
+
+  GpuCommandBuffer cmd = gpu_begin(gpu);
+  run_op(&cmd, k_stage, (Buf[]){k_ring, v_ring, k_slab, v_slab}, 4, &ssp,
+         sizeof ssp, hist_n, 1, 1, ROW_THREADS, 1, 1);
+  run_op(&cmd, k_sprep,
+         (Buf[]){q_in, k_in, v_in, r_in, q_sc, r_sc, q_hm, k_ring, v_ring,
+                 k_slab, v_slab, r_out},
+         12, &spp, sizeof spp, QKVR_HEADS, rows, 1, QKVR_THREADS, 1, 1);
+  run_op(&cmd, k_pref,
+         (Buf[]){q_hm, k_slab, v_slab, r_out, rel_t, sink, gate, out_ref}, 8,
+         &app, sizeof app, q_tiles * HEADS, 1, 1, PREFILL_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+
+  int stage_ok = 1;
+  const uint16_t *ksl = (const uint16_t *)k_slab.ptr;
+  const uint16_t *vsl = (const uint16_t *)v_slab.ptr;
+  const uint16_t *krp = (const uint16_t *)k_ring.ptr;
+  const uint16_t *vrp = (const uint16_t *)v_ring.ptr;
+  for (uint32_t r = 0; r < hist_n && stage_ok; r++) {
+    uint32_t sl = (hist_lo + r) % ring;
+    if (memcmp(ksl + (size_t)r * KV_DIM, hist_k_orig + (size_t)sl * KV_DIM,
+               KV_DIM * sizeof(uint16_t)) != 0 ||
+        memcmp(vsl + (size_t)r * KV_DIM, hist_v_orig + (size_t)sl * KV_DIM,
+               KV_DIM * sizeof(uint16_t)) != 0)
+      stage_ok = 0;
+  }
+  for (uint32_t r = 0; r < rows && stage_ok; r++) {
+    uint32_t sl = (pos0 + r) % ring;
+    if (memcmp(ksl + (size_t)(hist_n + r) * KV_DIM, krp + (size_t)sl * KV_DIM,
+               KV_DIM * sizeof(uint16_t)) != 0 ||
+        memcmp(vsl + (size_t)(hist_n + r) * KV_DIM, vrp + (size_t)sl * KV_DIM,
+               KV_DIM * sizeof(uint16_t)) != 0)
+      stage_ok = 0;
+  }
+  for (size_t i = 0; i < (size_t)rows * Q_DIM && stage_ok; i++)
+    if (!isfinite(((const float *)out_ref.ptr)[i])) stage_ok = 0;
+  check(stage_ok, "ink2_slide_kv_stage + ink2_qkvr_prep_slide_prefill wrap");
+
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_stage_fp8, (Buf[]){k_ring_f8, v_ring_f8, k_slab_f8, v_slab_f8},
+         4, &ssp, sizeof ssp, hist_n, 1, 1, ROW_THREADS, 1, 1);
+  run_op(&cmd, k_sprep_fp8,
+         (Buf[]){q_in, k_in, v_in, r_in, q_sc, r_sc, q_hm, k_ring_f8, v_ring_f8,
+                 k_slab_f8, v_slab_f8, r_out},
+         12, &spp, sizeof spp, QKVR_HEADS, rows, 1, QKVR_THREADS, 1, 1);
+  run_op(&cmd, k_pref,
+         (Buf[]){q_hm, k_slab_f8, v_slab_f8, r_out, rel_t, sink, gate, out_ref},
+         8, &app, sizeof app, q_tiles * HEADS, 1, 1, PREFILL_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  int f8_stage_ok = 1;
+  for (size_t i = 0; i < (size_t)rows * Q_DIM && f8_stage_ok; i++)
+    if (!isfinite(((const float *)out_ref.ptr)[i])) f8_stage_ok = 0;
+  check(f8_stage_ok, "ink2_slide_kv_stage_fp8 + qkvr_prep_fp8_slide_prefill");
+
+  // 4. Hardware matmul2d message gates (1-way and 3-way) + ink2_msg_down_3_mm
+  // + ink2_mm_bf16_narrow (odd rows = 73 to test edge tiles).
+  uint32_t m_rows = 73u, dim = 2304u, rank = 64u, cat_k = 2u * dim,
+           narrow_n = 128u;
+  Buf mh = gpu_alloc(gpu, slot, (size_t)3 * m_rows * dim * sizeof(float));
+  Buf mm = gpu_alloc(gpu, slot, (size_t)3 * m_rows * dim * sizeof(float));
+  Buf mg = gpu_alloc(gpu, slot, (size_t)3 * m_rows * rank * sizeof(float));
+  Buf fw0 = gpu_alloc(gpu, slot, (size_t)dim * rank * sizeof(uint16_t));
+  Buf gw0 = gpu_alloc(gpu, slot, (size_t)dim * rank * sizeof(uint16_t));
+  Buf fw1 = gpu_alloc(gpu, slot, (size_t)dim * rank * sizeof(uint16_t));
+  Buf gw1 = gpu_alloc(gpu, slot, (size_t)dim * rank * sizeof(uint16_t));
+  Buf fw2 = gpu_alloc(gpu, slot, (size_t)dim * rank * sizeof(uint16_t));
+  Buf gw2 = gpu_alloc(gpu, slot, (size_t)dim * rank * sizeof(uint16_t));
+  Buf mg_out_ref =
+      gpu_alloc(gpu, slot, (size_t)3 * m_rows * dim * sizeof(float));
+  Buf mg_out_mm =
+      gpu_alloc(gpu, slot, (size_t)3 * m_rows * dim * sizeof(float));
+  for (size_t i = 0; i < (size_t)3 * m_rows * dim; i++) {
+    ((float *)mh.ptr)[i] = rng_f32(&rng);
+    ((float *)mm.ptr)[i] = rng_f32(&rng);
+  }
+  for (size_t i = 0; i < (size_t)3 * m_rows * rank; i++)
+    ((float *)mg.ptr)[i] = bf_round(rng_f32(&rng) * 0.5f);
+  Buf wlist[] = {fw0, gw0, fw1, gw1, fw2, gw2};
+  for (int wi = 0; wi < 6; wi++)
+    for (size_t i = 0; i < (size_t)dim * rank; i++)
+      ((uint16_t *)wlist[wi].ptr)[i] = f32_to_bf16(rng_f32(&rng) * 0.3f);
+
+  MsgGateParam mgp = {m_rows, dim, rank, RMS_EPS};
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_mg, (Buf[]){mh, mm, mg, fw0, gw0, mg_out_ref}, 6, &mgp,
+         sizeof mgp, (dim + MV_ROWS_PER_TG - 1u) / MV_ROWS_PER_TG,
+         (m_rows + 7u) / 8u, 1, ROW_THREADS, 1, 1);
+  run_op(&cmd, k_mg_mm, (Buf[]){mh, mm, mg, fw0, gw0, mg_out_mm}, 6, &mgp,
+         sizeof mgp, (dim + MM_TILE - 1u) / MM_TILE,
+         (m_rows + MM_TILE - 1u) / MM_TILE, 1, MM_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  float mg_err = 0.0f;
+  for (size_t i = 0; i < (size_t)m_rows * dim; i++)
+    mg_err = fmaxf(mg_err, fabsf(((const float *)mg_out_ref.ptr)[i] -
+                                 ((const float *)mg_out_mm.ptr)[i]));
+  check_err("ink2_msg_gate_apply_mm vs scalar", mg_err, 5e-3f);
+
+  Msg3Param m3p = {m_rows, dim, rank, m_rows, m_rows, 1u, RMS_EPS};
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_mg3,
+         (Buf[]){mh, mm, mg, fw0, gw0, fw1, gw1, fw2, gw2, mg_out_ref}, 10,
+         &m3p, sizeof m3p, (dim + MV_ROWS_PER_TG - 1u) / MV_ROWS_PER_TG,
+         (m_rows + 7u) / 8u, 3, ROW_THREADS, 1, 1);
+  run_op(&cmd, k_mg3_mm,
+         (Buf[]){mh, mm, mg, fw0, gw0, fw1, gw1, fw2, gw2, mg_out_mm}, 10, &m3p,
+         sizeof m3p, (dim + MM_TILE - 1u) / MM_TILE,
+         (m_rows + MM_TILE - 1u) / MM_TILE, 3, MM_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  float mg3_err = 0.0f;
+  for (size_t i = 0; i < (size_t)3 * m_rows * dim; i++)
+    mg3_err = fmaxf(mg3_err, fabsf(((const float *)mg_out_ref.ptr)[i] -
+                                   ((const float *)mg_out_mm.ptr)[i]));
+  check_err("ink2_msg_gate_apply_3_mm vs scalar", mg3_err, 5e-3f);
+
+  // 5. ink2_msg_down_3_mm and ink2_mm_bf16_narrow vs mm_bf16.
+  Buf dw0 = gpu_alloc(gpu, slot, (size_t)rank * cat_k * sizeof(uint16_t));
+  Buf dw1 = gpu_alloc(gpu, slot, (size_t)rank * cat_k * sizeof(uint16_t));
+  Buf dw2 = gpu_alloc(gpu, slot, (size_t)rank * cat_k * sizeof(uint16_t));
+  Buf dcat = gpu_alloc(gpu, slot, (size_t)3 * m_rows * cat_k * sizeof(float));
+  Buf dout_ref =
+      gpu_alloc(gpu, slot, (size_t)3 * m_rows * rank * sizeof(float));
+  Buf dout_mm = gpu_alloc(gpu, slot, (size_t)3 * m_rows * rank * sizeof(float));
+  Buf nw = gpu_alloc(gpu, slot, (size_t)narrow_n * dim * sizeof(uint16_t));
+  Buf nout_ref =
+      gpu_alloc(gpu, slot, (size_t)m_rows * narrow_n * sizeof(float));
+  Buf nout_mm = gpu_alloc(gpu, slot, (size_t)m_rows * narrow_n * sizeof(float));
+  for (size_t i = 0; i < (size_t)rank * cat_k; i++) {
+    ((uint16_t *)dw0.ptr)[i] = f32_to_bf16(rng_f32(&rng) * 0.2f);
+    ((uint16_t *)dw1.ptr)[i] = f32_to_bf16(rng_f32(&rng) * 0.2f);
+    ((uint16_t *)dw2.ptr)[i] = f32_to_bf16(rng_f32(&rng) * 0.2f);
+  }
+  for (size_t i = 0; i < (size_t)3 * m_rows * cat_k; i++)
+    ((float *)dcat.ptr)[i] = bf_round(rng_f32(&rng) * 0.3f);
+  for (size_t i = 0; i < (size_t)narrow_n * dim; i++)
+    ((uint16_t *)nw.ptr)[i] = f32_to_bf16(rng_f32(&rng) * 0.2f);
+
+  uint32_t dmk[2] = {m_rows, cat_k};
+
+  struct {
+    uint32_t m, n, k, round, lda, ldy;
+  } dmp = {m_rows, rank, cat_k, 1u, cat_k, rank},
+    nmp = {m_rows, narrow_n, dim, 0u, dim, narrow_n};
+
+  Buf dws[3] = {dw0, dw1, dw2};
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_md3_mm, (Buf[]){dw0, dw1, dw2, dcat, dout_mm}, 5, dmk,
+         sizeof dmk, (m_rows + 31u) / 32u, 3, 1, MM_THREADS, 1, 1);
+  for (int s = 0; s < 3; s++) {
+    gpu_select_kernel(&cmd, k_mm_bf16);
+    gpu_bind_buffer(&cmd, 0, &dws[s], 0);
+    gpu_bind_buffer(&cmd, 2, &dcat, (size_t)s * m_rows * cat_k * sizeof(float));
+    gpu_bind_buffer(&cmd, 3, &dout_ref,
+                    (size_t)s * m_rows * rank * sizeof(float));
+    gpu_copy_bytes(&cmd, 4, &dmp, sizeof dmp);
+    gpu_run_kernel(&cmd, ((m_rows + 63u) / 64u) * ((rank + 63u) / 64u), 1, 1,
+                   MM_THREADS, 1, 1);
+  }
+  gpu_select_kernel(&cmd, k_mm_bf16);
+  gpu_bind_buffer(&cmd, 0, &nw, 0);
+  gpu_bind_buffer(&cmd, 2, &mh, 0);
+  gpu_bind_buffer(&cmd, 3, &nout_ref, 0);
+  gpu_copy_bytes(&cmd, 4, &nmp, sizeof nmp);
+  gpu_run_kernel(&cmd, ((m_rows + 63u) / 64u) * ((narrow_n + 63u) / 64u), 1, 1,
+                 MM_THREADS, 1, 1);
+  run_op(&cmd, k_mm_narrow, (Buf[]){nw, mh, nout_mm}, 3, &nmp, sizeof nmp,
+         ((m_rows + 31u) / 32u) * ((narrow_n + 63u) / 64u), 1, 1, MM_THREADS, 1,
+         1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  float md3_err = 0.0f, nar_err = 0.0f;
+  for (size_t i = 0; i < (size_t)3 * m_rows * rank; i++)
+    md3_err = fmaxf(md3_err, fabsf(((const float *)dout_ref.ptr)[i] -
+                                   ((const float *)dout_mm.ptr)[i]));
+  for (size_t i = 0; i < (size_t)m_rows * narrow_n; i++)
+    nar_err = fmaxf(nar_err, fabsf(((const float *)nout_ref.ptr)[i] -
+                                   ((const float *)nout_mm.ptr)[i]));
+  check_err("ink2_msg_down_3_mm vs mm_bf16", md3_err, TOL_BF16);
+  check_err("ink2_mm_bf16_narrow vs mm_bf16", nar_err, TOL_F32);
+
+  free(hist_k_orig);
+  free(hist_v_orig);
+  Buf to_free[] = {q_in,      k_in,      v_in,      r_in,   q_sc,   r_sc,
+                   rel_t,     sink,      gate,      q_hm,   r_out,  k_ring,
+                   v_ring,    k_ring_f8, v_ring_f8, k_slab, v_slab, k_slab_f8,
+                   v_slab_f8, out_ref,   mh,        mm,     mg,     fw0,
+                   gw0,       fw1,       gw1,       fw2,    gw2,    mg_out_ref,
+                   mg_out_mm, dw0,       dw1,       dw2,    dcat,   dout_ref,
+                   dout_mm,   nw,        nout_ref,  nout_mm};
+  for (size_t i = 0; i < sizeof to_free / sizeof *to_free; i++)
+    gpu_free(&to_free[i]);
+}
+
 int main(void) {
   Memory *memory = memory_new();
   MemorySlot *slot = memory_shared(memory);
@@ -2967,6 +3280,7 @@ int main(void) {
   test_copy_and_moe_group(gpu, slot);
   test_mm_bf16(gpu, slot);
   test_decode_verify_kernels(gpu, slot);
+  test_prefill_overhaul_kernels(gpu, slot);
 
   gpu_return_freed_memory(gpu);
   return failures != 0;
