@@ -436,18 +436,17 @@ fn render_states<V: 'static>(
     if status.sessions.is_empty() {
         return render_message("No sessions yet".into());
     }
-    let tree = render_tree(status, choice.session, choice_of, cx);
-    let chosen = find_chosen_session(&status.sessions, choice.session);
-    let panel = match chosen.filter(|_| !choice.panel_closed) {
-        Some(index) => Some(render_session_panel(
+    let shown = find_shown_session(&status.sessions, &choice);
+    let tree = render_tree(status, shown, choice_of, cx);
+    let panel = shown.map(|index| {
+        render_session_panel(
             status,
             index,
             (text, scroll),
             (choice, choice_of),
             (window, cx),
-        )),
-        None => None,
-    };
+        )
+    });
     // The edge is the gap between the tree and the panel; a line in it shows
     // while the pointer is on it.
     let edge = panel.is_some().then(|| {
@@ -731,6 +730,13 @@ pub fn find_chosen_session(sessions: &[Session], chosen: Option<u64>) -> Option<
         })
 }
 
+/// Returns the index of the session that the States view shows chosen among
+/// `sessions`, in its panel and by its label: the chosen session, or the
+/// session used last, while the panel is open; none while it is closed.
+fn find_shown_session(sessions: &[Session], choice: &ModelsChoice) -> Option<usize> {
+    find_chosen_session(sessions, choice.session).filter(|_| !choice.panel_closed)
+}
+
 /// Returns the label of the session at `index` of `status`: its number, "on
 /// the SSD" for a session on the SSD only, and its GiB.
 fn describe_session(status: &ModelStatus, index: usize) -> String {
@@ -792,15 +798,14 @@ fn describe_run(status: &ModelStatus, run: &Run) -> String {
 
 /// Returns the tree of the sessions of `status` with its axis. The tree
 /// scrolls when its rows are more than the room holds. A session's label
-/// chooses it; `chosen` is the chosen session's number.
+/// chooses it; `shown` is the index of the session whose label shows chosen.
 fn render_tree<V: 'static>(
     status: &ModelStatus,
-    chosen: Option<u64>,
+    shown: Option<usize>,
     choice_of: fn(&mut V) -> &mut ModelsChoice,
     cx: &mut Context<V>,
 ) -> impl IntoElement + use<V> {
     let look = lay_out_tree(status);
-    let chosen = find_chosen_session(&status.sessions, chosen);
     let tree_scroll = keep_scroll_handle("session-tree", cx);
     let span = look.span as f32;
     let row_middle = |row: usize| TREE_PAD + (row as f32 + 0.5) * TREE_ROW_HEIGHT;
@@ -887,7 +892,7 @@ fn render_tree<V: 'static>(
             show_choice(
                 label,
                 ("chosen-session", number),
-                chosen == Some(index),
+                shown == Some(index),
                 label_looks,
             )
         })
@@ -1174,6 +1179,24 @@ mod tests {
         choice.choose_model(1);
         assert_eq!((choice.model, choice.session), (1, None));
         assert_eq!(choice.delete_armed, None);
+    }
+
+    /// While the panel is open, it shows the chosen session, whose label is
+    /// chosen; once the panel is closed, no label is chosen.
+    #[test]
+    fn closing_the_panel_leaves_no_label_chosen() {
+        let sessions = status().sessions;
+        let open = ModelsChoice {
+            session: Some(1),
+            ..ModelsChoice::default()
+        };
+        let shown = find_shown_session(&sessions, &open).map(|index| sessions[index].number);
+        assert_eq!(shown, Some(1));
+        let closed = ModelsChoice {
+            panel_closed: true,
+            ..open
+        };
+        assert_eq!(find_shown_session(&sessions, &closed), None);
     }
 
     #[test]

@@ -314,8 +314,8 @@ for it again when the session's tokens change:
   saves no states on the SSD. The server keeps a state in memory when it
   cannot save it, and its log says why.
 
-The panel closes with its × button; a click on a session's label opens it
-again. Dragging the edge between the tree and the panel widens or narrows the
+The panel closes with its × button, and then no label is chosen; a click on
+a session's label opens it again. Dragging the edge between the tree and the panel widens or narrows the
 panel, and the tree takes the rest: the panel keeps room for its header, and
 the tree for its labels and some of its runs. A line shows on the edge while
 the pointer is on it.
