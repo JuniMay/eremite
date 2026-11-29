@@ -623,6 +623,37 @@ void identity_add_folder(CC_SHA256_CTX *h, const char *dir) {
   free(names.names);
 }
 
+// Adds the number v to h.
+static void identity_number(CC_SHA256_CTX *h, int64_t v) {
+  CC_SHA256_Update(h, &v, sizeof v);
+}
+
+void state_identity_write(const StateIdentity *in, uint8_t out[32]) {
+  CC_SHA256_CTX h;
+  CC_SHA256_Init(&h);
+  static constexpr char MAGIC[] = "eremite saved state";
+  CC_SHA256_Update(&h, MAGIC, sizeof MAGIC);
+  CC_SHA256_Update(&h, in->family, (CC_LONG)strlen(in->family) + 1);
+  identity_number(&h, in->state_version);
+  // A state tag stands in for the weights and the GGUF experts; the
+  // config.json still gives the states' shapes.
+  if (in->state_tag) {
+    static constexpr char TAGGED[] = "state tag";
+    CC_SHA256_Update(&h, TAGGED, sizeof TAGGED);
+    CC_SHA256_Update(&h, in->state_tag, (CC_LONG)strlen(in->state_tag) + 1);
+    identity_add_config(&h, in->dir);
+  } else {
+    identity_add_folder(&h, in->dir);
+  }
+  for (int i = 0; i < in->settings_count; i++)
+    identity_number(&h, in->settings[i]);
+  if (in->takes_experts && !in->state_tag) {
+    identity_number(&h, in->experts != NULL);
+    if (in->experts) identity_add_gguf_set(&h, in->experts);
+  }
+  CC_SHA256_Final(out, &h);
+}
+
 void identity_add_config(CC_SHA256_CTX *h, const char *dir) {
   char full[4096];
   snprintf(full, sizeof full, "%s/%s", dir, CONFIG_FILE);
