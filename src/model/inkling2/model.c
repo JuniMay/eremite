@@ -55,7 +55,11 @@ static constexpr int KV_TABLE_MAX_GROW_PAGES = 64;
 static constexpr int KV_TABLE_ALIGN_PAGES = 16;
 static constexpr int MAX_DECODE_PARTS = 64;
 static constexpr int DECODE_PART_TARGET = 128;
+static constexpr int DECODE_SLIDE_PART_TARGET = 64;
 static constexpr int DECODE_PART_FLOATS = INK2_HEAD_DIM + 2;
+static constexpr int ATTEND_MULTI_ROWS = 4;
+static constexpr int SCONV_INPLACE_MAX_ROWS =
+    INK2_SCONV_RING - (INK2_SCONV_K - 1);
 static constexpr int PREFILL_Q_PAD = 64;
 static constexpr int PREFILL_Q_GROUP = 64;
 // Rows dequantized per FP8 prefill slab: 2,048 rows of BF16 K and V take 8 MiB
@@ -66,7 +70,16 @@ static constexpr int MM_TILE_N = 64;
 static constexpr int MOE_MM_TILE = 64;
 static constexpr int MOE_MV_MAX_M = 8;
 static constexpr int MOE_MV_ROWS_PER_TG = 32;
-static constexpr int LOGITS_STRIDE = 200064;
+static constexpr int MOE_INDIRECT_UINTS = 15;
+static constexpr size_t MOE_IND_OFF_UP_MV = 0;
+static constexpr size_t MOE_IND_OFF_DN_MV = 3 * sizeof(uint32_t);
+static constexpr size_t MOE_IND_OFF_GATHER = 6 * sizeof(uint32_t);
+static constexpr size_t MOE_IND_OFF_UP_MM = 9 * sizeof(uint32_t);
+static constexpr size_t MOE_IND_OFF_DN_MM = 12 * sizeof(uint32_t);
+static constexpr int QGRS_ROWS = 2 * INK2_Q_DIM + INK2_R_DIM + INK2_HEADS;
+static constexpr int KV_DYN_ROWS = INK2_KV_DIM + INK2_SCONV_DYN_DIM;
+static constexpr int BF16_NARROW_MVM_N = 256;
+static constexpr int LOGITS_STRIDE = INK2_VOCAB;
 static constexpr int DEFAULT_CTX = 8192;
 static constexpr size_t ALIGN_READ_MIN_BYTES = 1u << 20;
 static constexpr size_t ALIGN_MASK = 15u;
@@ -259,6 +272,12 @@ typedef struct {
 } MoeParam;
 
 typedef struct {
+  // Active rows, top-k count, and per-kernel X grid dimensions for indirect
+  // MoE.
+  uint32_t rows, topk, gx13_mv, gx2_mv, gx13_mm, gx2_mm, gx_gather;
+} MoeGroupIndParam;
+
+typedef struct {
   // Active rows, hidden width and top-k count.
   uint32_t rows, dim, topk;
 } MoeCombineParam;
@@ -313,7 +332,11 @@ typedef struct {
   // Cross-pass message controllers (valid when is_loop is nonzero).
   MsgController ctrl_q, ctrl_k, ctrl_v, ctrl_mlp;
 
-  // Attention linear projections in BF16.
+  // Attention linear projections in BF16. `qgrs_w` packs [wq; gate_attn; wr;
+  // sink_proj] contiguously; on global layers `wk_dyn_w` and `wv_dyn_w` pack
+  // [wk; k_sconv_proj] and [wv; v_sconv_proj]. Individual `Bf16Lin.w` handles
+  // alias those packed buffers as offset views.
+  Buf qgrs_w, wk_dyn_w, wv_dyn_w;
   Bf16Lin wq, wk, wv, wr, gate_attn, sink_proj, wo;
   // Relative position bias projection transposed to BF16 [1024, 16] and clip
   // scales (FP32).
@@ -388,11 +411,12 @@ typedef struct {
   // Attention projections, short-conv outputs and FlashDecoding partials.
   Buf q_raw, k_raw, k_conv, v_raw, v_conv, dyn_w, r_raw, r_out, gate, sink;
   Buf q_hm, part, attn_out;
-  // Reusable BF16 K/V dequantization slabs and multi-slab softmax state when
-  // fp8_kv is enabled.
+  // Reusable BF16 K/V slabs (sliding prefill staging and FP8 dequantization)
+  // and multi-slab softmax state when fp8_kv is enabled.
   Buf deq_k, deq_v, slab_ml;
   // MoE routing, tile grouping, per-pass expert table and intermediates.
-  Buf route_logits, route_ids, route_w, ptok, pw, tp, tiles, expert_table;
+  Buf route_logits, route_ids, route_w, ptok, pw, tp, tiles, mm_tiles,
+      moe_indirect, expert_table;
   Buf x_bf16, h_bf16, y_pair;
   // Final output logits buffer (stride LOGITS_STRIDE floats per row).
   Buf logits;
@@ -413,6 +437,14 @@ typedef struct {
   // Original [24, 2304] Q/MLP and K/V cross-pass query tensors.
   Tensor q_mlp, kv;
 } MsgQueryFillParam;
+
+// Parameters passed to the packed BF16 projection fill callback.
+typedef struct {
+  // Number of checkpoint tensors concatenated along rows (up to 4).
+  int count;
+  // Source checkpoint tensors in row order.
+  Tensor tensors[4];
+} PackedBf16FillParam;
 
 // Global model handles, loaded dense weights and SSD-backed expert store.
 static Gpu *gpu;
@@ -447,32 +479,34 @@ static uint64_t route_step[ROUTE_DECODE_CAP][INK2_TOTAL_LAYERS], route_steps;
 // Pass-local state swapped automatically across concurrent passes.
 static Ink2Work work;
 static uint64_t last_committed;
-static float *logits_compact;
-static int logits_compact_rows;
 static const Media *prefill_media;
 static int prefill_media_count;
 static HeldExperts held;
 static uint32_t held_layers;
 
 // Compiled Metal kernel handles.
-static int K_mv_bf16, K_mv_bf16_2, K_mv_bf16_3, K_mvm_bf16, K_mvm_bf16_2,
-    K_mvm_bf16_3, K_mm_bf16;
+static int K_mv_bf16, K_mv_bf16_2, K_mvm_bf16, K_mvm_bf16_2, K_mm_bf16;
+static int K_qgrs_mv, K_qgrs_mvm, K_qgrs_mm, K_kv_dual_mvm, K_kv_dyn_mvm,
+    K_kv_dyn_mm;
 static int K_embed_norm, K_rmsnorm, K_rmsnorm_3, K_attn_res, K_attn_res_rmsnorm,
     K_msg_cat_norm, K_msg_cat_norm_3, K_msg_down_3, K_msg_gate_apply,
     K_msg_gate_apply_3;
 static int K_sconv_static, K_sconv_static_batched, K_sconv_static_post,
-    K_sconv_static_post_batched, K_sconv_dynamic, K_sconv_dynamic_batched,
-    K_sconv_ring_save;
+    K_sconv_static_post_batched, K_sconv_static_add, K_sconv_dynamic,
+    K_sconv_dynamic_batched, K_sconv_ring_save;
 static int K_qkvr_prep, K_qkvr_prep_fp8, K_sconv_qkvr_m1, K_sconv_qkvr_fp8_m1,
-    K_attend_part_rel, K_attend_part_fp8_rel, K_attend_combine,
-    K_attend_prefill_rel, K_fp8_dequant_kv, K_attend_prefill_slab_rel;
-static int K_route_topk, K_route_topk_m1, K_moe_group, K_moe_gather_bf16;
+    K_sconv_qkvr_batched, K_sconv_qkvr_fp8_batched, K_attend_part_rel,
+    K_attend_part_fp8_rel, K_attend_part_rel_multi, K_attend_part_fp8_rel_multi,
+    K_attend_combine, K_attend_prefill_rel, K_fp8_dequant_kv,
+    K_attend_prefill_slab_rel;
+static int K_route_topk, K_route_topk_m1, K_moe_group_indirect,
+    K_moe_gather_bf16;
 static int K_nv_up_m1, K_nv_up_mv, K_nv_dn_mv, K_nv_dn_comb_m1, K_nv_up_mm,
     K_nv_dn_mm;
 static int K_mx_up_m1, K_mx_up_mv, K_mx_dn_mv, K_mx_dn_comb_m1, K_mx_up_mm,
     K_mx_dn_mm;
-static int K_moe_combine, K_copy, K_add, K_unembed_softcap_m1,
-    K_unembed_softcap, K_logit_softcap;
+static int K_moe_combine, K_moe_combine_sconv_add_batched, K_copy,
+    K_loop_reset_copy, K_unembed_softcap_m1, K_unembed_softcap, K_logit_softcap;
 
 // ---- schedule and tile grouping ----
 
@@ -571,6 +605,11 @@ static void committed_wait(void *number) {
   gpu_wait_until_finished(gpu, (uint64_t)(uintptr_t)number);
 }
 
+// Signals target when the command buffer with the given sequence number ends.
+static void committed_notify(void *number, ThreadsEvent *target) {
+  gpu_notify_finished(gpu, (uint64_t)(uintptr_t)number, target);
+}
+
 // Waits for this pass's GPU work, yielding when inside a cooperative pass.
 static void model_sync(void) {
   if (!pass_current()) {
@@ -580,7 +619,7 @@ static void model_sync(void) {
   if (last_committed)
     pass_wait(&(PassWait){committed_finished, committed_wait,
                           (void *)(uintptr_t)last_committed, PASS_WAIT_GPU,
-                          NULL});
+                          committed_notify});
   gpu_check_finished(gpu);
 }
 
@@ -720,15 +759,65 @@ static void add_raw(Buf *dst, Tensor t) {
   weight_group_add_tensor(text_weights, dst, t, aligned);
 }
 
-// Adds a BF16 linear projection tensor [n, k] to text_weights and validates its
-// dtype and shape.
-static void add_bf16_lin(Bf16Lin *lin, Tensor t, int n, int k) {
+// Validates a 2D BF16 linear weight tensor's dtype and shape.
+static void check_bf16_tensor(Tensor t, int n, int k) {
   if (t.dtype != 'b' || t.ndim != 2 || t.shape[0] != n || t.shape[1] != k)
     die("unexpected BF16 linear tensor shape (%lldx%lld, expected %dx%d)",
         (long long)t.shape[0], (long long)t.shape[1], n, k);
+}
+
+// Adds a BF16 linear projection tensor [n, k] to text_weights and validates its
+// dtype and shape.
+static void add_bf16_lin(Bf16Lin *lin, Tensor t, int n, int k) {
+  check_bf16_tensor(t, n, k);
   lin->n = n;
   lin->k = k;
   add_raw(&lin->w, t);
+}
+
+// Reads multiple BF16 weight tensors contiguously along rows into one buffer.
+static void fill_packed_bf16(Buf *buf, const void *ctx) {
+  const PackedBf16FillParam *p = ctx;
+  uint8_t *dst = (uint8_t *)buf->ptr;
+  size_t off = 0;
+  for (int i = 0; i < p->count; i++) {
+    read_tensor_exact(p->tensors[i], dst + off);
+    off += p->tensors[i].size;
+  }
+}
+
+// Returns a non-owning buffer view at byte offset `off` inside `base`.
+static Buf make_buf_view(Buf base, size_t off, size_t size) {
+  Buf v = base;
+  v.off += off;
+  v.size = size;
+  v.ptr = base.ptr ? (uint8_t *)base.ptr + off : NULL;
+  v.address = base.address ? base.address + off : 0;
+  v.allocated = 0;
+  return v;
+}
+
+// Updates per-projection BF16 views to point into each layer's packed buffers.
+static void sync_packed_weight_views(void) {
+  size_t row_bytes = (size_t)INK2_DIM * sizeof(uint16_t);
+  size_t q_bytes = (size_t)INK2_Q_DIM * row_bytes;
+  size_t r_bytes = (size_t)INK2_R_DIM * row_bytes;
+  size_t s_bytes = (size_t)INK2_HEADS * row_bytes;
+  size_t kv_bytes = (size_t)INK2_KV_DIM * row_bytes;
+  size_t dyn_bytes = (size_t)INK2_SCONV_DYN_DIM * row_bytes;
+  for (int l = 0; l < INK2_PHYS_LAYERS; l++) {
+    PhysLayer *pl = &layers[l];
+    pl->wq.w = make_buf_view(pl->qgrs_w, 0, q_bytes);
+    pl->gate_attn.w = make_buf_view(pl->qgrs_w, q_bytes, q_bytes);
+    pl->wr.w = make_buf_view(pl->qgrs_w, 2 * q_bytes, r_bytes);
+    pl->sink_proj.w = make_buf_view(pl->qgrs_w, 2 * q_bytes + r_bytes, s_bytes);
+    if (pl->is_global) {
+      pl->wk.w = make_buf_view(pl->wk_dyn_w, 0, kv_bytes);
+      pl->k_sconv_proj.w = make_buf_view(pl->wk_dyn_w, kv_bytes, dyn_bytes);
+      pl->wv.w = make_buf_view(pl->wv_dyn_w, 0, kv_bytes);
+      pl->v_sconv_proj.w = make_buf_view(pl->wv_dyn_w, kv_bytes, dyn_bytes);
+    }
+  }
 }
 
 // Computes the per-expert NVFP4 FP32 scale factors amax[e] / denom[0].
@@ -879,32 +968,36 @@ static void register_text_weights(void) {
       add_controller(&pl->ctrl_mlp, l, "mlp");
     }
 
-    add_bf16_lin(&pl->wq,
-                 tensor_index_get(checkpoint,
-                                  "model.llm.layers.%d.attn.wq_du.weight", l),
-                 INK2_Q_DIM, INK2_DIM);
-    add_bf16_lin(&pl->wk,
-                 tensor_index_get(checkpoint,
-                                  "model.llm.layers.%d.attn.wk_dv.weight", l),
-                 INK2_KV_DIM, INK2_DIM);
-    add_bf16_lin(&pl->wv,
-                 tensor_index_get(checkpoint,
-                                  "model.llm.layers.%d.attn.wv_dv.weight", l),
-                 INK2_KV_DIM, INK2_DIM);
-    add_bf16_lin(&pl->wr,
-                 tensor_index_get(checkpoint,
-                                  "model.llm.layers.%d.attn.wr_du.weight", l),
-                 INK2_R_DIM, INK2_DIM);
-    add_bf16_lin(&pl->gate_attn,
-                 tensor_index_get(checkpoint,
-                                  "model.llm.layers.%d.attn.gate_attn.weight",
-                                  l),
-                 INK2_Q_DIM, INK2_DIM);
-    add_bf16_lin(
-        &pl->sink_proj,
-        tensor_index_get(checkpoint,
-                         "model.llm.layers.%d.attn.attn_sink_proj.weight", l),
-        INK2_HEADS, INK2_DIM);
+    Tensor t_wq = tensor_index_get(checkpoint,
+                                   "model.llm.layers.%d.attn.wq_du.weight", l);
+    Tensor t_gate = tensor_index_get(
+        checkpoint, "model.llm.layers.%d.attn.gate_attn.weight", l);
+    Tensor t_wr = tensor_index_get(checkpoint,
+                                   "model.llm.layers.%d.attn.wr_du.weight", l);
+    Tensor t_sink = tensor_index_get(
+        checkpoint, "model.llm.layers.%d.attn.attn_sink_proj.weight", l);
+    check_bf16_tensor(t_wq, INK2_Q_DIM, INK2_DIM);
+    check_bf16_tensor(t_gate, INK2_Q_DIM, INK2_DIM);
+    check_bf16_tensor(t_wr, INK2_R_DIM, INK2_DIM);
+    check_bf16_tensor(t_sink, INK2_HEADS, INK2_DIM);
+    pl->wq = (Bf16Lin){.n = INK2_Q_DIM, .k = INK2_DIM};
+    pl->gate_attn = (Bf16Lin){.n = INK2_Q_DIM, .k = INK2_DIM};
+    pl->wr = (Bf16Lin){.n = INK2_R_DIM, .k = INK2_DIM};
+    pl->sink_proj = (Bf16Lin){.n = INK2_HEADS, .k = INK2_DIM};
+    PackedBf16FillParam qgrs_p = {.count = 4,
+                                  .tensors = {t_wq, t_gate, t_wr, t_sink}};
+    weight_group_add_generated(text_weights, &pl->qgrs_w,
+                               (size_t)QGRS_ROWS * INK2_DIM * sizeof(uint16_t),
+                               fill_packed_bf16, &qgrs_p, sizeof qgrs_p);
+
+    Tensor t_wk = tensor_index_get(checkpoint,
+                                   "model.llm.layers.%d.attn.wk_dv.weight", l);
+    Tensor t_wv = tensor_index_get(checkpoint,
+                                   "model.llm.layers.%d.attn.wv_dv.weight", l);
+    if (!pl->is_global) {
+      add_bf16_lin(&pl->wk, t_wk, INK2_KV_DIM, INK2_DIM);
+      add_bf16_lin(&pl->wv, t_wv, INK2_KV_DIM, INK2_DIM);
+    }
     add_bf16_lin(&pl->wo,
                  tensor_index_get(checkpoint,
                                   "model.llm.layers.%d.attn.wo_ud.weight", l),
@@ -936,21 +1029,34 @@ static void register_text_weights(void) {
           tensor_index_get(checkpoint,
                            "model.llm.layers.%d.attn.k_sconv.static_w", l),
           0.0f, 0);
-      add_bf16_lin(
-          &pl->k_sconv_proj,
-          tensor_index_get(checkpoint,
-                           "model.llm.layers.%d.attn.k_sconv.weight_proj", l),
-          INK2_SCONV_DYN_DIM, INK2_DIM);
+      Tensor t_kdyn = tensor_index_get(
+          checkpoint, "model.llm.layers.%d.attn.k_sconv.weight_proj", l);
+      check_bf16_tensor(t_wk, INK2_KV_DIM, INK2_DIM);
+      check_bf16_tensor(t_kdyn, INK2_SCONV_DYN_DIM, INK2_DIM);
+      pl->wk = (Bf16Lin){.n = INK2_KV_DIM, .k = INK2_DIM};
+      pl->k_sconv_proj = (Bf16Lin){.n = INK2_SCONV_DYN_DIM, .k = INK2_DIM};
+      PackedBf16FillParam kdyn_p = {.count = 2, .tensors = {t_wk, t_kdyn}};
+      weight_group_add_generated(text_weights, &pl->wk_dyn_w,
+                                 (size_t)KV_DYN_ROWS * INK2_DIM *
+                                     sizeof(uint16_t),
+                                 fill_packed_bf16, &kdyn_p, sizeof kdyn_p);
+
       weight_group_add_vector(
           text_weights, &pl->v_sconv_w,
           tensor_index_get(checkpoint,
                            "model.llm.layers.%d.attn.v_sconv.static_w", l),
           0.0f, 0);
-      add_bf16_lin(
-          &pl->v_sconv_proj,
-          tensor_index_get(checkpoint,
-                           "model.llm.layers.%d.attn.v_sconv.weight_proj", l),
-          INK2_SCONV_DYN_DIM, INK2_DIM);
+      Tensor t_vdyn = tensor_index_get(
+          checkpoint, "model.llm.layers.%d.attn.v_sconv.weight_proj", l);
+      check_bf16_tensor(t_wv, INK2_KV_DIM, INK2_DIM);
+      check_bf16_tensor(t_vdyn, INK2_SCONV_DYN_DIM, INK2_DIM);
+      pl->wv = (Bf16Lin){.n = INK2_KV_DIM, .k = INK2_DIM};
+      pl->v_sconv_proj = (Bf16Lin){.n = INK2_SCONV_DYN_DIM, .k = INK2_DIM};
+      PackedBf16FillParam vdyn_p = {.count = 2, .tensors = {t_wv, t_vdyn}};
+      weight_group_add_generated(text_weights, &pl->wv_dyn_w,
+                                 (size_t)KV_DYN_ROWS * INK2_DIM *
+                                     sizeof(uint16_t),
+                                 fill_packed_bf16, &vdyn_p, sizeof vdyn_p);
     } else {
       weight_group_add_vector(
           text_weights, &pl->k_sconv_w,
@@ -1101,7 +1207,8 @@ static uint64_t estimate_work_bytes(int rows) {
   bytes += gpu_round_up_to_pages((size_t)npairs * sizeof(float));
   bytes += 2 * gpu_round_up_to_pages((size_t)npairs * sizeof(int32_t));
   bytes += gpu_round_up_to_pages((size_t)npairs * sizeof(float));
-  bytes += gpu_round_up_to_pages((size_t)max_tiles * sizeof(Ink2MoeTile));
+  bytes += 2 * gpu_round_up_to_pages((size_t)max_tiles * sizeof(Ink2MoeTile));
+  bytes += gpu_round_up_to_pages((size_t)MOE_INDIRECT_UINTS * sizeof(uint32_t));
   bytes += gpu_round_up_to_pages((size_t)INK2_EXPERTS * sizeof(ExpertRef));
   bytes += gpu_round_up_to_pages((size_t)(npairs + MOE_MM_TILE) * INK2_DIM *
                                  sizeof(uint16_t));
@@ -1114,9 +1221,12 @@ static uint64_t estimate_work_bytes(int rows) {
   bytes += gpu_round_up_to_pages((size_t)INK2_TOTAL_LAYERS *
                                  INK2_MAX_BATCH_ROWS * sizeof(KvTarget));
   bytes += gpu_round_up_to_pages((size_t)LOGITS_STRIDE * sizeof(float));
+  int slab_rows =
+      opt.inkling2.fp8_kv ? FP8_PREFILL_SLAB_ROWS : (INK2_WINDOW + cap);
+  if (slab_rows < INK2_WINDOW + cap) slab_rows = INK2_WINDOW + cap;
+  bytes +=
+      2 * gpu_round_up_to_pages((size_t)slab_rows * INK2_BF16_KV_ROW_BYTES);
   if (opt.inkling2.fp8_kv) {
-    bytes += 2 * gpu_round_up_to_pages((size_t)FP8_PREFILL_SLAB_ROWS *
-                                       INK2_BF16_KV_ROW_BYTES);
     bytes +=
         gpu_round_up_to_pages((size_t)cap * INK2_HEADS * 2 * sizeof(float));
   }
@@ -1166,6 +1276,8 @@ static uint64_t work_resizable_bytes(void) {
                        &work.pw,
                        &work.tp,
                        &work.tiles,
+                       &work.mm_tiles,
+                       &work.moe_indirect,
                        &work.expert_table,
                        &work.x_bf16,
                        &work.h_bf16,
@@ -1211,18 +1323,18 @@ static uint64_t work_resizable_bytes(void) {
 // Marks all buffers in w to be freed once prior GPU commands finish.
 static void free_work(Ink2Work *w) {
   Buf *list[] = {
-      &w->ids,          &w->cur,       &w->cur2,     &w->residual,
-      &w->pre_loop_cur, &w->prev_blk,  &w->prev_cur, &w->blk,
-      &w->msg,          &w->attn_in,   &w->q_in,     &w->k_in,
-      &w->v_in,         &w->msg_cat,   &w->msg_g,    &w->msg_gated,
-      &w->q_raw,        &w->k_raw,     &w->k_conv,   &w->v_raw,
-      &w->v_conv,       &w->dyn_w,     &w->r_raw,    &w->r_out,
-      &w->gate,         &w->sink,      &w->q_hm,     &w->part,
-      &w->attn_out,     &w->deq_k,     &w->deq_v,    &w->slab_ml,
-      &w->route_logits, &w->route_ids, &w->route_w,  &w->ptok,
-      &w->pw,           &w->tp,        &w->tiles,    &w->expert_table,
-      &w->x_bf16,       &w->h_bf16,    &w->y_pair,   &w->logits,
-      &w->sconv_tgt,    &w->kv_tgt};
+      &w->ids,          &w->cur,          &w->cur2,      &w->residual,
+      &w->pre_loop_cur, &w->prev_blk,     &w->prev_cur,  &w->blk,
+      &w->msg,          &w->attn_in,      &w->q_in,      &w->k_in,
+      &w->v_in,         &w->msg_cat,      &w->msg_g,     &w->msg_gated,
+      &w->q_raw,        &w->k_raw,        &w->k_conv,    &w->v_raw,
+      &w->v_conv,       &w->dyn_w,        &w->r_raw,     &w->r_out,
+      &w->gate,         &w->sink,         &w->q_hm,      &w->part,
+      &w->attn_out,     &w->deq_k,        &w->deq_v,     &w->slab_ml,
+      &w->route_logits, &w->route_ids,    &w->route_w,   &w->ptok,
+      &w->pw,           &w->tp,           &w->tiles,     &w->mm_tiles,
+      &w->moe_indirect, &w->expert_table, &w->x_bf16,    &w->h_bf16,
+      &w->y_pair,       &w->logits,       &w->sconv_tgt, &w->kv_tgt};
   for (size_t i = 0; i < sizeof list / sizeof *list; i++)
     if (list[i]->obj) gpu_mark_to_free(list[i]);
   inkling2_mtp_free_work(&w->mtp);
@@ -1286,11 +1398,12 @@ static void ensure_work(int rows, int logits_rows) {
     work.part = work_alloc((size_t)part_rows * INK2_HEADS * MAX_DECODE_PARTS *
                            DECODE_PART_FLOATS * sizeof(float));
     work.attn_out = work_alloc((size_t)new_cap * INK2_Q_DIM * sizeof(float));
+    int slab_rows =
+        opt.inkling2.fp8_kv ? FP8_PREFILL_SLAB_ROWS : (INK2_WINDOW + new_cap);
+    if (slab_rows < INK2_WINDOW + new_cap) slab_rows = INK2_WINDOW + new_cap;
+    work.deq_k = work_alloc((size_t)slab_rows * INK2_BF16_KV_ROW_BYTES);
+    work.deq_v = work_alloc((size_t)slab_rows * INK2_BF16_KV_ROW_BYTES);
     if (opt.inkling2.fp8_kv) {
-      work.deq_k =
-          work_alloc((size_t)FP8_PREFILL_SLAB_ROWS * INK2_BF16_KV_ROW_BYTES);
-      work.deq_v =
-          work_alloc((size_t)FP8_PREFILL_SLAB_ROWS * INK2_BF16_KV_ROW_BYTES);
       work.slab_ml =
           work_alloc((size_t)new_cap * INK2_HEADS * 2 * sizeof(float));
     }
@@ -1302,6 +1415,9 @@ static void ensure_work(int rows, int logits_rows) {
     work.pw = work_alloc((size_t)npairs * sizeof(float));
     work.tp = work_alloc((size_t)npairs * sizeof(int32_t));
     work.tiles = work_alloc((size_t)max_tiles * sizeof(Ink2MoeTile));
+    work.mm_tiles = work_alloc((size_t)max_tiles * sizeof(Ink2MoeTile));
+    work.moe_indirect =
+        work_alloc((size_t)MOE_INDIRECT_UINTS * sizeof(uint32_t));
     work.expert_table = work_alloc((size_t)INK2_EXPERTS * sizeof(ExpertRef));
     work.x_bf16 = work_alloc((size_t)(npairs + MOE_MM_TILE) * INK2_DIM *
                              sizeof(uint16_t));
@@ -1868,11 +1984,12 @@ static uint32_t pick_mv_split(int n, int k) {
 }
 
 // Dispatches a single BF16 linear projection y = x @ w^T starting at byte
-// offset x_off in x, choosing mv_bf16 (m = 1), mvm_bf16 (2 <= m <= 8,
-// non-prefill), or tiled mm_bf16 (m > 8 or prefill).
-static void run_bf16_linear_off(GpuCommandBuffer *c, const Buf *w, const Buf *x,
-                                size_t x_off, const Buf *y, int m, int n, int k,
-                                int ldy, int round, int is_prefill) {
+// offsets x_off in x and y_off in y, choosing mv_bf16 (m = 1), mvm_bf16
+// (2 <= m <= 8, or narrow m = 9..16 verify strips), or tiled mm_bf16.
+static void run_bf16_linear_offs(GpuCommandBuffer *c, const Buf *w,
+                                 const Buf *x, size_t x_off, const Buf *y,
+                                 size_t y_off, int m, int n, int k, int ldy,
+                                 int round, int is_prefill) {
   if (!is_prefill && m == 1) {
     uint32_t split = pick_mv_split(n, k);
     uint32_t rows_per_tg = (BF16_MV_SGS / split) * BF16_MV_ROWS_PER_SG;
@@ -1881,32 +1998,38 @@ static void run_bf16_linear_off(GpuCommandBuffer *c, const Buf *w, const Buf *x,
     gpu_select_kernel(c, K_mv_bf16);
     gpu_bind_buffer(c, 0, w, 0);
     gpu_bind_buffer(c, 2, x, x_off);
-    gpu_bind_buffer(c, 3, y, 0);
+    gpu_bind_buffer(c, 3, y, y_off);
     gpu_copy_bytes(c, 4, &p, sizeof p);
     gpu_run_kernel(c, ((uint32_t)n + rows_per_tg - 1u) / rows_per_tg, 1, 1,
                    MV_THREADS, 1, 1);
-  } else if (!is_prefill && m <= INK2_MAX_BATCH_ROWS) {
+  } else if (!is_prefill &&
+             (m <= INK2_MAX_BATCH_ROWS ||
+              (m <= INK2_MAX_VERIFY && n <= BF16_NARROW_MVM_N))) {
     uint32_t split = pick_mv_split(n, k);
     uint32_t rows_per_tg = (BF16_MV_SGS / split) * BF16_MV_ROWS_PER_SG;
-    MvmParam p = {
-        {(uint32_t)n, (uint32_t)k, (uint32_t)n, 0, (uint32_t)round, split},
-        (uint32_t)m,
-        (uint32_t)k,
-        (uint32_t)ldy};
-    gpu_select_kernel(c, K_mvm_bf16);
-    gpu_bind_buffer(c, 0, w, 0);
-    gpu_bind_buffer(c, 2, x, x_off);
-    gpu_bind_buffer(c, 3, y, 0);
-    gpu_copy_bytes(c, 4, &p, sizeof p);
-    gpu_run_kernel(c, ((uint32_t)n + rows_per_tg - 1u) / rows_per_tg, 1, 1,
-                   MV_THREADS, 1, 1);
+    for (int r0 = 0; r0 < m; r0 += INK2_MAX_BATCH_ROWS) {
+      int chunk = m - r0 < INK2_MAX_BATCH_ROWS ? m - r0 : INK2_MAX_BATCH_ROWS;
+      MvmParam p = {
+          {(uint32_t)n, (uint32_t)k, (uint32_t)n, 0, (uint32_t)round, split},
+          (uint32_t)chunk,
+          (uint32_t)k,
+          (uint32_t)ldy};
+      gpu_select_kernel(c, K_mvm_bf16);
+      gpu_bind_buffer(c, 0, w, 0);
+      gpu_bind_buffer(c, 2, x, x_off + (size_t)r0 * (size_t)k * sizeof(float));
+      gpu_bind_buffer(c, 3, y,
+                      y_off + (size_t)r0 * (size_t)ldy * sizeof(float));
+      gpu_copy_bytes(c, 4, &p, sizeof p);
+      gpu_run_kernel(c, ((uint32_t)n + rows_per_tg - 1u) / rows_per_tg, 1, 1,
+                     MV_THREADS, 1, 1);
+    }
   } else {
     MmParam p = {(uint32_t)m,     (uint32_t)n, (uint32_t)k,
                  (uint32_t)round, (uint32_t)k, (uint32_t)ldy};
     gpu_select_kernel(c, K_mm_bf16);
     gpu_bind_buffer(c, 0, w, 0);
     gpu_bind_buffer(c, 2, x, x_off);
-    gpu_bind_buffer(c, 3, y, 0);
+    gpu_bind_buffer(c, 3, y, y_off);
     gpu_copy_bytes(c, 4, &p, sizeof p);
     uint32_t tiles_n = ((uint32_t)n + MM_TILE_N - 1u) / MM_TILE_N;
     uint32_t tiles_m = ((uint32_t)m + MM_TILE_M - 1u) / MM_TILE_M;
@@ -1914,19 +2037,145 @@ static void run_bf16_linear_off(GpuCommandBuffer *c, const Buf *w, const Buf *x,
   }
 }
 
+// Dispatches a single BF16 linear projection y = x @ w^T starting at byte
+// offset x_off in x.
+static void run_bf16_linear_off(GpuCommandBuffer *c, const Buf *w, const Buf *x,
+                                size_t x_off, const Buf *y, int m, int n, int k,
+                                int ldy, int round, int is_prefill) {
+  run_bf16_linear_offs(c, w, x, x_off, y, 0, m, n, k, ldy, round, is_prefill);
+}
+
 // Dispatches a single BF16 linear projection y = x @ w^T at offset 0 of x.
 static void run_bf16_linear(GpuCommandBuffer *c, const Buf *w, const Buf *x,
                             const Buf *y, int m, int n, int k, int ldy,
                             int round, int is_prefill) {
-  run_bf16_linear_off(c, w, x, 0, y, m, n, k, ldy, round, is_prefill);
+  run_bf16_linear_offs(c, w, x, 0, y, 0, m, n, k, ldy, round, is_prefill);
 }
+
+// Dispatches packed 4-way [wq; gate_attn; wr; sink_proj] (6552 x 2304) in one
+// kernel across decode, verify, and prefill.
+static void run_qgrs(GpuCommandBuffer *c, const PhysLayer *pl, const Buf *x,
+                     int m, int is_prefill) {
+  if (!is_prefill && m == 1) {
+    uint32_t rows_per_tg = BF16_MV_SGS * BF16_MV_ROWS_PER_SG;
+    uint32_t k = (uint32_t)INK2_DIM;
+    gpu_select_kernel(c, K_qgrs_mv);
+    gpu_bind_buffer(c, 0, &pl->qgrs_w, 0);
+    gpu_bind_buffer(c, 1, x, 0);
+    gpu_bind_buffer(c, 2, &work.q_raw, 0);
+    gpu_bind_buffer(c, 3, &work.gate, 0);
+    gpu_bind_buffer(c, 4, &work.r_raw, 0);
+    gpu_bind_buffer(c, 5, &work.sink, 0);
+    gpu_copy_bytes(c, 6, &k, sizeof k);
+    gpu_run_kernel(c, ((uint32_t)QGRS_ROWS + rows_per_tg - 1u) / rows_per_tg, 1,
+                   1, MV_THREADS, 1, 1);
+  } else if (!is_prefill && m <= INK2_MAX_BATCH_ROWS) {
+    uint32_t rows_per_tg = BF16_MV_SGS * BF16_MV_ROWS_PER_SG;
+    uint32_t mk[2] = {(uint32_t)m, (uint32_t)INK2_DIM};
+    gpu_select_kernel(c, K_qgrs_mvm);
+    gpu_bind_buffer(c, 0, &pl->qgrs_w, 0);
+    gpu_bind_buffer(c, 1, x, 0);
+    gpu_bind_buffer(c, 2, &work.q_raw, 0);
+    gpu_bind_buffer(c, 3, &work.gate, 0);
+    gpu_bind_buffer(c, 4, &work.r_raw, 0);
+    gpu_bind_buffer(c, 5, &work.sink, 0);
+    gpu_copy_bytes(c, 6, mk, sizeof mk);
+    gpu_run_kernel(c, ((uint32_t)QGRS_ROWS + rows_per_tg - 1u) / rows_per_tg, 1,
+                   1, MV_THREADS, 1, 1);
+  } else {
+    uint32_t mk[2] = {(uint32_t)m, (uint32_t)INK2_DIM};
+    uint32_t tiles_n = ((uint32_t)QGRS_ROWS + MM_TILE_N - 1u) / MM_TILE_N;
+    uint32_t tiles_m = ((uint32_t)m + MM_TILE_M - 1u) / MM_TILE_M;
+    gpu_select_kernel(c, K_qgrs_mm);
+    gpu_bind_buffer(c, 0, &pl->qgrs_w, 0);
+    gpu_bind_buffer(c, 1, x, 0);
+    gpu_bind_buffer(c, 2, &work.q_raw, 0);
+    gpu_bind_buffer(c, 3, &work.gate, 0);
+    gpu_bind_buffer(c, 4, &work.r_raw, 0);
+    gpu_bind_buffer(c, 5, &work.sink, 0);
+    gpu_copy_bytes(c, 6, mk, sizeof mk);
+    gpu_run_kernel(c, tiles_n * tiles_m, 1, 1, MM_THREADS, 1, 1);
+  }
+}
+
+// Dispatches 2-stream wk(xk) and wv(xv) on message-passing sliding visits.
+static void run_kv_dual(GpuCommandBuffer *c, const PhysLayer *pl, const Buf *xk,
+                        const Buf *xv, int m, int is_prefill) {
+  if (!is_prefill && m <= INK2_MAX_BATCH_ROWS) {
+    uint32_t split = pick_mv_split(INK2_KV_DIM, INK2_DIM);
+    uint32_t rows_per_tg = (BF16_MV_SGS / split) * BF16_MV_ROWS_PER_SG;
+    MvmParam p = {{(uint32_t)INK2_KV_DIM, (uint32_t)INK2_DIM,
+                   (uint32_t)INK2_KV_DIM, 0, 1u, split},
+                  (uint32_t)m,
+                  (uint32_t)INK2_DIM,
+                  (uint32_t)INK2_KV_DIM};
+    gpu_select_kernel(c, K_kv_dual_mvm);
+    gpu_bind_buffer(c, 0, &pl->wk.w, 0);
+    gpu_bind_buffer(c, 1, &pl->wv.w, 0);
+    gpu_bind_buffer(c, 2, xk, 0);
+    gpu_bind_buffer(c, 3, xv, 0);
+    gpu_bind_buffer(c, 4, &work.k_raw, 0);
+    gpu_bind_buffer(c, 5, &work.v_raw, 0);
+    gpu_copy_bytes(c, 6, &p, sizeof p);
+    gpu_run_kernel(c, ((uint32_t)INK2_KV_DIM + rows_per_tg - 1u) / rows_per_tg,
+                   2, 1, MV_THREADS, 1, 1);
+    return;
+  }
+  run_bf16_linear(c, &pl->wk.w, xk, &work.k_raw, m, pl->wk.n, pl->wk.k,
+                  pl->wk.n, 1, is_prefill);
+  run_bf16_linear(c, &pl->wv.w, xv, &work.v_raw, m, pl->wv.n, pl->wv.k,
+                  pl->wv.n, 1, is_prefill);
+}
+
+// Dispatches packed global [wk; k_sconv_proj] or [wv; v_sconv_proj] (1056 x
+// 2304) in one kernel across decode, verify, and prefill.
+static void run_kv_dyn(GpuCommandBuffer *c, const Buf *w, const Buf *x,
+                       const Buf *y_kv, const Buf *y_dyn, int m,
+                       int is_prefill) {
+  if (!is_prefill && m <= INK2_MAX_BATCH_ROWS) {
+    uint32_t split = pick_mv_split(INK2_KV_DIM, INK2_DIM);
+    uint32_t rows_per_tg = (BF16_MV_SGS / split) * BF16_MV_ROWS_PER_SG;
+    MvmParam p = {{(uint32_t)KV_DYN_ROWS, (uint32_t)INK2_DIM,
+                   (uint32_t)KV_DYN_ROWS, 0, 1u, split},
+                  (uint32_t)m,
+                  (uint32_t)INK2_DIM,
+                  (uint32_t)INK2_KV_DIM};
+    gpu_select_kernel(c, K_kv_dyn_mvm);
+    gpu_bind_buffer(c, 0, w, 0);
+    gpu_bind_buffer(c, 1, x, 0);
+    gpu_bind_buffer(c, 2, y_kv, 0);
+    gpu_bind_buffer(c, 3, y_dyn, 0);
+    gpu_copy_bytes(c, 4, &p, sizeof p);
+    gpu_run_kernel(c, ((uint32_t)KV_DYN_ROWS + rows_per_tg - 1u) / rows_per_tg,
+                   1, 1, MV_THREADS, 1, 1);
+  } else {
+    uint32_t mk[2] = {(uint32_t)m, (uint32_t)INK2_DIM};
+    uint32_t tiles_n = ((uint32_t)KV_DYN_ROWS + MM_TILE_N - 1u) / MM_TILE_N;
+    uint32_t tiles_m = ((uint32_t)m + MM_TILE_M - 1u) / MM_TILE_M;
+    gpu_select_kernel(c, K_kv_dyn_mm);
+    gpu_bind_buffer(c, 0, w, 0);
+    gpu_bind_buffer(c, 1, x, 0);
+    gpu_bind_buffer(c, 2, y_kv, 0);
+    gpu_bind_buffer(c, 3, y_dyn, 0);
+    gpu_copy_bytes(c, 4, mk, sizeof mk);
+    gpu_run_kernel(c, tiles_n * tiles_m, 1, 1, MM_THREADS, 1, 1);
+  }
+}
+
+// Rows per threadgroup in ink2_unembed_softcap_m1 (4 blocks of 32 rows).
+static constexpr uint32_t UNEMBED_M1_ROWS_PER_TG =
+    4u * BF16_MV_SGS * BF16_MV_ROWS_PER_SG;
+// Prelude visit index after which decode/verify commits its initial GPU batch
+// so GPU execution overlaps CPU encoding of the remaining 44 visits.
+static constexpr int EARLY_COMMIT_VISIT = 3;
 
 // Dispatches fused unembed + softcap for 1..8 rows, or mm_bf16 + softcap for
 // larger batches (e.g. --perplexity with every-row prefill logits).
 static void run_unembed_softcap(GpuCommandBuffer *c, const Buf *x, size_t x_off,
                                 const Buf *y, int m, int is_prefill) {
   if (!is_prefill && m <= INK2_MAX_BATCH_ROWS) {
-    uint32_t rows_per_tg = BF16_MV_SGS * BF16_MV_ROWS_PER_SG;
+    uint32_t rows_per_tg =
+        m == 1 ? UNEMBED_M1_ROWS_PER_TG : BF16_MV_SGS * BF16_MV_ROWS_PER_SG;
     UnembedParam up = {(uint32_t)m,        (uint32_t)INK2_VOCAB,
                        (uint32_t)INK2_DIM, (uint32_t)LOGITS_STRIDE,
                        LOGIT_SOFTCAP,      1.0f / LOGIT_SOFTCAP};
@@ -1996,63 +2245,6 @@ static void run_bf16_linear2(GpuCommandBuffer *c, const Bf16Lin *a,
   }
   run_bf16_linear(c, &a->w, x, ya, m, a->n, a->k, a->n, round, is_prefill);
   run_bf16_linear(c, &b->w, x, yb, m, b->n, b->k, b->n, round, is_prefill);
-}
-
-// Dispatches 3 BF16 linear projections sharing the same input x and width k in
-// one fused dispatch during decode (mv_bf16_3 / mvm_bf16_3), or 3 mm_bf16
-// calls during prefill or verify with m > 8.
-static void run_bf16_linear3(GpuCommandBuffer *c, const Bf16Lin *a,
-                             const Buf *ya, const Bf16Lin *b, const Buf *yb,
-                             const Bf16Lin *d, const Buf *yd, const Buf *x,
-                             int m, int round, int is_prefill) {
-  if (!is_prefill && m <= INK2_MAX_BATCH_ROWS) {
-    int max_n = a->n;
-    if (b->n > max_n) max_n = b->n;
-    if (d->n > max_n) max_n = d->n;
-    uint32_t rows_per_tg = BF16_MV_SGS * BF16_MV_ROWS_PER_SG;
-    uint32_t dims[3][2] = {{(uint32_t)a->n, (uint32_t)a->n},
-                           {(uint32_t)b->n, (uint32_t)b->n},
-                           {(uint32_t)d->n, (uint32_t)d->n}};
-    if (m == 1) {
-      MvParam p = {(uint32_t)max_n, (uint32_t)a->k,
-                   (uint32_t)max_n, 0,
-                   (uint32_t)round, 1u};
-      gpu_select_kernel(c, K_mv_bf16_3);
-      gpu_bind_buffer(c, 0, &a->w, 0);
-      gpu_bind_buffer(c, 2, x, 0);
-      gpu_bind_buffer(c, 3, ya, 0);
-      gpu_copy_bytes(c, 4, &p, sizeof p);
-      gpu_bind_buffer(c, 5, &b->w, 0);
-      gpu_bind_buffer(c, 7, yb, 0);
-      gpu_bind_buffer(c, 8, &d->w, 0);
-      gpu_bind_buffer(c, 10, yd, 0);
-      gpu_copy_bytes(c, 11, dims, sizeof dims);
-      gpu_run_kernel(c, ((uint32_t)max_n + rows_per_tg - 1u) / rows_per_tg, 3,
-                     1, MV_THREADS, 1, 1);
-    } else {
-      MvmParam p = {{(uint32_t)max_n, (uint32_t)a->k, (uint32_t)max_n, 0,
-                     (uint32_t)round, 1u},
-                    (uint32_t)m,
-                    (uint32_t)a->k,
-                    (uint32_t)max_n};
-      gpu_select_kernel(c, K_mvm_bf16_3);
-      gpu_bind_buffer(c, 0, &a->w, 0);
-      gpu_bind_buffer(c, 2, x, 0);
-      gpu_bind_buffer(c, 3, ya, 0);
-      gpu_copy_bytes(c, 4, &p, sizeof p);
-      gpu_bind_buffer(c, 5, &b->w, 0);
-      gpu_bind_buffer(c, 7, yb, 0);
-      gpu_bind_buffer(c, 8, &d->w, 0);
-      gpu_bind_buffer(c, 10, yd, 0);
-      gpu_copy_bytes(c, 11, dims, sizeof dims);
-      gpu_run_kernel(c, ((uint32_t)max_n + rows_per_tg - 1u) / rows_per_tg, 3,
-                     1, MV_THREADS, 1, 1);
-    }
-    return;
-  }
-  run_bf16_linear(c, &a->w, x, ya, m, a->n, a->k, a->n, round, is_prefill);
-  run_bf16_linear(c, &b->w, x, yb, m, b->n, b->k, b->n, round, is_prefill);
-  run_bf16_linear(c, &d->w, x, yd, m, d->n, d->k, d->n, round, is_prefill);
 }
 
 // Dispatches weighted RMSNorm on `rows` rows of INK2_DIM floats.
@@ -2249,7 +2441,35 @@ static void run_sconv_static_post(GpuCommandBuffer *c, const Buf *x,
   gpu_bind_buffer(c, 5, blk, blk_off);
   gpu_copy_bytes(c, 6, &p, sizeof p);
   gpu_run_kernel(c, gx, (uint32_t)rows, 1, SCONV_THREADS, 1, 1);
-  if (rows > 1) {
+  if (rows > SCONV_INPLACE_MAX_ROWS) {
+    uint32_t keep = (uint32_t)(rows < INK2_SCONV_RING ? rows : INK2_SCONV_RING);
+    gpu_select_kernel(c, K_sconv_ring_save);
+    gpu_bind_buffer(c, 0, x, 0);
+    gpu_bind_buffer(c, 1, &s->conv_ring, roff);
+    gpu_copy_bytes(c, 2, &p, sizeof p);
+    gpu_run_kernel(c, gx, keep, 1, SCONV_THREADS, 1, 1);
+  }
+}
+
+// Dispatches fused post-MLP static short convolution and BF16-rounded residual
+// add for contiguous passes, updating the ring in place when rows <= 16.
+static void run_sconv_static_add(GpuCommandBuffer *c, const Buf *x,
+                                 const Buf *w, const Buf *residual,
+                                 const Buf *out, const Ink2State *s, int visit,
+                                 int rows, int pos0) {
+  SconvParam p = {(uint32_t)rows, (uint32_t)INK2_DIM, (uint32_t)INK2_SCONV_RING,
+                  (uint32_t)pos0, 1u};
+  uint32_t gx = ((uint32_t)INK2_DIM + SCONV_THREADS - 1u) / SCONV_THREADS;
+  size_t roff = conv_ring_off(visit, CONV_MLP_OFF);
+  gpu_select_kernel(c, K_sconv_static_add);
+  gpu_bind_buffer(c, 0, x, 0);
+  gpu_bind_buffer(c, 1, &s->conv_ring, roff);
+  gpu_bind_buffer(c, 2, w, 0);
+  gpu_bind_buffer(c, 3, residual, 0);
+  gpu_bind_buffer(c, 4, out, 0);
+  gpu_copy_bytes(c, 5, &p, sizeof p);
+  gpu_run_kernel(c, gx, (uint32_t)rows, 1, SCONV_THREADS, 1, 1);
+  if (rows > SCONV_INPLACE_MAX_ROWS) {
     uint32_t keep = (uint32_t)(rows < INK2_SCONV_RING ? rows : INK2_SCONV_RING);
     gpu_select_kernel(c, K_sconv_ring_save);
     gpu_bind_buffer(c, 0, x, 0);
@@ -2300,20 +2520,6 @@ static void run_copy(GpuCommandBuffer *c, const Buf *src, size_t src_off,
                  ELEM_THREADS, 1, 1);
 }
 
-// Dispatches elementwise residual addition out = a + b with optional BF16
-// rounding.
-static void run_add(GpuCommandBuffer *c, const Buf *a, const Buf *b,
-                    const Buf *out, uint32_t count, int round) {
-  uint32_t args[2] = {count, (uint32_t)round};
-  gpu_select_kernel(c, K_add);
-  gpu_bind_buffer(c, 0, a, 0);
-  gpu_bind_buffer(c, 1, b, 0);
-  gpu_bind_buffer(c, 2, out, 0);
-  gpu_copy_bytes(c, 3, args, sizeof args);
-  gpu_run_kernel(c, (count + ELEM_THREADS - 1u) / ELEM_THREADS, 1, 1,
-                 ELEM_THREADS, 1, 1);
-}
-
 // Dispatches static short convolution and updates the ring buffer.
 static void run_sconv_static(GpuCommandBuffer *c, const Buf *x, const Buf *w,
                              const Buf *y, const Ink2State *s, int visit,
@@ -2344,7 +2550,7 @@ static void run_sconv_static(GpuCommandBuffer *c, const Buf *x, const Buf *w,
   gpu_copy_bytes(c, 4, &p, sizeof p);
   gpu_run_kernel(c, gx, (uint32_t)rows, 1, SCONV_THREADS, 1, 1);
 
-  if (rows > 1) {
+  if (rows > SCONV_INPLACE_MAX_ROWS) {
     uint32_t keep = (uint32_t)(rows < INK2_SCONV_RING ? rows : INK2_SCONV_RING);
     gpu_select_kernel(c, K_sconv_ring_save);
     gpu_bind_buffer(c, 0, x, 0);
@@ -2388,7 +2594,7 @@ static void run_sconv_dynamic(GpuCommandBuffer *c, const Buf *x,
   gpu_copy_bytes(c, 5, &p, sizeof p);
   gpu_run_kernel(c, gx, (uint32_t)rows, 1, SCONV_THREADS, 1, 1);
 
-  if (rows > 1) {
+  if (rows > SCONV_INPLACE_MAX_ROWS) {
     uint32_t keep = (uint32_t)(rows < INK2_SCONV_RING ? rows : INK2_SCONV_RING);
     gpu_select_kernel(c, K_sconv_ring_save);
     gpu_bind_buffer(c, 0, x, 0);
@@ -2402,7 +2608,7 @@ static void run_sconv_dynamic(GpuCommandBuffer *c, const Buf *x,
 // and an `expert_table` of per-expert device addresses.
 static void encode_moe_experts(GpuCommandBuffer *c, const PhysLayer *pl,
                                const Buf *expert_table, int rows, int ntiles,
-                               int run_mv, int run_mm) {
+                               int run_mv, int run_mm, int run_combine) {
   int npairs = rows * INK2_TOPK;
   if (run_mm) {
     uint32_t dim4 = INK2_DIM / VEC4_WIDTH;
@@ -2512,15 +2718,144 @@ static void encode_moe_experts(GpuCommandBuffer *c, const PhysLayer *pl,
     }
   }
 
-  MoeCombineParam mcp = {(uint32_t)rows, (uint32_t)INK2_DIM,
-                         (uint32_t)INK2_TOPK};
-  gpu_select_kernel(c, K_moe_combine);
-  gpu_bind_buffer(c, 0, &work.y_pair, 0);
-  gpu_bind_buffer(c, 1, &work.tp, 0);
-  gpu_bind_buffer(c, 2, &work.cur2, 0);
-  gpu_copy_bytes(c, 3, &mcp, sizeof mcp);
-  gpu_run_kernel(c, ((uint32_t)INK2_DIM + SCONV_THREADS - 1u) / SCONV_THREADS,
-                 (uint32_t)rows, 1, SCONV_THREADS, 1, 1);
+  if (run_combine) {
+    MoeCombineParam mcp = {(uint32_t)rows, (uint32_t)INK2_DIM,
+                           (uint32_t)INK2_TOPK};
+    gpu_select_kernel(c, K_moe_combine);
+    gpu_bind_buffer(c, 0, &work.y_pair, 0);
+    gpu_bind_buffer(c, 1, &work.tp, 0);
+    gpu_bind_buffer(c, 2, &work.cur2, 0);
+    gpu_copy_bytes(c, 3, &mcp, sizeof mcp);
+    gpu_run_kernel(c, ((uint32_t)INK2_DIM + SCONV_THREADS - 1u) / SCONV_THREADS,
+                   (uint32_t)rows, 1, SCONV_THREADS, 1, 1);
+  }
+}
+
+// Encodes GPU-grouped routed MoE experts using compacted tile arrays and
+// indirect dispatch arguments written by ink2_moe_group_indirect.
+static void encode_moe_experts_indirect(GpuCommandBuffer *c,
+                                        const PhysLayer *pl,
+                                        const Buf *expert_table, int rows,
+                                        int run_combine) {
+  int npairs = rows * INK2_TOPK;
+  int maybe_mm = rows > MOE_MV_MAX_M ? 1 : 0;
+  if (maybe_mm) {
+    uint32_t dim4 = INK2_DIM / VEC4_WIDTH;
+    gpu_select_kernel(c, K_moe_gather_bf16);
+    gpu_bind_buffer(c, 0, &work.q_in, 0);
+    gpu_bind_buffer(c, 1, &work.ptok, 0);
+    gpu_bind_buffer(c, 2, &work.x_bf16, 0);
+    gpu_copy_bytes(c, 3, &dim4, sizeof dim4);
+    gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_GATHER,
+                            COMBINE_THREADS, 1, 1);
+  }
+  MoeParam mp13 = {(uint32_t)INK2_W13_ROWS,
+                   (uint32_t)INK2_DIM,
+                   (uint32_t)npairs,
+                   0u,
+                   GATE_SOFTCAP,
+                   UP_SOFTCAP};
+  MoeParam mp2 = {(uint32_t)INK2_DIM, (uint32_t)INK2_INTER,
+                  (uint32_t)npairs,   0u,
+                  GATE_SOFTCAP,       UP_SOFTCAP};
+
+  if (pl->is_nvfp4) {
+    gpu_select_kernel(c, K_nv_up_mv);
+    gpu_bind_buffer(c, 0, expert_table, 0);
+    gpu_bind_buffer(c, 1, &pl->f13, 0);
+    gpu_bind_buffer(c, 2, &work.q_in, 0);
+    gpu_bind_buffer(c, 3, &work.ptok, 0);
+    gpu_bind_buffer(c, 4, &work.tiles, 0);
+    gpu_bind_buffer(c, 5, &work.h_bf16, 0);
+    gpu_copy_bytes(c, 6, &mp13, sizeof mp13);
+    gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_UP_MV,
+                            MV_THREADS, 1, 1);
+    if (maybe_mm) {
+      gpu_select_kernel(c, K_nv_up_mm);
+      gpu_bind_buffer(c, 0, expert_table, 0);
+      gpu_bind_buffer(c, 1, &pl->f13, 0);
+      gpu_bind_buffer(c, 2, &work.x_bf16, 0);
+      gpu_bind_buffer(c, 3, &work.mm_tiles, 0);
+      gpu_bind_buffer(c, 4, &work.h_bf16, 0);
+      gpu_copy_bytes(c, 5, &mp13, sizeof mp13);
+      gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_UP_MM,
+                              MM_THREADS, 1, 1);
+    }
+    gpu_select_kernel(c, K_nv_dn_mv);
+    gpu_bind_buffer(c, 0, expert_table, 0);
+    gpu_bind_buffer(c, 1, &pl->f2, 0);
+    gpu_bind_buffer(c, 2, &work.h_bf16, 0);
+    gpu_bind_buffer(c, 3, &work.pw, 0);
+    gpu_bind_buffer(c, 4, &work.tiles, 0);
+    gpu_bind_buffer(c, 5, &work.y_pair, 0);
+    gpu_copy_bytes(c, 6, &mp2, sizeof mp2);
+    gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_DN_MV,
+                            MV_THREADS, 1, 1);
+    if (maybe_mm) {
+      gpu_select_kernel(c, K_nv_dn_mm);
+      gpu_bind_buffer(c, 0, expert_table, 0);
+      gpu_bind_buffer(c, 1, &pl->f2, 0);
+      gpu_bind_buffer(c, 2, &work.h_bf16, 0);
+      gpu_bind_buffer(c, 3, &work.pw, 0);
+      gpu_bind_buffer(c, 4, &work.mm_tiles, 0);
+      gpu_bind_buffer(c, 5, &work.y_pair, 0);
+      gpu_copy_bytes(c, 6, &mp2, sizeof mp2);
+      gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_DN_MM,
+                              MM_THREADS, 1, 1);
+    }
+  } else {
+    gpu_select_kernel(c, K_mx_up_mv);
+    gpu_bind_buffer(c, 0, expert_table, 0);
+    gpu_bind_buffer(c, 1, &work.q_in, 0);
+    gpu_bind_buffer(c, 2, &work.ptok, 0);
+    gpu_bind_buffer(c, 3, &work.tiles, 0);
+    gpu_bind_buffer(c, 4, &work.h_bf16, 0);
+    gpu_copy_bytes(c, 5, &mp13, sizeof mp13);
+    gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_UP_MV,
+                            MV_THREADS, 1, 1);
+    if (maybe_mm) {
+      gpu_select_kernel(c, K_mx_up_mm);
+      gpu_bind_buffer(c, 0, expert_table, 0);
+      gpu_bind_buffer(c, 1, &work.x_bf16, 0);
+      gpu_bind_buffer(c, 2, &work.mm_tiles, 0);
+      gpu_bind_buffer(c, 3, &work.h_bf16, 0);
+      gpu_copy_bytes(c, 4, &mp13, sizeof mp13);
+      gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_UP_MM,
+                              MM_THREADS, 1, 1);
+    }
+    gpu_select_kernel(c, K_mx_dn_mv);
+    gpu_bind_buffer(c, 0, expert_table, 0);
+    gpu_bind_buffer(c, 1, &work.h_bf16, 0);
+    gpu_bind_buffer(c, 2, &work.pw, 0);
+    gpu_bind_buffer(c, 3, &work.tiles, 0);
+    gpu_bind_buffer(c, 4, &work.y_pair, 0);
+    gpu_copy_bytes(c, 5, &mp2, sizeof mp2);
+    gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_DN_MV,
+                            MV_THREADS, 1, 1);
+    if (maybe_mm) {
+      gpu_select_kernel(c, K_mx_dn_mm);
+      gpu_bind_buffer(c, 0, expert_table, 0);
+      gpu_bind_buffer(c, 1, &work.h_bf16, 0);
+      gpu_bind_buffer(c, 2, &work.pw, 0);
+      gpu_bind_buffer(c, 3, &work.mm_tiles, 0);
+      gpu_bind_buffer(c, 4, &work.y_pair, 0);
+      gpu_copy_bytes(c, 5, &mp2, sizeof mp2);
+      gpu_run_kernel_indirect(c, &work.moe_indirect, MOE_IND_OFF_DN_MM,
+                              MM_THREADS, 1, 1);
+    }
+  }
+
+  if (run_combine) {
+    MoeCombineParam mcp = {(uint32_t)rows, (uint32_t)INK2_DIM,
+                           (uint32_t)INK2_TOPK};
+    gpu_select_kernel(c, K_moe_combine);
+    gpu_bind_buffer(c, 0, &work.y_pair, 0);
+    gpu_bind_buffer(c, 1, &work.tp, 0);
+    gpu_bind_buffer(c, 2, &work.cur2, 0);
+    gpu_copy_bytes(c, 3, &mcp, sizeof mcp);
+    gpu_run_kernel(c, ((uint32_t)INK2_DIM + SCONV_THREADS - 1u) / SCONV_THREADS,
+                   (uint32_t)rows, 1, SCONV_THREADS, 1, 1);
+  }
 }
 
 // Encodes m = 1 resident MoE experts with fused down + combine + post-MLP
@@ -2650,47 +2985,39 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
 
   // Q, R, gate, sink, K and V projections and K/V short convolutions.
   int fuse_kv_prep_m1 = (!pl->is_global && rows == 1 && !batched);
-  run_bf16_linear3(cmd, &pl->wq, &work.q_raw, &pl->gate_attn, &work.gate,
-                   &pl->wr, &work.r_raw, q_src, rows, 1, is_prefill);
+  int fuse_kv_prep_batched = (!pl->is_global && batched);
+  run_qgrs(cmd, pl, q_src, rows, is_prefill);
   if (!pl->is_global && !use_msg) {
-    run_bf16_linear3(cmd, &pl->wk, &work.k_raw, &pl->wv, &work.v_raw,
-                     &pl->sink_proj, &work.sink, q_src, rows, 1, is_prefill);
-    if (!fuse_kv_prep_m1) {
+    run_bf16_linear2(cmd, &pl->wk, &work.k_raw, &pl->wv, &work.v_raw, q_src,
+                     rows, 1, is_prefill);
+    if (!fuse_kv_prep_m1 && !fuse_kv_prep_batched) {
       run_sconv_static(cmd, &work.k_raw, &pl->k_sconv_w, &work.k_conv, s, v,
                        CONV_K_OFF, 0, rows, INK2_KV_DIM, pos0, batched);
       run_sconv_static(cmd, &work.v_raw, &pl->v_sconv_w, &work.v_conv, s, v,
                        CONV_V_OFF, 1, rows, INK2_KV_DIM, pos0, batched);
     }
-  } else {
-    run_bf16_linear(cmd, &pl->sink_proj.w, q_src, &work.sink, rows,
-                    pl->sink_proj.n, pl->sink_proj.k, pl->sink_proj.n, 1,
-                    is_prefill);
-    if (pl->is_global) {
-      run_bf16_linear2(cmd, &pl->wk, &work.k_raw, &pl->k_sconv_proj,
-                       &work.dyn_w, k_src, rows, 1, is_prefill);
-      run_sconv_dynamic(cmd, &work.k_raw, &pl->k_sconv_w, &work.dyn_w,
-                        &work.k_conv, s, v, CONV_K_OFF, 0, rows, pos0, batched);
+  } else if (pl->is_global) {
+    run_kv_dyn(cmd, &pl->wk_dyn_w, k_src, &work.k_raw, &work.dyn_w, rows,
+               is_prefill);
+    run_sconv_dynamic(cmd, &work.k_raw, &pl->k_sconv_w, &work.dyn_w,
+                      &work.k_conv, s, v, CONV_K_OFF, 0, rows, pos0, batched);
 
-      run_bf16_linear2(cmd, &pl->wv, &work.v_raw, &pl->v_sconv_proj,
-                       &work.dyn_w, v_src, rows, 1, is_prefill);
-      run_sconv_dynamic(cmd, &work.v_raw, &pl->v_sconv_w, &work.dyn_w,
-                        &work.v_conv, s, v, CONV_V_OFF, 1, rows, pos0, batched);
-    } else {
-      run_bf16_linear(cmd, &pl->wk.w, k_src, &work.k_raw, rows, pl->wk.n,
-                      pl->wk.k, pl->wk.n, 1, is_prefill);
-      run_bf16_linear(cmd, &pl->wv.w, v_src, &work.v_raw, rows, pl->wv.n,
-                      pl->wv.k, pl->wv.n, 1, is_prefill);
-      if (!fuse_kv_prep_m1) {
-        run_sconv_static(cmd, &work.k_raw, &pl->k_sconv_w, &work.k_conv, s, v,
-                         CONV_K_OFF, 0, rows, INK2_KV_DIM, pos0, batched);
-        run_sconv_static(cmd, &work.v_raw, &pl->v_sconv_w, &work.v_conv, s, v,
-                         CONV_V_OFF, 1, rows, INK2_KV_DIM, pos0, batched);
-      }
+    run_kv_dyn(cmd, &pl->wv_dyn_w, v_src, &work.v_raw, &work.dyn_w, rows,
+               is_prefill);
+    run_sconv_dynamic(cmd, &work.v_raw, &pl->v_sconv_w, &work.dyn_w,
+                      &work.v_conv, s, v, CONV_V_OFF, 1, rows, pos0, batched);
+  } else {
+    run_kv_dual(cmd, pl, k_src, v_src, rows, is_prefill);
+    if (!fuse_kv_prep_m1 && !fuse_kv_prep_batched) {
+      run_sconv_static(cmd, &work.k_raw, &pl->k_sconv_w, &work.k_conv, s, v,
+                       CONV_K_OFF, 0, rows, INK2_KV_DIM, pos0, batched);
+      run_sconv_static(cmd, &work.v_raw, &pl->v_sconv_w, &work.v_conv, s, v,
+                       CONV_V_OFF, 1, rows, INK2_KV_DIM, pos0, batched);
     }
   }
 
-  // Q/K/V/R head prep and KV cache store (fused with K/V sconv on m = 1
-  // sliding visits; relative position bias is computed on the fly in
+  // Q/K/V/R head prep and KV cache store (fused with K/V sconv on m = 1 and
+  // batched sliding visits; relative position bias is computed on the fly in
   // attention).
   const Buf *k_buf = pl->is_global ? &s->global_kv.gpu_addrs : &s->slide_kv;
   const Buf *v_buf = pl->is_global ? &s->global_kv.gpu_addrs : &s->slide_kv;
@@ -2736,6 +3063,28 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
     gpu_bind_buffer(cmd, 13, &work.r_out, 0);
     gpu_copy_bytes(cmd, 14, &qp, sizeof qp);
     gpu_run_kernel(cmd, QKVR_HEADS, 1, 1, QKVR_THREADS, 1, 1);
+  } else if (fuse_kv_prep_batched) {
+    size_t k_tgt_off = ((size_t)v * SCONV_RINGS_PER_LAYER + 0u) *
+                       INK2_MAX_BATCH_ROWS * sizeof(SconvTarget);
+    size_t v_tgt_off = ((size_t)v * SCONV_RINGS_PER_LAYER + 1u) *
+                       INK2_MAX_BATCH_ROWS * sizeof(SconvTarget);
+    gpu_select_kernel(cmd, opt.inkling2.fp8_kv ? K_sconv_qkvr_fp8_batched
+                                               : K_sconv_qkvr_batched);
+    gpu_bind_buffer(cmd, 0, &work.q_raw, 0);
+    gpu_bind_buffer(cmd, 1, &work.k_raw, 0);
+    gpu_bind_buffer(cmd, 2, &work.v_raw, 0);
+    gpu_bind_buffer(cmd, 3, &work.r_raw, 0);
+    gpu_bind_buffer(cmd, 4, &work.sconv_tgt, k_tgt_off);
+    gpu_bind_buffer(cmd, 5, &pl->k_sconv_w, 0);
+    gpu_bind_buffer(cmd, 6, &work.sconv_tgt, v_tgt_off);
+    gpu_bind_buffer(cmd, 7, &pl->v_sconv_w, 0);
+    gpu_bind_buffer(cmd, 8, &pl->q_clip_scale, 0);
+    gpu_bind_buffer(cmd, 9, &pl->rel_clip_scale, 0);
+    gpu_bind_buffer(cmd, 10, &work.q_hm, 0);
+    gpu_bind_buffer(cmd, 11, &work.kv_tgt, kv_tgt_off);
+    gpu_bind_buffer(cmd, 12, &work.r_out, 0);
+    gpu_copy_bytes(cmd, 13, &qp, sizeof qp);
+    gpu_run_kernel(cmd, QKVR_HEADS, (uint32_t)rows, 1, QKVR_THREADS, 1, 1);
   } else {
     gpu_select_kernel(cmd, opt.inkling2.fp8_kv ? K_qkvr_prep_fp8 : K_qkvr_prep);
     gpu_bind_buffer(cmd, 0, &work.q_raw, 0);
@@ -2753,7 +3102,8 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
     gpu_run_kernel(cmd, QKVR_HEADS, (uint32_t)rows, 1, QKVR_THREADS, 1, 1);
   }
 
-  // Attention: tiled MPP FlashAttention for prefill, FlashDecoding otherwise.
+  // Attention: tiled MPP FlashAttention with on-the-fly relative bias for
+  // prefill, FlashDecoding otherwise.
   uint32_t window = pl->is_global ? 0u : (uint32_t)INK2_WINDOW;
   if (is_prefill) {
     uint32_t q_tiles =
@@ -2775,11 +3125,8 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
       gpu_copy_bytes(cmd, 8, &app, sizeof app);
       gpu_run_kernel(cmd, q_tiles * (uint32_t)INK2_HEADS, 1, 1, PREFILL_THREADS,
                      1, 1);
-    } else if (!pl->is_global || pos0 + rows <= FP8_PREFILL_SLAB_ROWS) {
-      uint32_t n_deq =
-          pl->is_global ? (uint32_t)(pos0 + rows) : (uint32_t)INK2_SLIDE_RING;
-      if (!pl->is_global && (uint32_t)(pos0 + rows) < n_deq)
-        n_deq = (uint32_t)(pos0 + rows);
+    } else if (pos0 + rows <= FP8_PREFILL_SLAB_ROWS) {
+      uint32_t n_deq = (uint32_t)(pos0 + rows);
       Fp8DequantParam dp = {0u, n_deq, page_shift, k_slice_off, v_slice_off};
       gpu_select_kernel(cmd, K_fp8_dequant_kv);
       gpu_bind_buffer(cmd, 0, k_buf, k_off);
@@ -2792,8 +3139,8 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
       AttendPrefillParam app = {(uint32_t)rows,
                                 (uint32_t)work.q_stride,
                                 (uint32_t)pos0,
-                                ring_rows,
-                                window,
+                                0u,
+                                0u,
                                 0u,
                                 0u,
                                 0u};
@@ -2848,9 +3195,12 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
       }
     }
   } else {
+    int use_multi = (!batched && rows >= 2);
     int total_k = max_pos + 1;
     if (window && total_k > (int)window) total_k = (int)window;
-    int nparts = (total_k + DECODE_PART_TARGET - 1) / DECODE_PART_TARGET;
+    int part_target = (!use_multi && !pl->is_global) ? DECODE_SLIDE_PART_TARGET
+                                                     : DECODE_PART_TARGET;
+    int nparts = (total_k + part_target - 1) / part_target;
     if (nparts < 1) nparts = 1;
     if (nparts > MAX_DECODE_PARTS) nparts = MAX_DECODE_PARTS;
     AttendDecodeParam adp = {(uint32_t)rows,
@@ -2864,18 +3214,34 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
                              page_shift,
                              k_slice_off,
                              v_slice_off};
-    gpu_select_kernel(cmd, opt.inkling2.fp8_kv ? K_attend_part_fp8_rel
-                                               : K_attend_part_rel);
-    gpu_bind_buffer(cmd, 0, &work.q_hm, 0);
-    gpu_bind_buffer(cmd, 1, k_buf, k_off);
-    gpu_bind_buffer(cmd, 2, v_buf, v_off);
-    gpu_bind_buffer(cmd, 3, &work.r_out, 0);
-    gpu_bind_buffer(cmd, 4, &pl->rel_proj_t, 0);
-    gpu_bind_buffer(cmd, 5, &work.kv_tgt, kv_tgt_off);
-    gpu_bind_buffer(cmd, 6, &work.part, 0);
-    gpu_copy_bytes(cmd, 7, &adp, sizeof adp);
-    gpu_run_kernel(cmd, (uint32_t)INK2_KV_HEADS, (uint32_t)nparts,
-                   (uint32_t)rows, DECODE_THREADS, 1, 1);
+    if (use_multi) {
+      uint32_t row_chunks =
+          ((uint32_t)rows + ATTEND_MULTI_ROWS - 1u) / ATTEND_MULTI_ROWS;
+      gpu_select_kernel(cmd, opt.inkling2.fp8_kv ? K_attend_part_fp8_rel_multi
+                                                 : K_attend_part_rel_multi);
+      gpu_bind_buffer(cmd, 0, &work.q_hm, 0);
+      gpu_bind_buffer(cmd, 1, k_buf, k_off);
+      gpu_bind_buffer(cmd, 2, v_buf, v_off);
+      gpu_bind_buffer(cmd, 3, &work.r_out, 0);
+      gpu_bind_buffer(cmd, 4, &pl->rel_proj_t, 0);
+      gpu_bind_buffer(cmd, 5, &work.part, 0);
+      gpu_copy_bytes(cmd, 6, &adp, sizeof adp);
+      gpu_run_kernel(cmd, (uint32_t)INK2_HEADS * row_chunks, (uint32_t)nparts,
+                     1, DECODE_THREADS, 1, 1);
+    } else {
+      gpu_select_kernel(cmd, opt.inkling2.fp8_kv ? K_attend_part_fp8_rel
+                                                 : K_attend_part_rel);
+      gpu_bind_buffer(cmd, 0, &work.q_hm, 0);
+      gpu_bind_buffer(cmd, 1, k_buf, k_off);
+      gpu_bind_buffer(cmd, 2, v_buf, v_off);
+      gpu_bind_buffer(cmd, 3, &work.r_out, 0);
+      gpu_bind_buffer(cmd, 4, &pl->rel_proj_t, 0);
+      gpu_bind_buffer(cmd, 5, &work.kv_tgt, kv_tgt_off);
+      gpu_bind_buffer(cmd, 6, &work.part, 0);
+      gpu_copy_bytes(cmd, 7, &adp, sizeof adp);
+      gpu_run_kernel(cmd, (uint32_t)INK2_KV_HEADS, (uint32_t)nparts,
+                     (uint32_t)rows, DECODE_THREADS, 1, 1);
+    }
 
     gpu_select_kernel(cmd, K_attend_combine);
     gpu_bind_buffer(cmd, 0, &work.part, 0);
@@ -2982,25 +3348,34 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
     *cmd = gpu_begin(gpu);
     fill_streaming_table(cmd, l, need, nn);
     encode_moe_experts(cmd, pl, &work.expert_table, rows, ntiles, has_mv,
-                       has_mm);
+                       has_mm, !batched);
   } else {
     uint64_t gen = 0;
     if (expert_store_layer_is_reachable(experts_store, l, &gen)) {
       hold_layer_if_needed(l);
       refresh_layer_table(l, gen);
-      uint32_t m_topk[2] = {(uint32_t)rows, (uint32_t)INK2_TOPK};
-      gpu_select_kernel(cmd, K_moe_group);
+      uint32_t dim4 = INK2_DIM / VEC4_WIDTH;
+      MoeGroupIndParam gip = {
+          (uint32_t)rows,
+          (uint32_t)INK2_TOPK,
+          ((uint32_t)INK2_W13_ROWS + MOE_MV_ROWS_PER_TG - 1u) /
+              MOE_MV_ROWS_PER_TG,
+          ((uint32_t)INK2_DIM + MOE_MV_ROWS_PER_TG - 1u) / MOE_MV_ROWS_PER_TG,
+          ((uint32_t)INK2_W13_ROWS + MOE_MM_TILE - 1u) / MOE_MM_TILE,
+          ((uint32_t)INK2_DIM + MOE_MM_TILE - 1u) / MOE_MM_TILE,
+          (dim4 + COMBINE_THREADS - 1u) / COMBINE_THREADS};
+      gpu_select_kernel(cmd, K_moe_group_indirect);
       gpu_bind_buffer(cmd, 0, &work.route_ids, route_ids_off);
       gpu_bind_buffer(cmd, 1, &work.route_w, 0);
       gpu_bind_buffer(cmd, 2, &work.ptok, 0);
       gpu_bind_buffer(cmd, 3, &work.pw, 0);
       gpu_bind_buffer(cmd, 4, &work.tp, 0);
       gpu_bind_buffer(cmd, 5, &work.tiles, 0);
-      gpu_copy_bytes(cmd, 6, m_topk, sizeof m_topk);
+      gpu_bind_buffer(cmd, 6, &work.mm_tiles, 0);
+      gpu_bind_buffer(cmd, 7, &work.moe_indirect, 0);
+      gpu_copy_bytes(cmd, 8, &gip, sizeof gip);
       gpu_run_kernel(cmd, 1, 1, 1, ROUTE_THREADS, 1, 1);
-      int ntiles = rows * INK2_TOPK;
-      int run_mm = rows > MOE_MV_MAX_M ? 1 : 0;
-      encode_moe_experts(cmd, pl, &layer_table[l], rows, ntiles, 1, run_mm);
+      encode_moe_experts_indirect(cmd, pl, &layer_table[l], rows, !batched);
       fast_visits[v] = 1;
     } else {
       model_commit(cmd);
@@ -3059,14 +3434,33 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
       *cmd = gpu_begin(gpu);
       fill_streaming_table(cmd, l, need, nn);
       encode_moe_experts(cmd, pl, &work.expert_table, rows, ntiles, has_mv,
-                         has_mm);
+                         has_mm, !batched);
     }
   }
 
-  // Post-MLP static short convolution and BF16-rounded residual update.
-  run_sconv_static(cmd, &work.cur2, &pl->mlp_sconv_w, &work.cur, s, v,
-                   CONV_MLP_OFF, 3, rows, INK2_DIM, pos0, batched);
-  run_add(cmd, &work.residual, &work.cur, &work.cur, (uint32_t)row_floats, 1);
+  // Post-MLP static short convolution and BF16-rounded residual update (fused
+  // with top-k MoE combine on batched decode passes).
+  if (batched) {
+    SconvParam sp = {(uint32_t)rows, (uint32_t)INK2_DIM,
+                     (uint32_t)INK2_SCONV_RING, (uint32_t)pos0, 1u};
+    size_t tgt_off = ((size_t)v * SCONV_RINGS_PER_LAYER + 3u) *
+                     INK2_MAX_BATCH_ROWS * sizeof(SconvTarget);
+    gpu_select_kernel(cmd, K_moe_combine_sconv_add_batched);
+    gpu_bind_buffer(cmd, 0, &work.y_pair, 0);
+    gpu_bind_buffer(cmd, 1, &work.tp, 0);
+    gpu_bind_buffer(cmd, 2, &work.sconv_tgt, tgt_off);
+    gpu_bind_buffer(cmd, 3, &pl->mlp_sconv_w, 0);
+    gpu_bind_buffer(cmd, 4, &work.residual, 0);
+    gpu_bind_buffer(cmd, 5, &work.cur, 0);
+    gpu_copy_bytes(cmd, 6, &sp, sizeof sp);
+    gpu_run_kernel(cmd,
+                   ((uint32_t)INK2_DIM + SCONV_THREADS - 1u) / SCONV_THREADS,
+                   (uint32_t)rows, 1, SCONV_THREADS, 1, 1);
+  } else {
+    run_sconv_static_add(cmd, &work.cur2, &pl->mlp_sconv_w, &work.residual,
+                         &work.cur, s, v, rows, pos0);
+  }
+  (void)row_floats;
 }
 
 // Returns the encoded BF16 feature row for prompt position `pos` inside an
@@ -3185,6 +3579,10 @@ static int run_forward(Ink2State *const *states, const int *tokens,
       inkling2_mtp_capture_tap(&cmd, &work.cur, &work.mtp, 0, rows);
     run_visit(&cmd, v, rows, pos0, max_pos, states[0], batched, is_prefill,
               &nblocks, wait, fast_visits);
+    if (v == EARLY_COMMIT_VISIT) {
+      model_commit(&cmd);
+      cmd = gpu_begin(gpu);
+    }
   }
 
   int pre_loop_blocks = nblocks;
@@ -3200,10 +3598,17 @@ static int run_forward(Ink2State *const *states, const int *tokens,
     if (pass > 0) {
       // Previous pass's blocks past pre_loop_blocks + 1 is blk[2]; restart
       // hidden state from pre_loop_cur and blk[0..pre_loop_blocks-1].
-      run_copy(&cmd, &work.blk, (size_t)(pre_loop_blocks + 1) * stride_bytes,
-               &work.prev_blk, 0, (uint32_t)row_floats);
-      run_copy(&cmd, &work.cur, 0, &work.prev_cur, 0, (uint32_t)row_floats);
-      run_copy(&cmd, &work.pre_loop_cur, 0, &work.cur, 0, (uint32_t)row_floats);
+      uint32_t count = (uint32_t)row_floats;
+      gpu_select_kernel(&cmd, K_loop_reset_copy);
+      gpu_bind_buffer(&cmd, 0, &work.blk,
+                      (size_t)(pre_loop_blocks + 1) * stride_bytes);
+      gpu_bind_buffer(&cmd, 1, &work.prev_blk, 0);
+      gpu_bind_buffer(&cmd, 2, &work.cur, 0);
+      gpu_bind_buffer(&cmd, 3, &work.prev_cur, 0);
+      gpu_bind_buffer(&cmd, 4, &work.pre_loop_cur, 0);
+      gpu_copy_bytes(&cmd, 5, &count, sizeof count);
+      gpu_run_kernel(&cmd, (count + ELEM_THREADS - 1u) / ELEM_THREADS, 1, 1,
+                     ELEM_THREADS, 1, 1);
       nblocks = pre_loop_blocks;
     }
     for (int li = 0; li < INK2_CORE_LAYERS; li++, visit++) {
@@ -3274,22 +3679,6 @@ static int run_forward(Ink2State *const *states, const int *tokens,
   return !stopped;
 }
 
-// Copies `rows` padded logits rows (stride LOGITS_STRIDE) into the tightly
-// packed pass-local `logits_compact` buffer (stride INK2_VOCAB).
-static const float *pack_logits(int rows) {
-  if (rows == 1) return (const float *)work.logits.ptr;
-  if (rows > logits_compact_rows) {
-    free(logits_compact);
-    logits_compact = xmalloc((size_t)rows * LOGITS_BYTES);
-    logits_compact_rows = rows;
-  }
-  const float *src = (const float *)work.logits.ptr;
-  for (int r = 0; r < rows; r++)
-    memcpy(logits_compact + (size_t)r * INK2_VOCAB,
-           src + (size_t)r * LOGITS_STRIDE, LOGITS_BYTES);
-  return logits_compact;
-}
-
 // ---- ModelOps entry points ----
 
 // Loads the Inkling-2-Mini dense backbone on model_gpu and starts its
@@ -3311,11 +3700,15 @@ static int ink2_load(Gpu *model_gpu, MemorySlot *work_mem, const char *dir,
 #define K(field, name) field = gpu_find_kernel(gpu, name)
     K(K_mv_bf16, "mv_bf16");
     K(K_mv_bf16_2, "mv_bf16_2");
-    K(K_mv_bf16_3, "mv_bf16_3");
     K(K_mvm_bf16, "mvm_bf16");
     K(K_mvm_bf16_2, "mvm_bf16_2");
-    K(K_mvm_bf16_3, "mvm_bf16_3");
     K(K_mm_bf16, "mm_bf16");
+    K(K_qgrs_mv, "ink2_qgrs_mv");
+    K(K_qgrs_mvm, "ink2_qgrs_mvm");
+    K(K_qgrs_mm, "ink2_qgrs_mm");
+    K(K_kv_dual_mvm, "ink2_kv_dual_mvm");
+    K(K_kv_dyn_mvm, "ink2_kv_dyn_mvm");
+    K(K_kv_dyn_mm, "ink2_kv_dyn_mm");
     K(K_embed_norm, "ink2_embed_norm");
     K(K_rmsnorm, "ink2_rmsnorm");
     K(K_rmsnorm_3, "ink2_rmsnorm_3");
@@ -3330,6 +3723,7 @@ static int ink2_load(Gpu *model_gpu, MemorySlot *work_mem, const char *dir,
     K(K_sconv_static_batched, "ink2_sconv_static_batched");
     K(K_sconv_static_post, "ink2_sconv_static_post");
     K(K_sconv_static_post_batched, "ink2_sconv_static_post_batched");
+    K(K_sconv_static_add, "ink2_sconv_static_add");
     K(K_sconv_dynamic, "ink2_sconv_dynamic");
     K(K_sconv_dynamic_batched, "ink2_sconv_dynamic_batched");
     K(K_sconv_ring_save, "ink2_sconv_ring_save");
@@ -3337,15 +3731,19 @@ static int ink2_load(Gpu *model_gpu, MemorySlot *work_mem, const char *dir,
     K(K_qkvr_prep_fp8, "ink2_qkvr_prep_fp8");
     K(K_sconv_qkvr_m1, "ink2_sconv_qkvr_prep_m1");
     K(K_sconv_qkvr_fp8_m1, "ink2_sconv_qkvr_prep_fp8_m1");
+    K(K_sconv_qkvr_batched, "ink2_sconv_qkvr_prep_batched");
+    K(K_sconv_qkvr_fp8_batched, "ink2_sconv_qkvr_prep_fp8_batched");
     K(K_attend_part_rel, "ink2_attend_part_rel");
     K(K_attend_part_fp8_rel, "ink2_attend_part_fp8_rel");
+    K(K_attend_part_rel_multi, "ink2_attend_part_rel_multi");
+    K(K_attend_part_fp8_rel_multi, "ink2_attend_part_fp8_rel_multi");
     K(K_attend_combine, "ink2_attend_combine");
     K(K_attend_prefill_rel, "ink2_attend_prefill_rel");
     K(K_fp8_dequant_kv, "ink2_fp8_dequant_kv");
     K(K_attend_prefill_slab_rel, "ink2_attend_prefill_slab_rel");
     K(K_route_topk, "ink2_route_topk");
     K(K_route_topk_m1, "ink2_route_topk_m1");
-    K(K_moe_group, "ink2_moe_group");
+    K(K_moe_group_indirect, "ink2_moe_group_indirect");
     K(K_moe_gather_bf16, "ink2_moe_gather_bf16");
     K(K_nv_up_m1, "ink2_moe_nvfp4_up_m1");
     K(K_nv_up_mv, "ink2_moe_nvfp4_up_mv");
@@ -3360,8 +3758,9 @@ static int ink2_load(Gpu *model_gpu, MemorySlot *work_mem, const char *dir,
     K(K_mx_up_mm, "ink2_moe_mxfp8_up_mm");
     K(K_mx_dn_mm, "ink2_moe_mxfp8_down_mm");
     K(K_moe_combine, "ink2_moe_combine");
+    K(K_moe_combine_sconv_add_batched, "ink2_moe_combine_sconv_add_batched");
     K(K_copy, "ink2_copy");
-    K(K_add, "ink2_add");
+    K(K_loop_reset_copy, "ink2_loop_reset_copy");
     K(K_unembed_softcap_m1, "ink2_unembed_softcap_m1");
     K(K_unembed_softcap, "ink2_unembed_softcap");
     K(K_logit_softcap, "ink2_logit_softcap");
@@ -3408,6 +3807,7 @@ static int ink2_load(Gpu *model_gpu, MemorySlot *work_mem, const char *dir,
   }
   weight_group_set_resident(text_weights, 1);
   gpu_commit_residency(gpu);
+  sync_packed_weight_views();
 
   if (!store_started) {
     for (int l = 0; l < INK2_PHYS_LAYERS; l++) {
@@ -3565,20 +3965,18 @@ static void bench_cb_lin(GpuCommandBuffer *c, int r) {
                   w->k, w->n, 1, bench_ctx.is_prefill);
 }
 
-// Dispatches fused wq + gate_attn + wr across cycling physical layers.
-static void bench_cb_qgr3(GpuCommandBuffer *c, int r) {
+// Dispatches packed 4-way wq + gate_attn + wr + sink_proj across physical
+// layers.
+static void bench_cb_qgrs(GpuCommandBuffer *c, int r) {
   const PhysLayer *pl = &layers[r % INK2_PHYS_LAYERS];
-  run_bf16_linear3(c, &pl->wq, &work.q_raw, &pl->gate_attn, &work.gate, &pl->wr,
-                   &work.r_raw, &work.q_in, bench_ctx.rows, 1,
-                   bench_ctx.is_prefill);
+  run_qgrs(c, pl, &work.q_in, bench_ctx.rows, bench_ctx.is_prefill);
 }
 
-// Dispatches fused wk + wv + sink_proj across cycling physical layers.
-static void bench_cb_kvs3(GpuCommandBuffer *c, int r) {
+// Dispatches fused 2-way wk + wv across physical layers.
+static void bench_cb_kv2(GpuCommandBuffer *c, int r) {
   const PhysLayer *pl = &layers[r % INK2_PHYS_LAYERS];
-  run_bf16_linear3(c, &pl->wk, &work.k_raw, &pl->wv, &work.v_raw,
-                   &pl->sink_proj, &work.sink, &work.q_in, bench_ctx.rows, 1,
-                   bench_ctx.is_prefill);
+  run_bf16_linear2(c, &pl->wk, &work.k_raw, &pl->wv, &work.v_raw, &work.q_in,
+                   bench_ctx.rows, 1, bench_ctx.is_prefill);
 }
 
 // Dispatches fused unembed_w + logit_softcap.
@@ -3609,7 +4007,7 @@ static void bench_cb_moe(GpuCommandBuffer *c, int r) {
     return;
   }
   encode_moe_experts(c, &layers[l], &layer_table[l], bench_ctx.rows,
-                     bench_ctx.ntiles, bench_ctx.run_mv, bench_ctx.run_mm);
+                     bench_ctx.ntiles, bench_ctx.run_mv, bench_ctx.run_mm, 1);
 }
 
 // Dispatches one loop message gate across cycling core layers (6..17).
@@ -3809,9 +4207,13 @@ static void bench_cb_attend(GpuCommandBuffer *c, int r) {
     }
     return;
   }
+  int use_multi = bench_ctx.rows >= 2;
   int total_k =
       bench_ctx.is_global ? (BENCH_KV_POS + bench_ctx.rows) : (int)INK2_WINDOW;
-  int nparts = (total_k + DECODE_PART_TARGET - 1) / DECODE_PART_TARGET;
+  int part_target = (!use_multi && !bench_ctx.is_global)
+                        ? DECODE_SLIDE_PART_TARGET
+                        : DECODE_PART_TARGET;
+  int nparts = (total_k + part_target - 1) / part_target;
   if (nparts < 1) nparts = 1;
   if (nparts > MAX_DECODE_PARTS) nparts = MAX_DECODE_PARTS;
   AttendDecodeParam adp = {(uint32_t)bench_ctx.rows,
@@ -3825,18 +4227,34 @@ static void bench_cb_attend(GpuCommandBuffer *c, int r) {
                            page_shift,
                            k_slice_off,
                            v_slice_off};
-  gpu_select_kernel(c, opt.inkling2.fp8_kv ? K_attend_part_fp8_rel
-                                           : K_attend_part_rel);
-  gpu_bind_buffer(c, 0, &work.q_hm, 0);
-  gpu_bind_buffer(c, 1, k_buf, k_off);
-  gpu_bind_buffer(c, 2, v_buf, v_off);
-  gpu_bind_buffer(c, 3, &work.r_out, 0);
-  gpu_bind_buffer(c, 4, &pl->rel_proj_t, 0);
-  gpu_bind_buffer(c, 5, &work.kv_tgt, 0);
-  gpu_bind_buffer(c, 6, &work.part, 0);
-  gpu_copy_bytes(c, 7, &adp, sizeof adp);
-  gpu_run_kernel(c, (uint32_t)INK2_KV_HEADS, (uint32_t)nparts,
-                 (uint32_t)bench_ctx.rows, DECODE_THREADS, 1, 1);
+  if (use_multi) {
+    uint32_t row_chunks =
+        ((uint32_t)bench_ctx.rows + ATTEND_MULTI_ROWS - 1u) / ATTEND_MULTI_ROWS;
+    gpu_select_kernel(c, opt.inkling2.fp8_kv ? K_attend_part_fp8_rel_multi
+                                             : K_attend_part_rel_multi);
+    gpu_bind_buffer(c, 0, &work.q_hm, 0);
+    gpu_bind_buffer(c, 1, k_buf, k_off);
+    gpu_bind_buffer(c, 2, v_buf, v_off);
+    gpu_bind_buffer(c, 3, &work.r_out, 0);
+    gpu_bind_buffer(c, 4, &pl->rel_proj_t, 0);
+    gpu_bind_buffer(c, 5, &work.part, 0);
+    gpu_copy_bytes(c, 6, &adp, sizeof adp);
+    gpu_run_kernel(c, (uint32_t)INK2_HEADS * row_chunks, (uint32_t)nparts, 1,
+                   DECODE_THREADS, 1, 1);
+  } else {
+    gpu_select_kernel(c, opt.inkling2.fp8_kv ? K_attend_part_fp8_rel
+                                             : K_attend_part_rel);
+    gpu_bind_buffer(c, 0, &work.q_hm, 0);
+    gpu_bind_buffer(c, 1, k_buf, k_off);
+    gpu_bind_buffer(c, 2, v_buf, v_off);
+    gpu_bind_buffer(c, 3, &work.r_out, 0);
+    gpu_bind_buffer(c, 4, &pl->rel_proj_t, 0);
+    gpu_bind_buffer(c, 5, &work.kv_tgt, 0);
+    gpu_bind_buffer(c, 6, &work.part, 0);
+    gpu_copy_bytes(c, 7, &adp, sizeof adp);
+    gpu_run_kernel(c, (uint32_t)INK2_KV_HEADS, (uint32_t)nparts,
+                   (uint32_t)bench_ctx.rows, DECODE_THREADS, 1, 1);
+  }
   gpu_select_kernel(c, K_attend_combine);
   gpu_bind_buffer(c, 0, &work.part, 0);
   gpu_bind_buffer(c, 1, &work.sink, 0);
@@ -3847,7 +4265,7 @@ static void bench_cb_attend(GpuCommandBuffer *c, int r) {
                  COMBINE_THREADS, 1, 1);
 }
 
-// Dispatches route_topk + moe_group on GPU.
+// Dispatches route_topk + moe_group_indirect on GPU.
 static void bench_cb_route_group(GpuCommandBuffer *c, int r) {
   const PhysLayer *pl = &layers[r % INK2_PHYS_LAYERS];
   RouteParam rp = {(uint32_t)bench_ctx.rows, (uint32_t)INK2_EXPERTS,
@@ -3860,15 +4278,26 @@ static void bench_cb_route_group(GpuCommandBuffer *c, int r) {
   gpu_copy_bytes(c, 4, &rp, sizeof rp);
   gpu_run_kernel(c, (uint32_t)bench_ctx.rows, 1, 1, ROUTE_THREADS, 1, 1);
   if (!bench_ctx.is_prefill) {
-    uint32_t m_topk[2] = {(uint32_t)bench_ctx.rows, (uint32_t)INK2_TOPK};
-    gpu_select_kernel(c, K_moe_group);
+    uint32_t dim4 = INK2_DIM / VEC4_WIDTH;
+    MoeGroupIndParam gip = {
+        (uint32_t)bench_ctx.rows,
+        (uint32_t)INK2_TOPK,
+        ((uint32_t)INK2_W13_ROWS + MOE_MV_ROWS_PER_TG - 1u) /
+            MOE_MV_ROWS_PER_TG,
+        ((uint32_t)INK2_DIM + MOE_MV_ROWS_PER_TG - 1u) / MOE_MV_ROWS_PER_TG,
+        ((uint32_t)INK2_W13_ROWS + MOE_MM_TILE - 1u) / MOE_MM_TILE,
+        ((uint32_t)INK2_DIM + MOE_MM_TILE - 1u) / MOE_MM_TILE,
+        (dim4 + COMBINE_THREADS - 1u) / COMBINE_THREADS};
+    gpu_select_kernel(c, K_moe_group_indirect);
     gpu_bind_buffer(c, 0, &work.route_ids, 0);
     gpu_bind_buffer(c, 1, &work.route_w, 0);
     gpu_bind_buffer(c, 2, &work.ptok, 0);
     gpu_bind_buffer(c, 3, &work.pw, 0);
     gpu_bind_buffer(c, 4, &work.tp, 0);
     gpu_bind_buffer(c, 5, &work.tiles, 0);
-    gpu_copy_bytes(c, 6, m_topk, sizeof m_topk);
+    gpu_bind_buffer(c, 6, &work.mm_tiles, 0);
+    gpu_bind_buffer(c, 7, &work.moe_indirect, 0);
+    gpu_copy_bytes(c, 8, &gip, sizeof gip);
     gpu_run_kernel(c, 1, 1, 1, ROUTE_THREADS, 1, 1);
   }
 }
@@ -3958,25 +4387,28 @@ static void ink2_run_bench(void) {
             t512 * 1e6, 2.0 * BENCH_PREFILL_ROWS * w->n * w->k / t512 / 1e12);
   }
 
-  // Fused 3-way linear dispatches (m=1 and m=8).
-  double qgr_bytes =
-      (double)(INK2_Q_DIM + INK2_Q_DIM + INK2_HEADS * INK2_D_REL) * INK2_DIM *
-      2.0;
-  double kvs_bytes =
-      (double)(INK2_KV_DIM + INK2_KV_DIM + INK2_HEADS) * INK2_DIM * 2.0;
+  // Packed 4-way qgrs and 2-way kv linear dispatches (m=1, m=8, m=512).
+  double qgrs_bytes = (double)QGRS_ROWS * INK2_DIM * 2.0;
+  double kv2_bytes = (double)(2 * INK2_KV_DIM) * INK2_DIM * 2.0;
   bench_ctx.is_prefill = 0;
   bench_ctx.rows = 1;
-  double t_qgr1 = bench_timed(bench_cb_qgr3, INK2_PHYS_LAYERS);
-  double t_kvs1 = bench_timed(bench_cb_kvs3, INK2_PHYS_LAYERS);
+  double t_qgrs1 = bench_timed(bench_cb_qgrs, INK2_PHYS_LAYERS);
+  double t_kv21 = bench_timed(bench_cb_kv2, INK2_PHYS_LAYERS);
   bench_ctx.rows = BENCH_VERIFY_ROWS;
-  double t_qgr8 = bench_timed(bench_cb_qgr3, INK2_PHYS_LAYERS);
-  double t_kvs8 = bench_timed(bench_cb_kvs3, INK2_PHYS_LAYERS);
+  double t_qgrs8 = bench_timed(bench_cb_qgrs, INK2_PHYS_LAYERS);
+  double t_kv28 = bench_timed(bench_cb_kv2, INK2_PHYS_LAYERS);
+  bench_ctx.is_prefill = 1;
+  bench_ctx.rows = BENCH_PREFILL_ROWS;
+  double t_qgrs512 = bench_timed(bench_cb_qgrs, INK2_PHYS_LAYERS);
+  fprintf(stderr,
+          "%-20s m=1: %6.1f us (%5.1f GB/s) | m=8: %6.1f us (%.2fx) | "
+          "m=512: %6.1f us (%5.1f TFLOPS)\n",
+          "qgrs 6552x2304 (4w)", t_qgrs1 * 1e6, qgrs_bytes / t_qgrs1 / 1e9,
+          t_qgrs8 * 1e6, t_qgrs8 / t_qgrs1, t_qgrs512 * 1e6,
+          2.0 * BENCH_PREFILL_ROWS * QGRS_ROWS * INK2_DIM / t_qgrs512 / 1e12);
   fprintf(stderr, "%-20s m=1: %6.1f us (%5.1f GB/s) | m=8: %6.1f us (%.2fx)\n",
-          "wq+gate+wr (3-way)", t_qgr1 * 1e6, qgr_bytes / t_qgr1 / 1e9,
-          t_qgr8 * 1e6, t_qgr8 / t_qgr1);
-  fprintf(stderr, "%-20s m=1: %6.1f us (%5.1f GB/s) | m=8: %6.1f us (%.2fx)\n",
-          "wk+wv+sink (3-way)", t_kvs1 * 1e6, kvs_bytes / t_kvs1 / 1e9,
-          t_kvs8 * 1e6, t_kvs8 / t_kvs1);
+          "wk+wv (2-way)", t_kv21 * 1e6, kv2_bytes / t_kv21 / 1e9, t_kv28 * 1e6,
+          t_kv28 / t_kv21);
 
   // Unembed (200058 x 2304 BF16 = 921.9 MB) + softcap.
   double unembed_bytes = (double)INK2_VOCAB * INK2_DIM * 2.0;
@@ -4228,10 +4660,8 @@ static const float *ink2_prefill(ModelState *ms, const int *tokens, int n,
       break;
     }
     if (every) {
-      const float *src = (const float *)work.logits.ptr;
-      for (int r = 0; r < chunk; r++)
-        memcpy(every + (size_t)(pos - from + r) * INK2_VOCAB,
-               src + (size_t)r * LOGITS_STRIDE, LOGITS_BYTES);
+      memcpy(every + (size_t)(pos - from) * INK2_VOCAB, work.logits.ptr,
+             (size_t)chunk * LOGITS_BYTES);
     }
     pos += chunk;
     prefill_rows_count += (uint64_t)chunk;
@@ -4274,7 +4704,7 @@ static const float *ink2_decode_rows(ModelState *const *states,
   decode_rows_count += (uint64_t)m;
   decode_seconds_total += now() - t0;
   decode_gpu_seconds_total += g1.busy_seconds - g0.busy_seconds;
-  return pack_logits(m);
+  return (const float *)work.logits.ptr;
 }
 
 // Proposes `n` draft token IDs after `token` at `pos` via the MTP DSpark head.
@@ -4307,7 +4737,7 @@ static const float *ink2_verify(ModelState *ms, const int *tokens, int m,
   decode_rows_count += (uint64_t)m;
   decode_seconds_total += now() - t0;
   decode_gpu_seconds_total += g1.busy_seconds - g0.busy_seconds;
-  return pack_logits(m);
+  return (const float *)work.logits.ptr;
 }
 
 // Accepts the first `n` verified tokens; rejected ring slots are overwritten on
@@ -4366,14 +4796,12 @@ static void ink2_set_prefill_media(const Media *im, int n) {
   prefill_media_count = n;
 }
 
-// Creates a cooperative pass with its own workspace, submission sequence,
-// packed logits buffer, held expert state and expert-store pass variables.
+// Creates a cooperative pass with its own workspace, submission sequence, held
+// expert state and expert-store pass variables.
 static Pass *ink2_pass_new(void (*body)(void *), void *argument) {
   const PassVariable own[] = {
       {&work, sizeof work},
       {&last_committed, sizeof last_committed},
-      {&logits_compact, sizeof logits_compact},
-      {&logits_compact_rows, sizeof logits_compact_rows},
       {&prefill_media, sizeof prefill_media},
       {&prefill_media_count, sizeof prefill_media_count},
       {&held, sizeof held},
@@ -4396,8 +4824,6 @@ static Pass *ink2_pass_new(void (*body)(void *), void *argument) {
 static void ink2_pass_begin(void) {
   work = (Ink2Work){0};
   last_committed = 0;
-  logits_compact = NULL;
-  logits_compact_rows = 0;
   prefill_media = NULL;
   prefill_media_count = 0;
   held.n = 0;
@@ -4411,9 +4837,6 @@ static void ink2_pass_end(void) {
   model_sync();
   held_release_all();
   free_work(&work);
-  free(logits_compact);
-  logits_compact = NULL;
-  logits_compact_rows = 0;
 }
 
 // config.json model_type values served by this family.

@@ -2572,6 +2572,383 @@ static void test_paged_global_kv(Gpu *gpu, MemorySlot *slot) {
   gpu_free(&dummy_tgt);
 }
 
+// Tests the packed projections (qgrs, kv_dual, kv_dyn), multi-row shared-KV
+// attention (BF16 and FP8), indirect MoE grouping, fused post-MLP combine +
+// sconv + add, and loop reset copy kernels.
+static void test_decode_verify_kernels(Gpu *gpu, MemorySlot *slot) {
+  int k_qgrs_mv = gpu_find_kernel(gpu, "ink2_qgrs_mv");
+  int k_qgrs_mvm = gpu_find_kernel(gpu, "ink2_qgrs_mvm");
+  int k_qgrs_mm = gpu_find_kernel(gpu, "ink2_qgrs_mm");
+  int k_kv_dual = gpu_find_kernel(gpu, "ink2_kv_dual_mvm");
+  int k_kv_dyn_mvm = gpu_find_kernel(gpu, "ink2_kv_dyn_mvm");
+  int k_kv_dyn_mm = gpu_find_kernel(gpu, "ink2_kv_dyn_mm");
+  int k_ind = gpu_find_kernel(gpu, "ink2_moe_group_indirect");
+  int k_sconv_add = gpu_find_kernel(gpu, "ink2_sconv_static_add");
+  int k_loop_copy = gpu_find_kernel(gpu, "ink2_loop_reset_copy");
+  int k_part = gpu_find_kernel(gpu, "ink2_attend_part_rel");
+  int k_part_m = gpu_find_kernel(gpu, "ink2_attend_part_rel_multi");
+  int k_part_fp8 = gpu_find_kernel(gpu, "ink2_attend_part_fp8_rel");
+  int k_part_fp8_m = gpu_find_kernel(gpu, "ink2_attend_part_fp8_rel_multi");
+  int k_comb = gpu_find_kernel(gpu, "ink2_attend_combine");
+
+  uint32_t rng = 0x2468ace1u;
+  constexpr uint32_t k_dim = 256;
+  constexpr uint32_t r_dim = HEADS * D_REL;
+  constexpr uint32_t qgrs_rows = 2 * Q_DIM + r_dim + HEADS;
+  constexpr uint32_t dyn_dim = KV_HEADS * SCONV_K;
+  constexpr uint32_t kv_dyn_rows = KV_DIM + dyn_dim;
+  constexpr uint32_t max_m = 10;
+
+  // 1. Packed qgrs (mv m=1, mvm m=5, mm m=10) + kv_dual + kv_dyn.
+  Buf w_qgrs =
+      gpu_alloc(gpu, slot, (size_t)qgrs_rows * k_dim * sizeof(uint16_t));
+  Buf w_k =
+      gpu_alloc(gpu, slot, (size_t)kv_dyn_rows * k_dim * sizeof(uint16_t));
+  Buf w_v = gpu_alloc(gpu, slot, (size_t)KV_DIM * k_dim * sizeof(uint16_t));
+  Buf x0 = gpu_alloc(gpu, slot, (size_t)max_m * k_dim * sizeof(float));
+  Buf x1 = gpu_alloc(gpu, slot, (size_t)max_m * k_dim * sizeof(float));
+  Buf yq = gpu_alloc(gpu, slot, (size_t)max_m * Q_DIM * sizeof(float));
+  Buf yg = gpu_alloc(gpu, slot, (size_t)max_m * Q_DIM * sizeof(float));
+  Buf yr = gpu_alloc(gpu, slot, (size_t)max_m * r_dim * sizeof(float));
+  Buf ys = gpu_alloc(gpu, slot, (size_t)max_m * HEADS * sizeof(float));
+  Buf yk = gpu_alloc(gpu, slot, (size_t)max_m * KV_DIM * sizeof(float));
+  Buf yv = gpu_alloc(gpu, slot, (size_t)max_m * KV_DIM * sizeof(float));
+  Buf yd = gpu_alloc(gpu, slot, (size_t)max_m * dyn_dim * sizeof(float));
+
+  for (size_t i = 0; i < (size_t)qgrs_rows * k_dim; i++)
+    ((uint16_t *)w_qgrs.ptr)[i] = f32_to_bf16(rng_f32(&rng) * 0.2f);
+  for (size_t i = 0; i < (size_t)kv_dyn_rows * k_dim; i++)
+    ((uint16_t *)w_k.ptr)[i] = f32_to_bf16(rng_f32(&rng) * 0.2f);
+  for (size_t i = 0; i < (size_t)KV_DIM * k_dim; i++)
+    ((uint16_t *)w_v.ptr)[i] = f32_to_bf16(rng_f32(&rng) * 0.2f);
+  for (size_t i = 0; i < (size_t)max_m * k_dim; i++) {
+    ((float *)x0.ptr)[i] = rng_f32(&rng) * 0.5f;
+    ((float *)x1.ptr)[i] = rng_f32(&rng) * 0.5f;
+  }
+
+  uint32_t m_list[3] = {1, 5, max_m};
+  for (int mi = 0; mi < 3; mi++) {
+    uint32_t m = m_list[mi];
+    GpuCommandBuffer cmd = gpu_begin(gpu);
+    if (m == 1) {
+      uint32_t kp = k_dim;
+      run_op(&cmd, k_qgrs_mv, (Buf[]){w_qgrs, x0, yq, yg, yr, ys}, 6, &kp,
+             sizeof kp, (qgrs_rows + 31) / 32, 1, 1, 256, 1, 1);
+    } else if (m <= 8) {
+      uint32_t mk[2] = {m, k_dim};
+      run_op(&cmd, k_qgrs_mvm, (Buf[]){w_qgrs, x0, yq, yg, yr, ys}, 6, mk,
+             sizeof mk, (qgrs_rows + 31) / 32, 1, 1, 256, 1, 1);
+    } else {
+      uint32_t mk[2] = {m, k_dim};
+      run_op(&cmd, k_qgrs_mm, (Buf[]){w_qgrs, x0, yq, yg, yr, ys}, 6, mk,
+             sizeof mk, ((qgrs_rows + 63) / 64) * ((m + 63) / 64), 1, 1, 128, 1,
+             1);
+    }
+    gpu_commit(&cmd);
+    gpu_sync(gpu);
+
+    float err = 0.0f;
+    const uint16_t *wp = (const uint16_t *)w_qgrs.ptr;
+    const float *xp = (const float *)x0.ptr;
+    uint32_t sample_cols[4] = {0, Q_DIM - 1, Q_DIM + 3, 2 * Q_DIM + r_dim + 17};
+    for (uint32_t r = 0; r < m; r++) {
+      for (int si = 0; si < 4; si++) {
+        uint32_t col = sample_cols[si];
+        float s = 0.0f;
+        for (uint32_t j = 0; j < k_dim; j++)
+          s += bf16_to_f32(wp[(size_t)col * k_dim + j]) *
+               xp[(size_t)r * k_dim + j];
+        float ref = bf_round(s);
+        float got;
+        if (col < Q_DIM)
+          got = ((const float *)yq.ptr)[(size_t)r * Q_DIM + col];
+        else if (col < 2 * Q_DIM)
+          got = ((const float *)yg.ptr)[(size_t)r * Q_DIM + (col - Q_DIM)];
+        else if (col < 2 * Q_DIM + r_dim)
+          got = ((const float *)yr.ptr)[(size_t)r * r_dim + (col - 2 * Q_DIM)];
+        else
+          got = ((const float *)
+                     ys.ptr)[(size_t)r * HEADS + (col - 2 * Q_DIM - r_dim)];
+        err = fmaxf(err, fabsf(got - ref));
+      }
+    }
+    check_err(m == 1 ? "ink2_qgrs_mv"
+                     : (m <= 8 ? "ink2_qgrs_mvm" : "ink2_qgrs_mm"),
+              err, 0.03f);
+  }
+
+  // Test kv_dual_mvm (m=5) and kv_dyn_mvm (m=5) + kv_dyn_mm (m=10).
+  typedef struct {
+    uint32_t n, k, group_rows, group_k, round, split;
+    uint32_t m, lda, ldy;
+  } MvmLocal;
+
+  MvmLocal dp = {KV_DIM, k_dim, KV_DIM, 0, 1, 1, 5, k_dim, KV_DIM};
+  MvmLocal dyp = {kv_dyn_rows, k_dim, kv_dyn_rows, 0, 1, 1, 5, k_dim, KV_DIM};
+  GpuCommandBuffer cmd = gpu_begin(gpu);
+  run_op(&cmd, k_kv_dual, (Buf[]){w_k, w_v, x0, x1, yk, yv}, 6, &dp, sizeof dp,
+         (KV_DIM + 31) / 32, 2, 1, 256, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  float dual_err = 0.0f;
+  for (uint32_t r = 0; r < 5; r++) {
+    for (uint32_t c = 0; c < KV_DIM; c += 127) {
+      float sk = 0.0f, sv = 0.0f;
+      for (uint32_t j = 0; j < k_dim; j++) {
+        sk += bf16_to_f32(((const uint16_t *)w_k.ptr)[(size_t)c * k_dim + j]) *
+              ((const float *)x0.ptr)[(size_t)r * k_dim + j];
+        sv += bf16_to_f32(((const uint16_t *)w_v.ptr)[(size_t)c * k_dim + j]) *
+              ((const float *)x1.ptr)[(size_t)r * k_dim + j];
+      }
+      dual_err = fmaxf(dual_err,
+                       fabsf(((const float *)yk.ptr)[(size_t)r * KV_DIM + c] -
+                             bf_round(sk)));
+      dual_err = fmaxf(dual_err,
+                       fabsf(((const float *)yv.ptr)[(size_t)r * KV_DIM + c] -
+                             bf_round(sv)));
+    }
+  }
+  check_err("ink2_kv_dual_mvm", dual_err, 0.03f);
+
+  uint32_t dyn_mk[2] = {max_m, k_dim};
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_kv_dyn_mvm, (Buf[]){w_k, x0, yk, yd}, 4, &dyp, sizeof dyp,
+         (kv_dyn_rows + 31) / 32, 1, 1, 256, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  float dyn_err = 0.0f;
+  for (uint32_t r = 0; r < 5; r++) {
+    for (uint32_t c = 0; c < dyn_dim; c += 7) {
+      float s = 0.0f;
+      for (uint32_t j = 0; j < k_dim; j++)
+        s += bf16_to_f32((
+                 (const uint16_t *)w_k.ptr)[(size_t)(KV_DIM + c) * k_dim + j]) *
+             ((const float *)x0.ptr)[(size_t)r * k_dim + j];
+      dyn_err = fmaxf(dyn_err,
+                      fabsf(((const float *)yd.ptr)[(size_t)r * dyn_dim + c] -
+                            bf_round(s)));
+    }
+  }
+  check_err("ink2_kv_dyn_mvm", dyn_err, 0.03f);
+
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_kv_dyn_mm, (Buf[]){w_k, x0, yk, yd}, 4, dyn_mk, sizeof dyn_mk,
+         ((kv_dyn_rows + 63) / 64) * ((max_m + 63) / 64), 1, 1, 128, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  float dyn_mm_err = 0.0f;
+  for (uint32_t r = 0; r < max_m; r++) {
+    for (uint32_t c = 0; c < dyn_dim; c += 7) {
+      float s = 0.0f;
+      for (uint32_t j = 0; j < k_dim; j++)
+        s += bf16_to_f32((
+                 (const uint16_t *)w_k.ptr)[(size_t)(KV_DIM + c) * k_dim + j]) *
+             ((const float *)x0.ptr)[(size_t)r * k_dim + j];
+      dyn_mm_err = fmaxf(
+          dyn_mm_err, fabsf(((const float *)yd.ptr)[(size_t)r * dyn_dim + c] -
+                            bf_round(s)));
+    }
+  }
+  check_err("ink2_kv_dyn_mm", dyn_mm_err, 0.03f);
+
+  // 2. ink2_moe_group_indirect with 12 rows (96 pairs, hitting both mv and mm).
+  typedef struct {
+    uint32_t rows, topk, gx13_mv, gx2_mv, gx13_mm, gx2_mm, gx_gather;
+  } MoeIndParamLocal;
+
+  uint32_t ind_rows = 12, npairs = ind_rows * TOPK;
+  Buf rids = gpu_alloc(gpu, slot, npairs * sizeof(uint32_t));
+  Buf rw = gpu_alloc(gpu, slot, npairs * sizeof(float));
+  Buf ptok = gpu_alloc(gpu, slot, npairs * sizeof(int32_t));
+  Buf pw = gpu_alloc(gpu, slot, npairs * sizeof(float));
+  Buf tp = gpu_alloc(gpu, slot, npairs * sizeof(int32_t));
+  Buf mv_t = gpu_alloc(gpu, slot, EXPERTS * sizeof(MoeTile));
+  Buf mm_t = gpu_alloc(gpu, slot, EXPERTS * sizeof(MoeTile));
+  Buf ind_b = gpu_alloc(gpu, slot, 15 * sizeof(uint32_t));
+  for (uint32_t r = 0; r < ind_rows; r++) {
+    for (uint32_t k = 0; k < TOPK; k++) {
+      // Expert 0 appears on all 12 rows (mm tile); others have <= 8 rows (mv).
+      uint32_t e = (k == 0) ? 0u : (1u + ((r * 7u + k) % 30u));
+      ((uint32_t *)rids.ptr)[r * TOPK + k] = e;
+      ((float *)rw.ptr)[r * TOPK + k] = 0.1f * (float)(k + 1);
+    }
+  }
+  MoeIndParamLocal gip = {ind_rows, TOPK, 72, 72, 36, 36, 18};
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_ind, (Buf[]){rids, rw, ptok, pw, tp, mv_t, mm_t, ind_b}, 8,
+         &gip, sizeof gip, 1, 1, 1, 128, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  const uint32_t *indp = (const uint32_t *)ind_b.ptr;
+  check(indp[0] == 72 && indp[1] > 0 && indp[2] == 1 && indp[9] == 36 &&
+            indp[10] == 1 && indp[11] == 1 && indp[6] == 18 &&
+            indp[7] == npairs && ((const MoeTile *)mm_t.ptr)[0].expert == 0 &&
+            ((const MoeTile *)mm_t.ptr)[0].count == ind_rows,
+        "ink2_moe_group_indirect splits mv/mm tiles and writes dispatch args");
+
+  // 3. Multi-row shared-KV attention (BF16 and FP8) vs single-row partition.
+  uint32_t m_rows = 7, pos0 = WINDOW - 2, nparts = 4;
+  uint32_t q_stride = Q_PAD;
+  uint32_t ring_rows = WINDOW + 16;
+  Buf q_hm = gpu_alloc(gpu, slot, (size_t)HEADS * q_stride * HEAD_DIM * 2);
+  Buf k_bf = gpu_alloc(gpu, slot, (size_t)ring_rows * KV_DIM * 2);
+  Buf v_bf = gpu_alloc(gpu, slot, (size_t)ring_rows * KV_DIM * 2);
+  Buf k_f8 = gpu_alloc(gpu, slot, (size_t)ring_rows * FP8_KV_ROW_BYTES);
+  Buf v_f8 = gpu_alloc(gpu, slot, (size_t)ring_rows * FP8_KV_ROW_BYTES);
+  Buf r_out = gpu_alloc(gpu, slot, (size_t)m_rows * r_dim * sizeof(float));
+  Buf rel_t = gpu_alloc(gpu, slot, (size_t)REL_EXTENT * D_REL * 2);
+  Buf sink = gpu_alloc(gpu, slot, (size_t)m_rows * HEADS * sizeof(float));
+  Buf gate = gpu_alloc(gpu, slot, (size_t)m_rows * Q_DIM * sizeof(float));
+  Buf part = gpu_alloc(
+      gpu, slot, (size_t)m_rows * HEADS * nparts * PART_FLOATS * sizeof(float));
+  Buf out_ref = gpu_alloc(gpu, slot, (size_t)m_rows * Q_DIM * sizeof(float));
+  Buf out_mul = gpu_alloc(gpu, slot, (size_t)m_rows * Q_DIM * sizeof(float));
+  Buf dummy_t = gpu_alloc(gpu, slot, sizeof(KvTarget));
+  for (size_t i = 0; i < (size_t)HEADS * q_stride * HEAD_DIM; i++)
+    ((uint16_t *)q_hm.ptr)[i] = f32_to_bf16(rng_f32(&rng) * 0.4f);
+  for (uint32_t row = 0; row < ring_rows; row++) {
+    for (uint32_t kh = 0; kh < KV_HEADS; kh++) {
+      float khv[HEAD_DIM], vhv[HEAD_DIM];
+      for (uint32_t d = 0; d < HEAD_DIM; d++) {
+        khv[d] = bf_round(rng_f32(&rng) * 0.4f);
+        vhv[d] = bf_round(rng_f32(&rng) * 0.4f);
+        ((uint16_t *)k_bf.ptr)[(size_t)row * KV_DIM + kh * HEAD_DIM + d] =
+            f32_to_bf16(khv[d]);
+        ((uint16_t *)v_bf.ptr)[(size_t)row * KV_DIM + kh * HEAD_DIM + d] =
+            f32_to_bf16(vhv[d]);
+      }
+      fp8_kv_pack_head((uint8_t *)k_f8.ptr, row, kh, khv);
+      fp8_kv_pack_head((uint8_t *)v_f8.ptr, row, kh, vhv);
+    }
+  }
+  for (size_t i = 0; i < (size_t)m_rows * r_dim; i++)
+    ((float *)r_out.ptr)[i] = rng_f32(&rng) * 0.3f;
+  for (size_t i = 0; i < (size_t)REL_EXTENT * D_REL; i++)
+    ((uint16_t *)rel_t.ptr)[i] = f32_to_bf16(rng_f32(&rng) * 0.2f);
+  for (size_t i = 0; i < (size_t)m_rows * HEADS; i++)
+    ((float *)sink.ptr)[i] = rng_f32(&rng);
+  for (size_t i = 0; i < (size_t)m_rows * Q_DIM; i++)
+    ((float *)gate.ptr)[i] = rng_f32(&rng);
+
+  AttendDecodeParam adp = {m_rows, q_stride, pos0, ring_rows, WINDOW, nparts,
+                           nparts, 0,        0,    0,         0};
+  uint32_t row_chunks = (m_rows + 3u) / 4u;
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_part, (Buf[]){q_hm, k_bf, v_bf, r_out, rel_t, dummy_t, part},
+         7, &adp, sizeof adp, KV_HEADS, nparts, m_rows, DECODE_THREADS, 1, 1);
+  run_op(&cmd, k_comb, (Buf[]){part, sink, gate, out_ref}, 4, &adp, sizeof adp,
+         HEADS, m_rows, 1, COMBINE_THREADS, 1, 1);
+  run_op(&cmd, k_part_m, (Buf[]){q_hm, k_bf, v_bf, r_out, rel_t, part}, 6, &adp,
+         sizeof adp, HEADS * row_chunks, nparts, 1, DECODE_THREADS, 1, 1);
+  run_op(&cmd, k_comb, (Buf[]){part, sink, gate, out_mul}, 4, &adp, sizeof adp,
+         HEADS, m_rows, 1, COMBINE_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  float m_bf_err = 0.0f;
+  for (size_t i = 0; i < (size_t)m_rows * Q_DIM; i++)
+    m_bf_err = fmaxf(m_bf_err, fabsf(((const float *)out_ref.ptr)[i] -
+                                     ((const float *)out_mul.ptr)[i]));
+  check_err("ink2_attend_part_rel_multi (window wrap)", m_bf_err, 0.005f);
+
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_part_fp8,
+         (Buf[]){q_hm, k_f8, v_f8, r_out, rel_t, dummy_t, part}, 7, &adp,
+         sizeof adp, KV_HEADS, nparts, m_rows, DECODE_THREADS, 1, 1);
+  run_op(&cmd, k_comb, (Buf[]){part, sink, gate, out_ref}, 4, &adp, sizeof adp,
+         HEADS, m_rows, 1, COMBINE_THREADS, 1, 1);
+  run_op(&cmd, k_part_fp8_m, (Buf[]){q_hm, k_f8, v_f8, r_out, rel_t, part}, 6,
+         &adp, sizeof adp, HEADS * row_chunks, nparts, 1, DECODE_THREADS, 1, 1);
+  run_op(&cmd, k_comb, (Buf[]){part, sink, gate, out_mul}, 4, &adp, sizeof adp,
+         HEADS, m_rows, 1, COMBINE_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  float m_f8_err = 0.0f;
+  for (size_t i = 0; i < (size_t)m_rows * Q_DIM; i++)
+    m_f8_err = fmaxf(m_f8_err, fabsf(((const float *)out_ref.ptr)[i] -
+                                     ((const float *)out_mul.ptr)[i]));
+  check_err("ink2_attend_part_fp8_rel_multi (window wrap)", m_f8_err, 0.005f);
+
+  // 4. ink2_sconv_static_add (in-place ring update for rows = 8) &
+  // ink2_loop_reset_copy.
+  uint32_t sc_dim = 128, sc_rows = 8, sc_ring_rows = 19;
+  Buf sc_x = gpu_alloc(gpu, slot, (size_t)sc_rows * sc_dim * sizeof(float));
+  Buf sc_res = gpu_alloc(gpu, slot, (size_t)sc_rows * sc_dim * sizeof(float));
+  Buf sc_out = gpu_alloc(gpu, slot, (size_t)sc_rows * sc_dim * sizeof(float));
+  Buf sc_ring =
+      gpu_alloc(gpu, slot, (size_t)sc_ring_rows * sc_dim * sizeof(float));
+  Buf sc_w = gpu_alloc(gpu, slot, (size_t)sc_dim * SCONV_K * sizeof(float));
+  memset(sc_ring.ptr, 0, sc_ring.size);
+  for (size_t i = 0; i < (size_t)sc_rows * sc_dim; i++) {
+    ((float *)sc_x.ptr)[i] = rng_f32(&rng);
+    ((float *)sc_res.ptr)[i] = rng_f32(&rng);
+  }
+  for (size_t i = 0; i < (size_t)sc_dim * SCONV_K; i++)
+    ((float *)sc_w.ptr)[i] = rng_f32(&rng) * 0.5f;
+  SconvParam sp = {sc_rows, sc_dim, sc_ring_rows, 0, 1};
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_sconv_add, (Buf[]){sc_x, sc_ring, sc_w, sc_res, sc_out}, 5,
+         &sp, sizeof sp, (sc_dim + 63) / 64, sc_rows, 1, 64, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  float sc_err = 0.0f;
+  for (uint32_t r = 0; r < sc_rows; r++) {
+    for (uint32_t c = 0; c < sc_dim; c++) {
+      float sum = 0.0f;
+      for (uint32_t lag = 0; lag < SCONV_K; lag++) {
+        if (r < lag) continue;
+        sum += ((const float *)sc_w.ptr)[c * SCONV_K + (SCONV_K - 1 - lag)] *
+               ((const float *)sc_x.ptr)[(r - lag) * sc_dim + c];
+      }
+      float ref =
+          bf_round(((const float *)sc_res.ptr)[r * sc_dim + c] +
+                   bf_round((sum + ((const float *)sc_x.ptr)[r * sc_dim + c]) *
+                            STATIC_SCONV_SCALE));
+      sc_err = fmaxf(sc_err,
+                     fabsf(((const float *)sc_out.ptr)[r * sc_dim + c] - ref));
+      sc_err =
+          fmaxf(sc_err, fabsf(((const float *)sc_ring.ptr)[r * sc_dim + c] -
+                              ((const float *)sc_x.ptr)[r * sc_dim + c]));
+    }
+  }
+  check_err("ink2_sconv_static_add (in-place ring)", sc_err, TOL_F32);
+
+  uint32_t ncpy = sc_rows * sc_dim;
+  Buf lc_a = gpu_alloc(gpu, slot, ncpy * sizeof(float));
+  Buf lc_b = gpu_alloc(gpu, slot, ncpy * sizeof(float));
+  Buf lc_c = gpu_alloc(gpu, slot, ncpy * sizeof(float));
+  Buf lc_d = gpu_alloc(gpu, slot, ncpy * sizeof(float));
+  Buf lc_e = gpu_alloc(gpu, slot, ncpy * sizeof(float));
+  for (uint32_t i = 0; i < ncpy; i++) {
+    ((float *)lc_a.ptr)[i] = (float)i + 1.0f;
+    ((float *)lc_c.ptr)[i] = (float)i + 100.0f;
+    ((float *)lc_e.ptr)[i] = (float)i + 200.0f;
+  }
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_loop_copy, (Buf[]){lc_a, lc_b, lc_c, lc_d, lc_e}, 5, &ncpy,
+         sizeof ncpy, (ncpy + 255) / 256, 1, 1, 256, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  float lc_err = 0.0f;
+  for (uint32_t i = 0; i < ncpy; i++) {
+    lc_err =
+        fmaxf(lc_err, fabsf(((const float *)lc_b.ptr)[i] - ((float)i + 1.0f)));
+    lc_err = fmaxf(lc_err,
+                   fabsf(((const float *)lc_d.ptr)[i] - ((float)i + 100.0f)));
+    lc_err = fmaxf(lc_err,
+                   fabsf(((const float *)lc_c.ptr)[i] - ((float)i + 200.0f)));
+  }
+  check_err("ink2_loop_reset_copy", lc_err, TOL_F32);
+
+  Buf to_free[] = {
+      w_qgrs,  w_k,   w_v,  x0,      x1,      yq,      yg,   yr,     ys,
+      yk,      yv,    yd,   rids,    rw,      ptok,    pw,   tp,     mv_t,
+      mm_t,    ind_b, q_hm, k_bf,    v_bf,    k_f8,    v_f8, r_out,  rel_t,
+      sink,    gate,  part, out_ref, out_mul, dummy_t, sc_x, sc_res, sc_out,
+      sc_ring, sc_w,  lc_a, lc_b,    lc_c,    lc_d,    lc_e};
+  for (size_t i = 0; i < sizeof to_free / sizeof *to_free; i++)
+    gpu_free(&to_free[i]);
+}
+
 int main(void) {
   Memory *memory = memory_new();
   MemorySlot *slot = memory_shared(memory);
@@ -2589,6 +2966,7 @@ int main(void) {
   test_router_and_moe(gpu, slot);
   test_copy_and_moe_group(gpu, slot);
   test_mm_bf16(gpu, slot);
+  test_decode_verify_kernels(gpu, slot);
 
   gpu_return_freed_memory(gpu);
   return failures != 0;
