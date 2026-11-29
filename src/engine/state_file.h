@@ -41,6 +41,10 @@ void identity_add_folder(CC_SHA256_CTX *h, const char *dir);
 // Adds to h the same for a GGUF file, or for every file of its split set
 // (NAME-00001-of-00005.gguf).
 void identity_add_gguf_set(CC_SHA256_CTX *h, const char *path);
+// Adds to h the same for the config.json of the checkpoint in dir alone: the
+// shapes of its states, for an identity whose state tag stands in for the
+// weights.
+void identity_add_config(CC_SHA256_CTX *h, const char *dir);
 
 // Returns crc continued over the n bytes at data: CRC32C (Castagnoli), with
 // the ARM crc32c instructions.

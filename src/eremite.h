@@ -24,7 +24,7 @@
 // runs on the engine thread between passes; the caller publishes a copy for its
 // HTTP handlers and terminal.
 
-#define EREMITE_ABI 16
+#define EREMITE_ABI 17
 
 // ---- the process ----
 
@@ -166,6 +166,10 @@ typedef struct {
   // Upper limit of the model's own memory: its weights, expert cache,
   // workspaces and states; 0: none of its own.
   double memory_gb;
+  // A name that the model's saved states carry in place of its weights, so
+  // that models of one family that name the same tag read each other's saved
+  // states, which are then approximate; null or empty: the weights name them.
+  const char *state_tag;
   eremite_deepseek_config deepseek;
   eremite_inkling2_config inkling2;
   eremite_minimax_h3_config minimax_h3;
@@ -697,8 +701,9 @@ eremite_snapshot *eremite_snapshot_read(eremite_model *m, int fd);
 // state's rows or shapes: draft, lookup, ced, prefill_prune, substitute,
 // packed_state_rows and fp8_kv.
 // The weights are the folder's config.json, .safetensors and .gguf files, by
-// name, size, and first and last 64 KiB. A state saved with another identity
-// is not read.
+// name, size, and first and last 64 KiB. With a state tag, the tag and the
+// config.json alone stand in for the weights and the experts' GGUF set. A
+// state saved with another identity is not read.
 void eremite_state_identity(eremite_model *m, uint8_t out[32]);
 
 // ---- running a model ----

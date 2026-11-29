@@ -537,9 +537,12 @@ bad:
 
 // ---- identity ----
 
+// The name of a checkpoint's configuration file.
+static constexpr char CONFIG_FILE[] = "config.json";
+
 static int weights_file(const char *name) {
   size_t n = strlen(name);
-  return !strcmp(name, "config.json") ||
+  return !strcmp(name, CONFIG_FILE) ||
          (n > 12 && !strcmp(name + n - 12, ".safetensors")) ||
          (n > 5 && !strcmp(name + n - 5, ".gguf"));
 }
@@ -618,6 +621,12 @@ void identity_add_folder(CC_SHA256_CTX *h, const char *dir) {
     free(names.names[i]);
   }
   free(names.names);
+}
+
+void identity_add_config(CC_SHA256_CTX *h, const char *dir) {
+  char full[4096];
+  snprintf(full, sizeof full, "%s/%s", dir, CONFIG_FILE);
+  identity_file(h, full, CONFIG_FILE);
 }
 
 void identity_add_gguf_set(CC_SHA256_CTX *h, const char *path) {

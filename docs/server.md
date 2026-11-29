@@ -73,6 +73,7 @@ Each entry of the list holds one model's settings:
 | `fp8_kv` | Inkling-2-Mini: approximate state storing global, sliding-window and draft-head KV caches in FP8 E4M3 with per-head scales instead of BF16, in about 51% of BF16's KV bytes | `false` |
 | `memory` | GiB of the model's own memory: its weights, expert cache, workspace and states; 0: none of its own | 0 |
 | `max_cached_states` | the most states of the model kept in memory | 256 |
+| `state_tag` | a name that the model's saved states carry in place of its weights and its `experts`: models of one family whose entries name the same tag, such as two quantizations of one checkpoint, read each other's saved states, which are then approximate; the checkpoint's `config.json` and the settings that shape states (`draft`, `lookup`, `ced`, `fp8_kv`) must still match; a text model's setting | none: the weights name them |
 | `idle_unload` | the model's own `idle_unload` | the server-wide one |
 
 ## Requests

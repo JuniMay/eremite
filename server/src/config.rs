@@ -61,13 +61,14 @@ pub struct ModelConfig {
 }
 
 /// The keys of a model's entry that only a model that generates text takes.
-const GENERATING_KEYS: [&str; 6] = [
+const GENERATING_KEYS: [&str; 7] = [
     "experts",
     "ced",
     "fp8_kv",
     "draft",
     "lookup",
     "max_cached_states",
+    "state_tag",
 ];
 
 /// The keys of a model's entry that only an image generation model takes.
@@ -307,6 +308,7 @@ impl ModelConfig {
             "model" => options.model = text()?,
             "id" => self.id = Some(text()?),
             "experts" => options.deepseek_mut()?.experts = Some(text()?),
+            "state_tag" => options.state_tag = Some(text()?),
             "text_encoder" => options.minimax_h3_mut()?.text_encoder = Some(text()?),
             "dit" => options.minimax_h3_mut()?.dit = Some(text()?),
             "vae" => options.minimax_h3_mut()?.vae = Some(text()?),
@@ -1231,6 +1233,24 @@ mod tests {
         assert!(small.engine.deepseek().is_none());
     }
 
+    /// A model's entry may name a state tag, which reaches the engine's
+    /// settings. An empty tag is refused.
+    #[test]
+    fn a_model_entry_names_its_state_tag() {
+        let models = parse(&json!({"models": [
+            {"model": "/m/a", "state_tag": "deepseek-v4.1-flash"},
+            {"model": "/m/b"}
+        ]}))
+        .unwrap()
+        .models;
+        let tags: Vec<Option<&str>> = models
+            .iter()
+            .map(|model| model.engine.state_tag.as_deref())
+            .collect();
+        assert_eq!(tags, [Some("deepseek-v4.1-flash"), None]);
+        assert!(parse(&json!({"models": [{"model": "/m", "state_tag": ""}]})).is_err());
+    }
+
     #[test]
     fn prefill_prune_is_on_unless_ced_is_on() {
         let models = parse(&json!({"models": [
@@ -1499,6 +1519,7 @@ mod tests {
         for key in GENERATING_KEYS {
             let value = match key {
                 "experts" => json!("/m/experts.gguf"),
+                "state_tag" => json!("deepseek-v4.1-flash"),
                 "fp8_kv" => json!(false),
                 "ced" | "lookup" => json!("off"),
                 _ => json!(1),

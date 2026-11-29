@@ -6,7 +6,8 @@
 //! prefilled cold and the saved state goes. Saved states stay within their
 //! budget, the most recently used kept. A second server on the same folder
 //! runs without them, but a server started once the first one's address
-//! stopped answering has them.
+//! stopped answering has them. A state tag shares them between the
+//! checkpoint's own experts and GGUF experts.
 //!
 //! Set EREMITE_CHECKPOINT to the DeepSeek checkpoint directory and
 //! EREMITE_EXPERTS optionally to GGUF experts. The tests run one model process
@@ -445,6 +446,48 @@ fn a_restart_once_the_address_is_quiet_keeps_the_saved_states() {
         disk(&start).0,
         1,
         "the restarted server reads the saved state's index"
+    );
+}
+
+/// Models of one family whose entries name the same state tag read each
+/// other's saved states, though their experts differ: a state saved with the
+/// GGUF experts answers its prompt again with the checkpoint's own experts.
+#[test]
+fn a_state_tag_shares_saved_states_between_experts() {
+    let Some(setup) = setup() else {
+        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        return;
+    };
+    if setup.experts.is_none() {
+        eprintln!("skipped: set EREMITE_EXPERTS");
+        return;
+    }
+    let _one = one_model();
+    let folder = Folder::new("tag");
+    let tag = json!({"state_tag": "one checkpoint"});
+    let messages = conversation(
+        "src/engine/expert_store.h",
+        6000,
+        "When does the store read ahead?",
+    );
+    {
+        let server = start_server_with(&setup, Some(&folder), json!({}), tag.clone());
+        chat(&server, &messages, 24);
+        server.settled(1);
+        server.stop();
+    }
+    let own_experts = Setup {
+        checkpoint: setup.checkpoint.clone(),
+        experts: None,
+        server: setup.server.clone(),
+    };
+    let server = start_server_with(&own_experts, Some(&folder), json!({}), tag);
+    let again = chat(&server, &messages, 24);
+    server.settled(1);
+    assert_eq!(
+        hit(&again),
+        prompt_tokens(&again),
+        "the whole prompt from the state saved with the other experts"
     );
 }
 
