@@ -2173,10 +2173,7 @@ fn main() {
         // stops accepting only once the worker has ended: while the states
         // are saved, with their folder locked, the address still answers, so
         // a new server started once nothing answers finds the folder free.
-        let ended = async {
-            worker::wait_for_stop().await;
-            let _ = tokio::task::spawn_blocking(worker::stop).await;
-        };
+        let ended = worker::wait_for_end();
         // SearXNG, if the web tool started it, stops when idle.
         tokio::spawn(async move { idle.search.stop_searxng_when_idle().await });
         http::serve(listener, app, ended, limits).await;
