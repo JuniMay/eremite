@@ -36,6 +36,16 @@ struct Memory {
   // been recorded, used to detect active local memory compression.
   uint64_t last_own_compressed;
   int has_own_compressed;
+  // Last observed system VM compressor occupancy in bytes.
+  uint64_t last_compressor;
+  // Last observed cumulative kernel swap-out page count.
+  uint64_t last_swapouts;
+  // Whether a system compressor and swap-out baseline has been recorded.
+  int has_sys_compressor;
+  // Extra headroom margin required above reserve + hysteresis after a
+  // compression or probe squeeze so guard-pool shedding never oscillates back
+  // into immediate re-allocation.
+  uint64_t squeeze_backoff;
   // The kernel's count of available memory lags behind this program. So each
   // reading is corrected for what this program used since, and bytes counted
   // but not yet written count as used.
@@ -71,6 +81,18 @@ static constexpr uint64_t OWN_COMPRESSED_DELTA = 16ull << 20;
 // under normal OS pressure so transient compression stops without emptying the
 // entire guard pool.
 static constexpr uint64_t COMPRESSED_SHED_MULTIPLIER = 4;
+// Free physical RAM threshold (256 MiB) below which active or heavy system VM
+// compression triggers immediate guard-pool shedding even while OS pressure
+// still reports NORMAL.
+static constexpr uint64_t LOW_FREE_YIELD_BYTES = 256ull << 20;
+// Fraction denominator (1/4 = 25% of physical RAM) of system VM compressor
+// occupancy treated as saturated.
+static constexpr uint64_t HIGH_COMPRESSOR_SHARE_DENOM = 4;
+// Minimum cap on post-squeeze growth backoff (2 GiB) so shedding never
+// immediately re-allocates on the next tick while large releases still refill.
+static constexpr uint64_t MIN_SQUEEZE_BACKOFF_CAP = 2ull << 30;
+// Divisor that decays post-squeeze growth backoff on each clean growth slice.
+static constexpr uint64_t SQUEEZE_BACKOFF_DECAY_DIV = 2;
 
 static uint64_t in_use(const Memory *memory) { return memory->usage.allocated; }
 
@@ -108,6 +130,7 @@ static uint64_t read_usable(Memory *memory, PlatformMemoryState *out) {
                               .file_cache_kept = memory_kept_file_cache(memory),
                               .available = avail,
                               .occupied = 0,
+                              .compressor = c.compressor,
                               .swapouts = c.swapouts,
                               .compressions = c.compressions,
                               .pressure = SYSTEM_MEMORY_NORMAL};
@@ -241,6 +264,10 @@ void memory_set_policy(Memory *memory, PlatformMemory *policy) {
   memory->policy = policy;
   memory->last_own_compressed = 0;
   memory->has_own_compressed = 0;
+  memory->last_compressor = 0;
+  memory->last_swapouts = 0;
+  memory->has_sys_compressor = 0;
+  memory->squeeze_backoff = 0;
   memory->read_at = LONG_AGO;
 }
 
@@ -248,6 +275,17 @@ uint64_t memory_occupied(const Memory *memory) {
   return memory && memory->policy
              ? platform_memory_occupied_bytes(memory->policy)
              : 0;
+}
+
+// Adds `bytes` to `memory->squeeze_backoff`, capped at max(reserve, 2 GiB).
+static void bump_squeeze_backoff(Memory *memory, uint64_t bytes) {
+  uint64_t cap = memory->reserve > MIN_SQUEEZE_BACKOFF_CAP
+                     ? memory->reserve
+                     : MIN_SQUEEZE_BACKOFF_CAP;
+  uint64_t next = UINT64_MAX - memory->squeeze_backoff < bytes
+                      ? UINT64_MAX
+                      : memory->squeeze_backoff + bytes;
+  memory->squeeze_backoff = next > cap ? cap : next;
 }
 
 // Returns process-local compression growth since the last observation and
@@ -262,34 +300,87 @@ static uint64_t own_compressed_growth(Memory *memory, uint64_t current) {
   return delta;
 }
 
+// Updates system compressor and swap-out baselines, writing compressor growth
+// into `*sys_comp_delta` and whether swap-outs rose into `*swap_grew`.
+static void observe_system_compressor(Memory *memory,
+                                      const PlatformMemoryState *s,
+                                      uint64_t *sys_comp_delta,
+                                      int *swap_grew) {
+  uint64_t comp_d =
+      memory->has_sys_compressor && s->compressor > memory->last_compressor
+          ? s->compressor - memory->last_compressor
+          : 0;
+  int swapped =
+      memory->has_sys_compressor && s->swapouts > memory->last_swapouts;
+  memory->last_compressor = s->compressor;
+  memory->last_swapouts = s->swapouts;
+  memory->has_sys_compressor = 1;
+  if (sys_comp_delta) *sys_comp_delta = comp_d;
+  if (swap_grew) *swap_grew = swapped;
+}
+
 // Releases guard-pool bytes required by OS pressure, process-local compression
-// growth, or external available memory falling below the reserve. Sets
-// *pressured when guard-pool growth should pause on this turn.
+// growth, low free memory under heavy system compression, or external available
+// memory falling below the reserve. Sets `*pressured` when guard-pool growth
+// should pause on this turn.
 static uint64_t yield_guard_pool(Memory *memory, const PlatformMemoryState *s,
                                  uint64_t comp_delta, int *pressured) {
+  uint64_t sys_comp_delta = 0;
+  int swap_grew = 0;
+  observe_system_compressor(memory, s, &sys_comp_delta, &swap_grew);
+
   int comp_squeezed = comp_delta >= OWN_COMPRESSED_DELTA;
+  int compressor_high =
+      s->total > 0 && s->compressor >= s->total / HIGH_COMPRESSOR_SHARE_DENOM;
+  int low_free_squeeze =
+      s->free < LOW_FREE_YIELD_BYTES &&
+      (compressor_high || sys_comp_delta >= OWN_COMPRESSED_DELTA || swap_grew);
   if (pressured)
-    *pressured = (s->pressure >= SYSTEM_MEMORY_WARNING) || comp_squeezed;
+    *pressured = (s->pressure >= SYSTEM_MEMORY_WARNING) || comp_squeezed ||
+                 low_free_squeeze || compressor_high;
+
+  uint64_t ext_avail = s->available;
+  if (comp_squeezed || low_free_squeeze) {
+    // Compression under low free pages or on this process shows macOS refused
+    // to reclaim the current file-backed pages first; raise the kept floor.
+    platform_memory_raise_file_cache_floor(memory->policy, s->file_cache);
+    if (memory->kept_file_cache == UINT64_MAX ||
+        s->file_cache > memory->kept_file_cache)
+      memory->kept_file_cache = s->file_cache;
+    ext_avail = s->free;
+  }
+
   if (!s->occupied) return 0;
 
   uint64_t shed = 0;
   if (s->pressure >= SYSTEM_MEMORY_WARNING) {
     shed = s->occupied;
   } else {
-    if (s->available < memory->reserve) shed = memory->reserve - s->available;
+    if (ext_avail < memory->reserve) shed = memory->reserve - ext_avail;
+    uint64_t hyst = platform_memory_hysteresis_bytes(memory->policy);
     if (comp_squeezed) {
-      uint64_t hyst = platform_memory_hysteresis_bytes(memory->policy);
       uint64_t comp_shed = comp_delta <= UINT64_MAX / COMPRESSED_SHED_MULTIPLIER
                                ? comp_delta * COMPRESSED_SHED_MULTIPLIER
                                : UINT64_MAX;
       if (comp_shed < hyst) comp_shed = hyst;
       if (comp_shed > shed) shed = comp_shed;
     }
+    if (low_free_squeeze) {
+      uint64_t sys_shed =
+          sys_comp_delta <= UINT64_MAX / COMPRESSED_SHED_MULTIPLIER
+              ? sys_comp_delta * COMPRESSED_SHED_MULTIPLIER
+              : UINT64_MAX;
+      if (sys_shed < hyst) sys_shed = hyst;
+      if (sys_shed > shed) shed = sys_shed;
+    }
   }
   if (!shed) return 0;
   if (shed > s->occupied) shed = s->occupied;
   uint64_t freed = platform_memory_release_occupied(memory->policy, shed);
-  if (freed) memory->read_at = LONG_AGO;
+  if (freed) {
+    memory->read_at = LONG_AGO;
+    if (comp_squeezed || low_free_squeeze) bump_squeeze_backoff(memory, freed);
+  }
   return freed;
 }
 
@@ -324,16 +415,42 @@ uint64_t memory_maintain(Memory *memory, uint64_t max_grow_bytes) {
   if (!platform_memory_occupy_enabled(memory->policy)) return s.occupied;
 
   uint64_t hyst = platform_memory_hysteresis_bytes(memory->policy);
-  uint64_t floor =
-      UINT64_MAX - memory->reserve < hyst ? UINT64_MAX : memory->reserve + hyst;
+  uint64_t margin = UINT64_MAX - hyst < memory->squeeze_backoff
+                        ? UINT64_MAX
+                        : hyst + memory->squeeze_backoff;
+  uint64_t floor = UINT64_MAX - memory->reserve < margin
+                       ? UINT64_MAX
+                       : memory->reserve + margin;
   if (s.available > floor) {
     uint64_t headroom = s.available - floor;
     uint64_t want =
         UINT64_MAX - s.occupied < headroom ? UINT64_MAX : s.occupied + headroom;
     if (want > limit_room) want = limit_room;
-    if (want > s.occupied) {
-      platform_memory_set_occupied(memory->policy, want, max_grow_bytes);
+    uint64_t chunk = platform_memory_chunk_bytes(memory->policy);
+    if (!chunk) chunk = PLATFORM_MEMORY_DEFAULT_CHUNK_BYTES;
+    uint64_t cur_chunks = s.occupied / chunk;
+    uint64_t want_chunks = want / chunk;
+    if (want_chunks > cur_chunks) {
+      uint64_t add_chunks = want_chunks - cur_chunks;
+      if (max_grow_bytes > 0) {
+        uint64_t max_chunks = max_grow_bytes / chunk;
+        if (!max_chunks) max_chunks = 1;
+        if (add_chunks > max_chunks) add_chunks = max_chunks;
+      }
+      uint64_t expected_after = (cur_chunks + add_chunks) * chunk;
+      uint64_t after =
+          platform_memory_set_occupied(memory->policy, want, max_grow_bytes);
       memory->read_at = LONG_AGO;
+      if (after < expected_after) {
+        PlatformMemoryState after_s = platform_memory_read(memory->policy);
+        memory->kept_file_cache = after_s.file_cache_kept;
+        bump_squeeze_backoff(memory, hyst);
+        uint64_t after_delta =
+            own_compressed_growth(memory, after_s.process_compressed);
+        yield_guard_pool(memory, &after_s, after_delta, NULL);
+      } else if (after > s.occupied) {
+        memory->squeeze_backoff /= SQUEEZE_BACKOFF_DECAY_DIV;
+      }
     }
   }
   return platform_memory_occupied_bytes(memory->policy);
@@ -345,6 +462,7 @@ SystemMemoryCounters memory_read_system(Memory *memory, uint64_t *available) {
   *available = has_system_source(memory) ? usable : 0;
   return (SystemMemoryCounters){.free = s.free,
                                 .file = s.file_cache,
+                                .compressor = s.compressor,
                                 .swapouts = s.swapouts,
                                 .compressions = s.compressions,
                                 .total = s.total};
@@ -975,6 +1093,9 @@ int memory_claim(MemorySlot *slot, uint64_t bytes, MemoryAdmission mode) {
 void memory_release(MemorySlot *slot, uint64_t bytes) {
   slot->payload -= bytes;
   slot->account->memory->usage.allocated -= bytes;
+  // Releasing real model or state memory opens genuine headroom, so clear
+  // prior guard-pool squeeze backoff.
+  if (bytes) slot->account->memory->squeeze_backoff = 0;
   // A state slot always counts just its bytes in use.
   if (slot->automatic || slot->kind == MEMORY_STATE) memory_shrink(slot);
 }

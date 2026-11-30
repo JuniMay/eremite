@@ -316,6 +316,144 @@ int main(void) {
         "platform probe reclaims evictable file cache without raising floor");
   sim_reclaim_file_first = 0;
 
+  // Regression A: unreclaimable active file-backed pages must not let
+  // memory_maintain drain free memory when OS pressure stays NORMAL. Raising
+  // the floor on probe squeeze must also expose the reserve shortfall and shed.
+  platform_memory_set_occupied(pm, 0, 0);
+  memory_set_limit(mem, 105 * GIB);
+  memory_set_reserve(mem, 2 * GIB, NULL, NULL);
+  sim_free = 20 * GIB;
+  sim_file = 1 * GIB;
+  sim_own_compressed = 0;
+  sim_file_unreclaimable = 0;
+  sim_alloc_own_comp_bump = 0;
+  sim_alloc_swapout_bump = 0;
+  memory_read_system(mem, &avail);
+  check(memory_kept_file_cache(mem) == 1 * GIB,
+        "floor lowers to 1 GiB before unreclaimable file growth");
+  occ = memory_maintain(mem, 10 * GIB);
+  check(occ == 10 * GIB, "guard pool occupies 10 GiB in calm memory");
+  sim_free = 100 * MIB;
+  sim_file = 5 * GIB;
+  sim_file_unreclaimable = 1;
+  sim_alloc_own_comp_bump = 8 * MIB;
+  occ = memory_maintain(mem, 2 * CHUNK);
+  check(sim_free >= 100 * MIB,
+        "probe into unreclaimable file cache never drains free memory");
+  check(memory_kept_file_cache(mem) == 5 * GIB,
+        "unreclaimable file cache raises file-cache floor to observed file");
+  check(occ < 10 * GIB,
+        "raising floor exposes reserve shortfall and sheds guard memory");
+  sim_file_unreclaimable = 0;
+  sim_alloc_own_comp_bump = 0;
+
+  // Regression A2: system VM compressor jump (>= 16 MiB) or swap-out during a
+  // single guard chunk via memory_maintain also reverts, raises the floor, and
+  // sheds to restore reserve.
+  platform_memory_set_occupied(pm, 0, 0);
+  sim_free = 20 * GIB;
+  sim_file = 1 * GIB;
+  sim_compressor = 0;
+  sim_own_compressed = 0;
+  check(memory_claim(&state_slot, 64 * MIB, MEMORY_REQUIRED),
+        "claim before release resets backoff");
+  memory_release(&state_slot, 64 * MIB);
+  memory_read_system(mem, &avail);
+  occ = memory_maintain(mem, 10 * GIB);
+  check(occ == 10 * GIB, "guard pool holds 10 GiB before sys-compressor probe");
+  sim_free = 100 * MIB;
+  sim_file = 5 * GIB;
+  sim_file_unreclaimable = 1;
+  sim_alloc_sys_comp_bump = 32 * MIB;
+  occ = memory_maintain(mem, 2 * CHUNK);
+  check(memory_kept_file_cache(mem) == 5 * GIB && occ < 10 * GIB,
+        "system compressor jump during chunk probe reverts and raises floor");
+  sim_alloc_sys_comp_bump = 0;
+  platform_memory_set_occupied(pm, 0, 0);
+  sim_free = 20 * GIB;
+  sim_file = 1 * GIB;
+  sim_compressor = 0;
+  sim_file_unreclaimable = 0;
+  check(memory_claim(&state_slot, 64 * MIB, MEMORY_REQUIRED),
+        "claim before swapout probe");
+  memory_release(&state_slot, 64 * MIB);
+  memory_read_system(mem, &avail);
+  occ = memory_maintain(mem, 10 * GIB);
+  sim_free = 100 * MIB;
+  sim_file = 5 * GIB;
+  sim_file_unreclaimable = 1;
+  sim_alloc_swapout_bump = 4;
+  occ = memory_maintain(mem, 2 * CHUNK);
+  check(memory_kept_file_cache(mem) == 5 * GIB && occ < 10 * GIB,
+        "swap-out during chunk probe reverts and raises floor");
+  sim_file_unreclaimable = 0;
+  sim_alloc_swapout_bump = 0;
+
+  // Regression B: compression shed must not sawtooth back into growth on the
+  // very next tick once munmap lowers process_compressed back to 0.
+  platform_memory_set_occupied(pm, 0, 0);
+  sim_free = 20 * GIB;
+  sim_file = 4 * GIB;
+  sim_own_compressed = 0;
+  memory_read_system(mem, &avail);
+  occ = memory_maintain(mem, 10 * GIB);
+  check(occ == 10 * GIB, "guard pool holds 10 GiB before sawtooth test");
+  sim_free = 2 * GIB + 100 * MIB;
+  sim_own_compressed = 32 * MIB;
+  uint64_t after_shed = memory_maintain(mem, 2 * CHUNK);
+  check(after_shed < 10 * GIB, "compression delta sheds guard chunks");
+  sim_own_compressed = 0;
+  allocs_before = sim_alloc_calls;
+  uint64_t after_next = memory_maintain(mem, 2 * CHUNK);
+  check(sim_alloc_calls == allocs_before && after_next == after_shed,
+        "tick after compression shed does not sawtooth back into allocation");
+
+  // Regression C: critically low free memory (< 1 chunk) under saturated
+  // compressor (48 GiB / 128 GiB) refuses to fault new chunks, raises the
+  // floor, and sheds to restore reserve even under NORMAL OS pressure.
+  platform_memory_set_occupied(pm, 0, 0);
+  sim_free = 20 * GIB;
+  sim_file = 1 * GIB;
+  sim_compressor = 0;
+  sim_own_compressed = 0;
+  memory_read_system(mem, &avail);
+  occ = memory_maintain(mem, 10 * GIB);
+  check(occ == 10 * GIB, "guard pool holds 10 GiB before low-free check");
+  sim_free = 16 * MIB;
+  sim_file = 5 * GIB;
+  sim_compressor = 48 * GIB;
+  sim_file_unreclaimable = 1;
+  allocs_before = sim_alloc_calls;
+  occ = memory_maintain(mem, 2 * CHUNK);
+  check(sim_alloc_calls == allocs_before,
+        "critically low free memory refuses to fault new guard chunks");
+  check(
+      memory_kept_file_cache(mem) == 5 * GIB && occ <= 10 * GIB - 1900 * MIB,
+      "low free under saturated compressor raises floor and restores reserve");
+  sim_file_unreclaimable = 0;
+  sim_compressor = 0;
+
+  // Positive check: genuinely reclaimable file cache above the floor still
+  // reclaims cleanly through memory_maintain without raising the floor.
+  platform_memory_set_occupied(pm, 0, 0);
+  sim_free = 128 * MIB;
+  sim_file = 4 * GIB;
+  sim_own_compressed = 0;
+  memory_read_system(mem, &avail);
+  check(memory_kept_file_cache(mem) == 4 * GIB,
+        "file-cache floor lowers back to 4 GiB when file cache drains");
+  sim_file = 20 * GIB;
+  sim_reclaim_file_first = 1;
+  check(memory_claim(&state_slot, 64 * MIB, MEMORY_REQUIRED),
+        "small claim before release");
+  memory_release(&state_slot, 64 * MIB);
+  occ = memory_maintain(mem, 4 * GIB);
+  check(occ == 4 * GIB && sim_file == 16 * GIB,
+        "guard pool still reclaims genuinely evictable macOS file cache");
+  check(memory_kept_file_cache(mem) == 4 * GIB,
+        "clean file-cache reclamation keeps floor unchanged");
+  sim_reclaim_file_first = 0;
+
   platform_memory_free(pm);
   free(mem);
 
