@@ -277,14 +277,34 @@ uint64_t memory_occupied(const Memory *memory) {
              : 0;
 }
 
+// Returns `a + b`, saturating at `UINT64_MAX`.
+static uint64_t sat_add(uint64_t a, uint64_t b) {
+  return UINT64_MAX - a < b ? UINT64_MAX : a + b;
+}
+
+// Returns the guard-pool shed size for a compression increase of `delta` bytes,
+// scaled by `COMPRESSED_SHED_MULTIPLIER` and clamped up to `hyst`.
+static uint64_t squeeze_shed_bytes(uint64_t delta, uint64_t hyst) {
+  uint64_t shed = delta <= UINT64_MAX / COMPRESSED_SHED_MULTIPLIER
+                      ? delta * COMPRESSED_SHED_MULTIPLIER
+                      : UINT64_MAX;
+  return shed < hyst ? hyst : shed;
+}
+
+// Raises both the platform policy's file-cache floor and `memory`'s cached
+// kept file-cache floor to at least `bytes`.
+static void raise_kept_file_cache(Memory *memory, uint64_t bytes) {
+  platform_memory_raise_file_cache_floor(memory->policy, bytes);
+  if (memory->kept_file_cache == UINT64_MAX || bytes > memory->kept_file_cache)
+    memory->kept_file_cache = bytes;
+}
+
 // Adds `bytes` to `memory->squeeze_backoff`, capped at max(reserve, 2 GiB).
 static void bump_squeeze_backoff(Memory *memory, uint64_t bytes) {
   uint64_t cap = memory->reserve > MIN_SQUEEZE_BACKOFF_CAP
                      ? memory->reserve
                      : MIN_SQUEEZE_BACKOFF_CAP;
-  uint64_t next = UINT64_MAX - memory->squeeze_backoff < bytes
-                      ? UINT64_MAX
-                      : memory->squeeze_backoff + bytes;
+  uint64_t next = sat_add(memory->squeeze_backoff, bytes);
   memory->squeeze_backoff = next > cap ? cap : next;
 }
 
@@ -343,10 +363,7 @@ static uint64_t yield_guard_pool(Memory *memory, const PlatformMemoryState *s,
   if (comp_squeezed || low_free_squeeze) {
     // Compression under low free pages or on this process shows macOS refused
     // to reclaim the current file-backed pages first; raise the kept floor.
-    platform_memory_raise_file_cache_floor(memory->policy, s->file_cache);
-    if (memory->kept_file_cache == UINT64_MAX ||
-        s->file_cache > memory->kept_file_cache)
-      memory->kept_file_cache = s->file_cache;
+    raise_kept_file_cache(memory, s->file_cache);
     ext_avail = s->free;
   }
 
@@ -357,21 +374,12 @@ static uint64_t yield_guard_pool(Memory *memory, const PlatformMemoryState *s,
     shed = s->occupied;
   } else {
     if (ext_avail < memory->reserve) shed = memory->reserve - ext_avail;
-    uint64_t hyst = platform_memory_hysteresis_bytes(memory->policy);
-    if (comp_squeezed) {
-      uint64_t comp_shed = comp_delta <= UINT64_MAX / COMPRESSED_SHED_MULTIPLIER
-                               ? comp_delta * COMPRESSED_SHED_MULTIPLIER
-                               : UINT64_MAX;
-      if (comp_shed < hyst) comp_shed = hyst;
-      if (comp_shed > shed) shed = comp_shed;
-    }
-    if (low_free_squeeze) {
-      uint64_t sys_shed =
-          sys_comp_delta <= UINT64_MAX / COMPRESSED_SHED_MULTIPLIER
-              ? sys_comp_delta * COMPRESSED_SHED_MULTIPLIER
-              : UINT64_MAX;
-      if (sys_shed < hyst) sys_shed = hyst;
-      if (sys_shed > shed) shed = sys_shed;
+    if (comp_squeezed || low_free_squeeze) {
+      uint64_t delta = comp_squeezed ? comp_delta : 0;
+      if (low_free_squeeze && sys_comp_delta > delta) delta = sys_comp_delta;
+      uint64_t squeeze_shed = squeeze_shed_bytes(
+          delta, platform_memory_hysteresis_bytes(memory->policy));
+      if (squeeze_shed > shed) shed = squeeze_shed;
     }
   }
   if (!shed) return 0;
@@ -393,16 +401,13 @@ uint64_t memory_yield_if_pressured(Memory *memory) {
   return yield_guard_pool(memory, &s, comp_delta, NULL);
 }
 
-uint64_t memory_release_guard(Memory *memory, uint64_t bytes) {
-  if (!memory || !memory->policy || !bytes) return 0;
+uint64_t memory_yield_compression(Memory *memory, uint64_t comp_delta) {
+  if (!memory || !memory->policy || !comp_delta) return 0;
   if (!platform_memory_occupied_bytes(memory->policy)) return 0;
   PlatformMemoryState s = platform_memory_read(memory->policy);
-  platform_memory_raise_file_cache_floor(memory->policy, s.file_cache);
-  if (memory->kept_file_cache == UINT64_MAX ||
-      s.file_cache > memory->kept_file_cache)
-    memory->kept_file_cache = s.file_cache;
-  uint64_t hyst = platform_memory_hysteresis_bytes(memory->policy);
-  uint64_t drop = bytes < hyst ? hyst : bytes;
+  raise_kept_file_cache(memory, s.file_cache);
+  uint64_t drop = squeeze_shed_bytes(
+      comp_delta, platform_memory_hysteresis_bytes(memory->policy));
   uint64_t freed = platform_memory_release_occupied(memory->policy, drop);
   if (freed) {
     memory->read_at = LONG_AGO;
@@ -433,35 +438,18 @@ uint64_t memory_maintain(Memory *memory, uint64_t max_grow_bytes) {
   if (!platform_memory_occupy_enabled(memory->policy)) return s.occupied;
 
   uint64_t hyst = platform_memory_hysteresis_bytes(memory->policy);
-  uint64_t margin = UINT64_MAX - hyst < memory->squeeze_backoff
-                        ? UINT64_MAX
-                        : hyst + memory->squeeze_backoff;
-  uint64_t floor = UINT64_MAX - memory->reserve < margin
-                       ? UINT64_MAX
-                       : memory->reserve + margin;
+  uint64_t floor =
+      sat_add(memory->reserve, sat_add(hyst, memory->squeeze_backoff));
   if (s.available > floor) {
-    uint64_t headroom = s.available - floor;
-    uint64_t want =
-        UINT64_MAX - s.occupied < headroom ? UINT64_MAX : s.occupied + headroom;
+    uint64_t want = sat_add(s.occupied, s.available - floor);
     if (want > limit_room) want = limit_room;
-    uint64_t chunk = platform_memory_chunk_bytes(memory->policy);
-    if (!chunk) chunk = PLATFORM_MEMORY_DEFAULT_CHUNK_BYTES;
-    uint64_t cur_chunks = s.occupied / chunk;
-    uint64_t want_chunks = want / chunk;
-    if (want_chunks > cur_chunks) {
-      uint64_t add_chunks = want_chunks - cur_chunks;
-      if (max_grow_bytes > 0) {
-        uint64_t max_chunks = max_grow_bytes / chunk;
-        if (!max_chunks) max_chunks = 1;
-        if (add_chunks > max_chunks) add_chunks = max_chunks;
-      }
-      uint64_t expected_after = (cur_chunks + add_chunks) * chunk;
+    if (want > s.occupied) {
       uint64_t after =
           platform_memory_set_occupied(memory->policy, want, max_grow_bytes);
       memory->read_at = LONG_AGO;
-      if (after < expected_after) {
-        PlatformMemoryState after_s = platform_memory_read(memory->policy);
-        memory->kept_file_cache = after_s.file_cache_kept;
+      PlatformMemoryState after_s = platform_memory_read(memory->policy);
+      memory->kept_file_cache = after_s.file_cache_kept;
+      if (after_s.file_cache_kept > s.file_cache_kept || after < s.occupied) {
         bump_squeeze_backoff(memory, hyst);
         uint64_t after_delta =
             own_compressed_growth(memory, after_s.process_compressed);
