@@ -34,7 +34,7 @@ in its object:
 | `searxng_dir` | the folder of eremite's SearXNG, for Codex's web tool | `~/.eremite/searxng` |
 | `searxng_socket` | the Unix socket that SearXNG runs on | `eremite.sock` in `searxng_dir` |
 | `search_dir` | the folder of the web tool's turn counters | `~/.eremite/web-search` when `HOME` is set, otherwise memory only |
-| `video_dir` | the folder where completed video MP4 clips are stored | `~/.eremite/videos` |
+| `video_dir` | the folder where completed video MP4 clips and their metadata sidecars are stored and reloaded at startup | `~/.eremite/videos` |
 | `search_timeout` | seconds that each fetch, search and health check of the web tool may take, and SearXNG's start | 30 |
 | `searxng_idle` | seconds without a search before SearXNG stops | 600 |
 | `search_session_idle` | seconds without a web call before the server discards the session's cached references | 7200 |
@@ -417,7 +417,11 @@ image endpoints; Codex's catalog leaves it out):
   completed. Returns HTTP 409 before completion and HTTP 400 for unsupported
   `variant` values other than `"video"`.
 - `DELETE /v1/videos/{id}`: cancels the job cooperatively if queued or running,
-  deletes its metadata and removes its MP4 file from `video_dir`.
+  deletes its metadata sidecar and removes its MP4 file from `video_dir`.
+
+Completed video jobs write a `{id}.json` metadata sidecar beside `{id}.mp4` in
+`video_dir`. At startup, the server reconciles `video_dir` so completed clips
+stay listed, downloadable and deletable across restarts.
 
 Request fields accepted by `POST /v1/videos`:
 
