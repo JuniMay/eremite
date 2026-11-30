@@ -32,6 +32,9 @@ pub const DOWNLOAD_ARGUMENT: &str = "--download";
 /// The end of the name under which hf-hub fetches a file by Xet, before
 /// its whole batch is done and the file takes its own name.
 const INCOMPLETE_SUFFIX: &str = ".incomplete";
+/// Hidden folder inside a repository folder where downloads are staged and
+/// verified before replacing working files.
+const STAGING_DIR: &str = ".eremite-staging";
 /// The exit code of a download that cannot tell its news, as when the app
 /// that started it is gone: it stops.
 const LOST_OUTPUT_EXIT: i32 = 2;
@@ -74,20 +77,23 @@ pub struct HubFile {
 /// What a download does with the files of a fetch, as they lie on disk.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FetchPlan {
-    /// The files that lie whole on disk, as long as the Hub's: kept.
+    /// The files that lie whole on disk and match the pinned digest: kept.
     pub whole: Vec<String>,
-    /// The files shorter on disk than the Hub's, as a stop leaves them:
-    /// deleted, then fetched again whole.
+    /// The files shorter on disk than the Hub's: kept until staged replacements
+    /// are verified, then moved into place.
     pub cut_off: Vec<String>,
+    /// The files as long as the Hub's whose content digest differs: kept until
+    /// staged replacements are verified, then moved into place.
+    pub replace: Vec<String>,
     /// The files longer on disk than the Hub's, or that are not files:
     /// left as they are, and named when the download ends.
     pub differ: Vec<String>,
-    /// The files missing from disk: fetched.
+    /// The files missing from disk: staged, verified, and moved into place.
     pub missing: Vec<String>,
     /// hf-hub's files of an earlier fetch that stopped before its Xet batch
     /// was done, beside the files: deleted.
     pub leftovers: Vec<PathBuf>,
-    /// The bytes to fetch: those of the cut-off and missing files.
+    /// The bytes to fetch: those of the cut-off, replaced, and missing files.
     pub bytes: u64,
 }
 
@@ -156,6 +162,27 @@ fn find_incomplete_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(INCOMPLETE_SUFFIX);
     PathBuf::from(name)
+}
+
+/// Returns the staging directory inside a repository's local folder.
+fn staging_dir(folder: &Path) -> PathBuf {
+    folder.join(STAGING_DIR)
+}
+
+/// Removes `staging` if present, without following a symlink at that path.
+fn remove_staging_dir(staging: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(staging) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", staging.display())),
+    };
+    if meta.is_dir() {
+        std::fs::remove_dir_all(staging)
+            .map_err(|error| format!("cannot delete {}: {error}", staging.display()))
+    } else {
+        std::fs::remove_file(staging)
+            .map_err(|error| format!("cannot delete {}: {error}", staging.display()))
+    }
 }
 
 /// Incremental FIPS 180-4 SHA-1 hasher used solely to verify Git blob object
@@ -369,11 +396,18 @@ fn file_matches_digest(path: &Path, expected_bytes: u64, digest: Option<&FileDig
     }
 }
 
-/// Verifies a freshly downloaded file against its expected byte length and
-/// optional Hub content digest. Removes `path` before returning an error if
-/// verification fails.
+/// Verifies a freshly downloaded staged file against its expected byte length
+/// and required Hub content digest. Removes `path` before returning an error if
+/// verification fails or no verifiable digest is available.
 fn verify_downloaded_file(path: &Path, expected: &HubFile) -> Result<(), String> {
-    let meta = std::fs::metadata(path)
+    let Some(digest) = expected.digest.as_ref() else {
+        let _ = std::fs::remove_file(path);
+        return Err(format!(
+            "{} has no verifiable content digest from the Hub",
+            expected.path
+        ));
+    };
+    let meta = std::fs::symlink_metadata(path)
         .map_err(|error| format!("cannot inspect downloaded file {}: {error}", expected.path))?;
     if !meta.is_file() || meta.len() != expected.bytes {
         let _ = std::fs::remove_file(path);
@@ -384,9 +418,7 @@ fn verify_downloaded_file(path: &Path, expected: &HubFile) -> Result<(), String>
             expected.bytes
         ));
     }
-    if let Some(digest) = expected.digest.as_ref()
-        && !file_matches_digest(path, expected.bytes, Some(digest))
-    {
+    if !file_matches_digest(path, expected.bytes, Some(digest)) {
         let _ = std::fs::remove_file(path);
         return Err(format!(
             "{} failed content digest verification after download",
@@ -396,11 +428,48 @@ fn verify_downloaded_file(path: &Path, expected: &HubFile) -> Result<(), String>
     Ok(())
 }
 
+/// Moves a verified staged file atomically to its destination path, creating
+/// parent folders as needed.
+fn move_staged_file(staged: &Path, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    std::fs::rename(staged, dest).map_err(|error| {
+        format!(
+            "cannot move {} into {}: {error}",
+            staged.display(),
+            dest.display()
+        )
+    })
+}
+
+/// Verifies `staged` against `expected` and atomically moves it into `dest`.
+/// Leaves `dest` untouched if verification fails.
+fn promote_staged_file(staged: &Path, dest: &Path, expected: &HubFile) -> Result<(), String> {
+    verify_downloaded_file(staged, expected)?;
+    move_staged_file(staged, dest)
+}
+
+/// Returns an error if any selected file under `repository` still lacks a
+/// verifiable Hub content digest.
+fn ensure_all_digests_present(repository: &str, files: &[HubFile]) -> Result<(), String> {
+    for file in files.iter().filter(|file| stays_inside(&file.path)) {
+        if file.digest.is_none() {
+            return Err(format!(
+                "{repository}/{} reported no verifiable content digest",
+                file.path
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Returns what a download does with `files`, the files of a fetch, in
 /// `folder`, their repository's folder, as they lie on disk. A file whose
 /// path would step out of the folder takes no part. A same-length file is kept
-/// only after its content digest matches the Hub's; otherwise it is scheduled
-/// for deletion and re-download.
+/// as whole only after its content digest matches the Hub's; otherwise it is
+/// scheduled for staged replacement without removing the working file first.
 pub fn plan_fetch(folder: &Path, files: &[HubFile]) -> FetchPlan {
     let mut plan = FetchPlan::default();
     for file in files.iter().filter(|file| stays_inside(&file.path)) {
@@ -425,7 +494,7 @@ pub fn plan_fetch(folder: &Path, files: &[HubFile]) -> FetchPlan {
                 plan.whole.push(file.path.clone());
             }
             Ok(_) => {
-                plan.cut_off.push(file.path.clone());
+                plan.replace.push(file.path.clone());
                 plan.bytes += file.bytes;
             }
         }
@@ -433,15 +502,15 @@ pub fn plan_fetch(folder: &Path, files: &[HubFile]) -> FetchPlan {
     plan
 }
 
-/// Deletes in `folder` what `plan` takes away: its cut-off files and
-/// hf-hub's leftovers. Returns why a file could not go, if one could not.
+/// Deletes incomplete download artifacts in `folder`: hf-hub's `.incomplete`
+/// leftovers and any stale staging folder from an interrupted run. Existing
+/// working files stay on disk until verified replacements move into place.
 pub fn clear_plan(folder: &Path, plan: &FetchPlan) -> Result<(), String> {
-    let cut_off = plan.cut_off.iter().map(|path| folder.join(path));
-    for path in cut_off.chain(plan.leftovers.iter().cloned()) {
-        std::fs::remove_file(&path)
+    for path in &plan.leftovers {
+        std::fs::remove_file(path)
             .map_err(|error| format!("cannot delete {}: {error}", path.display()))?;
     }
-    Ok(())
+    remove_staging_dir(&staging_dir(folder))
 }
 
 /// Writes `news` on the output, as one line of JSON. A download whose
@@ -757,7 +826,8 @@ async fn list_hub_files(
 }
 
 /// Populates missing content digests for selected files (such as LFS/Xet files
-/// whose tree entry omitted `lfs.sha256`) via HEAD metadata at `revision`.
+/// whose tree entry omitted `lfs.sha256`) via HEAD metadata at `revision`, and
+/// fails if any selected file still has no verifiable digest.
 async fn resolve_missing_digests(
     client: &HFClient,
     repository: &str,
@@ -766,7 +836,10 @@ async fn resolve_missing_digests(
 ) -> Result<(), String> {
     let (maker, model) = split_repository(repository)?;
     let repo = client.model(maker, model);
-    for file in files.iter_mut().filter(|f| f.digest.is_none()) {
+    for file in files
+        .iter_mut()
+        .filter(|f| stays_inside(&f.path) && f.digest.is_none())
+    {
         let meta = repo
             .get_file_metadata()
             .filepath(file.path.clone())
@@ -782,7 +855,7 @@ async fn resolve_missing_digests(
         }
         file.digest = digest_from_etag(&meta.etag);
     }
-    Ok(())
+    ensure_all_digests_present(repository, files)
 }
 
 /// One repository fetch planned against a single resolved Hub commit SHA.
@@ -800,11 +873,12 @@ struct PlannedFetch<'a> {
 }
 
 /// Downloads `part` into `models`, the models folder: resolves one Hub commit
-/// SHA per repository, checks each fetch's files on disk against that
-/// revision's sizes and content digests, clears cut-off or corrupt files, and
-/// fetches them and missing files from the pinned revision one at a time,
-/// verifying every downloaded file before finishing. Returns the files kept
-/// that differ from the Hub's.
+/// SHA per repository, requires verifiable digests for all selected files,
+/// checks each fetch's files on disk against that revision, clears stale
+/// staging and `.incomplete` leftovers, stages every transfer under
+/// `.eremite-staging`, verifies each file's length and digest, and atomically
+/// moves replacements into place only after all transfers for the repository
+/// succeed. Returns the files kept that differ from the Hub's.
 async fn download_part(part: &Part, models: &Path) -> Result<Vec<String>, String> {
     let client = HFClient::new().map_err(describe_error)?;
     let mut plans = Vec::new();
@@ -830,7 +904,9 @@ async fn download_part(part: &Part, models: &Path) -> Result<Vec<String>, String
         bytes: plans.iter().map(|planned| planned.plan.bytes).sum(),
         files: plans
             .iter()
-            .map(|planned| planned.plan.cut_off.len() + planned.plan.missing.len())
+            .map(|planned| {
+                planned.plan.cut_off.len() + planned.plan.replace.len() + planned.plan.missing.len()
+            })
             .sum(),
     });
     let mut before = 0;
@@ -849,24 +925,55 @@ async fn download_part(part: &Part, models: &Path) -> Result<Vec<String>, String
             .iter()
             .map(|file| (file.path.as_str(), file))
             .collect();
-        // One file at a time from the pinned revision, each written under its
-        // own name: a batch of Xet files takes its names only once the whole
-        // batch is done, so a stop would lose every file of it. A stop leaves
-        // at most one file short, which the next download deletes and fetches
-        // again.
-        for file in planned.plan.cut_off.iter().chain(&planned.plan.missing) {
-            let dest = repo
-                .download_file()
-                .filename(file.clone())
-                .revision(planned.revision.clone())
-                .local_dir(planned.folder.clone())
-                .progress(Arc::clone(&reporter))
-                .send()
-                .await
-                .map_err(describe_error)?;
-            if let Some(expected) = expected_by_path.get(file.as_str()) {
-                verify_downloaded_file(&dest, expected)?;
+        let has_work = !planned.plan.missing.is_empty()
+            || !planned.plan.cut_off.is_empty()
+            || !planned.plan.replace.is_empty();
+        if has_work {
+            let staging = staging_dir(&planned.folder);
+            std::fs::create_dir_all(&staging)
+                .map_err(|error| format!("cannot create {}: {error}", staging.display()))?;
+            // Missing files download into staging, pass digest verification,
+            // and move into place one by one so a stopped initial download
+            // keeps completed files without extra disk overhead.
+            for file in &planned.plan.missing {
+                let expected = expected_by_path.get(file.as_str()).ok_or_else(|| {
+                    format!("missing expected metadata for downloaded file {file}")
+                })?;
+                let staged = repo
+                    .download_file()
+                    .filename(file.clone())
+                    .revision(planned.revision.clone())
+                    .local_dir(staging.clone())
+                    .progress(Arc::clone(&reporter))
+                    .send()
+                    .await
+                    .map_err(describe_error)?;
+                promote_staged_file(&staged, &planned.folder.join(file), expected)?;
             }
+            // Replacements for existing files stay staged until every
+            // replacement in this repository passes verification, so an
+            // interrupted download leaves working files intact.
+            let mut verified_replacements = Vec::new();
+            for file in planned.plan.cut_off.iter().chain(&planned.plan.replace) {
+                let expected = expected_by_path.get(file.as_str()).ok_or_else(|| {
+                    format!("missing expected metadata for downloaded file {file}")
+                })?;
+                let staged = repo
+                    .download_file()
+                    .filename(file.clone())
+                    .revision(planned.revision.clone())
+                    .local_dir(staging.clone())
+                    .progress(Arc::clone(&reporter))
+                    .send()
+                    .await
+                    .map_err(describe_error)?;
+                verify_downloaded_file(&staged, expected)?;
+                verified_replacements.push((staged, planned.folder.join(file)));
+            }
+            for (staged, dest) in verified_replacements {
+                move_staged_file(&staged, &dest)?;
+            }
+            remove_staging_dir(&staging)?;
         }
         before += planned.plan.bytes;
         let named = planned
@@ -975,9 +1082,9 @@ mod tests {
         );
     }
 
-    /// A download keeps whole files and files longer than the Hub's, fetches
-    /// missing ones, and fetches cut-off ones again after it deletes them
-    /// and hf-hub's leftovers; nothing else goes.
+    /// A download keeps whole files and files longer than the Hub's, stages
+    /// missing and cut-off ones, and clears only hf-hub's leftovers and stale
+    /// staging folders; nothing else goes before verified replacements arrive.
     #[test]
     fn a_download_keeps_whole_files_and_fetches_the_rest() {
         let folder = make_test_folder("download-plan");
@@ -985,6 +1092,7 @@ mod tests {
         write_bytes(&folder.join("cut.bin"), 2);
         write_bytes(&folder.join("long.bin"), 6);
         write_bytes(&folder.join("missing.bin.incomplete"), 3);
+        write_bytes(&staging_dir(&folder).join("stale.bin"), 1);
         let file = |path: &str| HubFile {
             path: path.into(),
             bytes: 4,
@@ -1003,22 +1111,29 @@ mod tests {
         let plan = plan_fetch(&folder, &files);
         assert_eq!(plan.whole, ["whole.bin"]);
         assert_eq!(plan.cut_off, ["cut.bin"]);
+        assert!(plan.replace.is_empty());
         assert_eq!(plan.differ, ["long.bin"]);
         assert_eq!(plan.missing, ["missing.bin"]);
         assert_eq!(plan.leftovers, [folder.join("missing.bin.incomplete")]);
         assert_eq!(plan.bytes, 8);
         clear_plan(&folder, &plan).unwrap();
-        let left: Vec<bool> = ["whole.bin", "cut.bin", "long.bin", "missing.bin.incomplete"]
-            .iter()
-            .map(|name| folder.join(name).exists())
-            .collect();
+        let left: Vec<bool> = [
+            "whole.bin",
+            "cut.bin",
+            "long.bin",
+            "missing.bin.incomplete",
+            STAGING_DIR,
+        ]
+        .iter()
+        .map(|name| folder.join(name).exists())
+        .collect();
         std::fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(left, [true, false, true, false]);
+        assert_eq!(left, [true, true, true, false, false]);
     }
 
     /// A local file whose length matches the Hub's but whose bytes do not
-    /// match the expected digest must be deleted and re-fetched rather than
-    /// reused as whole.
+    /// match the expected digest is scheduled for staged replacement rather
+    /// than reused as whole or deleted before transfer.
     #[test]
     fn a_corrupt_same_length_file_is_replaced_not_reused() {
         let folder = make_test_folder("download-corrupt-same-len");
@@ -1057,11 +1172,12 @@ mod tests {
 
         let plan = plan_fetch(&folder, &files);
         assert_eq!(plan.whole, ["good.bin", "good_git.txt"]);
-        assert_eq!(plan.cut_off, ["corrupt.bin", "bad_git.txt"]);
+        assert!(plan.cut_off.is_empty());
+        assert_eq!(plan.replace, ["corrupt.bin", "bad_git.txt"]);
         assert_eq!(plan.bytes, 10);
         clear_plan(&folder, &plan).unwrap();
-        assert!(!folder.join("corrupt.bin").exists());
-        assert!(!folder.join("bad_git.txt").exists());
+        assert!(folder.join("corrupt.bin").exists());
+        assert!(folder.join("bad_git.txt").exists());
         assert!(folder.join("good.bin").exists());
         assert!(folder.join("good_git.txt").exists());
         std::fs::remove_dir_all(&folder).unwrap();
@@ -1148,6 +1264,126 @@ mod tests {
         assert!(verify_downloaded_file(&bad_path, &bad_expected).is_err());
         assert!(!bad_path.exists());
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Clearing a plan removes download leftovers but keeps existing working
+    /// files on disk until verified replacements are ready.
+    #[test]
+    fn clear_plan_preserves_working_files_before_replacements_are_verified() {
+        let folder = make_test_folder("download-preserve-working");
+        let old_weights = [1u8, 2, 3, 4];
+        let old_config = b"{}";
+        std::fs::write(folder.join("weights.bin"), old_weights).unwrap();
+        std::fs::write(folder.join("config.json"), old_config).unwrap();
+        write_bytes(&folder.join("missing.bin.incomplete"), 3);
+
+        let zeros_sha256 =
+            "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119".to_string();
+        let files = [
+            HubFile {
+                path: "weights.bin".into(),
+                bytes: 4,
+                digest: Some(FileDigest::Sha256(zeros_sha256.clone())),
+            },
+            HubFile {
+                path: "config.json".into(),
+                bytes: 4,
+                digest: Some(FileDigest::Sha256(zeros_sha256.clone())),
+            },
+            HubFile {
+                path: "missing.bin".into(),
+                bytes: 4,
+                digest: Some(FileDigest::Sha256(zeros_sha256)),
+            },
+        ];
+
+        let plan = plan_fetch(&folder, &files);
+        assert_eq!(plan.bytes, 12);
+        clear_plan(&folder, &plan).unwrap();
+        assert_eq!(
+            std::fs::read(folder.join("weights.bin")).unwrap(),
+            old_weights
+        );
+        assert_eq!(
+            std::fs::read(folder.join("config.json")).unwrap(),
+            old_config
+        );
+        assert!(!folder.join("missing.bin.incomplete").exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Post-download verification must fail when the Hub provided no verifiable
+    /// content digest instead of accepting byte length alone.
+    #[test]
+    fn verify_downloaded_file_rejects_missing_digest() {
+        let folder = make_test_folder("download-missing-digest");
+        let path = folder.join("nodigest.bin");
+        std::fs::write(&path, [0u8; 4]).unwrap();
+        let expected = HubFile {
+            path: "nodigest.bin".into(),
+            bytes: 4,
+            digest: None,
+        };
+        assert!(verify_downloaded_file(&path, &expected).is_err());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Staged promotion leaves an existing working file intact when the staged
+    /// file fails verification and atomically replaces it when verification
+    /// succeeds.
+    #[test]
+    fn promote_staged_file_keeps_working_file_on_failure_and_replaces_on_success() {
+        let folder = make_test_folder("download-promote-staged");
+        let staging = staging_dir(&folder);
+        std::fs::create_dir_all(&staging).unwrap();
+        let dest = folder.join("sub/weights.bin");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, [7u8, 8, 9, 10]).unwrap();
+
+        let expected = HubFile {
+            path: "sub/weights.bin".into(),
+            bytes: 4,
+            digest: Some(FileDigest::Sha256(
+                "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119".into(),
+            )),
+        };
+
+        let bad_staged = staging.join("sub/weights.bin");
+        std::fs::create_dir_all(bad_staged.parent().unwrap()).unwrap();
+        std::fs::write(&bad_staged, [5u8, 5, 5, 5]).unwrap();
+        assert!(promote_staged_file(&bad_staged, &dest, &expected).is_err());
+        assert!(!bad_staged.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), [7u8, 8, 9, 10]);
+
+        let good_staged = staging.join("sub/weights.bin");
+        std::fs::write(&good_staged, [0u8; 4]).unwrap();
+        promote_staged_file(&good_staged, &dest, &expected).unwrap();
+        assert!(!good_staged.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), [0u8; 4]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Digest preflight rejects any in-tree selected file that lacks a
+    /// verifiable Hub content digest.
+    #[test]
+    fn ensure_all_digests_present_rejects_missing_digest() {
+        let with_digest = HubFile {
+            path: "ok.bin".into(),
+            bytes: 4,
+            digest: Some(FileDigest::Sha256(
+                "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119".into(),
+            )),
+        };
+        let without_digest = HubFile {
+            path: "missing_digest.bin".into(),
+            bytes: 4,
+            digest: None,
+        };
+        assert!(
+            ensure_all_digests_present("maker/model", std::slice::from_ref(&with_digest)).is_ok()
+        );
+        assert!(ensure_all_digests_present("maker/model", &[with_digest, without_digest]).is_err());
     }
 
     /// A download follows its news: it fetches once started, counts what

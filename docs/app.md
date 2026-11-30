@@ -636,27 +636,32 @@ hf-hub, in a process of its own, so that a stop, which ends the process,
 ends every transfer at once.
 
 First it resolves one commit revision per repository on the Hub, lists the
-files at that pinned revision, and checks the files that the part's download
-takes against the repository's folder under FOLDER, such as
-`FOLDER/maker/model`:
+files at that pinned revision, requires a verifiable content digest for every
+selected file (SHA-256 for LFS/Xet files, Git blob SHA-1 for Git files), and
+checks the files that the part's download takes against the repository's folder
+under FOLDER, such as `FOLDER/maker/model`:
 
 - a file as long as the Hub's whose content digest matches the pinned revision
-  (SHA-256 for LFS/Xet files, Git blob SHA-1 for Git files) is whole and stays;
-- a shorter file, or a same-length file whose content digest does not match or
-  cannot be verified, is deleted and fetched again whole;
+  is whole and stays;
+- a shorter file, or a same-length file whose content digest does not match,
+  stays untouched on disk while its replacement downloads into a hidden
+  `.eremite-staging` subfolder and passes length and digest verification; once
+  every file for that repository passes verification, the staged replacements
+  move into place atomically;
 - a longer file, or one that is not a file, stays as it is, and the download
   names it when it ends;
-- a missing file is fetched;
-- hf-hub's `.incomplete` file beside a file, which a stopped fetch of a batch
-  of Xet files leaves, is deleted.
+- a missing file downloads into `.eremite-staging`, passes length and digest
+  verification, and moves into place atomically;
+- hf-hub's `.incomplete` file beside a file and any stale `.eremite-staging`
+  folder from a stopped download are deleted before new transfers begin.
 
-Nothing else in the folder is touched. hf-hub then fetches the files one at
-a time from that pinned revision, by Xet where the Hub stores them so, else
-over HTTPS, each under its own name as it is written, and verifies each
-downloaded file's length and content digest before continuing: a batch of Xet
-files would take its names only once the whole batch is done, so that a stop
-would lose every file of it. A stop leaves at most one file short, which the
-next download deletes and fetches again.
+Nothing else in the folder is touched. If the Hub supplies no verifiable
+content digest for a selected file, the download fails before changing files on
+disk. hf-hub fetches the files one at a time from that pinned revision, by Xet
+where the Hub stores them so, else over HTTPS: a batch of Xet files would take
+its names only once the whole batch is done, so that a stop would lose every
+file of it. A stop leaves working files intact and at most one partial file in
+`.eremite-staging`, which the next download clears before retrying.
 For a gated repository, it takes a token from `HF_TOKEN`, or from Hugging
 Face's token file, `~/.cache/huggingface/token`, as Hugging Face's own tools
 do; the download neither shows nor keeps it.
