@@ -22,6 +22,8 @@ globset = "0.4"
 # repository's files into a folder, by Xet where the Hub stores them so, and
 # tells each file's progress.
 hf-hub = "1.0.0"
+# SHA-256 verification of downloaded and reused Hugging Face model files.
+sha2 = "0.10"
 # A Codex home's config.toml: read, and eremite's lines written into it while
 # its other lines, comments and spacing stay as they are.
 toml_edit = "0.22"

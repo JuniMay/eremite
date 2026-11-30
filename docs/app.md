@@ -635,12 +635,15 @@ models folder, and reads its news. It runs Hugging Face's own Rust client,
 hf-hub, in a process of its own, so that a stop, which ends the process,
 ends every transfer at once.
 
-First it lists each of the part's repositories on the Hub, and checks the
-files that the part's download takes against the repository's folder under
-FOLDER, such as `FOLDER/maker/model`:
+First it resolves one commit revision per repository on the Hub, lists the
+files at that pinned revision, and checks the files that the part's download
+takes against the repository's folder under FOLDER, such as
+`FOLDER/maker/model`:
 
-- a file as long as the Hub's is whole and stays;
-- a shorter file, as a stop leaves one, is deleted and fetched again whole;
+- a file as long as the Hub's whose content digest matches the pinned revision
+  (SHA-256 for LFS/Xet files, Git blob SHA-1 for Git files) is whole and stays;
+- a shorter file, or a same-length file whose content digest does not match or
+  cannot be verified, is deleted and fetched again whole;
 - a longer file, or one that is not a file, stays as it is, and the download
   names it when it ends;
 - a missing file is fetched;
@@ -648,10 +651,12 @@ FOLDER, such as `FOLDER/maker/model`:
   of Xet files leaves, is deleted.
 
 Nothing else in the folder is touched. hf-hub then fetches the files one at
-a time, by Xet where the Hub stores them so, else over HTTPS, each under its
-own name as it is written: a batch of Xet files would take its names only
-once the whole batch is done, so that a stop would lose every file of it. A
-stop leaves at most one file short, which the next download fetches again.
+a time from that pinned revision, by Xet where the Hub stores them so, else
+over HTTPS, each under its own name as it is written, and verifies each
+downloaded file's length and content digest before continuing: a batch of Xet
+files would take its names only once the whole batch is done, so that a stop
+would lose every file of it. A stop leaves at most one file short, which the
+next download deletes and fetches again.
 For a gated repository, it takes a token from `HF_TOKEN`, or from Hugging
 Face's token file, `~/.cache/huggingface/token`, as Hugging Face's own tools
 do; the download neither shows nor keeps it.
