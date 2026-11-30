@@ -2,8 +2,9 @@
 //! A request's head is its request line and its headers.
 //!
 //! - At most 64 connections are open at once.
-//!   The server answers another connection with 503.
-//!   Then it closes that connection.
+//!   The server answers another connection with 503 while a refusal slot is
+//!   free (at most 16 at once), then closes it; any excess connection beyond
+//!   that closes immediately.
 //! - A request's head must arrive within the time limit.
 //!   A late head closes the connection.
 //! - A request's head may be at most 64 KB. A larger head gets 431.
@@ -59,8 +60,11 @@ const REFUSED_READ_BUFFER_BYTES: usize = 4096;
 #[derive(Clone, Copy)]
 pub struct Limits {
     /// The most connections open at once.
-    /// The server answers another one with 503.
+    /// The server answers another one with 503 while a refusal slot is free.
     pub max_connections: usize,
+    /// The most 503 refusal tasks running at once. Excess connections close
+    /// immediately so load shedding cannot exhaust file descriptors.
+    pub max_refusals: usize,
     /// The time limit for a request's head, for each part of its body and for a
     /// stalled write.
     pub timeout: Duration,
@@ -73,9 +77,11 @@ pub struct Limits {
 }
 
 /// The limits that the server runs with, unless its settings change them.
-/// The reason for each value is unknown.
+/// Refusal slots are capped at 16 (one quarter of `max_connections`) so polite
+/// clients still receive 503 without letting stalled peers exhaust descriptors.
 pub const DEFAULT_LIMITS: Limits = Limits {
     max_connections: 64,
+    max_refusals: 16,
     timeout: Duration::from_secs(60),
     max_head_bytes: 64 * KIB,
     max_body_bytes: 32 * MIB,
@@ -90,6 +96,7 @@ pub async fn serve(
     limits: Limits,
 ) {
     let connection_permits = Arc::new(Semaphore::new(limits.max_connections));
+    let refusal_permits = Arc::new(Semaphore::new(limits.max_refusals));
     let graceful_shutdown = GracefulShutdown::new();
     let mut builder = http1::Builder::new();
     builder
@@ -124,8 +131,13 @@ pub async fn serve(
         // Then each token's chunk reaches the client without delay.
         let _ = stream.set_nodelay(true);
         let Ok(permit) = connection_permits.clone().try_acquire_owned() else {
-            engine::log(&format!("{}: 503: too many connections", peer.ip()));
-            tokio::spawn(refuse_connection(stream, limits));
+            if let Ok(refusal_permit) = refusal_permits.clone().try_acquire_owned() {
+                engine::log(&format!("{}: 503: too many connections", peer.ip()));
+                tokio::spawn(async move {
+                    refuse_connection(stream, limits).await;
+                    drop(refusal_permit);
+                });
+            }
             continue;
         };
         let service = TowerToHyperService::new(app.clone().layer(Extension(ConnectInfo(peer))));
@@ -373,10 +385,11 @@ mod tests {
     use std::time::Instant;
     use tokio::sync::{Notify, oneshot};
 
-    /// Small limits for quick tests: 2 connections, 300 ms, a 16 KB head and a
-    /// 1000-byte body.
+    /// Small limits for quick tests: 2 connections, 2 refusals, 300 ms, a 16 KB
+    /// head and a 1000-byte body.
     const TEST_LIMITS: Limits = Limits {
         max_connections: 2,
+        max_refusals: 2,
         timeout: Duration::from_millis(300),
         max_head_bytes: 16 * KIB,
         max_body_bytes: 1000,
@@ -564,6 +577,64 @@ mod tests {
             }
         };
         assert!(served.starts_with("HTTP/1.1 200"), "{served}");
+    }
+
+    #[tokio::test]
+    async fn excess_refusals_close_immediately_when_refusal_slots_are_full() {
+        let (addr, _stop) = start_server(
+            build_test_app(Arc::default()),
+            Limits {
+                timeout: Duration::from_secs(5),
+                ..TEST_LIMITS
+            },
+        )
+        .await;
+        // Occupy all active connection permits.
+        let mut active = Vec::new();
+        for _ in 0..TEST_LIMITS.max_connections {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let answer = ask_health(&mut stream).await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            active.push(stream);
+        }
+        // Occupy every refusal slot with peers that stay open without closing
+        // after receiving 503, holding each refusal task in its drain wait.
+        let mut stalled_refusals = Vec::new();
+        for _ in 0..TEST_LIMITS.max_refusals {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let mut chunk = [0u8; 64];
+            let got = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut chunk))
+                .await
+                .expect("refusal slot responded promptly")
+                .unwrap();
+            let text = String::from_utf8_lossy(&chunk[..got]);
+            assert!(text.starts_with("HTTP/1.1 503"), "{text}");
+            stalled_refusals.push(stream);
+        }
+        // Any additional connection closes immediately without spawning another
+        // refusal task.
+        let mut overflow = TcpStream::connect(addr).await.unwrap();
+        let mut chunk = [0u8; 64];
+        let got = tokio::time::timeout(Duration::from_millis(500), overflow.read(&mut chunk))
+            .await
+            .expect("excess connection closed promptly")
+            .unwrap_or(0);
+        assert_eq!(got, 0, "expected immediate close with no 503 body");
+        // Closing one stalled refusal frees its refusal slot for a later 503.
+        drop(stalled_refusals.pop());
+        let recovered = loop {
+            let mut next = TcpStream::connect(addr).await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = tokio::time::timeout(Duration::from_millis(500), next.read(&mut buf))
+                .await
+                .expect("post-release connection responded promptly")
+                .unwrap_or(0);
+            if n > 0 {
+                break String::from_utf8_lossy(&buf[..n]).into_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(recovered.starts_with("HTTP/1.1 503"), "{recovered}");
     }
 
     #[tokio::test]
