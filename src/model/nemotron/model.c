@@ -541,26 +541,12 @@ static inline uint16_t f32_to_bf16(float v) {
   return (uint16_t)(u >> BF16_SHIFT);
 }
 
-// Reads exact byte count of tensor t from disk into dst.
-static void read_tensor_exact(Tensor t, void *dst) {
-  uint8_t *p = dst;
-  uint64_t off = t.off, left = t.size;
-  while (left > 0) {
-    ssize_t n = pread(t.fd, p, (size_t)left, (off_t)off);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) die("nemotron: short read on safetensors weight");
-    p += n;
-    off += (uint64_t)n;
-    left -= (uint64_t)n;
-  }
-}
-
 // Reads one scalar F32 tensor value from disk.
 static float read_scalar_f32(Tensor t) {
   if (t.dtype != 'f' || t.size != sizeof(float))
     die("nemotron: expected scalar F32 scale tensor");
   float v = 0.0f;
-  read_tensor_exact(t, &v);
+  tensor_read_exact(t, &v, sizeof v);
   return v;
 }
 

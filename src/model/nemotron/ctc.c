@@ -1265,6 +1265,8 @@ struct NemoCtcAligner {
 // Reads exact byte count from safetensors Tensor t at relative byte offset off.
 static void read_tensor_slice(Tensor t, uint64_t rel_off, void *dst,
                               size_t bytes) {
+  if (rel_off > t.size || (uint64_t)bytes > t.size - rel_off)
+    die("ctc: tensor slice out of bounds");
   uint8_t *p = dst;
   uint64_t off = t.off + rel_off;
   size_t left = bytes;

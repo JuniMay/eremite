@@ -283,8 +283,9 @@ static void fill_vvae_inv_freq(Buf *buffer, const void *context) {
 // Converts an FP32 checkpoint matrix tensor to FP16 in buffer on load.
 static void fill_f32_to_f16(Buf *buffer, const void *context) {
   const F32ToF16Param *p = context;
-  float *raw = xmalloc(p->elems * sizeof(float));
-  minimax_h3_read_tensor_bytes(p->tensor, raw);
+  size_t raw_bytes = p->elems * sizeof(float);
+  float *raw = xmalloc(raw_bytes);
+  minimax_h3_read_tensor_bytes(p->tensor, raw, raw_bytes);
   _Float16 *dst = (_Float16 *)buffer->ptr;
   for (size_t i = 0; i < p->elems; i++) dst[i] = (_Float16)raw[i];
   free(raw);
@@ -313,8 +314,10 @@ static void add_i8_lin(WeightGroup *group, const TensorIndex *tensors,
 // [cout_padded, k_padded] in (kt, ky, kx, ci) tap order.
 static void fill_enc_conv3d_weight(Buf *buffer, const void *context) {
   const EncConv3dParam *p = context;
-  uint16_t *raw = xmalloc(p->tensor.size);
-  minimax_h3_read_tensor_bytes(p->tensor, raw);
+  size_t raw_bytes = (size_t)p->cout * (size_t)p->cin * (size_t)p->kt *
+                     (size_t)p->ks * (size_t)p->ks * sizeof(uint16_t);
+  uint16_t *raw = xmalloc(raw_bytes);
+  minimax_h3_read_tensor_bytes(p->tensor, raw, raw_bytes);
   size_t out_bytes =
       (size_t)p->cout_padded * (size_t)p->k_padded * sizeof(uint16_t);
   memset(buffer->ptr, 0, out_bytes);
@@ -541,8 +544,8 @@ MinimaxH3VideoVae *minimax_h3_video_vae_open(Gpu *gpu, MemoryAccount *account,
   if (lm.dtype != 'f' || lm.size != sizeof vae->latents_mean ||
       ls.dtype != 'f' || ls.size != sizeof vae->latents_std)
     die("unexpected video VAE latents_mean/latents_std tensors");
-  minimax_h3_read_tensor_bytes(lm, vae->latents_mean);
-  minimax_h3_read_tensor_bytes(ls, vae->latents_std);
+  minimax_h3_read_tensor_bytes(lm, vae->latents_mean, sizeof vae->latents_mean);
+  minimax_h3_read_tensor_bytes(ls, vae->latents_std, sizeof vae->latents_std);
 
   vae->k_rmsnorm_convrot = gpu_find_kernel(gpu, "minimax_h3_rmsnorm_convrot");
   vae->k_layernorm = gpu_find_kernel(gpu, "minimax_h3_layernorm");

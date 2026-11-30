@@ -323,8 +323,10 @@ static void fill_vae_inv_freq(Buf *buffer, const void *context) {
 // [cout_padded, k_padded] in tap-major NHWC order (ky, kx, ci).
 static void fill_enc_conv_weight(Buf *buffer, const void *context) {
   const EncConvWeightParam *p = context;
-  uint16_t *raw = xmalloc(p->tensor.size);
-  minimax_h3_read_tensor_bytes(p->tensor, raw);
+  size_t raw_bytes = (size_t)p->cout * (size_t)p->cin * (size_t)p->kt *
+                     (size_t)p->ksize * (size_t)p->ksize * sizeof(uint16_t);
+  uint16_t *raw = xmalloc(raw_bytes);
+  minimax_h3_read_tensor_bytes(p->tensor, raw, raw_bytes);
   size_t out_bytes =
       (size_t)p->cout_padded * (size_t)p->k_padded * sizeof(uint16_t);
   memset(buffer->ptr, 0, out_bytes);

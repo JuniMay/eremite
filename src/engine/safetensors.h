@@ -1,5 +1,6 @@
 #ifndef EREMITE_ENGINE_SAFETENSORS_H
 #define EREMITE_ENGINE_SAFETENSORS_H
+#include <stddef.h>
 #include <stdint.h>
 
 // A checkpoint's tensors in safetensors files: one file, model.safetensors, or
@@ -47,6 +48,14 @@ int tensor_index_has(const TensorIndex *index, const char *fmt, ...)
 // Returns the string for key from the header's __metadata__ object, or null if
 // absent.
 const char *tensor_index_metadata(const TensorIndex *index, const char *key);
+
+// Reads all bytes of tensor into dst, verifying tensor.size equals
+// expected_bytes. Ends the program on size mismatch or read failure.
+void tensor_read_exact(Tensor tensor, void *dst, size_t expected_bytes);
+
+// Reads all bytes of tensor into dst, verifying tensor.size fits within
+// capacity. Ends the program on overflow or read failure.
+void tensor_read_into(Tensor tensor, void *dst, size_t capacity);
 
 // Closes the index and its files, once none of its tensors is used.
 void tensor_index_close(TensorIndex *index);

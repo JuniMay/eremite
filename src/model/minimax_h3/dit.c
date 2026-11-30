@@ -392,7 +392,7 @@ static void parse_pdd_config(MinimaxH3Dit *dit) {
 // base block 0 into each delta slice.
 static void fill_pdd_head(Buf *buffer, const void *context) {
   const PddHeadParam *p = context;
-  minimax_h3_read_tensor_bytes(p->tensor, buffer->ptr);
+  minimax_h3_read_tensor_bytes(p->tensor, buffer->ptr, buffer->size);
   float *data = (float *)buffer->ptr;
   for (int s = 1; s < p->steps; s++) {
     float *dst = data + (size_t)s * p->slice_floats;
@@ -476,7 +476,8 @@ MinimaxH3Dit *minimax_h3_dit_open(Gpu *gpu, MemoryAccount *account,
   if (t_table.dtype != 'f' || t_table.ndim != 2 ||
       t_table.shape[0] != DIT_ADALN_GRID || t_table.shape[1] != DIT_ADALN_RANK)
     die("unexpected adaln_t_table shape");
-  minimax_h3_read_tensor_bytes(t_table, dit->adaln_t_table);
+  minimax_h3_read_tensor_bytes(t_table, dit->adaln_t_table,
+                               sizeof dit->adaln_t_table);
 
   Tensor inv = tensor_index_get(dit->tensors, "rope.inv_freq");
   if (inv.dtype != 'f' || inv.shape[0] != DIT_ROPE_FREQS)

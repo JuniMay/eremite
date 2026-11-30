@@ -47,8 +47,9 @@ void minimax_h3_fill_gaussian(float *out, size_t count, uint64_t seed);
 void minimax_h3_unswizzle_nvfp4_scales(uint8_t *out, const uint8_t *blocked,
                                        int rows, int cols);
 
-// Reads all bytes of tensor into out using sector-aligned uncached reads.
-void minimax_h3_read_tensor_bytes(Tensor tensor, void *out);
+// Reads all bytes of tensor into out using sector-aligned uncached reads,
+// verifying tensor.size does not exceed capacity.
+void minimax_h3_read_tensor_bytes(Tensor tensor, void *out, size_t capacity);
 
 // Reads a single F32 scalar tensor from disk and returns its value.
 float minimax_h3_read_scalar_f32(Tensor tensor);

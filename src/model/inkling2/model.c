@@ -695,16 +695,10 @@ static size_t conv_ring_off(int visit, size_t sub_off) {
   return (size_t)visit * CONV_LAYER_BYTES + sub_off;
 }
 
-// Reads all bytes of a small checkpoint tensor directly via pread.
-static void read_tensor_exact(Tensor t, void *dst) {
-  size_t done = 0;
-  while (done < t.size) {
-    ssize_t n = pread(t.fd, (uint8_t *)dst + done, t.size - done,
-                      (off_t)(t.off + done));
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) die("cannot read Inkling-2-Mini tensor bytes");
-    done += (size_t)n;
-  }
+// Reads all bytes of a small checkpoint tensor directly via pread, requiring
+// its byte count to match expected_bytes.
+static void read_tensor_exact(Tensor t, void *dst, size_t expected_bytes) {
+  tensor_read_exact(t, dst, expected_bytes);
 }
 
 // ---- config validation and weight loading ----
@@ -800,9 +794,14 @@ static void fill_packed_bf16(Buf *buf, const void *ctx) {
   uint8_t *dst = (uint8_t *)buf->ptr;
   size_t off = 0;
   for (int i = 0; i < p->count; i++) {
-    read_tensor_exact(p->tensors[i], dst + off);
-    off += p->tensors[i].size;
+    if (p->tensors[i].size > buf->size - off)
+      die("packed BF16 tensor overflows destination buffer");
+    read_tensor_exact(p->tensors[i], dst + off, (size_t)p->tensors[i].size);
+    off += (size_t)p->tensors[i].size;
   }
+  if (off != buf->size)
+    die("packed BF16 tensors (%zu bytes) did not fill buffer (%zu bytes)", off,
+        buf->size);
 }
 
 // Returns a non-owning buffer view at byte offset `off` inside `base`.
@@ -843,8 +842,8 @@ static void sync_packed_weight_views(void) {
 static void fill_nvfp4_factor(Buf *buf, const void *ctx) {
   const FactorFillParam *p = ctx;
   float amax[INK2_EXPERTS], denom = 1.0f;
-  read_tensor_exact(p->amax, amax);
-  read_tensor_exact(p->denom, &denom);
+  read_tensor_exact(p->amax, amax, sizeof amax);
+  read_tensor_exact(p->denom, &denom, sizeof denom);
   float *dst = (float *)buf->ptr;
   for (int e = 0; e < INK2_EXPERTS; e++) dst[e] = amax[e] / denom;
 }
@@ -855,10 +854,11 @@ static void fill_nvfp4_factor(Buf *buf, const void *ctx) {
 static void fill_msg_queries(Buf *buf, const void *ctx) {
   const MsgQueryFillParam *p = ctx;
   size_t half_floats = (size_t)INK2_CORE_LAYERS * 2 * INK2_DIM;
-  float *qm = xmalloc(half_floats * sizeof(float));
-  float *kv = xmalloc(half_floats * sizeof(float));
-  read_tensor_exact(p->q_mlp, qm);
-  read_tensor_exact(p->kv, kv);
+  size_t half_bytes = half_floats * sizeof(float);
+  float *qm = xmalloc(half_bytes);
+  float *kv = xmalloc(half_bytes);
+  read_tensor_exact(p->q_mlp, qm, half_bytes);
+  read_tensor_exact(p->kv, kv, half_bytes);
   float *dst = (float *)buf->ptr;
   for (int li = 0; li < INK2_CORE_LAYERS; li++) {
     float *out = dst + (size_t)li * INK2_MSG_COUNT * INK2_DIM;
@@ -881,8 +881,9 @@ static void fill_msg_queries(Buf *buf, const void *ctx) {
 static void fill_rel_proj_t(Buf *buf, const void *ctx) {
   const Tensor *src_t = ctx;
   size_t count = (size_t)INK2_D_REL * INK2_REL_EXTENT;
-  uint16_t *raw = xmalloc(count * sizeof(uint16_t));
-  read_tensor_exact(*src_t, raw);
+  size_t raw_bytes = count * sizeof(uint16_t);
+  uint16_t *raw = xmalloc(raw_bytes);
+  read_tensor_exact(*src_t, raw, raw_bytes);
   uint16_t *dst = (uint16_t *)buf->ptr;
   for (int j = 0; j < INK2_D_REL; j++) {
     for (int d = 0; d < INK2_REL_EXTENT; d++) {

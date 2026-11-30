@@ -266,32 +266,14 @@ static inline int align_up(int n, int align) {
   return ((n + align - 1) / align) * align;
 }
 
-// Reads exact byte count from a safetensors Tensor into dst.
-static void read_tensor_bytes(Tensor t, void *dst) {
-  uint8_t *p = dst;
-  uint64_t off = t.off;
-  uint64_t left = t.size;
-  while (left > 0) {
-    ssize_t n = pread(t.fd, p, (size_t)left, (off_t)off);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) die("perception: short read on safetensors weight");
-    p += n;
-    off += (uint64_t)n;
-    left -= (uint64_t)n;
-  }
-}
-
 // Reads a BF16 or F32 tensor into an FP32 host array of count elements.
 static void read_tensor_f32(Tensor t, float *dst, size_t count) {
   if (t.dtype == 'f') {
-    if (t.size != count * sizeof(float))
-      die("perception: unexpected F32 tensor size");
-    read_tensor_bytes(t, dst);
+    tensor_read_exact(t, dst, count * sizeof(float));
   } else if (t.dtype == 'b') {
-    if (t.size != count * sizeof(uint16_t))
-      die("perception: unexpected BF16 tensor size");
-    uint16_t *tmp = xmalloc(t.size);
-    read_tensor_bytes(t, tmp);
+    size_t raw_bytes = count * sizeof(uint16_t);
+    uint16_t *tmp = xmalloc(raw_bytes);
+    tensor_read_exact(t, tmp, raw_bytes);
     for (size_t i = 0; i < count; i++) dst[i] = bf16_to_f32(tmp[i]);
     free(tmp);
   } else {
@@ -630,7 +612,7 @@ void nemo_audio_sortformer_compress_spkcache(
 static void fill_padded_bf16(Buf *buf, const void *ctx) {
   const PadBf16Param *p = ctx;
   memset(buf->ptr, 0, buf->size);
-  read_tensor_bytes(p->src, buf->ptr);
+  tensor_read_into(p->src, buf->ptr, buf->size);
 }
 
 // WeightFill callback generating BF16-rounded RoPE cosine or sine tables
