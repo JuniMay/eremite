@@ -16,7 +16,7 @@
 static vm_statistics64_data_t vm_fixture;
 static int pressure_fixture = 1;
 static uint64_t compressed_fixture, wakeups_fixture,
-    working_set_fixture = 128ull << 30;
+    footprint_fixture = 8ull << 30, working_set_fixture = 128ull << 30;
 
 static kern_return_t fixture_host(host_t host, host_flavor_t flavor,
                                   host_info64_t out,
@@ -29,7 +29,7 @@ static kern_return_t fixture_host(host_t host, host_flavor_t flavor,
 static kern_return_t fixture_task(task_name_t task, task_flavor_t flavor,
                                   task_info_t out, mach_msg_type_number_t *n) {
   (void)task, (void)flavor, (void)n;
-  task_vm_info_data_t value = {.phys_footprint = 8ull << 30,
+  task_vm_info_data_t value = {.phys_footprint = footprint_fixture,
                                .compressed = compressed_fixture};
   memcpy(out, &value, sizeof value);
   return KERN_SUCCESS;
@@ -77,6 +77,23 @@ static void fixture_spawn(ThreadsPriority priority, void *(*fn)(void *),
 #undef gpu_commit_residency
 #undef threads_spawn
 
+static PlatformMemoryState guard_read(void *ctx) {
+  uint64_t occ = *(const uint64_t *)ctx;
+  SystemMemoryCounters c = system_memory_read_counters();
+  return (PlatformMemoryState){.total = c.total,
+                               .free = c.free,
+                               .file_cache = c.file,
+                               .file_cache_kept = c.file,
+                               .available = c.free,
+                               .occupied = occ,
+                               .pressure = SYSTEM_MEMORY_NORMAL};
+}
+
+static uint64_t guard_occupied(void *ctx) { return *(const uint64_t *)ctx; }
+
+static const PlatformMemoryOps GUARD_TEST_OPS = {
+    .read = guard_read, .occupied_bytes = guard_occupied};
+
 static void child_case(int kind) {
   vm_fixture.free_count = (1ull << 30) / vm_page_size;
   vm_fixture.external_page_count = (20ull << 30) / vm_page_size;
@@ -97,6 +114,26 @@ static void child_case(int kind) {
     expert_store_set_pass_rows(other, 1);
     expert_store_start(other, 0, LAYERS);
     _exit(other->cap == other->minimum_slots ? 0 : 1);
+  }
+  if (kind == 14) {  // guard-pool bytes counted in phys_footprint must not
+                     // reduce expert_store_start's initial GPU map limit
+    uint64_t occ = 0;
+    PlatformMemory fake_policy = {.ops = &GUARD_TEST_OPS, .context = &occ};
+    memory_set_policy(cache_memory, &fake_policy);
+    vm_fixture.free_count = (48ull << 30) / vm_page_size;
+    footprint_fixture = 8ull << 30;
+    ExpertStore *plain = store_create();
+    expert_store_start(plain, 0, LAYERS);
+    int plain_mcap = plain->mcap;
+    occ = 96ull << 30;
+    footprint_fixture = (8ull << 30) + occ;
+    ExpertStore *guarded = store_create();
+    expert_store_start(guarded, 0, LAYERS);
+    printf("mcap without guard pool %d, with 96 GiB guard pool %d\n",
+           plain_mcap, guarded->mcap);
+    _exit(plain_mcap > guarded->minimum_slots && guarded->mcap == plain_mcap
+              ? 0
+              : 1);
   }
   if (kind == 11) {  // a second model's store beside the first, the same
                      // shortfall for both
@@ -271,8 +308,10 @@ int main(void) {
       "slots count",
       "a store that starts short of the reserve holds its minimum slots",
       "system-wide compression while file cache above floor counts keeps the "
-      "floor intact and does not shrink the cache"};
-  for (int kind = 0; kind < 14; kind++) {
+      "floor intact and does not shrink the cache",
+      "guard pool bytes in process footprint do not shrink initial GPU "
+      "residency limit"};
+  for (int kind = 0; kind < 15; kind++) {
     fflush(stdout);
     pid_t pid = fork();
     if (!pid) child_case(kind);
