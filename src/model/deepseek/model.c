@@ -1751,23 +1751,29 @@ static void attend_rows(GpuCommandBuffer *c, int l, int m, int pos, int r0,
     // kept in cstate between batches.
     size_t row2 = 2 * HEAD_DIM * 4,
            half = PENDING * HEAD_DIM * 4;  // half: cstate's score rows
-    Copy in = {pos >= 2 ? pos - 2 : 0,
-               pos >= 2 ? 2 : pos,
-               0,
-               PENDING,
-               pos - 2,
-               1u << 30};
-    linear(c, &y->c_wkv, m, &X, x, DIM, &CK, row2, HEAD_DIM, y->ratio == 1);
     uint32_t g0 = pos, groups = m;  // groups completed in this batch
     if (y->ratio == 2) {
-      copy_rows(c, &y->cstate, 0, &CK, 0, in, K_copy_rows);
-      copy_rows(c, &y->cstate, half, &CS, 0, in, K_copy_rows);
-      linear(c, &y->c_wgate, m, &X, x, DIM, &CS, row2, HEAD_DIM, 0);
+      products(c, 2,
+               (Prod[]){{&y->c_wkv, &CK, row2, HEAD_DIM},
+                        {&y->c_wgate, &CS, row2, HEAD_DIM}},
+               m, &X, x, DIM, 0);
       g0 = pos & ~1u, groups = (pos + m - g0) / 2;
+      if (groups) {
+        Copy in = {pos >= 2 ? pos - 2 : 0,
+                   pos >= 2 ? 2 : pos,
+                   0,
+                   PENDING,
+                   pos - 2,
+                   1u << 30};
+        copy_rows(c, &y->cstate, 0, &CK, 0, in, K_copy_rows);
+        copy_rows(c, &y->cstate, half, &CS, 0, in, K_copy_rows);
+      }
       uint32_t w = m < PENDING ? m : PENDING;
       Copy out = {pos + m - w, w, pos - 2, 1u << 30, 0, PENDING};
       copy_rows(c, &CK, 0, &y->cstate, 0, out, K_copy_rows);
       copy_rows(c, &CS, 0, &y->cstate, half, out, K_copy_rows);
+    } else {
+      linear(c, &y->c_wkv, m, &X, x, DIM, &CK, row2, HEAD_DIM, y->ratio == 1);
     }
     if ((bounded || replaying) && groups) {
       // The copied rows of groups completed before the branch point stay,

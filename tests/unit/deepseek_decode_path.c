@@ -614,6 +614,40 @@ int main(void) {
   check(fixture_xmalloc_calls == 1,
         "engram_read (m>FEW) heap-allocates index buffer");
 
+  // Ratio-2 KV compressor in attend_rows must fuse c_wkv + c_wgate into one
+  // multi-matrix dispatch and skip cstate->CK/CS staging copies when no
+  // compression group completes (even single-token decode positions).
+  K_mv_fp8 = 7;
+  K_mv_fp8_3 = 8;
+  K_copy_rows = 9;
+  L[2].kv_source = 1;
+  L[2].ratio = 2;
+  L[2].src = 2;
+  L[2].c_wkv.n = HEAD_DIM;
+  L[2].c_wkv.k = DIM;
+  L[2].c_wkv.s = fixture_dummy_buf;
+  L[2].c_wgate.n = HEAD_DIM;
+  L[2].c_wgate.k = DIM;
+  L[2].c_wgate.s = fixture_dummy_buf;
+  L[2].i_wk.n = IDX_DIM;
+  L[2].i_wk.k = HEAD_DIM;
+  L[2].i_wk.s = fixture_dummy_buf;
+
+  memset(fixture_kernel_hits, 0, sizeof fixture_kernel_hits);
+  attend_rows(&cmd, 2, 1, 4, 0, 0);
+  check(fixture_kernel_hits[K_mv_fp8_3] == 1 &&
+            fixture_kernel_hits[K_mv_fp8] == 0,
+        "ratio-2 attend_rows fuses c_wkv and c_wgate into one dispatch");
+  check(fixture_kernel_hits[K_copy_rows] == 2,
+        "even-position ratio-2 attend_rows skips dead cstate input copies");
+
+  memset(fixture_kernel_hits, 0, sizeof fixture_kernel_hits);
+  attend_rows(&cmd, 2, 1, 5, 0, 0);
+  check(fixture_kernel_hits[K_mv_fp8_3] == 1,
+        "odd-position ratio-2 attend_rows fuses c_wkv and c_wgate");
+  check(fixture_kernel_hits[K_copy_rows] == 4,
+        "odd-position ratio-2 attend_rows stages prior row for compression");
+
   cleanup_fixture();
   check(fixture_live_bytes == 0, "all fixture allocations are released");
   return failures != 0;
