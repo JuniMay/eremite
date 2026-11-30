@@ -1505,16 +1505,18 @@ static void engram_read(int e, const int64_t (*rows)[2][ENGRAM_ROWS], int m,
                         uint8_t *codes, uint8_t *scales) {
   Layer *y = &L[e ? 14 : 1];
   int count = m * ENGRAM_ROWS;
-  int64_t *r = xmalloc((size_t)count * sizeof *r);  // counted by rows_begin
+  int64_t stack_r[FEW * ENGRAM_ROWS];
+  int64_t *r = m <= FEW ? stack_r : xmalloc((size_t)count * sizeof *r);
   for (int i = 0; i < m; i++)
     memcpy(r + i * ENGRAM_ROWS, rows[i][e], ENGRAM_ROWS * sizeof *r);
   EngramScaleTask task = {y->e_scales.fd, y->e_scales.off, r, count, scales};
   ThreadsGroup *g = threads_group_new();
-  threads_async(g, THREADS_INITIATED, &task, read_engram_scales_task);
+  threads_async(g, m <= FEW ? THREADS_INTERACTIVE : THREADS_INITIATED, &task,
+                read_engram_scales_task);
   io_read_rows(y->e_codes.fd, y->e_codes.off, ENGRAM_DIM, r, count, codes);
   threads_group_wait(g);
   threads_group_free(g);
-  free(r);
+  if (m > FEW) free(r);
 }
 
 // ---- one layer for a batch of rows ----
