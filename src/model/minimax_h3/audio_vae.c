@@ -313,9 +313,9 @@ static void fill_qkv_bias(Buf *buffer, const void *context) {
   const QkvBiasParam *p = context;
   uint8_t *dst = buffer->ptr;
   size_t part = (size_t)AUDIO_LATENT_DIM * sizeof(float);
-  minimax_h3_read_tensor_bytes(p->q_bias, dst);
-  minimax_h3_read_tensor_bytes(p->k_bias, dst + part);
-  minimax_h3_read_tensor_bytes(p->v_bias, dst + 2u * part);
+  minimax_h3_read_tensor_bytes(p->q_bias, dst, part);
+  minimax_h3_read_tensor_bytes(p->k_bias, dst + part, part);
+  minimax_h3_read_tensor_bytes(p->v_bias, dst + 2u * part, part);
 }
 
 // Encodes one FP32 1D convolution dispatch into cmd.

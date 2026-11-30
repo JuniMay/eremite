@@ -74,8 +74,9 @@ struct MinimaxH3Lora {
 // [rows_out, cols_out].
 static void fill_padded_bf16(Buf *buffer, const void *context) {
   const LoraPadParam *p = context;
-  uint16_t *raw = xmalloc(p->tensor.size);
-  minimax_h3_read_tensor_bytes(p->tensor, raw);
+  size_t expected = (size_t)p->rows_in * (size_t)p->cols_in * sizeof(uint16_t);
+  uint16_t *raw = xmalloc(expected);
+  minimax_h3_read_tensor_bytes(p->tensor, raw, expected);
   memset(buffer->ptr, 0,
          (size_t)p->rows_out * (size_t)p->cols_out * sizeof(uint16_t));
   uint16_t *dst = (uint16_t *)buffer->ptr;
@@ -90,12 +91,12 @@ static void fill_padded_bf16(Buf *buffer, const void *context) {
 static float read_alpha_scalar(Tensor t) {
   if (t.dtype == 'f' && t.size == sizeof(float)) {
     float v = 0.0f;
-    minimax_h3_read_tensor_bytes(t, &v);
+    minimax_h3_read_tensor_bytes(t, &v, sizeof v);
     return v;
   }
   if (t.dtype == 'b' && t.size == sizeof(uint16_t)) {
     uint16_t h = 0;
-    minimax_h3_read_tensor_bytes(t, &h);
+    minimax_h3_read_tensor_bytes(t, &h, sizeof h);
     uint32_t u = (uint32_t)h << 16;
     float v = 0.0f;
     memcpy(&v, &u, sizeof v);

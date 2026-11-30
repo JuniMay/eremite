@@ -41,6 +41,12 @@ static void write_gguf(const char *file, const char *name, uint32_t type) {
   put_string(&s, name);
   put_u32(&s, 2), put_u64(&s, 2), put_u64(&s, 3);
   put_u32(&s, type), put_u64(&s, 128);
+  uint64_t aligned = (s.n + 63) / 64 * 64;
+  uint64_t total = aligned + 128;
+  while (s.n < total) {
+    uint8_t zero = 0;
+    put(&s, &zero, 1);
+  }
   char path[256];
   snprintf(path, sizeof path, "%s/%s", dir, file);
   int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -58,6 +64,33 @@ static uint64_t data_start(
   header += 8 + strlen("general.alignment") + 4 + 4;
   header += 8 + strlen(name) + 4 + 2 * 8 + 4 + 8;
   return (header + 63) / 64 * 64;
+}
+
+// Writes raw bytes to dir/file.
+static void write_raw_gguf(const char *file, const void *bytes, size_t n) {
+  char path[256];
+  snprintf(path, sizeof path, "%s/%s", dir, file);
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0 || write(fd, bytes, n) != (ssize_t)n) die("cannot write %s", path);
+  close(fd);
+}
+
+// Runs gguf_files_add(path) in a child and checks that it exits cleanly with 1.
+static void check_gguf_dies(const char *file, const char *message) {
+  char path[256];
+  snprintf(path, sizeof path, "%s/%s", dir, file);
+  fflush(stdout);
+  pid_t child = fork();
+  if (!child) {
+    alarm(3);
+    GgufFiles *f = gguf_files_new();
+    gguf_files_add(f, path);
+    _exit(0);
+  }
+  int status = 0;
+  check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+            WEXITSTATUS(status) == 1,
+        message);
 }
 
 int main(void) {
@@ -116,9 +149,75 @@ int main(void) {
   check(fcntl(third.fd, F_GETFD) != -1,
         "freeing a set leaves its files open for the tensors found in them");
 
-  const char *names[] = {"single.gguf", "set-00001-of-00003.gguf",
-                         "set-00003-of-00003.gguf", "not.gguf"};
-  for (int i = 0; i < 4; i++)
+  // Corrupt GGUF files must exit cleanly with status 1 instead of crashing.
+  {
+    Str s = {0};
+    put(&s, "GGUF", 4);
+    put_u32(&s, 3);
+    put_u64(&s, 0);  // tensors
+    put_u64(&s, 1);  // kv
+    put_string(&s, "bad.array");
+    put_u32(&s, 9);  // array
+    put_u32(&s, 9999);  // invalid element type (out of bounds for size[13])
+    put_u64(&s, 1);
+    put_u64(&s, 0);
+    write_raw_gguf("bad_arr_type.gguf", s.p, s.n);
+    free(s.p);
+    check_gguf_dies("bad_arr_type.gguf",
+                    "unknown GGUF array element type dies cleanly");
+  }
+  {
+    Str s = {0};
+    put(&s, "GGUF", 4);
+    put_u32(&s, 3);
+    put_u64(&s, 0);  // tensors
+    put_u64(&s, 1);  // kv
+    put_string(&s, "general.alignment");
+    put_u32(&s, 4);
+    put_u32(&s, 0);  // zero alignment
+    write_raw_gguf("bad_align.gguf", s.p, s.n);
+    free(s.p);
+    check_gguf_dies("bad_align.gguf", "zero GGUF alignment dies cleanly");
+  }
+  {
+    Str s = {0};
+    put(&s, "GGUF", 4);
+    put_u32(&s, 3);
+    put_u64(&s, 1);  // tensors
+    put_u64(&s, 0);  // kv
+    put_string(&s, "t");
+    put_u32(&s, 1);
+    put_u64(&s, 4);
+    put_u32(&s, GG_Q2_K);
+    put_u64(&s, 1000000);  // offset far past file size
+    uint64_t aligned = (s.n + 31) / 32 * 32;
+    while (s.n < aligned) {
+      uint8_t zero = 0;
+      put(&s, &zero, 1);
+    }
+    write_raw_gguf("bad_off.gguf", s.p, s.n);
+    free(s.p);
+    check_gguf_dies("bad_off.gguf",
+                    "GGUF tensor offset past end of file dies cleanly");
+  }
+  {
+    Str s = {0};
+    put(&s, "GGUF", 4);
+    put_u32(&s, 3);
+    put_u64(&s, 0);  // tensors
+    put_u64(&s, 1);  // kv
+    put_u64(&s, UINT64_MAX);  // string length overflow
+    write_raw_gguf("bad_strlen.gguf", s.p, s.n);
+    free(s.p);
+    check_gguf_dies("bad_strlen.gguf",
+                    "GGUF string length overflow dies cleanly");
+  }
+
+  const char *names[] = {
+      "single.gguf",  "set-00001-of-00003.gguf", "set-00003-of-00003.gguf",
+      "not.gguf",     "bad_arr_type.gguf",       "bad_align.gguf",
+      "bad_off.gguf", "bad_strlen.gguf"};
+  for (int i = 0; i < 8; i++)
     snprintf(path, sizeof path, "%s/%s", dir, names[i]), unlink(path);
   rmdir(dir);
   return failures != 0;

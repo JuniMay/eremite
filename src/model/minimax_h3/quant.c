@@ -100,7 +100,10 @@ void minimax_h3_unswizzle_nvfp4_scales(uint8_t *out, const uint8_t *blocked,
   }
 }
 
-void minimax_h3_read_tensor_bytes(Tensor tensor, void *out) {
+void minimax_h3_read_tensor_bytes(Tensor tensor, void *out, size_t capacity) {
+  if (tensor.size > (uint64_t)capacity)
+    die("tensor byte count %llu exceeds destination capacity %zu",
+        (unsigned long long)tensor.size, capacity);
   if (!tensor.size) return;
   uint64_t from = tensor.off, end = from + tensor.size;
   uint64_t at = from & ~(IO_SECTOR - 1);
@@ -129,15 +132,16 @@ float minimax_h3_read_scalar_f32(Tensor tensor) {
   if (tensor.dtype != 'f' || tensor.size != sizeof(float))
     die("expected an F32 scalar tensor");
   float value = 0;
-  minimax_h3_read_tensor_bytes(tensor, &value);
+  minimax_h3_read_tensor_bytes(tensor, &value, sizeof value);
   return value;
 }
 
 // Reads and unswizzles a blocked NVFP4 scale tensor into a GPU buffer.
 static void fill_nvfp4_scales(Buf *buffer, const void *context) {
   const Nvfp4ScalesParam *param = context;
-  uint8_t *blocked = xmalloc(param->tensor.size);
-  minimax_h3_read_tensor_bytes(param->tensor, blocked);
+  uint8_t *blocked = xmalloc((size_t)param->tensor.size);
+  minimax_h3_read_tensor_bytes(param->tensor, blocked,
+                               (size_t)param->tensor.size);
   minimax_h3_unswizzle_nvfp4_scales(buffer->ptr, blocked, param->rows,
                                     param->cols);
   free(blocked);

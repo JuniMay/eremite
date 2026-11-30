@@ -227,8 +227,9 @@ static void fill_vis_inv_freq(Buf *buffer, const void *context) {
 // [rows_out, cols_out].
 static void fill_padded_bf16(Buf *buffer, const void *context) {
   const PaddedBf16Param *p = context;
-  uint16_t *raw = xmalloc(p->tensor.size);
-  minimax_h3_read_tensor_bytes(p->tensor, raw);
+  size_t raw_bytes = (size_t)p->rows_in * (size_t)p->cols_in * sizeof(uint16_t);
+  uint16_t *raw = xmalloc(raw_bytes);
+  minimax_h3_read_tensor_bytes(p->tensor, raw, raw_bytes);
   memset(buffer->ptr, 0,
          (size_t)p->rows_out * (size_t)p->cols_out * sizeof(uint16_t));
   uint16_t *dst = (uint16_t *)buffer->ptr;
@@ -242,8 +243,9 @@ static void fill_padded_bf16(Buf *buffer, const void *context) {
 // Loads a BF16 bias tensor [len_in] into a zero-padded FP32 buffer [len_out].
 static void fill_padded_bias(Buf *buffer, const void *context) {
   const PaddedBiasParam *p = context;
-  uint16_t *raw = xmalloc(p->tensor.size);
-  minimax_h3_read_tensor_bytes(p->tensor, raw);
+  size_t raw_bytes = (size_t)p->len_in * sizeof(uint16_t);
+  uint16_t *raw = xmalloc(raw_bytes);
+  minimax_h3_read_tensor_bytes(p->tensor, raw, raw_bytes);
   float *dst = (float *)buffer->ptr;
   memset(dst, 0, (size_t)p->len_out * sizeof(float));
   for (int i = 0; i < p->len_in; i++) {

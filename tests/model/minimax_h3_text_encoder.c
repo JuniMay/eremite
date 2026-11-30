@@ -134,12 +134,12 @@ int main(int argc, char **argv) {
   row_t.off += (uint64_t)single_id * (uint64_t)MINIMAX_H3_TEXT_DIM;
   row_t.size = (uint64_t)MINIMAX_H3_TEXT_DIM;
   int8_t *row_i8 = xmalloc((size_t)MINIMAX_H3_TEXT_DIM);
-  minimax_h3_read_tensor_bytes(row_t, row_i8);
+  minimax_h3_read_tensor_bytes(row_t, row_i8, (size_t)MINIMAX_H3_TEXT_DIM);
   Tensor scale_t = es;
   scale_t.off += (uint64_t)single_id * sizeof(float);
   scale_t.size = sizeof(float);
   float row_scale = 0.0f;
-  minimax_h3_read_tensor_bytes(scale_t, &row_scale);
+  minimax_h3_read_tensor_bytes(scale_t, &row_scale, sizeof row_scale);
   float *ov = (float *)emb_override.ptr;
   for (int d = 0; d < MINIMAX_H3_TEXT_DIM; d++)
     ov[d] = (float)row_i8[d] * row_scale;

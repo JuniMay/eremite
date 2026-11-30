@@ -1,14 +1,46 @@
 #include "engine/gguf.h"
 #include "base/error.h"
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // A file's header holds key-value pairs, which are skipped except for the
 // data's alignment, and then the tensors' names, dimensions, types and
 // offsets from the aligned start of the data.
+
+// Number of defined GGUF metadata value types (0..12).
+static constexpr uint32_t GGUF_TYPE_COUNT = 13;
+
+// GGUF metadata value type tags used while walking the header.
+static constexpr uint32_t GGUF_TYPE_UINT32 = 4, GGUF_TYPE_STRING = 8,
+                          GGUF_TYPE_ARRAY = 9;
+
+// Default GGUF tensor data alignment in bytes when general.alignment is unset.
+static constexpr uint64_t GGUF_DEFAULT_ALIGNMENT = 32;
+
+// Initial header read buffer size in bytes (1 MiB).
+static constexpr uint64_t GGUF_INITIAL_BUFFER = 1ull << 20;
+
+// Upper bound on a GGUF header size in bytes (256 MiB).
+static constexpr uint64_t GGUF_MAX_HEADER_BYTES = 256ull * 1024ull * 1024ull;
+
+// Maximum nesting depth for GGUF array values.
+static constexpr uint32_t GGUF_MAX_ARRAY_DEPTH = 32;
+
+// Maximum tensor rank stored in GgufTensor.ne.
+static constexpr uint32_t GGUF_MAX_DIMS = 4;
+
+// Minimum encoded size of one GGUF tensor descriptor in bytes (name length +
+// rank + type + offset).
+static constexpr uint64_t GGUF_MIN_TENSOR_DESC_BYTES = 8 + 4 + 4 + 8;
+
+// Maximum path buffer length when expanding split GGUF shard names.
+static constexpr size_t GGUF_PATH_CAP = 4096;
 
 // A tensor and its name.
 typedef struct {
@@ -24,89 +56,147 @@ struct GgufFiles {
 
 // A header reader: the bytes read so far, in growing chunks, and the position.
 typedef struct {
+  // Open GGUF file descriptor.
   int fd;
+  // Total file length in bytes from fstat.
+  uint64_t file_size;
+  // Buffered header bytes.
   uint8_t *b;
-  uint64_t n, at;
+  // Allocated buffer capacity, bytes read into b, and current read cursor.
+  uint64_t cap, n, at;
 } Rd;
 
 static const uint8_t *take_bytes(Rd *r, uint64_t n) {
-  while (r->at + n > r->n) {
-    uint64_t want = r->n ? 2 * r->n : 1 << 20;
-    r->b = realloc(r->b, want);
-    ssize_t got = pread(r->fd, r->b + r->n, want - r->n, r->n);
-    if (got <= 0) die("GGUF header truncated");
-    r->n += got;
+  if (n > r->file_size - r->at) die("GGUF header truncated");
+  uint64_t need = r->at + n;
+  if (need > GGUF_MAX_HEADER_BYTES) die("GGUF header exceeds limit");
+  if (need > r->cap) {
+    uint64_t want = r->cap ? r->cap : GGUF_INITIAL_BUFFER;
+    while (want < need) {
+      if (want > GGUF_MAX_HEADER_BYTES / 2) {
+        want = GGUF_MAX_HEADER_BYTES;
+        break;
+      }
+      want *= 2;
+    }
+    uint8_t *grown = realloc(r->b, (size_t)want);
+    if (!grown) die("out of memory reading GGUF header");
+    r->b = grown;
+    r->cap = want;
   }
-  r->at += n;
-  return r->b + r->at - n;
+  while (r->n < need) {
+    ssize_t got =
+        pread(r->fd, r->b + r->n, (size_t)(r->cap - r->n), (off_t)r->n);
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) die("GGUF header truncated");
+    r->n += (uint64_t)got;
+  }
+  uint64_t start = r->at;
+  r->at = need;
+  return r->b + start;
 }
 
 static uint64_t rd_u(Rd *r, int n) {
   uint64_t v = 0;
-  memcpy(&v, take_bytes(r, n), n);
+  memcpy(&v, take_bytes(r, (uint64_t)n), (size_t)n);
   return v;
 }
 
 static char *rd_str(Rd *r) {
   uint64_t n = rd_u(r, 8);
-  char *s = xmalloc(n + 1);
-  memcpy(s, take_bytes(r, n), n);
+  const uint8_t *bytes = take_bytes(r, n);
+  char *s = xmalloc((size_t)n + 1);
+  if (n > 0) memcpy(s, bytes, (size_t)n);
   s[n] = 0;
   return s;
 }
 
 // Skips a value of the type: a scalar, a string (8), or an array (9).
-static void rd_skip(Rd *r, uint32_t type) {
-  static const uint8_t size[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
-  if (type == 8)
+static void rd_skip(Rd *r, uint32_t type, uint32_t depth) {
+  static const uint8_t size[GGUF_TYPE_COUNT] = {1, 1, 2, 2, 4, 4, 4,
+                                                1, 0, 0, 8, 8, 8};
+  if (depth >= GGUF_MAX_ARRAY_DEPTH) die("GGUF: array nesting too deep");
+  if (type == GGUF_TYPE_STRING) {
     take_bytes(r, rd_u(r, 8));
-  else if (type == 9) {
-    uint32_t t = rd_u(r, 4);
+  } else if (type == GGUF_TYPE_ARRAY) {
+    uint32_t t = (uint32_t)rd_u(r, 4);
     uint64_t n = rd_u(r, 8);
-    for (uint64_t i = 0; i < n; i++)
-      if (t == 8 || t == 9)
-        rd_skip(r, t);
-      else
-        take_bytes(r, size[t]);
-  } else if (type < 13)
+    if (t >= GGUF_TYPE_COUNT) die("GGUF: unknown array element type %u", t);
+    if (t == GGUF_TYPE_STRING || t == GGUF_TYPE_ARRAY) {
+      for (uint64_t i = 0; i < n; i++) rd_skip(r, t, depth + 1);
+    } else {
+      uint64_t total = 0;
+      if (__builtin_mul_overflow(n, (uint64_t)size[t], &total))
+        die("GGUF: array byte count overflow");
+      take_bytes(r, total);
+    }
+  } else if (type < GGUF_TYPE_COUNT) {
     take_bytes(r, size[type]);
-  else
+  } else {
     die("GGUF: unknown value type %u", type);
+  }
 }
 
 static void add_file(GgufFiles *files, const char *path) {
-  Rd r = {open(path, O_RDONLY), 0, 0, 0};
-  if (r.fd < 0) die("cannot open %s", path);
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) die("cannot open %s", path);
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0)
+    die("cannot inspect %s", path);
+  Rd r = {.fd = fd, .file_size = (uint64_t)st.st_size};
   if (memcmp(take_bytes(&r, 4), "GGUF", 4) || rd_u(&r, 4) != 3)
     die("%s: not a GGUF file of version 3", path);
-  uint64_t nt = rd_u(&r, 8), nkv = rd_u(&r, 8), align = 32;
+  uint64_t nt = rd_u(&r, 8), nkv = rd_u(&r, 8);
+  uint64_t align = GGUF_DEFAULT_ALIGNMENT;
   for (uint64_t i = 0; i < nkv; i++) {
     char *key = rd_str(&r);
-    uint32_t type = rd_u(&r, 4);
-    if (!strcmp(key, "general.alignment") && type == 4)
+    uint32_t type = (uint32_t)rd_u(&r, 4);
+    if (!strcmp(key, "general.alignment") && type == GGUF_TYPE_UINT32) {
       align = rd_u(&r, 4);
-    else
-      rd_skip(&r, type);
+      if (align == 0 || (align & (align - 1)) != 0)
+        die("%s: invalid GGUF alignment %llu", path, (unsigned long long)align);
+    } else {
+      rd_skip(&r, type, 0);
+    }
     free(key);
   }
-  files->gg = realloc(files->gg, (files->ngg + nt) * sizeof *files->gg);
-  if (!files->gg) die("out of memory for the tensors of %s", path);
-  GgEntry *first = files->gg + files->ngg;
+  uint64_t max_tensors = (r.file_size - r.at) / GGUF_MIN_TENSOR_DESC_BYTES;
+  if (nt > max_tensors || nt > (uint64_t)(INT_MAX - files->ngg))
+    die("%s: invalid tensor count %llu", path, (unsigned long long)nt);
+  size_t total_entries = (size_t)files->ngg + (size_t)nt;
+  size_t alloc_bytes = 0;
+  if (__builtin_mul_overflow(total_entries, sizeof *files->gg, &alloc_bytes))
+    die("out of memory for the tensors of %s", path);
+  if (total_entries > 0) {
+    GgEntry *grown = realloc(files->gg, alloc_bytes);
+    if (!grown) die("out of memory for the tensors of %s", path);
+    files->gg = grown;
+  }
+  int first_index = files->ngg;
   for (uint64_t i = 0; i < nt; i++) {
     GgEntry *e = &files->gg[files->ngg++];
     e->name = rd_str(&r);
-    uint32_t nd = rd_u(&r, 4);
+    uint32_t nd = (uint32_t)rd_u(&r, 4);
+    if (nd > GGUF_MAX_DIMS)
+      die("%s: tensor %s has invalid rank %u", path, e->name, nd);
     memset(e->t.ne, 0, sizeof e->t.ne);
-    for (uint32_t d = 0; d < nd; d++) {
-      uint64_t v = rd_u(&r, 8);
-      if (d < 4) e->t.ne[d] = v;
-    }
-    e->t.type = rd_u(&r, 4);
+    for (uint32_t d = 0; d < nd; d++) e->t.ne[d] = rd_u(&r, 8);
+    e->t.type = (uint32_t)rd_u(&r, 4);
     e->t.off = rd_u(&r, 8);
     e->t.fd = r.fd;
   }
-  uint64_t data = (r.at + align - 1) / align * align;
-  for (GgEntry *e = first; e < files->gg + files->ngg; e++) e->t.off += data;
+  uint64_t rem = r.at % align;
+  uint64_t pad = rem ? (align - rem) : 0;
+  uint64_t data = 0;
+  if (__builtin_add_overflow(r.at, pad, &data) || data > r.file_size)
+    die("%s: GGUF data section starts past end of file", path);
+  uint64_t data_bytes = r.file_size - data;
+  for (int i = first_index; i < files->ngg; i++) {
+    GgEntry *e = &files->gg[i];
+    if (e->t.off > data_bytes)
+      die("%s: tensor %s offset past end of file", path, e->name);
+    e->t.off += data;
+  }
   free(r.b);
   fcntl(r.fd, F_NOCACHE, 1);
 }
@@ -122,9 +212,11 @@ void gguf_files_add(GgufFiles *files, const char *path) {
   }
   // A shard that was not downloaded is left out, such as the one with the
   // Engram tables.
-  char p[4096];
+  char p[GGUF_PATH_CAP];
   for (int i = 1; i <= n; i++) {
-    snprintf(p, sizeof p, "%.*s%05d%s", (int)(of - path - 5), path, i, of);
+    int pn =
+        snprintf(p, sizeof p, "%.*s%05d%s", (int)(of - path - 5), path, i, of);
+    if (pn < 0 || (size_t)pn >= sizeof p) die("GGUF shard path too long");
     if (!access(p, R_OK)) add_file(files, p);
   }
 }
