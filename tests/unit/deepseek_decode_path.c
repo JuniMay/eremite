@@ -19,6 +19,8 @@ static int fixture_commits, fixture_age_calls, fixture_commits_at_age;
 static int fixture_slot_count, fixture_mapped_count, fixture_layers_reachable;
 static int fixture_reachable_calls;
 static int fixture_kernel_hits[16];
+static int fixture_xmalloc_calls;
+static ThreadsPriority fixture_last_async_priority;
 static ExpertStoreCounts fixture_es_counts;
 static Buf fixture_dummy_buf, fixture_bias_buf;
 
@@ -149,11 +151,18 @@ static void fixture_io_read_rows(int fd, uint64_t off, uint32_t row_bytes,
   (void)fd, (void)off, (void)row_bytes, (void)rows, (void)count, (void)dst;
 }
 
-// Runs async tasks synchronously on the test thread.
+// Runs async tasks synchronously on the test thread and records priority.
 static void fixture_threads_async(ThreadsGroup *g, ThreadsPriority p, void *ctx,
                                   void (*fn)(void *)) {
-  (void)g, (void)p;
+  (void)g;
+  fixture_last_async_priority = p;
   fn(ctx);
+}
+
+// Wraps xmalloc to count heap allocations made by model code.
+static void *fixture_xmalloc(size_t n) {
+  fixture_xmalloc_calls++;
+  return xmalloc(n);
 }
 
 // Records commit count at the moment expert_store_age_and_resize runs.
@@ -285,6 +294,7 @@ static void fixture_set_prompt_layer(ExpertStore *st, int layer) {
 #define kv_page_table_needs_sync fixture_kv_needs_sync
 #define io_read_rows fixture_io_read_rows
 #define threads_async fixture_threads_async
+#define xmalloc fixture_xmalloc
 #define expert_store_age_and_resize fixture_age_and_resize
 #define expert_store_slot_count fixture_get_slot_count
 #define expert_store_mapped_count fixture_get_mapped_count
@@ -331,6 +341,7 @@ static void fixture_set_prompt_layer(ExpertStore *st, int layer) {
 #undef kv_page_table_needs_sync
 #undef io_read_rows
 #undef threads_async
+#undef xmalloc
 #undef expert_store_age_and_resize
 #undef expert_store_slot_count
 #undef expert_store_mapped_count
@@ -573,6 +584,35 @@ int main(void) {
   check(fixture_kernel_hits[K_attn_out_batch] == 1 &&
             fixture_kernel_hits[K_attn_out] == 0,
         "nrows == 2 uses attn_out_batch");
+
+  // Decode-sized Engram reads (m <= FEW) must dispatch scale reads at
+  // THREADS_INTERACTIVE without heap allocation; larger prompt batches keep
+  // THREADS_INITIATED.
+  int64_t erows[FEW + 1][2][ENGRAM_ROWS] = {0};
+  uint8_t ecodes[8] = {0}, escales[8] = {0};
+  fixture_xmalloc_calls = 0;
+  fixture_last_async_priority = THREADS_INITIATED;
+  engram_read(0, erows, 1, ecodes, escales);
+  check(fixture_last_async_priority == THREADS_INTERACTIVE,
+        "engram_read (m=1) dispatches scale reads at THREADS_INTERACTIVE");
+  check(fixture_xmalloc_calls == 0,
+        "engram_read (m=1) avoids heap allocation for row indices");
+
+  fixture_xmalloc_calls = 0;
+  fixture_last_async_priority = THREADS_INITIATED;
+  engram_read(1, erows, FEW, ecodes, escales);
+  check(fixture_last_async_priority == THREADS_INTERACTIVE,
+        "engram_read (m=FEW) dispatches scale reads at THREADS_INTERACTIVE");
+  check(fixture_xmalloc_calls == 0,
+        "engram_read (m=FEW) avoids heap allocation for row indices");
+
+  fixture_xmalloc_calls = 0;
+  fixture_last_async_priority = THREADS_INTERACTIVE;
+  engram_read(0, erows, FEW + 1, ecodes, escales);
+  check(fixture_last_async_priority == THREADS_INITIATED,
+        "engram_read (m>FEW) keeps THREADS_INITIATED for prompt batches");
+  check(fixture_xmalloc_calls == 1,
+        "engram_read (m>FEW) heap-allocates index buffer");
 
   cleanup_fixture();
   check(fixture_live_bytes == 0, "all fixture allocations are released");
