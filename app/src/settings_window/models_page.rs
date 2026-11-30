@@ -17,7 +17,7 @@ const EVERY_MODEL_KEYS: [&str; 4] = ["id", "ctx", "memory", "idle_unload"];
 
 /// The settings of a model's entry that the page can edit, in their groups'
 /// order. A model's row shows only when its entry takes the key.
-pub(super) static MODEL_SETTINGS: [SettingSpec; 22] = [
+pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
     SettingSpec {
         group: "Model",
         key: "id",
@@ -52,6 +52,25 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 22] = [
             least: 1.0,
             most: MOST_COUNT,
             whole: true,
+        },
+    },
+    SettingSpec {
+        group: "Memory",
+        key: "snapshot_prefill",
+        label: "Snapshot after every prefill",
+        unit: "",
+        kind: SettingKind::Choice {
+            values: &["true", "false"],
+        },
+    },
+    SettingSpec {
+        group: "Memory",
+        key: "snapshot_interval",
+        label: "Snapshot interval, or off",
+        unit: "tok",
+        kind: SettingKind::CountOrOff {
+            least: 1.0,
+            most: MOST_TOKENS,
         },
     },
     SettingSpec {
@@ -321,6 +340,8 @@ mod tests {
             "draft",
             "lookup",
             "max_cached_states",
+            "snapshot_prefill",
+            "snapshot_interval",
             "state_tag",
         ];
         for key in keys {
