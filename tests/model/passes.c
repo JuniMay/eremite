@@ -45,6 +45,8 @@ typedef struct {
   // at once since it was last over.
   PassWait layer_wait;
   int looked;
+  // Wall-clock start time, completion time, and elapsed seconds for this job.
+  double started, finished, elapsed;
 } Job;
 
 static uint64_t fnv(uint64_t h, const void *data, size_t n) {
@@ -160,9 +162,15 @@ static void interleave(Job **jobs, void (*const *bodies)(void *), int count) {
   for (int i = 0; i < count; i++) passes[i] = ops->pass_new(bodies[i], jobs[i]);
   // As the engine tells the model before it runs passes together.
   if (ops->set_other_passes) ops->set_other_passes(count - 1);
+  double phase_start = now();
+  for (int i = 0; i < count; i++)
+    if (jobs[i]->started == 0.0) jobs[i]->started = phase_start;
   if (count == 1) {
     while (!pass_resume(passes[0])) jobs[0]->resumes++, pass_block(passes[0]);
     jobs[0]->resumes++;
+    double done_t = now();
+    jobs[0]->finished = done_t;
+    jobs[0]->elapsed = done_t - jobs[0]->started;
     ended[0] = 1, alive = 0;
   }
   while (alive) {
@@ -172,6 +180,11 @@ static void interleave(Job **jobs, void (*const *bodies)(void *), int count) {
       if (use_garbage && ops == &deepseek_ops) garbage();
       jobs[i]->resumes++;
       ended[i] = pass_resume(passes[i]);
+      if (ended[i]) {
+        double done_t = now();
+        jobs[i]->finished = done_t;
+        jobs[i]->elapsed = done_t - jobs[i]->started;
+      }
       alive -= ended[i];
       ran = 1;
     }
@@ -190,6 +203,7 @@ static void states_new(Job *jobs, int count) {
   for (int i = 0; i < count; i++) {
     for (int r = 0; r < rows_each; r++) jobs[i].state[r] = ops->state_new();
     jobs[i].resumes = 0, jobs[i].accepted = 0, jobs[i].proposals = 0;
+    jobs[i].started = 0.0, jobs[i].finished = 0.0, jobs[i].elapsed = 0.0;
   }
 }
 
@@ -306,15 +320,33 @@ int main(int argc, char **argv) {
     run(together, 2);
   ops->read_counters(&after);
   double both = now() - t0, both_busy = gpu_times(gpu).busy_seconds - busy0;
+  double worst_slowdown = 0.0;
+  int worst_pass = 0;
+  for (int i = 0; i < 2; i++) {
+    double ratio =
+        alone[i].elapsed > 0.0 ? together[i].elapsed / alone[i].elapsed : 0.0;
+    if (i == 0 || ratio > worst_slowdown) {
+      worst_slowdown = ratio;
+      worst_pass = i;
+    }
+  }
   printf("alone: %.2f s and %.2f s (GPU busy %.2f and %.2f s), one after the "
          "other %.2f s; interleaved %.2f s (GPU "
          "busy %.2f s)\n",
          a, b, a_busy, b_busy, a + b, both, both_busy);
+  printf("worst request slowdown: %.2fx (pass %d: %.2f s alone, %.2f s "
+         "together)\n",
+         worst_slowdown, worst_pass, alone[worst_pass].elapsed,
+         together[worst_pass].elapsed);
   printf("while interleaved: %llu experts evicted\n",
          (unsigned long long)(after.cache.evictions - before.cache.evictions));
   int failures = 0;
   for (int i = 0; i < 2; i++) {
-    printf("pass %d: %d prompt tokens, %d decoded", i, alone[i].n, decode);
+    double ratio =
+        alone[i].elapsed > 0.0 ? together[i].elapsed / alone[i].elapsed : 0.0;
+    printf("pass %d: %d prompt tokens, %d decoded; %.2f s alone, %.2f s "
+           "together (%.2fx)",
+           i, alone[i].n, decode, alone[i].elapsed, together[i].elapsed, ratio);
     if (drafts_wanted)
       printf(" (%d drafts accepted alone, %d together; proposals %016llx and "
              "%016llx)",

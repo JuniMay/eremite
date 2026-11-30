@@ -13,12 +13,12 @@ under macOS 27.2.1.
   (default).
 - About 70 to 75 GiB was free before each run, so the expert cache held up to
   6,571 UD-IQ1_M slots (56.7 GiB) or 3,184 MXFP4 slots (56.0 GiB).
-- Prefill runs used `build/eremite --raw -f src/engine/memory.c` (11,216
-  prompt tokens, cold expert cache).
+- Prefill runs used `build/eremite --raw -f tests/fixtures/bench_prompt.txt`
+  (11,216 prompt tokens, cold expert cache).
 - Decoding runs used `build/eremite` on a 29-token C implementation prompt
   generating 256 tokens from a cold expert cache, both without drafting
   (`draft` 0) and with DSpark speculative drafting (`draft` 3).
-- Multi-request runs used `build/tests/model-passes --text src/engine/memory.c
+- Multi-request runs used `build/tests/model-passes --text tests/fixtures/bench_prompt.txt
   --no-garbage --phases` at 40 GiB cap (`--tokens 1024 --decode 16 --rows 4`,
   4,141 UD-IQ1_M slots) and 64 GiB cap (`--tokens 64 --decode 64 --rows 1` and
   `--tokens 128 --decode 32 --rows 4`, 6,626 UD-IQ1_M slots).

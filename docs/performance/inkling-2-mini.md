@@ -12,15 +12,15 @@ under macOS 27.2.1.
 - All 3,072 routed experts stay resident in GPU memory (15.0 GiB across
   per-layer-sized slots). Total process footprint is 18.7 to 19.8 GiB.
 - Command-line runs use `build/eremite` with `ctx` 16,384, `reserve` 2,
-  greedy decoding (temperature 0), and a raw 13,299-token source-code prompt
-  (`src/engine/memory.c`) generating 128 tokens.
+  greedy decoding (temperature 0), and the fixed 13,299-token source-code
+  prompt fixture (`tests/fixtures/bench_prompt.txt`) generating 128 tokens.
 - Model-test runs use `build/tests/model-inkling2` with `draft` 7, `lookup` 0,
   and greedy decoding on a 512-token prefill, 32-token plain decode, and
   256-token adaptive MTP decode (`DraftChoice`).
 
 ## Results
 
-### Long-prompt CLI (`src/engine/memory.c`, 13,299 prompt tokens, 128 decoded)
+### Long-prompt CLI (`tests/fixtures/bench_prompt.txt`, 13,299 prompt tokens, 128 decoded)
 
 | Mode | Prefill | Decode | Footprint |
 |---|---|---|---|
@@ -58,7 +58,7 @@ under macOS 27.2.1.
 - During prefill, `fp8_kv` uses a reusable BF16 dequantization slab so
   FlashAttention runs at full threadgroup occupancy while reading half the KV
   cache bytes from memory.
-- Perplexity on `src/engine/memory.c` (`--perplexity --prefill 10500`, 2,799
+- Perplexity on `tests/fixtures/bench_prompt.txt` (`--perplexity --prefill 10500`, 2,799
   scored tokens, `draft` 0, `lookup` off): BF16 `1.4925` (2,524/2,799 top-1,
   59.64 token/s) vs `fp8_kv` `1.4929` (2,520/2,799 top-1, 59.75 token/s).
 
