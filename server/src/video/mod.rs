@@ -5,7 +5,8 @@
 //! video jobs with live step progress, and stores finished MP4 clips on disk.
 
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1053,6 +1054,8 @@ const VIDEO_ID_PREFIX: &str = "video_";
 const VIDEO_ID_TS_HEX_LEN: usize = 10;
 /// Hexadecimal digit count of the sequence portion in `video_<ts><seq>`.
 const VIDEO_ID_SEQ_HEX_LEN: usize = 6;
+/// Total lowercase hexadecimal digit count in a generated `video_<16hex>` id.
+const VIDEO_ID_HEX_LEN: usize = VIDEO_ID_TS_HEX_LEN + VIDEO_ID_SEQ_HEX_LEN;
 
 /// Persisted metadata written next to each completed `{id}.mp4` file so
 /// completed jobs survive server restarts.
@@ -1088,38 +1091,72 @@ fn metadata_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.json"))
 }
 
-/// Returns true when `id` is a safe single-segment video job identifier.
-fn is_valid_job_id(id: &str) -> bool {
-    let Some(rest) = id.strip_prefix(VIDEO_ID_PREFIX) else {
+/// Returns true when `id` matches the exact generated `video_<16 lowercase hex>`
+/// format produced by [`VideoStore::next_id`].
+fn is_generated_job_id(id: &str) -> bool {
+    let Some(hex) = id.strip_prefix(VIDEO_ID_PREFIX) else {
         return false;
     };
-    !rest.is_empty()
-        && rest
+    hex.len() == VIDEO_ID_HEX_LEN
+        && hex
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Returns true when `name` is an eremite-owned temporary write file
+/// (`video_<16hex>.mp4.tmp` or `video_<16hex>.json.tmp`).
+fn is_eremite_temp_file(name: &str) -> bool {
+    name.strip_suffix(".mp4.tmp")
+        .or_else(|| name.strip_suffix(".json.tmp"))
+        .is_some_and(is_generated_job_id)
+}
+
+/// Returns true when `path` is a regular file and not a symbolic link.
+fn is_regular_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+/// Reads all bytes of a regular file at `path` without following a final
+/// symbolic link, failing if `path` is a symlink or non-regular file.
+pub fn read_regular_file_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Extracts the trailing 6-hex-digit sequence counter from a generated
 /// `video_<10hex><6hex>` identifier, or None for other identifier shapes.
 fn parse_seq_from_id(id: &str) -> Option<u64> {
-    let hex = id.strip_prefix(VIDEO_ID_PREFIX)?;
-    if hex.len() != VIDEO_ID_TS_HEX_LEN + VIDEO_ID_SEQ_HEX_LEN {
+    if !is_generated_job_id(id) {
         return None;
     }
+    let hex = id.strip_prefix(VIDEO_ID_PREFIX)?;
     u64::from_str_radix(&hex[VIDEO_ID_TS_HEX_LEN..], 16).ok()
 }
 
-/// Reads a file's modification time as Unix epoch seconds, or 0 if unavailable.
+/// Reads a regular non-symlink file's modification time as Unix epoch seconds,
+/// or 0 if unavailable.
 fn file_mtime_secs(path: &Path) -> u64 {
-    std::fs::metadata(path)
+    std::fs::symlink_metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs())
 }
 
-/// Reconciles `dir` on startup: removes leftover `.tmp` files, loads completed
-/// jobs whose `{id}.mp4` exists (using `{id}.json` metadata when valid and
+/// Reconciles `dir` on startup: removes leftover eremite temporary files, loads
+/// completed regular non-symlink jobs whose `{id}.mp4` matches the generated
+/// `video_<16hex>` naming scheme (using `{id}.json` metadata when valid and
 /// falling back to file metadata for legacy MP4s), and returns the restored
 /// index plus the highest observed sequence counter.
 fn load_persisted_jobs(dir: &Path) -> (StoreInner, u64) {
@@ -1133,19 +1170,19 @@ fn load_persisted_jobs(dir: &Path) -> (StoreInner, u64) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.ends_with(".tmp") {
+        if !is_regular_non_symlink(&path) {
+            continue;
+        }
+        if is_eremite_temp_file(name) {
             let _ = std::fs::remove_file(&path);
             continue;
         }
-        if !path.is_file() {
-            continue;
-        }
         if let Some(stem) = name.strip_suffix(".mp4") {
-            if is_valid_job_id(stem) {
+            if is_generated_job_id(stem) {
                 mp4s.insert(stem.to_string(), path);
             }
         } else if let Some(stem) = name.strip_suffix(".json")
-            && is_valid_job_id(stem)
+            && is_generated_job_id(stem)
         {
             jsons.insert(stem.to_string(), path);
         }
@@ -1155,7 +1192,7 @@ fn load_persisted_jobs(dir: &Path) -> (StoreInner, u64) {
     for (id, video_path) in mp4s {
         let from_meta = jsons
             .get(&id)
-            .and_then(|meta_path| std::fs::read(meta_path).ok())
+            .and_then(|meta_path| read_regular_file_nofollow(meta_path).ok())
             .and_then(|bytes| serde_json::from_slice::<PersistedVideoJob>(&bytes).ok())
             .filter(|meta| meta.id == id);
         let job = match from_meta {
@@ -1449,32 +1486,62 @@ impl VideoStore {
     }
 
     /// Deletes `id`, cooperatively cancelling it if queued or running and
-    /// removing its MP4 file and metadata sidecar from disk. Returns true when
-    /// `id` existed.
-    pub fn delete(&self, id: &str) -> bool {
-        let removed = {
-            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let entry = inner.jobs.remove(id);
-            if entry.is_some() {
-                inner.order.retain(|existing| existing != id);
-            }
-            entry
-        };
-        let Some(mut entry) = removed else {
-            return false;
-        };
-        // Drop cancel guard outside the store lock to avoid lock inversion.
-        drop(entry.cancel.take());
-        let _ = std::fs::remove_file(metadata_path(&self.dir, id));
-        if let Some(path) = entry.job.content_path {
-            let _ = std::fs::remove_file(path);
+    /// removing its MP4 file and metadata sidecar from disk. Returns `Ok(true)`
+    /// when deleted, `Ok(false)` when `id` did not exist, or `Err` when disk
+    /// removal fails (leaving the completed job indexed so callers can retry).
+    pub fn delete(&self, id: &str) -> Result<bool, String> {
+        enum DeletePlan {
+            Active(Option<worker::CancelGuard>),
+            Persisted(PathBuf),
         }
-        true
+        let plan = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(entry) = inner.jobs.get(id) else {
+                return Ok(false);
+            };
+            if let Some(path) = entry.job.content_path.clone() {
+                DeletePlan::Persisted(path)
+            } else {
+                let mut entry = inner.jobs.remove(id).expect("entry checked above");
+                inner.order.retain(|existing| existing != id);
+                DeletePlan::Active(entry.cancel.take())
+            }
+        };
+        match plan {
+            DeletePlan::Active(cancel) => {
+                // Drop cancel guard outside the store lock to avoid lock inversion.
+                drop(cancel);
+                remove_file_if_exists(&mp4_path(&self.dir, id))?;
+                remove_file_if_exists(&metadata_path(&self.dir, id))?;
+                Ok(true)
+            }
+            DeletePlan::Persisted(path) => {
+                // Remove the MP4 before its sidecar and before evicting the
+                // in-memory entry so a failed unlink never reports success or
+                // causes the clip to reappear after restart.
+                remove_file_if_exists(&path)?;
+                remove_file_if_exists(&metadata_path(&self.dir, id))?;
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                inner.jobs.remove(id);
+                inner.order.retain(|existing| existing != id);
+                Ok(true)
+            }
+        }
     }
 }
 
-/// Writes `bytes` into `path` via a sibling temporary file, data sync, atomic
-/// rename, and parent directory sync.
+/// Removes `path`, succeeding if it is already absent and returning an error
+/// message on any other failure.
+fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("cannot remove {}: {err}", path.display())),
+    }
+}
+
+/// Writes `bytes` into `path` via a sibling temporary file (without following
+/// symlinks), data sync, atomic rename, and parent directory sync.
 fn write_file_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let name = path
@@ -1483,7 +1550,12 @@ fn write_file_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<(
         .ok_or_else(|| std::io::Error::other("invalid target file name"))?;
     let tmp = dir.join(format!("{name}.tmp"));
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_data()?;
         Ok(())
@@ -1707,7 +1779,7 @@ mod tests {
         assert_eq!(page2.len(), 1);
         assert_eq!(page2[0].id, id1);
 
-        assert!(store.delete(&id1));
+        assert_eq!(store.delete(&id1), Ok(true));
         assert!(!mp4_path.exists(), "delete removes the MP4 from disk");
         assert!(store.get(&id1, |_, _| None).is_none());
     }
@@ -1827,15 +1899,99 @@ mod tests {
         assert_ne!(id3, id2);
 
         // Deleting a restored job removes both MP4 and metadata across restarts.
-        assert!(restarted.delete(&id1));
+        assert_eq!(restarted.delete(&id1), Ok(true));
         assert!(!dir.0.join(format!("{id1}.mp4")).exists());
         assert!(!dir.0.join(format!("{id1}.json")).exists());
-        assert!(restarted.delete(orphan_id));
+        assert_eq!(restarted.delete(orphan_id), Ok(true));
         assert!(!orphan_mp4.exists());
 
         let third = VideoStore::new(dir.0.clone());
         assert!(third.get(&id1, |_, _| None).is_none());
         assert!(third.get(orphan_id, |_, _| None).is_none());
         assert!(third.get(&id2, |_, _| None).is_some());
+    }
+
+    #[test]
+    fn startup_ignores_unrelated_tmp_loose_names_and_symlinks() {
+        let dir = engine::TestDir::new("video-store-strict-recovery");
+        let outside = engine::TestDir::new("video-store-outside-secret");
+        let secret = outside.0.join("secret.txt");
+        std::fs::write(&secret, b"private-outside-data").unwrap();
+
+        let foreign_tmp = dir.0.join("other-tool.tmp");
+        std::fs::write(&foreign_tmp, b"keep-me").unwrap();
+        let own_tmp = dir.0.join("video_0000000001000002.mp4.tmp");
+        std::fs::write(&own_tmp, b"partial").unwrap();
+        let loose_mp4 = dir.0.join("video_notes.mp4");
+        std::fs::write(&loose_mp4, b"user-recording").unwrap();
+        let link_id = "video_0000000001000001";
+        let link_mp4 = dir.0.join(format!("{link_id}.mp4"));
+        std::os::unix::fs::symlink(&secret, &link_mp4).unwrap();
+
+        let store = VideoStore::new(dir.0.clone());
+        assert!(
+            foreign_tmp.exists(),
+            "unrelated .tmp files must stay untouched"
+        );
+        assert!(
+            !own_tmp.exists(),
+            "eremite's own .mp4.tmp files are cleaned up"
+        );
+        assert!(
+            store.get("video_notes", |_, _| None).is_none(),
+            "loosely named video_*.mp4 files must not be imported"
+        );
+        assert!(
+            store.get(link_id, |_, _| None).is_none(),
+            "symlinked MP4 files must not be imported"
+        );
+        assert!(
+            read_regular_file_nofollow(&link_mp4).is_err(),
+            "content reader must refuse symlinks"
+        );
+    }
+
+    #[test]
+    fn delete_reports_failure_and_keeps_job_when_unlink_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = engine::TestDir::new("video-store-delete-fail");
+        let store = VideoStore::new(dir.0.clone());
+        let id = store.next_id();
+        store.insert_queued(
+            id.clone(),
+            "minimax-h3-video".into(),
+            0,
+            "immutable clip".into(),
+            "512x288".into(),
+            "1".into(),
+            worker::CancelGuard::new_unsubmitted(1),
+        );
+        store.complete(
+            &id,
+            engine::VideoCallOutput {
+                bytes: b"mp4-payload".to_vec(),
+                width: 512,
+                height: 288,
+                frames: 22,
+                fps: 24,
+                prompt_tokens: 4,
+                prefill_seconds: 0.1,
+                video_seconds: 1.0,
+            },
+        );
+
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = store.delete(&id);
+        let still_present = store.get(&id, |_, _| None).is_some();
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(failed.is_err(), "failed unlink must return an error");
+        assert!(
+            still_present,
+            "job must stay indexed when file removal fails"
+        );
+        assert_eq!(store.delete(&id), Ok(true));
+        assert!(store.get(&id, |_, _| None).is_none());
     }
 }

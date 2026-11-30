@@ -420,8 +420,12 @@ image endpoints; Codex's catalog leaves it out):
   deletes its metadata sidecar and removes its MP4 file from `video_dir`.
 
 Completed video jobs write a `{id}.json` metadata sidecar beside `{id}.mp4` in
-`video_dir`. At startup, the server reconciles `video_dir` so completed clips
-stay listed, downloadable and deletable across restarts.
+`video_dir`. At startup, the server reconciles regular (non-symlink) files in
+`video_dir` matching the generated `video_<16hex>` filename format and cleans
+only eremite's own `.mp4.tmp` and `.json.tmp` leftovers, leaving unrelated
+files untouched so completed clips stay listed, downloadable and deletable
+across restarts. If file removal fails during `DELETE /v1/videos/{id}`, the
+server returns HTTP 500 and keeps the job listed so deletion can be retried.
 
 Request fields accepted by `POST /v1/videos`:
 
