@@ -11,8 +11,8 @@ on one GPU, and serves an OpenAI- and Codex-compatible API.
 
 DeepSeek V4.1 Flash on an Apple M5 Max with 128 GiB, `memory` 64 GiB,
 `reserve` 2 GiB, `lookup` 15, and one request at a time from a cold expert
-cache. Prefill reads 11,216 tokens of source code (`src/engine/memory.c`).
-Decoding generates 256 tokens of C code.
+cache. Prefill reads 11,216 tokens of source code
+(`tests/fixtures/bench_prompt.txt`). Decoding generates 256 tokens of C code.
 
 | Experts | Prefill (11,216 tokens) | Decoding (`draft` 0) | Decoding (`draft` 3) |
 |---|---|---|---|
@@ -24,7 +24,7 @@ multi-request results, and measured runs.
 
 Inkling-2-Mini on the same Apple M5 Max with 128 GiB, all weights resident
 (~18.7 to 19.8 GiB footprint), and one request at a time. Prefill reads
-13,299 tokens of source code (`src/engine/memory.c`).
+13,299 tokens of source code (`tests/fixtures/bench_prompt.txt`).
 
 | Mode | Prefill (13,299 tokens) | Decoding (128 tokens) |
 |---|---|---|
