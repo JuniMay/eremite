@@ -926,7 +926,8 @@ void inkling2_mtp_capture_tap(GpuCommandBuffer *cmd, const Buf *src,
 
 void inkling2_mtp_inject(GpuCommandBuffer *cmd, Ink2MtpWork *w,
                          Ink2MtpState *const *states, const int *pos, int rows,
-                         int batched, int is_prefill, int rem_after) {
+                         int batched, int is_prefill, int rem_after,
+                         int skip_global) {
   if (!active_drafts) return;
   if (batched) {
     MtpKvTarget *kt = (MtpKvTarget *)w->kv_tgt.ptr;
@@ -957,6 +958,7 @@ void inkling2_mtp_inject(GpuCommandBuffer *cmd, Ink2MtpWork *w,
   int pos0 = pos[0];
   for (int l = 0; l < INK2_MTP_LAYERS; l++) {
     const MtpLayer *ml = &mtp_layers[l];
+    if (skip_global && ml->is_global) continue;
     // For single-sequence SWA chunks, only rows within INK2_MTP_SLIDE_RING of
     // the next read or snapshot survive in the rolling ring.
     int row_off = 0, run_rows = rows;

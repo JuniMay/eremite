@@ -1,5 +1,6 @@
 #include "check.h"
 #include "model/inkling2/model.h"
+#include "model/inkling2/mtp.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,7 +139,13 @@ static void test_chat_and_ops(void) {
         "render_chat_turn clamps think=100 to 0.99");
 
   check(inkling2_ops.vocab_size() == INK2_VOCAB, "vocab_size returns 200058");
-  check(inkling2_ops.replay_rows(128) == -1, "replay_rows indicates snapshot");
+  check(inkling2_ops.replay_rows(0) == 0 &&
+            inkling2_ops.replay_rows(22) == 22 &&
+            inkling2_ops.replay_rows(128) > 0 &&
+            inkling2_ops.replay_rows(128) < 128 &&
+            inkling2_ops.replay_start != NULL &&
+            inkling2_ops.replay_start(128) == 0,
+        "replay_rows and replay_start report exact replay costs");
   check(!strcmp(inkling2_ops.model_types[0], "inkling2_loop") &&
             !strcmp(inkling2_ops.model_types[1], "inkling2_loop_text"),
         "model_types registers inkling2_loop and inkling2_loop_text");
@@ -164,9 +171,57 @@ static void test_chat_and_ops(void) {
         "FP8 KV row geometry is 1040 bytes and 16-byte aligned");
 }
 
+// Verifies Inkling-2-Mini's exact per-visit replay start schedule and row cost.
+static void test_replay_starts(void) {
+  Ink2Visit sched[INK2_TOTAL_LAYERS];
+  inkling2_build_schedule(sched);
+
+  int first[INK2_TOTAL_LAYERS];
+  inkling2_replay_starts(0, 0, sched, first);
+  int all_zero = 1;
+  for (int v = 0; v < INK2_TOTAL_LAYERS; v++)
+    if (first[v] != 0) all_zero = 0;
+  check(all_zero, "replay_starts at k = 0 returns 0 for every visit");
+
+  static constexpr int LONG_K = 50000;
+  static constexpr int SWA_SHIFT = INK2_WINDOW - 1 + 3 * INK2_SCONV_HIST;
+  static constexpr int GLOBAL_SHIFT = 2 * INK2_SCONV_HIST;
+  for (int mtp_on = 0; mtp_on <= 1; mtp_on++) {
+    inkling2_replay_starts(LONG_K, mtp_on, sched, first);
+    int mono = 1, rings_ok = 1;
+    for (int v = 0; v < INK2_TOTAL_LAYERS; v++) {
+      if (v > 0 && first[v] < first[v - 1]) mono = 0;
+      if (first[v] > LONG_K - INK2_SCONV_RING) rings_ok = 0;
+      if (!sched[v].is_global &&
+          first[v] + INK2_SCONV_HIST > LONG_K - INK2_SLIDE_RING)
+        rings_ok = 0;
+    }
+    check(mono, "replay_starts is monotonically non-decreasing across visits");
+    check(rings_ok,
+          "replay_starts covers full SWA and short-conv rings with margin");
+    int top_span = mtp_on ? (INK2_MTP_SLIDE_RING + GLOBAL_SHIFT)
+                          : (INK2_SCONV_RING + INK2_SCONV_HIST);
+    check(first[INK2_TOTAL_LAYERS - 1] == LONG_K - top_span,
+          "top global visit starts at exact conv or MTP horizon");
+    int expected_v0 = LONG_K - top_span - INK2_SLIDE_COUNT * SWA_SHIFT -
+                      (INK2_GLOBAL_COUNT - 1) * GLOBAL_SHIFT;
+    check(
+        first[0] == expected_v0,
+        "visit 0 matches exact causal cone across 40 SWA and 8 global visits");
+  }
+
+  inkling2_replay_starts(LONG_K, 0, sched, first);
+  int rows = inkling2_ops.replay_rows(LONG_K);
+  check(inkling2_ops.replay_start(LONG_K) == first[0],
+        "replay_start matches visit 0 start");
+  check(rows > 0 && rows < LONG_K / 2,
+        "exact replay at 50k computes fewer than half the context on average");
+}
+
 int main(void) {
   test_schedule();
   test_tile_grouping();
   test_chat_and_ops();
+  test_replay_starts();
   return failures != 0;
 }
