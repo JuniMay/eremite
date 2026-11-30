@@ -5,11 +5,13 @@
 //! video jobs with live step progress, and stores finished MP4 clips on disk.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{chat, engine, http, worker};
@@ -1045,13 +1047,187 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Prefix shared by generated video job identifiers.
+const VIDEO_ID_PREFIX: &str = "video_";
+/// Hexadecimal digit count of the timestamp portion in `video_<ts><seq>`.
+const VIDEO_ID_TS_HEX_LEN: usize = 10;
+/// Hexadecimal digit count of the sequence portion in `video_<ts><seq>`.
+const VIDEO_ID_SEQ_HEX_LEN: usize = 6;
+
+/// Persisted metadata written next to each completed `{id}.mp4` file so
+/// completed jobs survive server restarts.
+#[derive(Serialize, Deserialize)]
+struct PersistedVideoJob {
+    /// Unique OpenAI-style video job identifier (`video_<hex>`).
+    id: String,
+    /// Served model id that owns this job.
+    model: String,
+    /// Prompt text submitted by the client.
+    prompt: String,
+    /// Video dimensions formatted as `WIDTHxHEIGHT`.
+    size: String,
+    /// Video duration in whole seconds as a string.
+    seconds: String,
+    /// Actual generated frame count.
+    frames: Option<i32>,
+    /// Actual generated frame rate.
+    fps: Option<i32>,
+    /// Unix timestamp in seconds when the job was created.
+    created_at: u64,
+    /// Unix timestamp in seconds when the job completed.
+    completed_at: Option<u64>,
+}
+
+/// Returns the MP4 file path for `id` inside `dir`.
+fn mp4_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.mp4"))
+}
+
+/// Returns the metadata sidecar JSON path for `id` inside `dir`.
+fn metadata_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.json"))
+}
+
+/// Returns true when `id` is a safe single-segment video job identifier.
+fn is_valid_job_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix(VIDEO_ID_PREFIX) else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Extracts the trailing 6-hex-digit sequence counter from a generated
+/// `video_<10hex><6hex>` identifier, or None for other identifier shapes.
+fn parse_seq_from_id(id: &str) -> Option<u64> {
+    let hex = id.strip_prefix(VIDEO_ID_PREFIX)?;
+    if hex.len() != VIDEO_ID_TS_HEX_LEN + VIDEO_ID_SEQ_HEX_LEN {
+        return None;
+    }
+    u64::from_str_radix(&hex[VIDEO_ID_TS_HEX_LEN..], 16).ok()
+}
+
+/// Reads a file's modification time as Unix epoch seconds, or 0 if unavailable.
+fn file_mtime_secs(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Reconciles `dir` on startup: removes leftover `.tmp` files, loads completed
+/// jobs whose `{id}.mp4` exists (using `{id}.json` metadata when valid and
+/// falling back to file metadata for legacy MP4s), and returns the restored
+/// index plus the highest observed sequence counter.
+fn load_persisted_jobs(dir: &Path) -> (StoreInner, u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (StoreInner::default(), 0);
+    };
+    let mut mp4s: HashMap<String, PathBuf> = HashMap::new();
+    let mut jsons: HashMap<String, PathBuf> = HashMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(stem) = name.strip_suffix(".mp4") {
+            if is_valid_job_id(stem) {
+                mp4s.insert(stem.to_string(), path);
+            }
+        } else if let Some(stem) = name.strip_suffix(".json")
+            && is_valid_job_id(stem)
+        {
+            jsons.insert(stem.to_string(), path);
+        }
+    }
+
+    let mut restored: Vec<VideoJob> = Vec::with_capacity(mp4s.len());
+    for (id, video_path) in mp4s {
+        let from_meta = jsons
+            .get(&id)
+            .and_then(|meta_path| std::fs::read(meta_path).ok())
+            .and_then(|bytes| serde_json::from_slice::<PersistedVideoJob>(&bytes).ok())
+            .filter(|meta| meta.id == id);
+        let job = match from_meta {
+            Some(meta) => VideoJob {
+                id: meta.id,
+                model: meta.model,
+                model_index: 0,
+                worker_request_id: 0,
+                prompt: meta.prompt,
+                status: JobStatus::Completed,
+                progress: COMPLETED_PROGRESS_PCT,
+                size: meta.size,
+                seconds: meta.seconds,
+                frames: meta.frames,
+                fps: meta.fps,
+                created_at: meta.created_at,
+                completed_at: meta.completed_at,
+                error: None,
+                content_path: Some(video_path),
+            },
+            None => {
+                let mtime = file_mtime_secs(&video_path);
+                VideoJob {
+                    id,
+                    model: DEFAULT_MODEL_ID.into(),
+                    model_index: 0,
+                    worker_request_id: 0,
+                    prompt: String::new(),
+                    status: JobStatus::Completed,
+                    progress: COMPLETED_PROGRESS_PCT,
+                    size: String::new(),
+                    seconds: String::new(),
+                    frames: None,
+                    fps: None,
+                    created_at: mtime,
+                    completed_at: Some(mtime),
+                    error: None,
+                    content_path: Some(video_path),
+                }
+            }
+        };
+        restored.push(job);
+    }
+
+    restored.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut max_seq = 0u64;
+    let mut inner = StoreInner::default();
+    for job in restored {
+        if let Some(seq) = parse_seq_from_id(&job.id) {
+            max_seq = max_seq.max(seq);
+        }
+        inner.order.push(job.id.clone());
+        inner
+            .jobs
+            .insert(job.id.clone(), StoredEntry { job, cancel: None });
+    }
+    (inner, max_seq)
+}
+
 impl VideoStore {
-    /// Creates a new store writing completed MP4 clips inside `dir`.
+    /// Creates a new store backed by `dir`, loading any completed jobs already
+    /// stored on disk and removing leftover temporary files.
     pub fn new(dir: PathBuf) -> VideoStore {
+        let (inner, max_seq) = load_persisted_jobs(&dir);
         VideoStore {
             dir,
-            next_seq: Arc::new(AtomicU64::new(1)),
-            inner: Arc::new(Mutex::new(StoreInner::default())),
+            next_seq: Arc::new(AtomicU64::new(max_seq.saturating_add(1).max(1))),
+            inner: Arc::new(Mutex::new(inner)),
         }
     }
 
@@ -1059,7 +1235,7 @@ impl VideoStore {
     pub fn next_id(&self) -> String {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let ts = unix_now();
-        format!("video_{ts:010x}{seq:06x}")
+        format!("{VIDEO_ID_PREFIX}{ts:010x}{seq:06x}")
     }
 
     /// Inserts a newly queued job with its worker cancellation guard and
@@ -1115,40 +1291,69 @@ impl VideoStore {
         }
     }
 
-    /// Writes `output.bytes` atomically to `{dir}/{id}.mp4` and marks `id`
-    /// completed, releasing its cancel guard. If the job was deleted while
-    /// running, the file is discarded.
+    /// Writes `output.bytes` atomically to `{dir}/{id}.mp4` along with its
+    /// `{dir}/{id}.json` metadata sidecar and marks `id` completed, releasing
+    /// its cancel guard. If the job was deleted while running, both files are
+    /// discarded.
     pub fn complete(&self, id: &str, output: engine::VideoCallOutput) {
-        let still_exists = {
+        let snapshot = {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            inner.jobs.contains_key(id)
+            inner
+                .jobs
+                .get(id)
+                .map(|e| (e.job.model.clone(), e.job.prompt.clone(), e.job.created_at))
         };
-        if !still_exists {
+        let Some((model, prompt, created_at)) = snapshot else {
             return;
-        }
-        let path = self.dir.join(format!("{id}.mp4"));
-        let write_result = write_file_atomic(&self.dir, &path, &output.bytes);
+        };
+        let sec = if output.fps > 0 {
+            ((output.frames as f64 / output.fps as f64).round() as i32).max(1)
+        } else {
+            1
+        };
+        let size = format!("{}x{}", output.width, output.height);
+        let seconds = sec.to_string();
+        let completed_at = unix_now();
+        let persisted = PersistedVideoJob {
+            id: id.to_string(),
+            model,
+            prompt,
+            size: size.clone(),
+            seconds: seconds.clone(),
+            frames: Some(output.frames),
+            fps: Some(output.fps),
+            created_at,
+            completed_at: Some(completed_at),
+        };
+        let video_path = mp4_path(&self.dir, id);
+        let meta_path = metadata_path(&self.dir, id);
+        let write_result = serde_json::to_vec(&persisted)
+            .map_err(std::io::Error::other)
+            .and_then(|meta_bytes| {
+                write_file_atomic(&self.dir, &video_path, &output.bytes)?;
+                if let Err(err) = write_file_atomic(&self.dir, &meta_path, &meta_bytes) {
+                    let _ = std::fs::remove_file(&video_path);
+                    return Err(err);
+                }
+                Ok(())
+            });
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(entry) = inner.jobs.get_mut(id) else {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&meta_path);
+            let _ = std::fs::remove_file(&video_path);
             return;
         };
         entry.cancel = None;
         match write_result {
             Ok(()) => {
-                let sec = if output.fps > 0 {
-                    ((output.frames as f64 / output.fps as f64).round() as i32).max(1)
-                } else {
-                    1
-                };
                 entry.job.status = JobStatus::Completed;
                 entry.job.progress = COMPLETED_PROGRESS_PCT;
-                entry.job.size = format!("{}x{}", output.width, output.height);
-                entry.job.seconds = sec.to_string();
+                entry.job.size = size;
+                entry.job.seconds = seconds;
                 entry.job.frames = Some(output.frames);
                 entry.job.fps = Some(output.fps);
-                entry.job.completed_at = Some(unix_now());
-                entry.job.content_path = Some(path);
+                entry.job.completed_at = Some(completed_at);
+                entry.job.content_path = Some(video_path);
             }
             Err(err) => {
                 entry.job.status = JobStatus::Failed;
@@ -1244,7 +1449,8 @@ impl VideoStore {
     }
 
     /// Deletes `id`, cooperatively cancelling it if queued or running and
-    /// removing its MP4 file from disk. Returns true when `id` existed.
+    /// removing its MP4 file and metadata sidecar from disk. Returns true when
+    /// `id` existed.
     pub fn delete(&self, id: &str) -> bool {
         let removed = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -1259,6 +1465,7 @@ impl VideoStore {
         };
         // Drop cancel guard outside the store lock to avoid lock inversion.
         drop(entry.cancel.take());
+        let _ = std::fs::remove_file(metadata_path(&self.dir, id));
         if let Some(path) = entry.job.content_path {
             let _ = std::fs::remove_file(path);
         }
@@ -1266,12 +1473,33 @@ impl VideoStore {
     }
 }
 
-/// Writes `bytes` into `path` via a sibling temporary file and atomic rename.
+/// Writes `bytes` into `path` via a sibling temporary file, data sync, atomic
+/// rename, and parent directory sync.
 fn write_file_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension("mp4.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| std::io::Error::other("invalid target file name"))?;
+    let tmp = dir.join(format!("{name}.tmp"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Ok(folder) = std::fs::File::open(dir) {
+        let _ = folder.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1482,5 +1710,132 @@ mod tests {
         assert!(store.delete(&id1));
         assert!(!mp4_path.exists(), "delete removes the MP4 from disk");
         assert!(store.get(&id1, |_, _| None).is_none());
+    }
+
+    #[test]
+    fn store_persists_completed_jobs_across_restarts_and_deletes_sidecars() {
+        let dir = engine::TestDir::new("video-store-restart");
+        let id1;
+        let id2;
+        let done1;
+        {
+            let store = VideoStore::new(dir.0.clone());
+            id1 = store.next_id();
+            id2 = store.next_id();
+            store.insert_queued(
+                id1.clone(),
+                "minimax-h3-video".into(),
+                0,
+                "dawn over alpine lake".into(),
+                "1344x768".into(),
+                "5".into(),
+                worker::CancelGuard::new_unsubmitted(1),
+            );
+            store.complete(
+                &id1,
+                engine::VideoCallOutput {
+                    bytes: b"mp4-one-payload".to_vec(),
+                    width: 1344,
+                    height: 768,
+                    frames: 124,
+                    fps: 24,
+                    prompt_tokens: 18,
+                    prefill_seconds: 0.4,
+                    video_seconds: 12.0,
+                },
+            );
+            done1 = store.get(&id1, |_, _| None).unwrap();
+
+            store.insert_queued(
+                id2.clone(),
+                "minimax-h3-video".into(),
+                0,
+                "second clip".into(),
+                "512x288".into(),
+                "1".into(),
+                worker::CancelGuard::new_unsubmitted(2),
+            );
+            store.complete(
+                &id2,
+                engine::VideoCallOutput {
+                    bytes: b"mp4-two-payload".to_vec(),
+                    width: 512,
+                    height: 288,
+                    frames: 22,
+                    fps: 24,
+                    prompt_tokens: 9,
+                    prefill_seconds: 0.2,
+                    video_seconds: 3.0,
+                },
+            );
+        }
+
+        // Simulate a legacy MP4 without metadata, a dangling metadata file
+        // without an MP4, and a leftover temporary file from a crashed write.
+        let orphan_id = "video_0000000001000001";
+        let orphan_mp4 = dir.0.join(format!("{orphan_id}.mp4"));
+        std::fs::write(&orphan_mp4, b"legacy-mp4").unwrap();
+        let dangling_json = dir.0.join("video_0000000002000002.json");
+        std::fs::write(
+            &dangling_json,
+            r#"{"id":"video_0000000002000002","model":"minimax-h3-video","prompt":"gone","size":"512x288","seconds":"1","frames":22,"fps":24,"created_at":10,"completed_at":11}"#,
+        )
+        .unwrap();
+        let stale_tmp = dir.0.join("video_0000000003000003.mp4.tmp");
+        std::fs::write(&stale_tmp, b"partial").unwrap();
+
+        let restarted = VideoStore::new(dir.0.clone());
+        assert!(!stale_tmp.exists(), "startup removes leftover .tmp files");
+        assert!(
+            restarted
+                .get("video_0000000002000002", |_, _| None)
+                .is_none(),
+            "dangling metadata without MP4 is not exposed"
+        );
+
+        let restored1 = restarted
+            .get(&id1, |_, _| None)
+            .expect("completed job must survive restart");
+        assert_eq!(restored1.status, JobStatus::Completed);
+        assert_eq!(restored1.progress, 100);
+        assert_eq!(restored1.model, done1.model);
+        assert_eq!(restored1.prompt, done1.prompt);
+        assert_eq!(restored1.size, "1344x768");
+        assert_eq!(restored1.seconds, "5");
+        assert_eq!(restored1.frames, Some(124));
+        assert_eq!(restored1.fps, Some(24));
+        assert_eq!(restored1.created_at, done1.created_at);
+        assert_eq!(restored1.completed_at, done1.completed_at);
+        assert_eq!(
+            std::fs::read(restored1.content_path.as_ref().unwrap()).unwrap(),
+            b"mp4-one-payload"
+        );
+
+        let restored_orphan = restarted
+            .get(orphan_id, |_, _| None)
+            .expect("legacy orphan MP4 must be reconciled at startup");
+        assert_eq!(restored_orphan.status, JobStatus::Completed);
+        assert_eq!(restored_orphan.content_path.as_ref().unwrap(), &orphan_mp4);
+
+        let (listed, has_more) = restarted.list(Some(10), None, "desc", |_, _| None);
+        assert!(!has_more);
+        assert_eq!(listed.len(), 3);
+
+        // Next id after restart must remain unique against restored ids.
+        let id3 = restarted.next_id();
+        assert_ne!(id3, id1);
+        assert_ne!(id3, id2);
+
+        // Deleting a restored job removes both MP4 and metadata across restarts.
+        assert!(restarted.delete(&id1));
+        assert!(!dir.0.join(format!("{id1}.mp4")).exists());
+        assert!(!dir.0.join(format!("{id1}.json")).exists());
+        assert!(restarted.delete(orphan_id));
+        assert!(!orphan_mp4.exists());
+
+        let third = VideoStore::new(dir.0.clone());
+        assert!(third.get(&id1, |_, _| None).is_none());
+        assert!(third.get(orphan_id, |_, _| None).is_none());
+        assert!(third.get(&id2, |_, _| None).is_some());
     }
 }
