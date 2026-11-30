@@ -520,6 +520,10 @@ static void gguf_experts(const char *path) {
       if (t.ne[0] != in || t.ne[1] != out || t.ne[2] != EXPERTS)
         die("%s: %s is not [%llu, %llu, %d]", path, name, in, out, EXPERTS);
       uint64_t len = out * (in / 256) * gg_codes[c].bytes;
+      uint64_t total_len = 0;
+      if (__builtin_mul_overflow((uint64_t)EXPERTS, len, &total_len) ||
+          !gguf_tensor_fits(&t, total_len))
+        die("%s: %s extends past end of file", path, name);
       for (int e = 0; e < EXPERTS; e++)
         expert_span[l][e][k] = (FileSpan){t.fd, t.off + e * len, len};
       code[k] = c;
@@ -539,6 +543,8 @@ static void gguf_experts(const char *path) {
   if (gguf_files_find(files, "output.weight", &h) && h.type == GG_Q6_K &&
       h.ne[0] == DIM && h.ne[1] == VOCAB) {
     uint64_t len = (uint64_t)VOCAB * (DIM / 256) * 210;
+    if (!gguf_tensor_fits(&h, len))
+      die("%s: output.weight extends past end of file", path);
     weight_group_remove(core_weights, &head.w);
     weight_group_add_tensor(core_weights, &head_q6,
                             (Tensor){.fd = h.fd, .off = h.off, .size = len}, 1);

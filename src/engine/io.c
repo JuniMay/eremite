@@ -1,6 +1,7 @@
 #include "engine/io.h"
 #include "base/error.h"
 #include "platform/threads.h"
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -9,21 +10,47 @@ void io_read_piece(void *pieces, size_t i) {
   IoPiece *p = (IoPiece *)pieces + i;
   for (uint64_t got = 0; got < p->len;) {
     ssize_t r = pread(p->fd, p->dst + got, p->len - got, p->off + got);
-    if (r < 0) die("read failed at offset %llu", p->off + got);
-    if (!r) break;  // the sectors may extend past the end of the file
-    got += r;
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      die("read failed at offset %llu", (unsigned long long)(p->off + got));
+    }
+    if (!r) {
+      if (got < p->min_len)
+        die("truncated read at offset %llu: got %llu of %llu required bytes",
+            (unsigned long long)p->off, (unsigned long long)got,
+            (unsigned long long)p->min_len);
+      memset(p->dst + got, 0, p->len - got);
+      break;
+    }
+    got += (uint64_t)r;
   }
 }
 
 int io_split(IoPiece *out, int fd, uint64_t off, uint64_t len, uint8_t *dst,
              uint32_t *at) {
-  uint64_t a = off & ~(IO_SECTOR - 1),
-           e = (off + len + IO_SECTOR - 1) & ~(IO_SECTOR - 1);
+  uint64_t payload_end = 0;
+  if (__builtin_add_overflow(off, len, &payload_end))
+    die("io_split: offset overflow");
+  uint64_t a = off & ~(IO_SECTOR - 1);
+  uint64_t padded_end = 0;
+  if (__builtin_add_overflow(payload_end, IO_SECTOR - 1, &padded_end))
+    die("io_split: sector alignment overflow");
+  uint64_t e = padded_end & ~(IO_SECTOR - 1);
   int n = 0;
-  *at = off - a;
-  for (uint64_t p = a; p < e; p += IO_PIECE)
-    out[n++] =
-        (IoPiece){fd, p, e - p < IO_PIECE ? e - p : IO_PIECE, dst + (p - a)};
+  *at = (uint32_t)(off - a);
+  for (uint64_t p = a; p < e; p += IO_PIECE) {
+    uint64_t plen = e - p < IO_PIECE ? e - p : IO_PIECE;
+    uint64_t min_len = 0;
+    if (payload_end > p) {
+      uint64_t rem = payload_end - p;
+      min_len = rem < plen ? rem : plen;
+    }
+    out[n++] = (IoPiece){.fd = fd,
+                         .off = p,
+                         .len = plen,
+                         .min_len = min_len,
+                         .dst = dst + (p - a)};
+  }
   return n;
 }
 
