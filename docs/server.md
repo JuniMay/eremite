@@ -22,7 +22,8 @@ in its object:
 | `state_disk` | GiB on the SSD for states evicted from memory, unloaded, or idle at quit; a prompt that starts like a saved state continues from it; 0: off | 32 |
 | `state_dir` | the folder of the saved states | `~/.eremite/states` |
 | `state_disk_tokens` | a state is saved only when it holds at least this many tokens that no other kept state holds | 8192 |
-| `snapshot_interval` | positions between the snapshots of a long prompt, for a model that resumes only from snapshots | 2048 |
+| `snapshot_prefill` | whether a text model takes a prompt-end snapshot (with logits) after every prefill and branch snapshots at fork points | `false` |
+| `snapshot_interval` | `off`, or positions between periodic branch snapshots taken whenever a state crosses an interval multiple during prefill or decoding | 8192 |
 | `idle_unload` | seconds without requests before a model's weights and experts unload; its states stay; 0: never | 600 |
 | `max_waiting_requests` | the most requests that wait for one model; another gets HTTP 429 | 16 |
 | `gpu_timeout` | seconds that a wait for the GPU may last before the server ends | 60 |
@@ -73,6 +74,8 @@ Each entry of the list holds one model's settings:
 | `fp8_kv` | Inkling-2-Mini: approximate state storing global, sliding-window and draft-head KV caches in FP8 E4M3 with per-head scales instead of BF16, in about 51% of BF16's KV bytes | `false` |
 | `memory` | GiB of the model's own memory: its weights, expert cache, workspace and states; 0: none of its own | 0 |
 | `max_cached_states` | the most states of the model kept in memory | 256 |
+| `snapshot_prefill` | the model's own `snapshot_prefill` (`true` or `false`); a text model's setting | the server-wide one |
+| `snapshot_interval` | the model's own `snapshot_interval` (`off` or 1 to 1048576 positions); a text model's setting | the server-wide one |
 | `state_tag` | a name that the model's saved states carry in place of its weights and its `experts`: models of one family whose entries name the same tag, such as two quantizations of one checkpoint, read each other's saved states, which are then approximate; the checkpoint's `config.json` and the settings that shape states (`draft`, `lookup`, `ced`, `fp8_kv`) must still match; a text model's setting | none: the weights name them |
 | `idle_unload` | the model's own `idle_unload` | the server-wide one |
 
@@ -97,7 +100,8 @@ Inkling-2-Mini checkpoints (`model_type` `inkling2_loop` or
 and `GET /v1/codex/models`. Their entry takes `model`, `id`, `ctx` (up to
 1,048,576), `draft` (0 to 7, using `mtp.safetensors` when present), `lookup`
 (`off` or 1 to 15), `fp8_kv` (approximate FP8 E4M3 KV caches, about 51% of
-BF16's KV bytes), `memory`, `max_cached_states` and `idle_unload`, and
+BF16's KV bytes), `memory`, `max_cached_states`, `snapshot_prefill`,
+`snapshot_interval` and `idle_unload`, and
 refuses DeepSeek-only and MiniMax-H3 settings. Its dense backbone stays
 resident in GPU memory (about 3.6 GiB, or about 4.3 GiB with its draft head),
 while its 3,072 routed experts across 24 physical layers live in an SSD-backed
@@ -108,8 +112,9 @@ or streamed on demand from SSD on smaller-memory Macs). Thinking effort takes
 are accepted as base64 `data:` URLs in `user` and `tool` messages; audio parts
 return HTTP 400. Inkling-2-Mini resumes cached conversations from saved
 snapshots (including its sliding-window KV rings, short-convolution rings and
-draft-head state), and shares full 256-token global KV pages copy-on-write
-across forked branches in memory.
+draft-head state) or by exact rolling-ring replay from shared global KV pages,
+and shares full 256-token global KV pages copy-on-write across forked branches
+in memory.
 
 ## Status
 
@@ -463,7 +468,8 @@ safetensors weight shards, `perception.safetensors`, and optionally
 `model-ctc-bf16.safetensors` for CTC word-level timestamps. Its entry takes `model`,
 `id`, `ctx` (default 65,536, fitting up to 1-hour recordings plus transcripts),
 `draft` (0 to 8, default 0), `lookup` (`off` or 1 to 15, default `off`),
-`memory`, `max_cached_states` and `idle_unload`, and refuses DeepSeek-only and
+`memory`, `max_cached_states`, `snapshot_prefill`, `snapshot_interval` and
+`idle_unload`, and refuses DeepSeek-only and
 MiniMax-H3 settings.
 
 An audio transcription model serves OpenAI's Audio API (`multipart/form-data`,

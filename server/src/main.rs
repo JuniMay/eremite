@@ -1740,6 +1740,12 @@ fn main() {
                 .idle_unload
                 .unwrap_or(configuration.budgets.idle_unload_s),
             max_cached_states: model.max_cached_states,
+            snapshot_prefill: model
+                .snapshot_prefill
+                .unwrap_or(configuration.budgets.snapshot_prefill),
+            snapshot_interval: model
+                .snapshot_interval
+                .unwrap_or(configuration.budgets.snapshot_interval),
             default_size: model.default_size,
         });
         families.push(family);

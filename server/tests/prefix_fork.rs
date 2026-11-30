@@ -497,7 +497,10 @@ fn a_thinking_turn_s_next_turn_resumes_one_position_before_its_prompt_end() {
         "the next turn parts at the first turn's last token"
     );
     let mut wrong = Vec::new();
-    for model in [json!({}), json!({"ced": 128})] {
+    for model in [
+        json!({"snapshot_prefill": true}),
+        json!({"ced": 128, "snapshot_prefill": true}),
+    ] {
         let without_ced = model.get("ced").is_none();
         let what = if without_ced {
             "without ced"
@@ -798,12 +801,16 @@ fn a_saved_prompt_again_fits_a_full_state_cache() {
     let count = tokens(&setup, &prompt).len() as i64;
     // What the first try takes: its state and its prompt-end snapshot.
     let (first, required) = {
-        let server = start_server(&setup);
+        let server = start_server_with(&setup, json!({}), json!({"snapshot_prefill": true}));
         chat(&server, &request(&prompt, 1));
         (settled(&server, 1).states, required_gib(&server))
     };
     let limit = first + 2.0 / 1024.0;
-    let server = start_server_with(&setup, json!({}), json!({"memory": required + limit}));
+    let server = start_server_with(
+        &setup,
+        json!({}),
+        json!({"memory": required + limit, "snapshot_prefill": true}),
+    );
     chat(&server, &request(&prompt, 1));
     let again = chat(&server, &request(&prompt, 1));
     let cache = settled(&server, 2);

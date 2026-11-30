@@ -21,6 +21,8 @@ fn the_worker_registers_its_models_and_stops() {
                 options,
                 idle_unload: 0.0,
                 max_cached_states: 256,
+                snapshot_prefill: false,
+                snapshot_interval: Some(8192),
                 default_size: None,
             }
         })
