@@ -157,7 +157,7 @@ Settings):
 | --- | --- | --- |
 | `searxng_dir` | folder of eremite's SearXNG installation | `~/.eremite/searxng` |
 | `searxng_socket` | Unix socket path that SearXNG listens on | `eremite.sock` in `searxng_dir` |
-| `search_dir` | folder storing per-session turn counters (`turns.json`) | `~/.eremite/web-search` when `HOME` is set, else memory only |
+| `search_dir` | folder storing per-session turn counters (`turns.json` and `turns.log`) | `~/.eremite/web-search` when `HOME` is set, else memory only |
 | `search_timeout` | seconds allowed for each fetch, search, health check, and SearXNG start | `30` |
 | `searxng_idle` | seconds without a search before SearXNG stops | `600` |
 | `search_session_idle` | seconds without a web call before dropping a session's cached references | `7200` |
@@ -227,16 +227,19 @@ starts after the highest turn that any session has used. A fork whose header
 names no readable parent starts at 0 and can reuse references from the history
 it copied.
 
-The server keeps each session's next turn in `turns.json` in `search_dir`. The
-file holds one entry per session and keeps it forever. Each call saves the file
-before issuing references: the server syncs a new copy, replaces the old file,
-and syncs the folder. Only one server at a time can use the folder. When the
-file cannot be saved, the call fails with HTTP 500 and its turn number stays
-unused. Without `search_dir` and without a nonempty `HOME`, the counters stay in
-memory, so a restart can give a resumed chat references that it already holds.
+The server keeps each session's next turn in `turns.json` and an append-only
+journal `turns.log` in `search_dir`, keeping every session's entry forever. Each
+call appends and syncs one record in `turns.log` before issuing references, and
+periodically compacts the journal into `turns.json` (syncing a new copy,
+replacing the old file, and syncing the folder before truncating `turns.log`).
+Only one server at a time can use the folder. When the update cannot be saved,
+the call fails with HTTP 500 and its turn number stays unused. Without
+`search_dir` and without a nonempty `HOME`, the counters stay in memory, so a
+restart can give a resumed chat references that it already holds.
 
-To move `search_dir`, stop the server first and copy `turns.json` along. A lost
-or older copy of the file can also give a chat references that it already holds.
+To move `search_dir`, stop the server first and copy both `turns.json` and
+`turns.log` along. A lost or older copy of those files can also give a chat
+references that it already holds.
 
 The pages and search results behind the references stay in memory per session
 (up to 400 references per session, dropping the oldest first). The server drops
