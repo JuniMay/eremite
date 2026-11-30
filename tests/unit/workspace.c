@@ -11,6 +11,7 @@
 static size_t live_bytes, peak_bytes;
 static int allocations, pending, unsafe_frees, damaged;
 static int cache_clock_advances, cache_maintenance;
+static int fixture_gpu_ready;
 
 static Buf fixture_alloc(size_t n) {
   if (n > (32u << 20) || live_bytes + n > (256u << 20))
@@ -63,16 +64,16 @@ static void fixture_sync(Gpu *gpu) {
 
 static void fixture_check_finished(Gpu *gpu) { (void)gpu; }
 
-static void fixture_notify_finished(Gpu *gpu, uint64_t number,
-                                    ThreadsEvent *target) {
+// Returns whether the simulated GPU command buffer has completed.
+static int fixture_has_finished(Gpu *gpu, uint64_t number) {
   (void)gpu, (void)number;
-  threads_event_signal(target);
+  return fixture_gpu_ready;
 }
 
-static void fixture_event_notify(GpuEvent *ev, uint64_t value,
-                                 ThreadsEvent *target) {
+// Returns whether the simulated GPU shared event has reached value.
+static int fixture_has_signaled(GpuEvent *ev, uint64_t value) {
   (void)ev, (void)value;
-  threads_event_signal(target);
+  return fixture_gpu_ready;
 }
 
 static GpuEvent *fixture_event_new(Gpu *gpu) {
@@ -101,8 +102,8 @@ static void fixture_idle(ExpertStore *store) {
 #define gpu_mark_to_free fixture_free_later
 #define gpu_sync fixture_sync
 #define gpu_check_finished fixture_check_finished
-#define gpu_notify_finished fixture_notify_finished
-#define gpu_event_notify fixture_event_notify
+#define gpu_has_finished fixture_has_finished
+#define gpu_has_signaled fixture_has_signaled
 #define gpu_event_new fixture_event_new
 #define gpu_event_free fixture_event_free
 #define expert_store_age_and_resize fixture_adapt
@@ -115,8 +116,8 @@ static void fixture_idle(ExpertStore *store) {
 #undef gpu_mark_to_free
 #undef gpu_sync
 #undef gpu_check_finished
-#undef gpu_notify_finished
-#undef gpu_event_notify
+#undef gpu_has_finished
+#undef gpu_has_signaled
 #undef gpu_event_new
 #undef gpu_event_free
 #undef expert_store_age_and_resize
@@ -183,6 +184,20 @@ static void pass_end_shrink_body(void *argument) {
   request_capacity(64);
   check(work_rows == 64, "ended prefill pass grows shared workspace");
   deepseek_pass_end();
+}
+
+// Yields in model_sync inside a pass so the test can inspect its PassWait.
+static void pass_sync_wait_body(void *argument) {
+  (void)argument;
+  last_committed = 1;
+  model_sync();
+  last_committed = 0;
+}
+
+// Yields in model_wait_signal inside a pass so the test can inspect its wait.
+static void pass_signal_wait_body(void *argument) {
+  (void)argument;
+  model_wait_signal(1);
 }
 
 // Creates a pass owning DeepSeek's pass variables for host-only testing.
@@ -280,6 +295,29 @@ int main(void) {
   check(work_rows == pass_small,
         "ending the last prefill pass shrinks shared workspace");
   fixture_sync(NULL);
+
+  // DeepSeek multi-pass GPU waits yield-poll without a notify callback.
+  fixture_gpu_ready = 0;
+  Pass *p_sync = make_test_pass(pass_sync_wait_body, NULL);
+  check(pass_resume(p_sync) == 0, "model_sync yields while GPU work runs");
+  check(pass_waiting_for(p_sync) == PASS_WAIT_GPU,
+        "model_sync waits with PASS_WAIT_GPU");
+  check(!pass_has_notify(p_sync),
+        "model_sync omits notify callback for multi-pass yield-polling");
+  fixture_gpu_ready = 1;
+  check(pass_resume(p_sync) == 1, "model_sync completes once GPU finishes");
+  pass_free(p_sync);
+
+  fixture_gpu_ready = 0;
+  Pass *p_sig = make_test_pass(pass_signal_wait_body, NULL);
+  check(pass_resume(p_sig) == 0, "model_wait_signal yields before signal");
+  check(pass_waiting_for(p_sig) == PASS_WAIT_GPU,
+        "model_wait_signal waits with PASS_WAIT_GPU");
+  check(!pass_has_notify(p_sig),
+        "model_wait_signal omits notify callback for multi-pass yield-polling");
+  fixture_gpu_ready = 1;
+  check(pass_resume(p_sig) == 1, "model_wait_signal completes once signaled");
+  pass_free(p_sig);
 
   Buf *all[] = {&HS, &MF, &SEL, &CAND, &IMG, &EC[0], &ES[0], &EC[1], &ES[1]};
   for (size_t i = 0; i < sizeof all / sizeof *all; i++) fixture_free(all[i]);
