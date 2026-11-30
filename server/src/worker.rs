@@ -728,6 +728,20 @@ pub struct SharedModel {
     status: Mutex<ModelStatus>,
 }
 
+/// Reply channel delivering one session's tokens from the worker, or None when
+/// the session is absent.
+pub type SessionTokensReceiver = tokio::sync::oneshot::Receiver<Option<Vec<i32>>>;
+
+/// One pending request for a session's tokens and its dedicated reply channel.
+struct SessionTokenRequest {
+    /// Index of the served model whose session is requested.
+    model_index: usize,
+    /// Session number inside that model's state cache.
+    session: u64,
+    /// Reply channel receiving the session's tokens, or None when absent.
+    reply: tokio::sync::oneshot::Sender<Option<Vec<i32>>>,
+}
+
 /// What the HTTP handlers and the worker share.
 struct Shared {
     /// The waiting requests and the control.
@@ -754,12 +768,9 @@ struct Shared {
     long_operations: AtomicUsize,
     /// What the terminal UI asks of the worker.
     view: ViewOptions,
-    /// The session whose tokens a reader asked for: its model's index and its
-    /// number. The worker takes it at its next publish of the states.
-    session_tokens_wanted: Mutex<Option<(usize, u64)>>,
-    /// The tokens of the session asked for last, with its model's index and
-    /// its number, once the worker has published them.
-    session_tokens: Mutex<Option<(usize, u64, Vec<i32>)>>,
+    /// Pending per-request session token lookups answered at the next state
+    /// publish.
+    session_token_requests: Mutex<Vec<SessionTokenRequest>>,
 }
 
 /// Marks a worker operation that may take seconds and publishes nothing, as
@@ -885,22 +896,50 @@ pub fn start_resume(request: control::ResumeRequest) -> Result<(u16, Value), con
     Ok((http_status.as_u16(), status_json))
 }
 
-/// Asks for the tokens of session `session` of the model at `model_index`. The
-/// worker publishes them at its next publish of the states, such as the one
-/// that refresh_status asks for.
-pub fn ask_session_tokens(model_index: usize, session: u64) {
-    *lock(&clone_shared().session_tokens_wanted) = Some((model_index, session));
+/// Queues a lookup for session `session` of model `model_index` on `shared`
+/// and returns the dedicated reply channel for its tokens.
+fn queue_session_token_request(
+    shared: &Shared,
+    model_index: usize,
+    session: u64,
+) -> SessionTokensReceiver {
+    let (reply, receiver) = tokio::sync::oneshot::channel();
+    lock(&shared.session_token_requests).push(SessionTokenRequest {
+        model_index,
+        session,
+        reply,
+    });
+    receiver
 }
 
-/// Returns the tokens of session `session` of the model at `model_index`, once
-/// the worker has published them after ask_session_tokens. Returns None
-/// before that, and for a session that the state cache no longer keeps.
-pub fn read_session_tokens(model_index: usize, session: u64) -> Option<Vec<i32>> {
-    match &*lock(&clone_shared().session_tokens) {
-        Some((model, number, tokens)) if (*model, *number) == (model_index, session) => {
-            Some(tokens.clone())
+/// Asks for the tokens of session `session` of the model at `model_index`,
+/// returning a dedicated reply channel that the worker fills at its next
+/// publish of the states.
+pub fn ask_session_tokens(model_index: usize, session: u64) -> SessionTokensReceiver {
+    queue_session_token_request(&clone_shared(), model_index, session)
+}
+
+/// Fetches the tokens of session `session` of the model at `model_index` over
+/// a dedicated reply channel, waiting for the worker's next state publish.
+/// Returns None when the session is absent, the server is stopping, or a long
+/// worker operation prevents publishing.
+pub async fn fetch_session_tokens(model_index: usize, session: u64) -> Option<Vec<i32>> {
+    let shared = clone_shared();
+    if engine::is_stopping() || shared.long_operations.load(Ordering::Acquire) > 0 {
+        return None;
+    }
+    let mut receiver = queue_session_token_request(&shared, model_index, session);
+    loop {
+        refresh_status().await;
+        match receiver.try_recv() {
+            Ok(tokens) => return tokens,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return None,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                if engine::is_stopping() || shared.long_operations.load(Ordering::Acquire) > 0 {
+                    return None;
+                }
+            }
         }
-        _ => None,
     }
 }
 
@@ -1090,8 +1129,7 @@ pub fn start(
                 status_published: tokio::sync::Notify::new(),
                 long_operations: AtomicUsize::new(0),
                 view,
-                session_tokens_wanted: Mutex::new(None),
-                session_tokens: Mutex::new(None),
+                session_token_requests: Mutex::new(Vec::new()),
             });
             *SHARED.lock().unwrap() = Some(shared.clone());
             // A panic here ends the process, as the engine's fatal errors do.
@@ -1134,6 +1172,7 @@ pub fn request_stop() {
 extern "C" fn wake_after_stop() {
     wake_worker();
     if let Some(shared) = SHARED.lock().unwrap().clone() {
+        lock(&shared.session_token_requests).clear();
         // The status readers then take the last published status.
         shared.status_published.notify_waiters();
     }
@@ -2389,9 +2428,13 @@ impl States {
             status.state_committed_bytes = self.cache.count_model_bytes(model_index);
             status.state_limit_bytes = self.cache.limits[model_index].bytes;
         }
-        if let Some((model_index, number)) = lock(&shared.session_tokens_wanted).take() {
-            *lock(&shared.session_tokens) = find_session_tokens(&self.cache, model_index, number)
-                .map(|tokens| (model_index, number, tokens));
+        let token_requests = std::mem::take(&mut *lock(&shared.session_token_requests));
+        for request in token_requests {
+            if request.reply.is_closed() {
+                continue;
+            }
+            let tokens = find_session_tokens(&self.cache, request.model_index, request.session);
+            let _ = request.reply.send(tokens);
         }
         *lock(&shared.disk_status) = match &self.store {
             Some(store) => DiskStatus {
@@ -7142,5 +7185,52 @@ mod tests {
         assert!(crossed_snapshot_interval(8190, 8195, Some(8192)));
         assert!(!crossed_snapshot_interval(8192, 8193, Some(8192)));
         assert!(crossed_snapshot_interval(16380, 16384, Some(8192)));
+    }
+
+    #[test]
+    fn concurrent_session_token_lookups_do_not_clobber_each_other() {
+        let limits = ModelLimits {
+            bytes: 1 << 30,
+            states: 8,
+        };
+        let mut states = States::new(vec![limits]);
+        let s1 = states.cache.add_state(0, 0);
+        states.cache.add_prefilled_tokens(s1, &[1, 2, 3], 64);
+        let s2 = states.cache.add_state(0, 0);
+        states.cache.add_prefilled_tokens(s2, &[4, 5, 6, 7], 64);
+
+        let shared = Shared {
+            queue: Mutex::new(Queue::default()),
+            worker_wakeup: Condvar::new(),
+            models: Vec::new(),
+            budgets: crate::config::Budgets::default(),
+            state_committed_bytes: AtomicU64::new(0),
+            disk_status: Mutex::new(DiskStatus::default()),
+            status_wanted: AtomicBool::new(false),
+            status_published: tokio::sync::Notify::new(),
+            long_operations: AtomicUsize::new(0),
+            view: ViewOptions::default(),
+            session_token_requests: Mutex::new(Vec::new()),
+        };
+        // Concurrent lookups for two live sessions and one missing session all
+        // arrive before the worker publishes states.
+        let mut rx_s1 = queue_session_token_request(&shared, 0, s1);
+        let mut rx_s2 = queue_session_token_request(&shared, 0, s2);
+        let mut rx_missing = queue_session_token_request(&shared, 0, 999);
+        states.publish_states(&shared);
+
+        assert_eq!(
+            rx_s1.try_recv().expect("first lookup answered"),
+            Some(vec![1, 2, 3]),
+            "first lookup was overwritten"
+        );
+        assert_eq!(
+            rx_s2.try_recv().expect("second lookup answered"),
+            Some(vec![4, 5, 6, 7])
+        );
+        assert_eq!(
+            rx_missing.try_recv().expect("missing lookup answered"),
+            None
+        );
     }
 }

@@ -308,6 +308,7 @@ fn run_view(
     woken: mpsc::Receiver<Wake>,
 ) {
     let mut redraw = true;
+    let mut pending_tokens: Option<(usize, u64, worker::SessionTokensReceiver)> = None;
     loop {
         if redraw
             && !draw_frame(&mut view_terminal, |frame| {
@@ -321,7 +322,28 @@ fn run_view(
             Ok(Wake::Statuses(at, statuses)) => {
                 state.take_statuses(at, statuses);
                 if let Some((model_index, session)) = state.find_wanted_text() {
-                    if let Some(tokens) = worker::read_session_tokens(model_index, session) {
+                    let received = match &mut pending_tokens {
+                        Some((pending_model, pending_session, receiver))
+                            if (*pending_model, *pending_session) == (model_index, session) =>
+                        {
+                            match receiver.try_recv() {
+                                Ok(tokens) => {
+                                    pending_tokens = None;
+                                    tokens
+                                }
+                                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                                    pending_tokens = None;
+                                    None
+                                }
+                                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+                            }
+                        }
+                        _ => {
+                            pending_tokens = None;
+                            None
+                        }
+                    };
+                    if let Some(tokens) = received {
                         let model = &models[model_index];
                         let tokenizer = model.tokenizer;
                         let token_text = |id| (tokenizer.token_bytes(id), tokenizer.is_added(id));
@@ -335,9 +357,15 @@ fn run_view(
                     }
                     // The tokens come with the worker's next status. Those
                     // read may be older than the session.
-                    if state.find_wanted_text().is_some() {
-                        worker::ask_session_tokens(model_index, session);
+                    if state.find_wanted_text().is_some() && pending_tokens.is_none() {
+                        pending_tokens = Some((
+                            model_index,
+                            session,
+                            worker::ask_session_tokens(model_index, session),
+                        ));
                     }
+                } else {
+                    pending_tokens = None;
                 }
                 true
             }

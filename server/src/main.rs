@@ -573,9 +573,7 @@ async fn report_session_text(
     let Some(index) = find_served_model(&shared, &id) else {
         return refuse_unknown_model(&id);
     };
-    worker::ask_session_tokens(index, session);
-    worker::refresh_status().await;
-    let Some(tokens) = worker::read_session_tokens(index, session) else {
+    let Some(tokens) = worker::fetch_session_tokens(index, session).await else {
         return chat::build_error_response(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
