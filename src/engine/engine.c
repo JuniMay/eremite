@@ -147,6 +147,7 @@ int eremite_init(const eremite_process *p) {
                          p->reserve_gb <= EXPERT_STORE_RESERVE_GIB_MAX))
     return -1;
   const double settings[] = {p->gpu_timeout_seconds,
+                             p->video_encode_timeout_seconds,
                              p->freed_memory_delay_seconds,
                              p->available_memory_reading_interval_seconds,
                              p->available_memory_reading_max_age_seconds,
@@ -678,7 +679,8 @@ static int run_video_generation(eremite_model *m,
       .ref_video_count = request->ref_video_count,
       .ref_audios = (const VideoMediaInput *)request->ref_audios,
       .ref_audio_count = request->ref_audio_count,
-      .ref_image_max = request->ref_image_max};
+      .ref_image_max = request->ref_image_max,
+      .encode_timeout_s = proc.video_encode_timeout_seconds};
   VideoResult res = {0};
   int ok = m->ops->generate_video(&req, wait, cancelled, &res);
   out->data = res.data;

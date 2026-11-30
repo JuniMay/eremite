@@ -25,6 +25,9 @@ static constexpr int VIDEO_MAX_DECODE_AUDIO_SECONDS = 60;
 // Maximum mono audio duration decoded for speech transcription in seconds.
 static constexpr int AUDIO_MAX_DECODE_SECONDS = 3600;
 
+// Default deadline in seconds for MP4 video and audio encoding waits.
+static constexpr double VIDEO_ENCODE_DEFAULT_TIMEOUT_S = 120.0;
+
 // Decoded video frames and optional stereo soundtrack from an input clip.
 typedef struct {
   // Heap-allocated 8-bit RGB frames [frame_count, height, width, 3].
@@ -44,11 +47,24 @@ void video_decoded_free(VideoDecoded *decoded);
 // Encodes frame_count RGB24 frames (width by height) at fps as an H.264 MP4
 // file in a new buffer and sets *length. When audio_pcm is non-null and
 // audio_samples > 0, muxes planar stereo FP32 PCM [2, audio_samples] at
-// sample_rate as AAC stereo. Returns null with *error set on failure.
+// sample_rate as AAC stereo. Uses VIDEO_ENCODE_DEFAULT_TIMEOUT_S. Returns null
+// with *error set on failure.
 uint8_t *video_encode_mp4(const uint8_t *rgb, int frame_count, int width,
                           int height, int fps, const float *audio_pcm,
                           int audio_samples, int sample_rate, size_t *length,
                           const char **error);
+
+// Encodes frame_count RGB24 frames (width by height) at fps as an H.264 MP4
+// file in a new buffer and sets *length, bounding completion waits to
+// timeout_seconds (positive) and aborting early when *cancelled becomes
+// nonzero. Returns null with *error set on failure, cancellation, or timeout.
+uint8_t *video_encode_mp4_with_timeout(const uint8_t *rgb, int frame_count,
+                                       int width, int height, int fps,
+                                       const float *audio_pcm,
+                                       int audio_samples, int sample_rate,
+                                       double timeout_seconds,
+                                       const int *cancelled, size_t *length,
+                                       const char **error);
 
 // Decodes an encoded video clip into target_fps RGB24 frames and optional
 // planar stereo FP32 audio at target_sample_rate (when > 0). Returns 1 on

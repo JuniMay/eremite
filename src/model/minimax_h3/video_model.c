@@ -104,6 +104,9 @@ typedef struct {
   const float *pcm;
   // Frame count, canvas dimensions, frame rate, sample count and sample rate.
   int frames, width, height, fps, samples, sample_rate;
+  // Encode wait deadline in seconds and optional cancellation flag.
+  double timeout_seconds;
+  const int *cancelled;
   // Encoded MP4 output buffer, length and error string.
   uint8_t *mp4;
   size_t mp4_len;
@@ -113,9 +116,13 @@ typedef struct {
 // Encodes RGB frames and planar stereo PCM into MP4 on a background thread.
 static void run_mp4_encode_job(void *context) {
   Mp4EncodeJob *job = context;
-  job->mp4 = video_encode_mp4(job->rgb, job->frames, job->width, job->height,
-                              job->fps, job->pcm, job->samples,
-                              job->sample_rate, &job->mp4_len, &job->err);
+  double timeout_s = job->timeout_seconds > 0.0
+                         ? job->timeout_seconds
+                         : VIDEO_ENCODE_DEFAULT_TIMEOUT_S;
+  job->mp4 = video_encode_mp4_with_timeout(
+      job->rgb, job->frames, job->width, job->height, job->fps, job->pcm,
+      job->samples, job->sample_rate, timeout_s, job->cancelled, &job->mp4_len,
+      &job->err);
 }
 
 // Clears live per-call progress indicators back to idle.
@@ -1451,7 +1458,9 @@ static int minimax_h3_video_generate(const VideoRequest *req,
                           .height = canvas_h,
                           .fps = MINIMAX_H3_VIDEO_FPS,
                           .samples = keep_samples,
-                          .sample_rate = MINIMAX_H3_AUDIO_SAMPLE_RATE};
+                          .sample_rate = MINIMAX_H3_AUDIO_SAMPLE_RATE,
+                          .timeout_seconds = req->encode_timeout_s,
+                          .cancelled = cancelled};
   if (pass_current()) {
     ThreadsGroup *enc_group = threads_group_new();
     threads_async(enc_group, THREADS_INITIATED, &enc_job, run_mp4_encode_job);

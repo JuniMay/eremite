@@ -182,9 +182,57 @@ static void test_mp4_video_only_and_corrupt(void) {
         "corrupt audio refused");
 }
 
+// Verifies encoder timeout, cancellation, and unsupported track settings all
+// terminate cleanly without crashing or deadlocking.
+static void test_mp4_encode_failure_returns_promptly(void) {
+  // 96 kHz passes VIDEO_MAX_SAMPLE_RATE while AVFoundation rejects it for AAC.
+  // The encoder must catch the ObjC exception and return NULL with an error.
+  static constexpr int BAD_SR = 96000;
+  uint8_t *rgb = make_test_frames(SILENT_FRAMES, TEST_W, TEST_H);
+  float *pcm = make_test_audio(BAD_SR / 4, BAD_SR);
+  size_t len = 0;
+  const char *err = NULL;
+  uint8_t *mp4 = video_encode_mp4_with_timeout(
+      rgb, SILENT_FRAMES, TEST_W, TEST_H, TEST_FPS, pcm, BAD_SR / 4, BAD_SR,
+      3.0, NULL, &len, &err);
+  check(mp4 == NULL && err != NULL,
+        "unsupported AAC sample rate returns error cleanly without crashing");
+  free(mp4);
+  free(pcm);
+  free(rgb);
+
+  // An immediate deadline must abort encoding cleanly and return a timeout
+  // error without deadlocking or touching freed input memory in late callbacks.
+  static constexpr int LONG_FRAMES = 120, LONG_W = 256, LONG_H = 256;
+  rgb = make_test_frames(LONG_FRAMES, LONG_W, LONG_H);
+  len = 0;
+  err = NULL;
+  mp4 =
+      video_encode_mp4_with_timeout(rgb, LONG_FRAMES, LONG_W, LONG_H, TEST_FPS,
+                                    NULL, 0, 0, 1e-6, NULL, &len, &err);
+  check(mp4 == NULL && err != NULL && strstr(err, "timed out") != NULL,
+        "expired MP4 encode deadline aborts cleanly with timeout error");
+  free(mp4);
+  free(rgb);
+
+  // Pre-set cancellation must abort immediately with a cancellation error.
+  rgb = make_test_frames(SILENT_FRAMES, TEST_W, TEST_H);
+  int cancelled = 1;
+  len = 0;
+  err = NULL;
+  mp4 = video_encode_mp4_with_timeout(rgb, SILENT_FRAMES, TEST_W, TEST_H,
+                                      TEST_FPS, NULL, 0, 0, 5.0, &cancelled,
+                                      &len, &err);
+  check(mp4 == NULL && err != NULL && strstr(err, "cancelled") != NULL,
+        "cancelled MP4 encode aborts cleanly with cancellation error");
+  free(mp4);
+  free(rgb);
+}
+
 // Runs native MP4 encoding, decoding and standalone audio decoding tests.
 int main(void) {
   test_mp4_av_roundtrip();
   test_mp4_video_only_and_corrupt();
+  test_mp4_encode_failure_returns_promptly();
   return failures != 0;
 }

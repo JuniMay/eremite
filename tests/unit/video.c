@@ -32,6 +32,17 @@ int main(void) {
                 NULL &&
             err != NULL,
         "bad audio sample rate refused");
+  err = NULL;
+  check(video_encode_mp4_with_timeout(pixel, 1, 16, 16, 24, NULL, 0, 0, 0.0,
+                                      NULL, &len, &err) == NULL &&
+            err != NULL,
+        "non-positive encode timeout refused");
+  err = NULL;
+  int cancelled = 1;
+  check(video_encode_mp4_with_timeout(pixel, 1, 16, 16, 24, NULL, 0, 0, 5.0,
+                                      &cancelled, &len, &err) == NULL &&
+            err != NULL,
+        "already-cancelled video encode refuses promptly");
 
   err = NULL;
   VideoDecoded dec = {0};

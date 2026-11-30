@@ -1,5 +1,7 @@
 #include "platform/video.h"
+#include "base/clock.h"
 #include "base/error.h"
+#include "base/shutdown.h"
 #include <AVFoundation/AVFoundation.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreMedia/CoreMedia.h>
@@ -7,6 +9,7 @@
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +67,111 @@ static constexpr int MONO_AUDIO_CHANNELS = 1;
 
 // Temporary file path buffer capacity.
 static constexpr size_t TEMP_PATH_CAP = 512;
+
+// Polling interval in nanoseconds while waiting on MP4 encoder completion so
+// cancellation and shutdown are observed promptly.
+static constexpr int64_t ENCODE_WAIT_SLICE_NS = 50ll * 1000ll * 1000ll;
+
+// Nanoseconds per second for deadline calculations.
+static constexpr double NS_PER_SECOND = 1e9;
+
+// Wait outcomes returned by wait_encode_semaphore.
+typedef enum {
+  // The waited semaphore was signaled before the deadline.
+  ENCODE_WAIT_OK = 0,
+  // The wait reached its configured deadline.
+  ENCODE_WAIT_TIMEOUT = 1,
+  // The wait ended due to request cancellation or process shutdown.
+  ENCODE_WAIT_CANCELLED = 2
+} EncodeWaitResult;
+
+// Heap-owned Objective-C state shared between video_encode_mp4_with_timeout
+// and AVAssetWriter callbacks so late callbacks after timeout or cancellation
+// never touch caller stack memory or freed input buffers.
+@interface EremiteEncodeState : NSObject {
+@public
+  // Protects aborted, input pointers, track progress, and completion flags.
+  pthread_mutex_t lock;
+  // Set by the caller on timeout, cancellation, or early exit.
+  int aborted;
+  // Caller-owned RGB frame bytes, cleared under lock before returning.
+  const uint8_t *rgb;
+  // Caller-owned planar stereo PCM samples, cleared under lock before return.
+  const float *audio_pcm;
+  // Input geometry and audio parameters.
+  int frame_count, width, height, fps, audio_samples, sample_rate;
+  // Bytes per RGB24 frame.
+  size_t frame_bytes;
+  // Video track progress, success flag, and single-signal guard.
+  int v_idx, v_ok, v_done_flag;
+  // Audio track progress, success flag, and single-signal guard.
+  int a_off, a_ok, a_done_flag;
+  // Completion semaphores for video, optional audio, and finishWriting.
+  dispatch_semaphore_t v_done, a_done, fin_done;
+}
+// Initializes state with completion semaphores; creates a_done when hasAudio.
+- (instancetype)initWithHasAudio:(int)hasAudio;
+@end
+
+@implementation EremiteEncodeState
+
+- (instancetype)initWithHasAudio:(int)hasAudio {
+  self = [super init];
+  if (!self) return nil;
+  pthread_mutex_init(&lock, NULL);
+  v_ok = 1;
+  a_ok = 1;
+  v_done = dispatch_semaphore_create(0);
+  if (hasAudio) a_done = dispatch_semaphore_create(0);
+  fin_done = dispatch_semaphore_create(0);
+  return self;
+}
+
+- (void)dealloc {
+  if (v_done) dispatch_release(v_done);
+  if (a_done) dispatch_release(a_done);
+  if (fin_done) dispatch_release(fin_done);
+  pthread_mutex_destroy(&lock);
+  [super dealloc];
+}
+
+@end
+
+// Marks a writer input finished if writer is still writing and signals its
+// completion semaphore at most once. Caller holds state->lock.
+static void finish_encode_track(AVAssetWriter *writer,
+                                AVAssetWriterInput *input, int *done_flag,
+                                dispatch_semaphore_t done_sem) {
+  if (*done_flag) return;
+  *done_flag = 1;
+  if (writer.status == AVAssetWriterStatusWriting) [input markAsFinished];
+  dispatch_semaphore_signal(done_sem);
+}
+
+// Waits on sem until signaled, monotonic deadline expires, *cancelled becomes
+// nonzero, or process shutdown is requested.
+static EncodeWaitResult wait_encode_semaphore(dispatch_semaphore_t sem,
+                                              double deadline,
+                                              const int *cancelled) {
+  for (;;) {
+    if ((cancelled && *cancelled) || shutdown_requested())
+      return ENCODE_WAIT_CANCELLED;
+    double left = deadline - now();
+    if (left <= 0.0) {
+      return dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW) == 0
+                 ? ENCODE_WAIT_OK
+                 : ENCODE_WAIT_TIMEOUT;
+    }
+    int64_t slice_ns = ENCODE_WAIT_SLICE_NS;
+    if (left * NS_PER_SECOND < (double)slice_ns) {
+      slice_ns = (int64_t)(left * NS_PER_SECOND);
+      if (slice_ns < 1) slice_ns = 1;
+    }
+    if (dispatch_semaphore_wait(
+            sem, dispatch_time(DISPATCH_TIME_NOW, slice_ns)) == 0)
+      return ENCODE_WAIT_OK;
+  }
+}
 
 // Sets *error when non-null.
 static void set_error(const char **error, const char *message) {
@@ -450,7 +558,27 @@ uint8_t *video_encode_mp4(const uint8_t *rgb, int frame_count, int width,
                           int height, int fps, const float *audio_pcm,
                           int audio_samples, int sample_rate, size_t *length,
                           const char **error) {
+  return video_encode_mp4_with_timeout(
+      rgb, frame_count, width, height, fps, audio_pcm, audio_samples,
+      sample_rate, VIDEO_ENCODE_DEFAULT_TIMEOUT_S, NULL, length, error);
+}
+
+uint8_t *video_encode_mp4_with_timeout(const uint8_t *rgb, int frame_count,
+                                       int width, int height, int fps,
+                                       const float *audio_pcm,
+                                       int audio_samples, int sample_rate,
+                                       double timeout_seconds,
+                                       const int *cancelled, size_t *length,
+                                       const char **error) {
   if (length) *length = 0;
+  if (!isfinite(timeout_seconds) || timeout_seconds <= 0.0) {
+    set_error(error, "video encode timeout must be positive");
+    return NULL;
+  }
+  if ((cancelled && *cancelled) || shutdown_requested()) {
+    set_error(error, "MP4 encoding cancelled");
+    return NULL;
+  }
   if (!rgb || frame_count < 1 || width < MIN_VIDEO_DIM ||
       height < MIN_VIDEO_DIM || width > MAX_VIDEO_DIM ||
       height > MAX_VIDEO_DIM || (width & 1) != 0 || (height & 1) != 0) {
@@ -510,31 +638,44 @@ uint8_t *video_encode_mp4(const uint8_t *rgb, int frame_count, int width,
       AVVideoProfileLevelKey : AVVideoProfileLevelH264HighAutoLevel,
     },
   };
-  AVAssetWriterInput *v_in =
-      [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeVideo
-                                     outputSettings:video_settings];
-  v_in.expectsMediaDataInRealTime = NO;
-  NSDictionary *px_attrs = @{
-    (NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
-    (NSString *)kCVPixelBufferWidthKey : @(width),
-    (NSString *)kCVPixelBufferHeightKey : @(height),
-  };
-  AVAssetWriterInputPixelBufferAdaptor *adaptor =
-      [[AVAssetWriterInputPixelBufferAdaptor alloc]
-             initWithAssetWriterInput:v_in
-          sourcePixelBufferAttributes:px_attrs];
-
+  AVAssetWriterInput *v_in = nil;
+  AVAssetWriterInputPixelBufferAdaptor *adaptor = nil;
   AVAssetWriterInput *a_in = nil;
-  if (has_audio) {
-    NSDictionary *audio_settings = @{
-      AVFormatIDKey : @(kAudioFormatMPEG4AAC),
-      AVSampleRateKey : @(sample_rate),
-      AVNumberOfChannelsKey : @(VIDEO_AUDIO_CHANNELS),
-      AVEncoderBitRateKey : @(AAC_BITRATE),
+  @try {
+    v_in = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeVideo
+                                          outputSettings:video_settings];
+    v_in.expectsMediaDataInRealTime = NO;
+    NSDictionary *px_attrs = @{
+      (NSString *)
+      kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+      (NSString *)kCVPixelBufferWidthKey : @(width),
+      (NSString *)kCVPixelBufferHeightKey : @(height),
     };
-    a_in = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeAudio
-                                          outputSettings:audio_settings];
-    a_in.expectsMediaDataInRealTime = NO;
+    adaptor = [[AVAssetWriterInputPixelBufferAdaptor alloc]
+           initWithAssetWriterInput:v_in
+        sourcePixelBufferAttributes:px_attrs];
+
+    if (has_audio) {
+      NSDictionary *audio_settings = @{
+        AVFormatIDKey : @(kAudioFormatMPEG4AAC),
+        AVSampleRateKey : @(sample_rate),
+        AVNumberOfChannelsKey : @(VIDEO_AUDIO_CHANNELS),
+        AVEncoderBitRateKey : @(AAC_BITRATE),
+      };
+      a_in = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeAudio
+                                            outputSettings:audio_settings];
+      a_in.expectsMediaDataInRealTime = NO;
+    }
+  } @catch (NSException *ex) {
+    (void)ex;
+    [a_in release];
+    [adaptor release];
+    [v_in release];
+    [writer release];
+    unlink(path);
+    objc_autoreleasePoolPop(pool);
+    set_error(error, "unsupported MP4 track settings");
+    return NULL;
   }
 
   if (![writer canAddInput:v_in] || (a_in && ![writer canAddInput:a_in])) {
@@ -542,6 +683,7 @@ uint8_t *video_encode_mp4(const uint8_t *rgb, int frame_count, int width,
     [adaptor release];
     [v_in release];
     [writer release];
+    unlink(path);
     objc_autoreleasePoolPop(pool);
     set_error(error, "cannot configure MP4 tracks");
     return NULL;
@@ -553,6 +695,7 @@ uint8_t *video_encode_mp4(const uint8_t *rgb, int frame_count, int width,
     [adaptor release];
     [v_in release];
     [writer release];
+    unlink(path);
     objc_autoreleasePoolPop(pool);
     set_error(error, "cannot start MP4 writing");
     return NULL;
@@ -561,87 +704,173 @@ uint8_t *video_encode_mp4(const uint8_t *rgb, int frame_count, int width,
 
   dispatch_queue_t v_queue =
       dispatch_queue_create("eremite.video.encode", DISPATCH_QUEUE_SERIAL);
-  dispatch_semaphore_t v_done = dispatch_semaphore_create(0);
-  __block int v_idx = 0;
-  __block int v_ok = 1;
-  size_t frame_bytes = (size_t)width * (size_t)height * VIDEO_RGB_CHANNELS;
+  EremiteEncodeState *state =
+      [[EremiteEncodeState alloc] initWithHasAudio:a_in != nil];
+  state->rgb = rgb;
+  state->audio_pcm = audio_pcm;
+  state->frame_count = frame_count;
+  state->width = width;
+  state->height = height;
+  state->fps = fps;
+  state->audio_samples = audio_samples;
+  state->sample_rate = sample_rate;
+  state->frame_bytes = (size_t)width * (size_t)height * VIDEO_RGB_CHANNELS;
 
-  [v_in requestMediaDataWhenReadyOnQueue:v_queue
-                              usingBlock:^{
-                                while (v_in.isReadyForMoreMediaData) {
-                                  if (v_idx >= frame_count || !v_ok) {
-                                    [v_in markAsFinished];
-                                    dispatch_semaphore_signal(v_done);
-                                    return;
-                                  }
-                                  CVPixelBufferRef px = make_bgra_buffer(
-                                      adaptor.pixelBufferPool,
-                                      rgb + (size_t)v_idx * frame_bytes, width,
-                                      height);
-                                  CMTime pts = CMTimeMake(v_idx, fps);
-                                  if (!px || ![adaptor appendPixelBuffer:px
-                                                    withPresentationTime:pts]) {
-                                    v_ok = 0;
-                                  }
-                                  if (px) CVPixelBufferRelease(px);
-                                  v_idx++;
+  [v_in
+      requestMediaDataWhenReadyOnQueue:v_queue
+                            usingBlock:^{
+                              pthread_mutex_lock(&state->lock);
+                              if (state->v_done_flag) {
+                                pthread_mutex_unlock(&state->lock);
+                                return;
+                              }
+                              while (v_in.isReadyForMoreMediaData) {
+                                if (state->aborted || !state->v_ok ||
+                                    !state->rgb ||
+                                    state->v_idx >= state->frame_count) {
+                                  finish_encode_track(writer, v_in,
+                                                      &state->v_done_flag,
+                                                      state->v_done);
+                                  pthread_mutex_unlock(&state->lock);
+                                  return;
                                 }
-                              }];
+                                CVPixelBufferRef px = make_bgra_buffer(
+                                    adaptor.pixelBufferPool,
+                                    state->rgb + (size_t)state->v_idx *
+                                                     state->frame_bytes,
+                                    state->width, state->height);
+                                CMTime pts =
+                                    CMTimeMake(state->v_idx, state->fps);
+                                if (!px || ![adaptor appendPixelBuffer:px
+                                                  withPresentationTime:pts]) {
+                                  state->v_ok = 0;
+                                  if (px) CVPixelBufferRelease(px);
+                                  finish_encode_track(writer, v_in,
+                                                      &state->v_done_flag,
+                                                      state->v_done);
+                                  pthread_mutex_unlock(&state->lock);
+                                  return;
+                                }
+                                CVPixelBufferRelease(px);
+                                state->v_idx++;
+                              }
+                              if (state->aborted || !state->v_ok ||
+                                  state->v_idx >= state->frame_count ||
+                                  writer.status != AVAssetWriterStatusWriting) {
+                                finish_encode_track(writer, v_in,
+                                                    &state->v_done_flag,
+                                                    state->v_done);
+                              }
+                              pthread_mutex_unlock(&state->lock);
+                            }];
 
   dispatch_queue_t a_queue = NULL;
-  dispatch_semaphore_t a_done = NULL;
-  __block int a_off = 0;
-  __block int a_ok = 1;
   if (a_in) {
     a_queue =
         dispatch_queue_create("eremite.audio.encode", DISPATCH_QUEUE_SERIAL);
-    a_done = dispatch_semaphore_create(0);
     [a_in requestMediaDataWhenReadyOnQueue:a_queue
                                 usingBlock:^{
+                                  pthread_mutex_lock(&state->lock);
+                                  if (state->a_done_flag) {
+                                    pthread_mutex_unlock(&state->lock);
+                                    return;
+                                  }
                                   while (a_in.isReadyForMoreMediaData) {
-                                    if (a_off >= audio_samples || !a_ok) {
-                                      [a_in markAsFinished];
-                                      dispatch_semaphore_signal(a_done);
+                                    if (state->aborted || !state->a_ok ||
+                                        !state->audio_pcm ||
+                                        state->a_off >= state->audio_samples) {
+                                      finish_encode_track(writer, a_in,
+                                                          &state->a_done_flag,
+                                                          state->a_done);
+                                      pthread_mutex_unlock(&state->lock);
                                       return;
                                     }
-                                    int chunk = audio_samples - a_off;
+                                    int chunk =
+                                        state->audio_samples - state->a_off;
                                     if (chunk > AUDIO_CHUNK_SAMPLES)
                                       chunk = AUDIO_CHUNK_SAMPLES;
                                     CMSampleBufferRef sb =
                                         make_audio_sample_buffer(
-                                            audio_pcm, audio_samples, a_off,
-                                            chunk, sample_rate);
-                                    if (!sb || ![a_in appendSampleBuffer:sb])
-                                      a_ok = 0;
-                                    if (sb) CFRelease(sb);
-                                    a_off += chunk;
+                                            state->audio_pcm,
+                                            state->audio_samples, state->a_off,
+                                            chunk, state->sample_rate);
+                                    if (!sb || ![a_in appendSampleBuffer:sb]) {
+                                      state->a_ok = 0;
+                                      if (sb) CFRelease(sb);
+                                      finish_encode_track(writer, a_in,
+                                                          &state->a_done_flag,
+                                                          state->a_done);
+                                      pthread_mutex_unlock(&state->lock);
+                                      return;
+                                    }
+                                    CFRelease(sb);
+                                    state->a_off += chunk;
                                   }
+                                  if (state->aborted || !state->a_ok ||
+                                      state->a_off >= state->audio_samples ||
+                                      writer.status !=
+                                          AVAssetWriterStatusWriting) {
+                                    finish_encode_track(writer, a_in,
+                                                        &state->a_done_flag,
+                                                        state->a_done);
+                                  }
+                                  pthread_mutex_unlock(&state->lock);
                                 }];
   }
 
-  dispatch_semaphore_wait(v_done, DISPATCH_TIME_FOREVER);
-  if (a_done) dispatch_semaphore_wait(a_done, DISPATCH_TIME_FOREVER);
+  double deadline = now() + timeout_seconds;
+  EncodeWaitResult wait_res =
+      wait_encode_semaphore(state->v_done, deadline, cancelled);
+  pthread_mutex_lock(&state->lock);
+  int v_ok = state->v_ok;
+  pthread_mutex_unlock(&state->lock);
+  if (wait_res == ENCODE_WAIT_OK && v_ok && state->a_done)
+    wait_res = wait_encode_semaphore(state->a_done, deadline, cancelled);
 
-  dispatch_semaphore_t fin = dispatch_semaphore_create(0);
-  [writer
-      finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(fin); }];
-  dispatch_semaphore_wait(fin, DISPATCH_TIME_FOREVER);
+  pthread_mutex_lock(&state->lock);
+  v_ok = state->v_ok;
+  int a_ok = state->a_ok;
+  int tracks_ok = wait_res == ENCODE_WAIT_OK && v_ok && a_ok;
+  if (!tracks_ok) {
+    state->aborted = 1;
+    state->rgb = NULL;
+    state->audio_pcm = NULL;
+  }
+  pthread_mutex_unlock(&state->lock);
 
-  int ok = v_ok && a_ok && writer.status == AVAssetWriterStatusCompleted;
+  if (tracks_ok) {
+    [writer finishWritingWithCompletionHandler:^{
+      dispatch_semaphore_signal(state->fin_done);
+    }];
+    wait_res = wait_encode_semaphore(state->fin_done, deadline, cancelled);
+  }
+
+  pthread_mutex_lock(&state->lock);
+  state->aborted = 1;
+  state->rgb = NULL;
+  state->audio_pcm = NULL;
+  pthread_mutex_unlock(&state->lock);
+
+  if (!tracks_ok || wait_res != ENCODE_WAIT_OK) [writer cancelWriting];
+
+  int ok = tracks_ok && wait_res == ENCODE_WAIT_OK &&
+           writer.status == AVAssetWriterStatusCompleted;
   if (ok) {
     size_t bytes = 0;
     result = read_whole_file(path, &bytes);
     if (result && length) *length = bytes;
     if (!result) set_error(error, "cannot read encoded MP4 bytes");
+  } else if (wait_res == ENCODE_WAIT_CANCELLED) {
+    set_error(error, "MP4 encoding cancelled");
+  } else if (wait_res == ENCODE_WAIT_TIMEOUT) {
+    set_error(error, "MP4 encoding timed out");
   } else {
     set_error(error, "MP4 encoding failed");
   }
 
   unlink(path);
-  dispatch_release(fin);
-  dispatch_release(v_done);
+  [state release];
   dispatch_release(v_queue);
-  if (a_done) dispatch_release(a_done);
   if (a_queue) dispatch_release(a_queue);
   [a_in release];
   [adaptor release];
