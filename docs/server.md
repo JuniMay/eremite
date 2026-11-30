@@ -215,21 +215,25 @@ In the terminal UI, 4 Models: States deletes the chosen session's state from
 memory when `d` is pressed twice. The state is not saved on the SSD. A session
 that a request runs in keeps its state.
 
-Free memory means the free pages and the file cache above the pre-existing
-floor that macOS already held. That floor is the smallest file cache read since
-the server started, so pre-existing file cache stays respected until macOS
-drains or purges it, while file cache growing above the floor counts as
-available. On macOS unified memory, the server also holds released and idle
-headroom above `reserve` (and within `memory`) in a releasable guard pool of
-incompressible anonymous pages so OS file cache cannot grow into it. The guard
-pool grows in bounded 128 MiB slices paced by measured slice duration when idle
-so freeing a large KV cache or unloading a model does not stall the system. It
-yields chunks synchronously when physical allocations would cross `memory` or
-`reserve`, sheds the shortfall when another program pushes available memory
-below `reserve`, sheds proportionally when eremite's own pages compress under
-normal pressure, and empties immediately when macOS signals memory pressure. The
-memory view shows the pre-existing floor as file cache, the rest as reclaimable
-file cache, and active guard memory as guard pool.
+Free memory means the free pages and the file cache above the kept floor that
+macOS will not give up. That floor lowers whenever macOS drains file cache and
+rises to the observed file cache whenever a guard-pool chunk compresses active
+RAM, swaps pages, or runs short of free pages without reclaiming file cache,
+while reclaimable file cache growing above the floor counts as available. On
+macOS unified memory, the server also holds released and idle headroom above
+`reserve` (and within `memory`) in a releasable guard pool of incompressible
+anonymous pages so OS file cache cannot grow into it. The guard pool grows in
+bounded 128 MiB slices paced by measured slice duration when idle so freeing a
+large KV cache or unloading a model does not stall the system, and probes each
+64 MiB chunk against live counters—reverting immediately and raising the kept
+file-cache floor if the chunk compresses memory, swaps, or drains free pages
+without reclaiming file cache. It yields chunks synchronously when physical
+allocations would cross `memory` or `reserve`, sheds the shortfall when another
+program pushes available memory below `reserve`, sheds proportionally when
+eremite's own pages compress under normal pressure, and empties asynchronously
+via a macOS memory-pressure listener when macOS signals warning or critical
+pressure. The memory view shows the kept floor as file cache, the rest as
+reclaimable file cache, and active guard memory as guard pool.
 
 DeepSeek V4.1 Flash always enables lossless packed state rows (exact FP4 +
 scales in about 28% of BF16's bytes) and dependency-pruned prefills whenever

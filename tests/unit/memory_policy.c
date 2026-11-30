@@ -7,9 +7,9 @@
 #include <stdlib.h>
 
 // Tests the layered macOS platform memory policy and its integration with
-// Memory: strictly non-increasing pre-existing file-cache floor, counting
-// growing file cache as available, immediate guard-pool occupation of released
-// and idle headroom above reserve + hysteresis, synchronous release on
+// Memory: adaptive pre-existing file-cache floor, counting growing file cache
+// as available, per-chunk squeeze probing, immediate guard-pool occupation of
+// released and idle headroom above reserve + hysteresis, synchronous release on
 // memory_claim, and immediate yield under external memory growth, OS pressure
 // or process-local compression.
 
@@ -22,16 +22,27 @@ static constexpr uint64_t HYSTERESIS = 256ull << 20;
 static uint64_t sim_total = 128 * GIB;
 static uint64_t sim_free = 40 * GIB;
 static uint64_t sim_file = 12 * GIB;
+static uint64_t sim_compressor = 0;
 static uint64_t sim_compressions = 100;
 static uint64_t sim_swapouts = 5;
 static uint64_t sim_own_compressed = 0;
 static SystemMemoryPressure sim_pressure = SYSTEM_MEMORY_NORMAL;
 static uint64_t sim_alloc_calls = 0;
 static uint64_t sim_free_calls = 0;
+// When nonzero, sim_alloc_chunk models unreclaimable file-backed pages: free
+// pages drain and/or compression grows while sim_file stays fixed.
+static int sim_file_unreclaimable = 0;
+// When nonzero, sim_alloc_chunk models macOS evicting reclaimable file cache
+// directly to keep free pages steady.
+static int sim_reclaim_file_first = 0;
+static uint64_t sim_alloc_own_comp_bump = 0;
+static uint64_t sim_alloc_sys_comp_bump = 0;
+static uint64_t sim_alloc_swapout_bump = 0;
 
 static SystemMemoryCounters sim_read_counters(void) {
   return (SystemMemoryCounters){.free = sim_free,
                                 .file = sim_file,
+                                .compressor = sim_compressor,
                                 .swapouts = sim_swapouts,
                                 .compressions = sim_compressions,
                                 .total = sim_total};
@@ -47,13 +58,19 @@ static uint64_t sim_read_compressed(int peak) {
 // Simulates chunk allocation consuming free (or reclaimable file-cache) pages.
 static void *sim_alloc_chunk(size_t bytes) {
   sim_alloc_calls++;
-  if (sim_free >= bytes) {
+  if (sim_reclaim_file_first && !sim_file_unreclaimable && sim_file >= bytes) {
+    sim_file -= bytes;
+  } else if (sim_free >= bytes) {
     sim_free -= bytes;
   } else {
     uint64_t rem = bytes - sim_free;
     sim_free = 0;
-    sim_file = sim_file >= rem ? sim_file - rem : 0;
+    if (!sim_file_unreclaimable)
+      sim_file = sim_file >= rem ? sim_file - rem : 0;
   }
+  sim_own_compressed += sim_alloc_own_comp_bump;
+  sim_compressor += sim_alloc_sys_comp_bump;
+  sim_swapouts += sim_alloc_swapout_bump;
   return (void *)(uintptr_t)(0x1000 + sim_alloc_calls * 64);
 }
 
@@ -227,6 +244,77 @@ int main(void) {
   memory_release(&model_slot, 4 * GIB);
   memory_shrink(&model_slot);
   sim_free += 4 * GIB;
+
+  // Platform-level probe checks: per-chunk probing reverts and raises the
+  // file-cache floor on local compression, system compressor jump, or swap-out,
+  // refuses to fault under low free pages or saturated compressor, and still
+  // reclaims genuinely evictable file cache without raising the floor.
+  platform_memory_set_occupied(pm, 0, 0);
+  sim_free = 20 * GIB;
+  sim_file = 1 * GIB;
+  sim_compressor = 0;
+  sim_own_compressed = 0;
+  PlatformMemoryState ps = platform_memory_read(pm);
+  check(ps.file_cache_kept == 1 * GIB,
+        "platform floor lowers to 1 GiB before probe checks");
+  sim_free = 100 * MIB;
+  sim_file = 5 * GIB;
+  sim_file_unreclaimable = 1;
+  sim_alloc_own_comp_bump = 8 * MIB;
+  occ = platform_memory_set_occupied(pm, 2 * CHUNK, 2 * CHUNK);
+  ps = platform_memory_read(pm);
+  check(occ == 0 && sim_free >= 100 * MIB && ps.file_cache_kept == 5 * GIB,
+        "platform probe reverts local-compression squeeze and raises floor");
+  sim_alloc_own_comp_bump = 0;
+
+  sim_file = 1 * GIB;
+  platform_memory_read(pm);
+  sim_free = 100 * MIB;
+  sim_file = 5 * GIB;
+  sim_alloc_sys_comp_bump = 32 * MIB;
+  occ = platform_memory_set_occupied(pm, 2 * CHUNK, 2 * CHUNK);
+  ps = platform_memory_read(pm);
+  check(occ == 0 && ps.file_cache_kept == 5 * GIB,
+        "platform probe reverts system-compressor jump and raises floor");
+  sim_alloc_sys_comp_bump = 0;
+
+  sim_file = 1 * GIB;
+  platform_memory_read(pm);
+  sim_free = 100 * MIB;
+  sim_file = 5 * GIB;
+  sim_alloc_swapout_bump = 4;
+  occ = platform_memory_set_occupied(pm, 2 * CHUNK, 2 * CHUNK);
+  ps = platform_memory_read(pm);
+  check(occ == 0 && ps.file_cache_kept == 5 * GIB,
+        "platform probe reverts swap-out squeeze and raises floor");
+  sim_alloc_swapout_bump = 0;
+
+  sim_free = 16 * MIB;
+  sim_compressor = 0;
+  uint64_t allocs_before = sim_alloc_calls;
+  occ = platform_memory_set_occupied(pm, 2 * CHUNK, 2 * CHUNK);
+  check(occ == 0 && sim_alloc_calls == allocs_before,
+        "platform pre-chunk gate refuses to fault when free < chunk");
+
+  sim_free = 20 * GIB;
+  sim_compressor = 48 * GIB;
+  allocs_before = sim_alloc_calls;
+  occ = platform_memory_set_occupied(pm, 2 * CHUNK, 2 * CHUNK);
+  check(occ == 0 && sim_alloc_calls == allocs_before,
+        "platform pre-chunk gate refuses to fault when compressor >= 25% RAM");
+
+  sim_file_unreclaimable = 0;
+  sim_compressor = 0;
+  sim_free = 128 * MIB;
+  sim_file = 4 * GIB;
+  platform_memory_read(pm);
+  sim_file = 20 * GIB;
+  sim_reclaim_file_first = 1;
+  occ = platform_memory_set_occupied(pm, 4 * GIB, 4 * GIB);
+  ps = platform_memory_read(pm);
+  check(occ == 4 * GIB && sim_file == 16 * GIB && ps.file_cache_kept == 4 * GIB,
+        "platform probe reclaims evictable file cache without raising floor");
+  sim_reclaim_file_first = 0;
 
   platform_memory_free(pm);
   free(mem);
