@@ -90,11 +90,6 @@ static void committed_wait(void *number) {
   gpu_wait_until_finished(gpu, (uint64_t)(uintptr_t)number);
 }
 
-// Has command buffer completion signal target when number finishes.
-static void committed_notify(void *number, ThreadsEvent *target) {
-  gpu_notify_finished(gpu, (uint64_t)(uintptr_t)number, target);
-}
-
 // Waits for the GPU work that the running pass committed. Inside a pass, it
 // yields until that work has finished, so that the engine runs other passes
 // meanwhile. Outside passes, it waits for all GPU work.
@@ -106,7 +101,7 @@ static void model_sync(void) {
   if (last_committed)
     pass_wait(&(PassWait){committed_finished, committed_wait,
                           (void *)(uintptr_t)last_committed, PASS_WAIT_GPU,
-                          committed_notify});
+                          NULL});
   gpu_check_finished(gpu);
 }
 
@@ -126,19 +121,13 @@ static void signal_block(void *context) {
   gpu_wait_signal(wait->event, wait->value);
 }
 
-// Has the GPU shared event signal target when value is reached.
-static void signal_notify(void *context, ThreadsEvent *target) {
-  const SignalWait *wait = context;
-  gpu_event_notify(wait->event, wait->value, target);
-}
-
 // Waits until the GPU has signaled value on the running pass's event: inside a
 // pass, by yielding.
 static void model_wait_signal(uint64_t value) {
   SignalWait wait = {event, value};
   if (pass_current())
-    pass_wait(&(PassWait){signal_ready, signal_block, &wait, PASS_WAIT_GPU,
-                          signal_notify});
+    pass_wait(
+        &(PassWait){signal_ready, signal_block, &wait, PASS_WAIT_GPU, NULL});
   else
     signal_block(&wait);
 }
