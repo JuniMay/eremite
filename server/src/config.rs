@@ -11,6 +11,8 @@ use crate::ui::terminal::ThemeChoice;
 /// The most tokens that a context holds. A model also takes at most its own
 /// context.
 const MAX_CONTEXT_TOKENS: i32 = 1 << 20;
+/// Default token spacing between periodic interval snapshots when enabled.
+const DEFAULT_SNAPSHOT_INTERVAL: usize = 8192;
 /// The fewest decoder tokens that a bounded replay (ced) computes again.
 /// The reason for this value is unknown.
 const MIN_CED_TOKENS: i32 = 128;
@@ -53,6 +55,12 @@ pub struct ModelConfig {
     pub idle_unload: Option<f64>,
     /// The most states of the model that the state cache keeps.
     pub max_cached_states: usize,
+    /// Whether the model takes a prompt-end snapshot after every prefill;
+    /// None: the server-wide setting.
+    pub snapshot_prefill: Option<bool>,
+    /// Positions between periodic interval snapshots, or None inside Some for
+    /// off; outer None: the server-wide setting.
+    pub snapshot_interval: Option<Option<usize>>,
     /// An image model's output width and height for text-to-image requests
     /// whose size is auto; None: the model's own default.
     pub default_size: Option<(i32, i32)>,
@@ -61,13 +69,15 @@ pub struct ModelConfig {
 }
 
 /// The keys of a model's entry that only a model that generates text takes.
-const GENERATING_KEYS: [&str; 7] = [
+const GENERATING_KEYS: [&str; 9] = [
     "experts",
     "ced",
     "fp8_kv",
     "draft",
     "lookup",
     "max_cached_states",
+    "snapshot_prefill",
+    "snapshot_interval",
     "state_tag",
 ];
 
@@ -177,6 +187,8 @@ impl ModelConfig {
             },
             idle_unload: None,
             max_cached_states: 256,
+            snapshot_prefill: None,
+            snapshot_interval: None,
             default_size: None,
             keys: Vec::new(),
         }
@@ -382,7 +394,6 @@ impl ModelConfig {
             | "state_disk"
             | "state_disk_tokens"
             | "max_waiting_requests"
-            | "snapshot_interval"
             | "state_dir"
             | "search_dir"
             | "video_dir"
@@ -406,6 +417,8 @@ impl ModelConfig {
                     .ok_or(format!("max_cached_states takes 1 to {MAX_COUNT} states"))?
                     as usize
             }
+            "snapshot_prefill" => self.snapshot_prefill = Some(switch()?),
+            "snapshot_interval" => self.snapshot_interval = Some(read_snapshot_interval(value)?),
             _ => return Err(format!("no option {name}")),
         }
         Ok(())
@@ -642,6 +655,21 @@ fn read_idle_seconds(value: &Value) -> Result<f64, String> {
         ))
 }
 
+/// Reads the positions between periodic interval snapshots: "off" for none, or
+/// 1 to MAX_CONTEXT_TOKENS positions.
+fn read_snapshot_interval(value: &Value) -> Result<Option<usize>, String> {
+    if value.as_str() == Some("off") {
+        return Ok(None);
+    }
+    value
+        .as_u64()
+        .filter(|positions| (1..=MAX_CONTEXT_TOKENS as u64).contains(positions))
+        .map(|positions| Some(positions as usize))
+        .ok_or(format!(
+            "snapshot_interval takes off or 1 to {MAX_CONTEXT_TOKENS} positions"
+        ))
+}
+
 /// The server-wide budgets and limits. The engine's memory policy keeps its
 /// defaults. Settings that can slow the server stay out of the configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -669,9 +697,12 @@ pub struct Budgets {
     /// The most requests that wait for one model. Another request then gets
     /// HTTP 429, too many requests.
     pub max_waiting_requests: usize,
-    /// For a model that resumes only from snapshots, a prompt prefilled in
-    /// several calls takes a snapshot at every multiple of this many positions.
-    pub snapshot_interval: usize,
+    /// Whether a text model takes a prompt-end snapshot after every prefill. A
+    /// model's own snapshot_prefill setting overrides it.
+    pub snapshot_prefill: bool,
+    /// Positions between periodic interval snapshots, or None when disabled. A
+    /// model's own snapshot_interval setting overrides it.
+    pub snapshot_interval: Option<usize>,
 }
 
 impl Default for Budgets {
@@ -685,7 +716,8 @@ impl Default for Budgets {
             state_disk_gb: 32.0,
             state_disk_tokens: 8192,
             max_waiting_requests: 16,
-            snapshot_interval: 2048,
+            snapshot_prefill: false,
+            snapshot_interval: Some(DEFAULT_SNAPSHOT_INTERVAL),
         }
     }
 }
@@ -696,6 +728,16 @@ impl Budgets {
     pub fn set(&mut self, name: &str, value: &Value) -> Result<(), String> {
         if name == "idle_unload" {
             self.idle_unload_s = read_idle_seconds(value)?;
+            return Ok(());
+        }
+        if name == "snapshot_prefill" {
+            self.snapshot_prefill = value
+                .as_bool()
+                .ok_or("snapshot_prefill takes true or false")?;
+            return Ok(());
+        }
+        if name == "snapshot_interval" {
+            self.snapshot_interval = read_snapshot_interval(value)?;
             return Ok(());
         }
         let number = value
@@ -748,14 +790,6 @@ impl Budgets {
             "max_waiting_requests" => {
                 return Err(format!(
                     "max_waiting_requests takes 1 to {MAX_COUNT} requests"
-                ));
-            }
-            "snapshot_interval" if is_count(MAX_CONTEXT_TOKENS as f64) => {
-                self.snapshot_interval = number as usize
-            }
-            "snapshot_interval" => {
-                return Err(format!(
-                    "snapshot_interval takes 1 to {MAX_CONTEXT_TOKENS} positions"
                 ));
             }
             _ => return Err(format!("no server budget {name}")),
@@ -849,6 +883,7 @@ pub fn parse(root: &Value) -> Result<Config, String> {
             "state_disk",
             "state_disk_tokens",
             "max_waiting_requests",
+            "snapshot_prefill",
             "snapshot_interval",
             "state_dir",
             "search_dir",
@@ -886,6 +921,7 @@ pub fn parse(root: &Value) -> Result<Config, String> {
         "state_disk",
         "state_disk_tokens",
         "max_waiting_requests",
+        "snapshot_prefill",
         "snapshot_interval",
         "idle_unload",
     ] {
@@ -1271,23 +1307,41 @@ mod tests {
     fn the_queue_is_server_wide_and_each_model_counts_its_own_states() {
         let defaults = Budgets::default();
         assert_eq!(
-            (defaults.max_waiting_requests, defaults.snapshot_interval),
-            (16, 2048)
+            (
+                defaults.max_waiting_requests,
+                defaults.snapshot_prefill,
+                defaults.snapshot_interval
+            ),
+            (16, false, Some(8192))
         );
-        let config = parse(&json!({"max_waiting_requests": 8, "snapshot_interval": 512,
-                                   "models": [{"model": "/m", "max_cached_states": 64}]}))
+        let config = parse(&json!({"max_waiting_requests": 8, "snapshot_prefill": true,
+                                   "snapshot_interval": 512,
+                                   "models": [{"model": "/m", "max_cached_states": 64,
+                                               "snapshot_prefill": false,
+                                               "snapshot_interval": "off"}]}))
         .unwrap();
         assert_eq!(
             (
                 config.budgets.max_waiting_requests,
+                config.budgets.snapshot_prefill,
                 config.budgets.snapshot_interval,
-                config.models[0].max_cached_states
+                config.models[0].max_cached_states,
+                config.models[0].snapshot_prefill,
+                config.models[0].snapshot_interval,
             ),
-            (8, 512, 64)
+            (8, true, Some(512), 64, Some(false), Some(None))
         );
+        let off = parse(&json!({"snapshot_interval": "off",
+                                "models": [{"model": "/m", "snapshot_interval": 4096}]}))
+        .unwrap();
+        assert_eq!(off.budgets.snapshot_interval, None);
+        assert_eq!(off.models[0].snapshot_interval, Some(Some(4096)));
         for (name, value) in [
             ("max_waiting_requests", json!(0)),
+            ("snapshot_prefill", json!(1)),
+            ("snapshot_interval", json!(0)),
             ("snapshot_interval", json!(-1)),
+            ("snapshot_interval", json!("never")),
         ] {
             let mut root = json!({"models": [{"model": "/m"}]});
             root[name] = value;
@@ -1296,6 +1350,14 @@ mod tests {
         for bad in [json!(0), json!(1.5)] {
             let entry = json!({"models": [{"model": "/m", "max_cached_states": bad}]});
             assert!(parse(&entry).is_err(), "max_cached_states {bad}");
+        }
+        for (name, bad) in [
+            ("snapshot_prefill", json!("on")),
+            ("snapshot_interval", json!(0)),
+            ("snapshot_interval", json!("every")),
+        ] {
+            let entry = json!({"models": [{"model": "/m", name: bad}]});
+            assert!(parse(&entry).is_err(), "{name} {bad}");
         }
         let root = json!({"max_cached_states": 64, "models": [{"model": "/m"}]});
         assert!(parse(&root).is_err(), "a model's setting");
@@ -1452,7 +1514,8 @@ mod tests {
         let values = json!({
             "id": "a", "ctx": 4096, "memory": 1, "idle_unload": 10,
             "experts": "/m/experts.gguf", "ced": 4096, "fp8_kv": true, "draft": 1,
-            "lookup": 4, "max_cached_states": 8, "text_encoder": "/m/encoder",
+            "lookup": 4, "max_cached_states": 8, "snapshot_prefill": true,
+            "snapshot_interval": 4096, "text_encoder": "/m/encoder",
             "dit": "/m/dit", "vae": "/m/vae", "default_size": "512x512",
             "audio_vae": "/m/audio", "lora": "/m/lora", "lora_strength": 1.0,
             "steps": 10, "shift_video": 1.0, "shift_audio": 1.0, "variant": "fl2va"
@@ -1520,8 +1583,8 @@ mod tests {
             let value = match key {
                 "experts" => json!("/m/experts.gguf"),
                 "state_tag" => json!("deepseek-v4.1-flash"),
-                "fp8_kv" => json!(false),
-                "ced" | "lookup" => json!("off"),
+                "fp8_kv" | "snapshot_prefill" => json!(false),
+                "ced" | "lookup" | "snapshot_interval" => json!("off"),
                 _ => json!(1),
             };
             let error = fit(json!({"model": "/m/d1", key: value})).unwrap_err();

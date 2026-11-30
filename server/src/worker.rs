@@ -399,6 +399,10 @@ pub struct ModelSettings {
     pub idle_unload: f64,
     /// The most states of the model that the state cache keeps.
     pub max_cached_states: usize,
+    /// Whether the model takes a prompt-end snapshot after every prefill.
+    pub snapshot_prefill: bool,
+    /// Positions between periodic interval snapshots, or None when disabled.
+    pub snapshot_interval: Option<usize>,
     /// The output width and height of a text-to-image request whose size is
     /// auto: the settings' default_size, or else the image model's own. None
     /// for a model that generates no images.
@@ -2046,9 +2050,6 @@ struct States {
     /// States that the stop cut short in a prefill or a decoding pass. Their
     /// rows are not saved.
     cut_short: HashSet<state_cache::StateId>,
-    /// For a model that resumes only from snapshots, a prefill takes a snapshot
-    /// at every multiple of this many positions.
-    snapshot_interval: usize,
     /// Each model's order of its sessions, as the status listed them last.
     session_orders: Vec<SessionOrder>,
 }
@@ -2056,15 +2057,13 @@ struct States {
 impl States {
     /// Creates the states of all models: an empty state cache with each
     /// model's `limits`, by the model's index, without a store.
-    /// `snapshot_interval` is the prefills' snapshot interval.
-    fn new(limits: Vec<ModelLimits>, snapshot_interval: usize) -> Self {
+    fn new(limits: Vec<ModelLimits>) -> Self {
         let session_orders = limits.iter().map(|_| SessionOrder::default()).collect();
         Self {
             cache: Cache::new(limits),
             handles: HashMap::new(),
             store: None,
             cut_short: HashSet::new(),
-            snapshot_interval,
             session_orders,
         }
     }
@@ -2626,6 +2625,73 @@ fn find_session_tokens(cache: &Cache, model_index: usize, number: u64) -> Option
     })
 }
 
+/// Returns the branch capture position for `plan` when prompt-end snapshotting
+/// is enabled, or None when prompt-end snapshotting is disabled.
+fn plan_capture_position(
+    plan: &Plan,
+    prompt_tokens: usize,
+    snapshot_prefill: bool,
+) -> Option<usize> {
+    snapshot_prefill
+        .then(|| plan.find_branch_snapshot_pos(prompt_tokens))
+        .flatten()
+}
+
+/// Returns the end position of the next prefill call starting at
+/// `next_position` toward `prompt_tokens`, stopping early at `prefill_rows`,
+/// at the next `snapshot_interval` multiple, or at `capture_position` when a
+/// model prefills in several calls.
+fn plan_prefill_call_end(
+    next_position: usize,
+    prompt_tokens: usize,
+    prefill_rows: Option<usize>,
+    snapshot_interval: Option<usize>,
+    capture_position: Option<usize>,
+) -> usize {
+    let mut end = match prefill_rows {
+        None => prompt_tokens,
+        Some(max_rows) => (next_position + max_rows).min(prompt_tokens),
+    };
+    if let Some(interval) = snapshot_interval {
+        end = end.min((next_position / interval + 1) * interval);
+    }
+    if prefill_rows.is_some()
+        && let Some(at) = capture_position
+        && next_position < at
+        && at < end
+    {
+        end = at;
+    }
+    end
+}
+
+/// Returns the capture position passed into a single prefill engine call
+/// covering `next_position..end` (`replays` starts with an engine replay at
+/// `next_position`). When the call ends right at `capture_position`, the worker
+/// takes the snapshot after the call finishes instead.
+fn plan_prefill_call_capture(
+    next_position: usize,
+    end: usize,
+    replays: bool,
+    prefill_rows: Option<usize>,
+    capture_position: Option<usize>,
+) -> Option<usize> {
+    capture_position.filter(|&at| {
+        prefill_rows.is_none()
+            && ((replays && at == next_position) || (next_position < at && at < end))
+    })
+}
+
+/// Returns whether advancing a state from `prev_pos` to `pos` crossed a
+/// multiple of `snapshot_interval`.
+fn crossed_snapshot_interval(
+    prev_pos: usize,
+    pos: usize,
+    snapshot_interval: Option<usize>,
+) -> bool {
+    snapshot_interval.is_some_and(|interval| pos > prev_pos && pos / interval > prev_pos / interval)
+}
+
 /// Guard-pool growth limit per maintenance slice (128 MiB, two 64 MiB chunks):
 /// short enough to avoid stalling macOS VM or active decoding while still
 /// occupying freed headroom quickly when paced during idle periods.
@@ -2744,7 +2810,7 @@ impl Worker {
                 states: worker_model.settings.max_cached_states,
             })
             .collect();
-        let mut states = States::new(limits, shared.budgets.snapshot_interval);
+        let mut states = States::new(limits);
         for worker_model in &models {
             worker_model.update_state_room(&mut states);
         }
@@ -3737,13 +3803,17 @@ impl WorkerModel {
             } => self.model.snapshot_bytes(true),
             _ => 0,
         };
-        growth
-            + loaded_snapshot
-            + plan.count_snapshot_bytes(
-                prompt_tokens,
+        let (branch_bytes, prompt_end_bytes) = if self.settings.snapshot_prefill {
+            (
                 self.model.snapshot_bytes(false),
                 self.model.snapshot_bytes(true),
             )
+        } else {
+            (0, 0)
+        };
+        growth
+            + loaded_snapshot
+            + plan.count_snapshot_bytes(prompt_tokens, branch_bytes, prompt_end_bytes)
     }
 
     /// Sets the model's byte limit in the state cache to its state room: the
@@ -4160,7 +4230,8 @@ impl WorkerModel {
             return refuse(job, &message);
         };
         let origin = states.cache.find_origin(&plan, prompt_tokens);
-        let capture_position = plan.find_branch_snapshot_pos(prompt_tokens);
+        let capture_position =
+            plan_capture_position(&plan, prompt_tokens, self.settings.snapshot_prefill);
         // Pin the saved state that the plan reads, and note its version. The
         // saves that the eviction below makes then leave it unchanged.
         let planned = match plan {
@@ -4354,7 +4425,7 @@ impl WorkerModel {
             );
         }
         let mut reserved = Vec::new();
-        if reused_tokens < prompt_tokens {
+        if self.settings.snapshot_prefill && reused_tokens < prompt_tokens {
             reserved.push(Snapshot {
                 pos: prompt_tokens,
                 kind: SnapshotKind::PromptEnd,
@@ -4504,6 +4575,13 @@ impl WorkerModel {
                 PrefillInfo::default(),
                 states,
             );
+            if matches!(plan, Plan::Load { .. }) && !self.settings.snapshot_prefill {
+                if let Some(entry) = states.cache.entries.get_mut(&state_id) {
+                    entry.snapshots.retain(|kept| kept.pos != prompt_tokens);
+                }
+                states.free_snapshot(state_id, prompt_tokens);
+                states.publish_states(shared);
+            }
         }
         self.generations.push(generation);
     }
@@ -4527,15 +4605,10 @@ impl WorkerModel {
 
     /// Starts a prefill call for request `i` if it is still prefilling with no
     /// call running. A request that must run alone waits while another prefill
-    /// call runs. A model that prefills a whole prompt in one call gets the
-    /// rest of the prompt. Otherwise the call takes at most the model's prefill
-    /// rows. Such a call also ends at the capture position. For a model that
-    /// resumes only from snapshots, it also ends at the next multiple of the
-    /// snapshot interval. Such a model takes a snapshot there, while the state
-    /// cache has room. A later prompt may share a long prefix with this prompt
-    /// but part from it before its end. That prompt then resumes from the last
-    /// snapshot before the point where they part. It computes the positions
-    /// after that snapshot again.
+    /// call runs. The call ends at the prompt's end, at `prefill_rows`, at the
+    /// next multiple of the model's `snapshot_interval` when interval
+    /// snapshotting is enabled, or at the capture position for multi-call
+    /// prefills.
     fn start_prefill_call(&mut self, i: usize, states: &mut States) {
         let generation = &self.generations[i];
         let Some(prefill) = generation.prefill.as_ref() else {
@@ -4551,9 +4624,6 @@ impl WorkerModel {
             return;
         }
         let prefill_rows = self.model.prefill_rows();
-        // Any position tells whether the model rebuilds its rolling rows from
-        // the rows it keeps.
-        let can_replay = self.model.replay_rows(1).is_some();
         let (state_id, prompt_tokens) = (
             self.generations[i].state_id,
             self.generations[i].prompt_tokens,
@@ -4561,24 +4631,13 @@ impl WorkerModel {
         let engine_state = states.handles[&state_id].engine_state;
         let prefill = self.generations[i].prefill.as_ref().expect("a prefill");
         let (next_position, capture_position) = (prefill.next_position, prefill.capture_position);
-        let end = match prefill_rows {
-            None => prompt_tokens,
-            Some(max_rows) => {
-                let mut end = (next_position + max_rows).min(prompt_tokens);
-                if !can_replay {
-                    // The next multiple of the snapshot interval.
-                    let interval = states.snapshot_interval;
-                    end = end.min((next_position / interval + 1) * interval);
-                }
-                if let Some(at) = capture_position
-                    && next_position < at
-                    && at < end
-                {
-                    end = at;
-                }
-                end
-            }
-        };
+        let end = plan_prefill_call_end(
+            next_position,
+            prompt_tokens,
+            prefill_rows,
+            self.settings.snapshot_interval,
+            capture_position,
+        );
         if self.generations[i]
             .job
             .flags
@@ -4589,13 +4648,8 @@ impl WorkerModel {
             return;
         }
         let replays = prefill.replays && next_position == self.generations[i].reused_tokens;
-        // In one call, the engine takes the capture snapshot during the
-        // prefill. In several calls, the worker takes it where a call ends.
-        let call_capture = if prefill_rows.is_none() {
-            capture_position
-        } else {
-            None
-        };
+        let call_capture =
+            plan_prefill_call_capture(next_position, end, replays, prefill_rows, capture_position);
         let stream = self
             .idle_prefill_streams
             .pop()
@@ -4621,6 +4675,64 @@ impl WorkerModel {
         });
     }
 
+    /// Takes a branch snapshot at `pos` with `stale_rows` when the cache has
+    /// room, evicting spare snapshots or idle states if needed. `reserved`
+    /// skips the room check because the request already reserved the snapshot.
+    fn take_branch_snapshot(
+        &self,
+        shared: &Shared,
+        states: &mut States,
+        state_id: state_cache::StateId,
+        pos: usize,
+        stale_rows: usize,
+        reserved: bool,
+    ) {
+        if states.cache.find_snapshot(state_id, pos).is_some() {
+            return;
+        }
+        let bytes = self.model.snapshot_bytes(false);
+        let fits = reserved
+            || states
+                .cache
+                .find_eviction(self.model_index, bytes, false, &[state_id])
+                .is_some_and(|eviction| {
+                    let evicted = states.cache.evict(&eviction);
+                    states.free_evicted(shared, evicted);
+                    true
+                });
+        if fits {
+            let engine_state = states.handles[&state_id].engine_state;
+            let snapshot = self.model.snapshot_take(engine_state, pos, None);
+            states.insert_snapshot(state_id, pos, snapshot);
+            states.cache.add_snapshot(
+                state_id,
+                Snapshot {
+                    pos,
+                    kind: SnapshotKind::Branch,
+                    bytes,
+                    stale_rows,
+                },
+            );
+        }
+    }
+
+    /// Takes a periodic interval branch snapshot at `pos` when advancing from
+    /// `prev_pos` crossed `snapshot_interval` and the cache has room.
+    fn maybe_take_interval_snapshot(
+        &self,
+        shared: &Shared,
+        states: &mut States,
+        state_id: state_cache::StateId,
+        prev_pos: usize,
+        pos: usize,
+    ) {
+        if !crossed_snapshot_interval(prev_pos, pos, self.settings.snapshot_interval) {
+            return;
+        }
+        let stale_rows = states.cache.entries[&state_id].stale_rows;
+        self.take_branch_snapshot(shared, states, state_id, pos, stale_rows, false);
+    }
+
     /// Finishes a prefill call that ended. It keeps the request's new
     /// snapshots. At the prompt's end, the request starts decoding.
     fn finish_prefill_call(
@@ -4634,10 +4746,6 @@ impl WorkerModel {
     ) {
         let i = self.find_generation_index(request_id);
         self.generations[i].in_call = false;
-        let prefill_rows = self.model.prefill_rows();
-        // Any position tells whether the model rebuilds its rolling rows from
-        // the rows it keeps.
-        let can_replay = self.model.replay_rows(1).is_some();
         let (state_id, prompt_tokens) = (
             self.generations[i].state_id,
             self.generations[i].prompt_tokens,
@@ -4697,38 +4805,16 @@ impl WorkerModel {
             );
         }
         let last = end == prompt_tokens;
-        if prefill_rows.is_some() && !last {
-            let at_interval = !can_replay
-                && end.is_multiple_of(states.snapshot_interval)
-                && states.cache.find_snapshot(state_id, end).is_none();
-            if capture_position == Some(end) || at_interval {
-                let bytes = self.model.snapshot_bytes(false);
-                let fits = capture_position == Some(end)
-                    || states
-                        .cache
-                        .find_eviction(self.model_index, bytes, false, &[state_id])
-                        .is_some_and(|eviction| {
-                            let evicted = states.cache.evict(&eviction);
-                            states.free_evicted(shared, evicted);
-                            true
-                        });
-                if fits {
-                    let snapshot = self.model.snapshot_take(engine_state, end, None);
-                    states.insert_snapshot(state_id, end, snapshot);
-                    let stale = state_cache::count_stale_rows_at(origin, end);
-                    states.cache.add_snapshot(
-                        state_id,
-                        Snapshot {
-                            pos: end,
-                            kind: SnapshotKind::Branch,
-                            bytes,
-                            stale_rows: stale,
-                        },
-                    );
-                }
-            }
-        }
+        let at_interval = self
+            .settings
+            .snapshot_interval
+            .is_some_and(|interval| end.is_multiple_of(interval));
         if !last {
+            let at_capture = capture_position == Some(end);
+            if at_capture || at_interval {
+                let stale = state_cache::count_stale_rows_at(origin, end);
+                self.take_branch_snapshot(shared, states, state_id, end, stale, at_capture);
+            }
             self.generations[i]
                 .prefill
                 .as_mut()
@@ -4737,20 +4823,25 @@ impl WorkerModel {
             self.idle_prefill_streams.push(stream);
             return;
         }
-        let snapshot = self
-            .model
-            .snapshot_take(engine_state, prompt_tokens, Some(logits));
-        states.insert_snapshot(state_id, prompt_tokens, snapshot);
-        let stale = state_cache::count_stale_rows_at(origin, prompt_tokens);
-        states.cache.add_snapshot(
-            state_id,
-            Snapshot {
-                pos: prompt_tokens,
-                kind: SnapshotKind::PromptEnd,
-                bytes: self.model.snapshot_bytes(true),
-                stale_rows: stale,
-            },
-        );
+        if self.settings.snapshot_prefill {
+            let snapshot = self
+                .model
+                .snapshot_take(engine_state, prompt_tokens, Some(logits));
+            states.insert_snapshot(state_id, prompt_tokens, snapshot);
+            let stale = state_cache::count_stale_rows_at(origin, prompt_tokens);
+            states.cache.add_snapshot(
+                state_id,
+                Snapshot {
+                    pos: prompt_tokens,
+                    kind: SnapshotKind::PromptEnd,
+                    bytes: self.model.snapshot_bytes(true),
+                    stale_rows: stale,
+                },
+            );
+        } else if at_interval {
+            let stale = state_cache::count_stale_rows_at(origin, prompt_tokens);
+            self.take_branch_snapshot(shared, states, state_id, prompt_tokens, stale, false);
+        }
         let mut generation = self.generations.remove(i);
         self.start_decoding(shared, &mut generation, logits, info, states);
         self.generations.insert(i, generation);
@@ -4771,12 +4862,12 @@ impl WorkerModel {
             Call::DecodeRows {
                 request_ids,
                 tokens,
-            } => self.finish_decode_rows_call(stream, request_ids, tokens, states),
+            } => self.finish_decode_rows_call(stream, request_ids, tokens, shared, states),
             Call::Verify {
                 request_id,
                 rows,
                 proposed_count,
-            } => self.finish_verify_call(stream, request_id, rows, proposed_count, states),
+            } => self.finish_verify_call(stream, request_id, rows, proposed_count, shared, states),
             Call::Decide { request_id } => self.finish_decide_call(stream, request_id),
             Call::GenerateImage { request_id } => self.finish_image_call(stream, request_id),
             Call::GenerateVideo { request_id } => self.finish_video_call(stream, request_id),
@@ -4986,35 +5077,16 @@ impl WorkerModel {
             }
             self.end_prefill_early(&mut generation, states);
         }
-        // Take a snapshot at the generation's end when the cache keeps it. A
-        // later fork there resumes from it.
-        let stale = states.cache.entries[&generation.state_id].stale_rows;
-        let end_snapshot = states
-            .cache
-            .find_snapshot(generation.state_id, generation.pos)
-            .is_none()
-            .then(|| Snapshot {
-                pos: generation.pos,
-                kind: SnapshotKind::GenerationEnd,
-                bytes: self.model.snapshot_bytes(false),
-                stale_rows: stale,
-            });
-        let (take, evicted) = states.cache.finish_request(
+        // Do not take an eager GenerationEnd snapshot: an idle state's live
+        // rolling rings already serve InPlace continuations and SSD saves.
+        let (_, evicted) = states.cache.finish_request(
             generation.state_id,
             self.model.state_bytes(
                 Some(states.handles[&generation.state_id].engine_state),
                 generation.pos,
             ),
-            end_snapshot,
+            None,
         );
-        if take {
-            let snapshot = self.model.snapshot_take(
-                states.handles[&generation.state_id].engine_state,
-                generation.pos,
-                None,
-            );
-            states.insert_snapshot(generation.state_id, generation.pos, snapshot);
-        }
         states.free_evicted(shared, evicted);
         states
             .handles
@@ -5333,6 +5405,7 @@ impl WorkerModel {
         stream: Stream,
         request_ids: Vec<u64>,
         tokens: Vec<i32>,
+        shared: &Shared,
         states: &mut States,
     ) {
         let indices: Vec<usize> = request_ids
@@ -5367,8 +5440,10 @@ impl WorkerModel {
         let vocab = self.model.vocab_size();
         let model = self.model.clone();
         let think_end = self.think_end_token;
+        let mut advanced = Vec::with_capacity(indices.len());
         for (row, &i) in indices.iter().enumerate() {
             let generation = &mut self.generations[i];
+            let prev_pos = generation.pos;
             Self::keep_token(
                 &model,
                 &mut states.cache,
@@ -5376,10 +5451,14 @@ impl WorkerModel {
                 tokens[row],
                 think_end,
             );
+            advanced.push((generation.state_id, prev_pos, generation.pos));
             // Safety: the call returns one row of logits for each state. Each
             // row holds vocab_size floats.
             generation.next_token =
                 model.sample(unsafe { logits.row(row, vocab) }, &mut generation.sampler);
+        }
+        for (state_id, prev_pos, pos) in advanced {
+            self.maybe_take_interval_snapshot(shared, states, state_id, prev_pos, pos);
         }
         for (row, &i) in indices.iter().enumerate() {
             self.keep_routes(i, row);
@@ -5439,6 +5518,7 @@ impl WorkerModel {
         request_id: u64,
         rows: Vec<i32>,
         proposed_count: usize,
+        shared: &Shared,
         states: &mut States,
     ) {
         let index = self.find_generation_index(request_id);
@@ -5454,35 +5534,40 @@ impl WorkerModel {
         self.idle_decode_streams.push(stream);
         let model = self.model.clone();
         let think_end = self.think_end_token;
-        let generation = &mut self.generations[index];
-        generation.draft_passes += 1;
-        generation.drafts_accepted += accepted;
-        if let (Some((started_at, draft_count)), Some(draft_choice)) =
-            (timed_pass, generation.draft_choice.as_mut())
-        {
-            draft_choice.record_pass(draft_count, accepted, started_at.elapsed().as_secs_f64());
-        }
-        if proposed_count > 0
-            && let Some(lookup) = generation.lookup.as_mut()
-        {
-            // The drafts offered: every row but the token's.
-            lookup.record_verification(rows.len() - 1, accepted);
-            generation.lookup_accepted += accepted;
-        }
-        let mut kept = 0;
-        for &token in &rows[..=accepted] {
-            if generation.reached_stop_token {
-                break;
+        let (state_id, prev_pos, new_pos) = {
+            let generation = &mut self.generations[index];
+            let prev_pos = generation.pos;
+            generation.draft_passes += 1;
+            generation.drafts_accepted += accepted;
+            if let (Some((started_at, draft_count)), Some(draft_choice)) =
+                (timed_pass, generation.draft_choice.as_mut())
+            {
+                draft_choice.record_pass(draft_count, accepted, started_at.elapsed().as_secs_f64());
             }
-            Self::keep_token(&model, &mut states.cache, generation, token, think_end);
-            kept += 1;
-        }
-        // The pass's rows after the kept tokens took places in the state's
-        // rings. The cache counts them as stale.
-        states
-            .cache
-            .record_rejected_rows(generation.state_id, rows.len() - kept);
-        generation.next_token = next;
+            if proposed_count > 0
+                && let Some(lookup) = generation.lookup.as_mut()
+            {
+                // The drafts offered: every row but the token's.
+                lookup.record_verification(rows.len() - 1, accepted);
+                generation.lookup_accepted += accepted;
+            }
+            let mut kept = 0;
+            for &token in &rows[..=accepted] {
+                if generation.reached_stop_token {
+                    break;
+                }
+                Self::keep_token(&model, &mut states.cache, generation, token, think_end);
+                kept += 1;
+            }
+            // The pass's rows after the kept tokens took places in the state's
+            // rings. The cache counts them as stale.
+            states
+                .cache
+                .record_rejected_rows(generation.state_id, rows.len() - kept);
+            generation.next_token = next;
+            (generation.state_id, prev_pos, generation.pos)
+        };
+        self.maybe_take_interval_snapshot(shared, states, state_id, prev_pos, new_pos);
         // Row 0 is the request's own token.
         self.keep_routes(index, 0);
     }
@@ -6815,8 +6900,7 @@ mod tests {
             bytes: 1 << 30,
             states: 8,
         };
-        // The test takes no snapshots, so any snapshot interval works.
-        let mut states = States::new(vec![limits; 2], 1);
+        let mut states = States::new(vec![limits; 2]);
         // One idle state of 3 tokens and 512 MiB, without engine handles.
         let idle = states.cache.add_state(0, 0);
         states.cache.entries.get_mut(&idle).unwrap().tokens = vec![4, 5, 6];
@@ -6849,8 +6933,7 @@ mod tests {
             bytes: 1 << 30,
             states: 8,
         };
-        // The test takes no snapshots, so any snapshot interval works.
-        let mut states = States::new(vec![limits; 2], 1);
+        let mut states = States::new(vec![limits; 2]);
         let dir =
             std::env::temp_dir().join(format!("eremite-worker-delete-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6903,8 +6986,7 @@ mod tests {
             bytes: 1 << 30,
             states: 8,
         };
-        // The test takes no snapshots, so any snapshot interval works.
-        let mut states = States::new(vec![limits; 2], 1);
+        let mut states = States::new(vec![limits; 2]);
         // One idle state of 1,000 tokens, without engine handles.
         let idle = states.cache.add_state(0, 0);
         states.cache.entries.get_mut(&idle).unwrap().tokens = (0..1000).collect();
@@ -6980,5 +7062,85 @@ mod tests {
         let t3 = t2 + Duration::from_secs(1);
         pacer.request_refill(t3);
         assert_eq!(pacer.wait_until_next_step(t3), Some(Duration::ZERO));
+    }
+
+    /// Snapshot policy helpers implement OFF, interval-only, prefill-only, and
+    /// combined modes across both prefill splitting and multi-turn decode
+    /// growth.
+    #[test]
+    fn snapshot_policy_plans_prefill_splits_captures_and_decode_intervals() {
+        let replay = Plan::Replay {
+            source: 1,
+            from: 5000,
+        };
+        let snapshot_fork = Plan::Snapshot {
+            source: 1,
+            snapshot_pos: 4096,
+            from: 4096,
+            branch_point: 6000,
+        };
+
+        // Branch capture follows snapshot_prefill only.
+        assert_eq!(plan_capture_position(&replay, 10000, false), None);
+        assert_eq!(plan_capture_position(&snapshot_fork, 10000, false), None);
+        assert_eq!(plan_capture_position(&replay, 10000, true), Some(5000));
+        assert_eq!(
+            plan_capture_position(&snapshot_fork, 10000, true),
+            Some(6000)
+        );
+
+        // OFF (no interval) keeps the whole prompt in one prefill call.
+        assert_eq!(plan_prefill_call_end(0, 20000, None, None, None), 20000);
+        // Interval = 8192 splits long prefills at deterministic 8192 multiples.
+        assert_eq!(
+            plan_prefill_call_end(0, 20000, None, Some(8192), None),
+            8192
+        );
+        assert_eq!(
+            plan_prefill_call_end(8192, 20000, None, Some(8192), None),
+            16384
+        );
+        assert_eq!(
+            plan_prefill_call_end(16384, 20000, None, Some(8192), None),
+            20000
+        );
+        // A short continuation crossing 8192 splits right at 8192.
+        assert_eq!(
+            plan_prefill_call_end(8000, 8300, None, Some(8192), None),
+            8192
+        );
+
+        // Engine-side capture only runs when strictly inside (next, end) or at
+        // next_position on a replay call; captures coinciding with `end` wait
+        // for finish_prefill_call instead.
+        assert_eq!(
+            plan_prefill_call_capture(5000, 8192, true, None, Some(5000)),
+            Some(5000)
+        );
+        assert_eq!(
+            plan_prefill_call_capture(5000, 8192, false, None, Some(5000)),
+            None
+        );
+        assert_eq!(
+            plan_prefill_call_capture(4096, 8192, false, None, Some(6000)),
+            Some(6000)
+        );
+        assert_eq!(
+            plan_prefill_call_capture(4096, 8192, false, None, Some(8192)),
+            None
+        );
+        assert_eq!(
+            plan_prefill_call_capture(4096, 8192, false, None, Some(10000)),
+            None
+        );
+
+        // Decoding crosses an interval on single-token steps and multi-token
+        // verify jumps, and never crosses when interval is None.
+        assert!(!crossed_snapshot_interval(8191, 8192, None));
+        assert!(!crossed_snapshot_interval(8190, 8191, Some(8192)));
+        assert!(crossed_snapshot_interval(8191, 8192, Some(8192)));
+        assert!(crossed_snapshot_interval(8190, 8195, Some(8192)));
+        assert!(!crossed_snapshot_interval(8192, 8193, Some(8192)));
+        assert!(crossed_snapshot_interval(16380, 16384, Some(8192)));
     }
 }

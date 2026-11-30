@@ -138,6 +138,8 @@ fn requests_run_to_their_end_and_report_their_events() {
         options,
         idle_unload: 0.0,
         max_cached_states: 256,
+        snapshot_prefill: true,
+        snapshot_interval: Some(8192),
         default_size: None,
     };
     assert!(worker::start(
