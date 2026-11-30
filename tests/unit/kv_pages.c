@@ -228,8 +228,12 @@ int main(void) {
   check(c.npages == 1 && c.pages[0]->refs == 1 && a.pages[0]->refs == 2,
         "reset_writable yields private page 0 and decrements old shared refs");
 
-  // 8. Freeing all tables releases every byte in the memory slot.
+  // 8. Freeing all tables releases every byte in the memory slot and commits
+  // backend residency removals when owned buffers are released.
+  int commits_before_free = ctx.commit_count;
   kv_page_table_free(&a);
+  check(ctx.commit_count == commits_before_free + 1,
+        "freeing a table with owned pages commits backend residency");
   kv_page_table_free(&b);
   kv_page_table_free(&c);
   check(slot.bytes == 0 && account.bytes == 0,

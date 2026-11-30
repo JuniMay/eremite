@@ -37,6 +37,8 @@ int main(void) {
         "when no GPU work is unfinished, the buffer is freed at once");
 
   Buf used = gpu_alloc(gpu, slot, 4);
+  gpu_set_resident(&used, 1);
+  gpu_commit_residency(gpu);
   held = memory_usage(memory).allocated;
   GpuCommandBuffer ahead = gpu_begin(gpu), c = gpu_begin(gpu);
   add_one_to(&c, &used);
@@ -56,6 +58,9 @@ int main(void) {
   check(memory_usage(memory).allocated == held - page,
         "once that work has finished, gpu_check_finished frees it, with no "
         "gpu_sync");
+  GpuResidency r = gpu_residency(gpu);
+  check(r.buffers == 0 && r.bytes == 0,
+        "deferred gpu_mark_to_free commits residency removal once freed");
 
   Buf encoding = gpu_alloc(gpu, slot, 4);
   held = memory_usage(memory).allocated;

@@ -732,6 +732,7 @@ eremite_state *eremite_state_new(eremite_model *m) {
 void eremite_state_free(eremite_model *m, eremite_state *s) {
   require_states(m);
   m->ops->state_free(s);
+  if (gpu) gpu_return_freed_memory(gpu);
 }
 
 size_t eremite_state_bytes(const eremite_model *m, const eremite_state *s,

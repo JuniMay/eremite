@@ -557,16 +557,18 @@ static uint64_t oldest_unfinished(const Gpu *gpu) {
   return oldest;
 }
 
-// Frees the marked buffers whose command buffers have all finished.
+// Frees the marked buffers whose command buffers have all finished, committing
+// any residency-set removals they triggered.
 static void free_marked(Gpu *gpu) {
   uint64_t oldest = oldest_unfinished(gpu);
-  int kept = 0;
+  int kept = 0, freed_any = 0;
   for (int i = 0; i < gpu->nmarked; i++)
     if (gpu->marked[i].after >= oldest)
       gpu->marked[kept++] = gpu->marked[i];
     else
-      gpu_free(&gpu->marked[i].b);
+      gpu_free(&gpu->marked[i].b), freed_any = 1;
   gpu->nmarked = kept;
+  if (freed_any && gpu->residency_changed) gpu_commit_residency(gpu);
 }
 
 void gpu_mark_to_free(Buf *b) {

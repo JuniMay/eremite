@@ -1,4 +1,6 @@
 #include "check.h"
+#include "base/clock.h"
+#include "engine/kv_pages.h"
 #include "gpu/gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -159,5 +161,33 @@ int main(void) {
   r = gpu_residency(gpu);
   check(r.buffers == 0 && r.bytes == 0,
         "freeing the window's buffers empties the sets");
+
+  // Large paged KV cache deletion (256 x 8 MiB = 2 GiB, matching Inkling's
+  // 8 MiB page size) must commit residency removals immediately on free.
+  gpu_set_residency_set_bytes(gpu, 128ull << 20);
+  StateGrowthPolicy kv_growth = {.start_cap = 16,
+                                 .factor = 2,
+                                 .max_step = 64,
+                                 .align = 16,
+                                 .max_cap = 512};
+  KvPageLayout kv_layout =
+      kv_page_layout_init(256, 512ull << 10, 16, kv_growth);
+  KvPageTable kv_table;
+  kv_page_table_init(&kv_table, kv_page_backend_gpu(gpu, slot), &kv_layout);
+  check(kv_page_table_prepare_write(&kv_table, 0, 256 * 256) == 1,
+        "256 x 8 MiB KV page table allocates 2 GiB of resident buffers");
+  r = gpu_residency(gpu);
+  check(r.buffers >= 256 && r.bytes >= (2ull << 30),
+        "KV pages join Metal residency sets");
+  double t0 = now();
+  kv_page_table_free(&kv_table);
+  double free_ms = (now() - t0) * 1e3;
+  r = gpu_residency(gpu);
+  printf("kv_page_table_free 2 GiB (256 x 8 MiB pages): %.2f ms, remaining "
+         "resident buffers %u (%.2f GiB)\n",
+         free_ms, r.buffers, r.bytes / (1024.0 * 1024.0 * 1024.0));
+  check(r.buffers == 0 && r.bytes == 0,
+        "kv_page_table_free immediately removes freed KV pages from Metal "
+        "residency sets");
   return failures != 0;
 }
