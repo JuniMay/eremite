@@ -476,10 +476,65 @@ def format_http_error(error):
     return f"the server answered {error.code}: {message}"
 
 
+# Standard TCP ports by URL scheme for origin comparison.
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def url_origin(url):
+    """Returns the normalized (scheme, hostname, port) origin of url."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        raise VideoError(f"invalid URL port in {url!r}") from None
+    if port is None:
+        port = DEFAULT_PORTS.get(scheme)
+    if scheme not in DEFAULT_PORTS or not host or port is None:
+        raise VideoError(f"unsupported URL {url!r}")
+    return (scheme, host, port)
+
+
+class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follows redirects only within the configured server origin and keeps
+    the bearer key confined to that origin."""
+
+    def __init__(self, allowed_origin):
+        """Records the single (scheme, hostname, port) origin allowed."""
+        self.allowed_origin = allowed_origin
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Refuses redirects to another origin before opening a connection."""
+        if url_origin(newurl) != self.allowed_origin:
+            raise VideoError(
+                f"refused cross-origin redirect from {req.full_url} to {newurl}"
+            )
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            auth = req.get_header("Authorization")
+            if auth is not None:
+                redirected.add_unredirected_header("Authorization", auth)
+        return redirected
+
+
+def open_authenticated(base_url, request, key, timeout):
+    """Attaches the bearer key as an unredirected header and opens request with
+    redirects limited to base_url's origin."""
+    allowed_origin = url_origin(base_url)
+    if url_origin(request.full_url) != allowed_origin:
+        raise VideoError(
+            f"request URL {request.full_url!r} does not match configured origin {base_url!r}"
+        )
+    request.add_unredirected_header("Authorization", f"Bearer {key}")
+    opener = urllib.request.build_opener(SameOriginRedirectHandler(allowed_origin))
+    return opener.open(request, timeout=timeout)
+
+
 def call_json(options, method, path, content_type=None, body=None):
     """Sends an HTTP request to path and parses the JSON response."""
     base_url, key = read_settings(options)
-    headers = {"Authorization": f"Bearer {key}"}
+    headers = {}
     if content_type is not None:
         headers["Content-Type"] = content_type
     request = urllib.request.Request(
@@ -489,7 +544,7 @@ def call_json(options, method, path, content_type=None, body=None):
         method=method,
     )
     try:
-        with urllib.request.urlopen(request, timeout=options.timeout) as answer:
+        with open_authenticated(base_url, request, key, options.timeout) as answer:
             return json.load(answer)
     except urllib.error.HTTPError as error:
         raise VideoError(format_http_error(error)) from None
@@ -508,15 +563,11 @@ def download_content(options, job_id, out_path, variant="video"):
     quoted_id = urllib.parse.quote(job_id, safe="")
     query = urllib.parse.urlencode({"variant": variant})
     url = f"{base_url}/videos/{quoted_id}/content?{query}"
-    request = urllib.request.Request(
-        url,
-        headers={"Authorization": f"Bearer {key}"},
-        method="GET",
-    )
+    request = urllib.request.Request(url, method="GET")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(f".{out_path.name}.{uuid.uuid4().hex}.part")
     try:
-        with urllib.request.urlopen(request, timeout=options.timeout) as answer:
+        with open_authenticated(base_url, request, key, options.timeout) as answer:
             with tmp_path.open("wb") as handle:
                 while True:
                     chunk = answer.read(DOWNLOAD_CHUNK_BYTES)
@@ -524,6 +575,9 @@ def download_content(options, job_id, out_path, variant="video"):
                         break
                     handle.write(chunk)
         os.replace(tmp_path, out_path)
+    except VideoError:
+        tmp_path.unlink(missing_ok=True)
+        raise
     except urllib.error.HTTPError as error:
         tmp_path.unlink(missing_ok=True)
         raise VideoError(format_http_error(error)) from None
