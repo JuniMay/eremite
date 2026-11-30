@@ -210,11 +210,11 @@ uint64_t memory_occupied(const Memory *memory);
 // Never allocates; safe on active inference paths. Returns released bytes.
 uint64_t memory_yield_if_pressured(Memory *memory);
 
-// Synchronously releases at least `bytes` from the guard pool to absorb an
-// observed compression squeeze, raising the kept file-cache floor and growth
-// backoff so the guard pool does not immediately re-allocate into the squeeze.
-// Returns released bytes.
-uint64_t memory_release_guard(Memory *memory, uint64_t bytes);
+// Synchronously sheds guard-pool bytes proportional to an observed compression
+// increase (`comp_delta`), raising the kept file-cache floor and growth backoff
+// so the guard pool does not immediately re-allocate into the squeeze. Returns
+// released bytes.
+uint64_t memory_yield_compression(Memory *memory, uint64_t comp_delta);
 
 // Maintains the platform policy's guard pool: yields under pressure or below
 // reserve, or occupies idle headroom above reserve + hysteresis within the

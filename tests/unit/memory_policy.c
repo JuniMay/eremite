@@ -472,5 +472,37 @@ int main(void) {
         "real macOS policy releases all guard chunks cleanly");
   printf("real guard pool 128 MiB faulted in %.2f ms\n", elapsed * 1e3);
   platform_memory_free(real_pm);
+
+  // Reaching max_occupy_bytes must not be mistaken for a squeeze probe stop
+  // or build false squeeze_backoff that blocks later refills.
+  sim_free = 20 * GIB;
+  sim_file = 4 * GIB;
+  sim_compressor = 0;
+  sim_own_compressed = 0;
+  sim_pressure = SYSTEM_MEMORY_NORMAL;
+  PlatformMemoryMacosConfig cap_cfg = {.enable_occupy = 1,
+                                       .chunk_bytes = CHUNK,
+                                       .hysteresis_bytes = HYSTERESIS,
+                                       .max_occupy_bytes = 2 * GIB,
+                                       .read_counters = sim_read_counters,
+                                       .read_pressure = sim_read_pressure,
+                                       .read_compressed = sim_read_compressed,
+                                       .alloc_chunk = sim_alloc_chunk,
+                                       .free_chunk = sim_free_chunk};
+  PlatformMemory *cap_pm = platform_memory_new_macos(&cap_cfg);
+  Memory *cap_mem = memory_new();
+  memory_set_limit(cap_mem, 105 * GIB);
+  memory_set_reserve(cap_mem, 2 * GIB, NULL, NULL);
+  memory_set_policy(cap_mem, cap_pm);
+  check(memory_maintain(cap_mem, 0) == 2 * GIB,
+        "capped guard pool fills up to max_occupy_bytes");
+  check(memory_maintain(cap_mem, 2 * CHUNK) == 2 * GIB,
+        "capped guard pool stays at max_occupy_bytes on later ticks");
+  platform_memory_set_occupied(cap_pm, 1 * GIB, 0);
+  sim_free = 2 * GIB + 512 * MIB;
+  check(memory_maintain(cap_mem, 4 * CHUNK) == 1 * GIB + 256 * MIB,
+        "hitting max_occupy_bytes does not build false squeeze backoff");
+  platform_memory_free(cap_pm);
+  free(cap_mem);
   return failures != 0;
 }

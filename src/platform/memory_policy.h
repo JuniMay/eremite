@@ -133,10 +133,6 @@ void platform_memory_raise_file_cache_floor(PlatformMemory *pm, uint64_t bytes);
 // Returns the configured hysteresis band in bytes for `pm` (0 if none).
 uint64_t platform_memory_hysteresis_bytes(const PlatformMemory *pm);
 
-// Returns the configured guard-pool chunk granularity in bytes for `pm`
-// (0 if none).
-uint64_t platform_memory_chunk_bytes(const PlatformMemory *pm);
-
 // Returns whether `pm` actively occupies released/idle headroom above reserve.
 int platform_memory_occupy_enabled(const PlatformMemory *pm);
 

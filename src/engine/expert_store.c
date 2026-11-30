@@ -1696,9 +1696,6 @@ void expert_store_cancel_read_aheads(ExpertStore *st, int layer,
 // Minimum increase in this process's own compressed bytes (16 MiB) before
 // treating compression as active squeeze on this process.
 static constexpr uint64_t SELF_COMPRESS_THRESHOLD = 16ull << 20;
-// Multiplier on compression growth when shedding guard-pool bytes ahead of
-// live expert cache slots.
-static constexpr uint64_t GUARD_SQUEEZE_MULTIPLIER = 4;
 
 // Resizes the cache's slot and map limits against available memory, OS
 // pressure, this process's own compressed memory, and GPU residency room.
@@ -1740,15 +1737,10 @@ static void resize(ExpertStore *st, int below) {
     // compression baseline earlier on the same tick.
     if (guard_yielded > 0) {
       squeezed = 0;
-    } else if (memory_occupied(cache_memory) > 0) {
-      uint64_t drop = comp_delta <= UINT64_MAX / GUARD_SQUEEZE_MULTIPLIER
-                          ? comp_delta * GUARD_SQUEEZE_MULTIPLIER
-                          : UINT64_MAX;
-      if (memory_release_guard(cache_memory, drop) > 0) {
-        counters = read_counters(&avail);
-        free = counters.free;
-        squeezed = 0;
-      }
+    } else if (memory_yield_compression(cache_memory, comp_delta) > 0) {
+      counters = read_counters(&avail);
+      free = counters.free;
+      squeezed = 0;
     }
   }
   int low = level >= SYSTEM_MEMORY_WARNING || squeezed || avail < reserve;

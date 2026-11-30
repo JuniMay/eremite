@@ -3104,29 +3104,31 @@ impl Worker {
     /// states. Last, it publishes the counters.
     fn keep_reserve_free(&mut self) {
         self.unload_idle_models();
-        engine::refresh_stats();
-        let mut freed = 0;
-        for worker_model in &self.models {
-            if worker_model.experts_per_row > 0 {
-                let before = worker_model.model.read_stats().cache_bytes;
-                worker_model.model.run_idle_work();
-                freed += before.saturating_sub(worker_model.model.read_stats().cache_bytes);
-            } else if !worker_model.runs_requests() {
-                worker_model.model.run_idle_work();
+        if !self.models.is_empty() {
+            engine::refresh_stats();
+            let mut freed = 0;
+            for worker_model in &self.models {
+                if worker_model.experts_per_row > 0 {
+                    let before = worker_model.model.read_stats().cache_bytes;
+                    worker_model.model.run_idle_work();
+                    freed += before.saturating_sub(worker_model.model.read_stats().cache_bytes);
+                } else if !worker_model.runs_requests() {
+                    worker_model.model.run_idle_work();
+                }
             }
-        }
-        if let Some(worker_model) = self.models.first() {
-            let available = worker_model.model.read_stats().available;
-            let reserve = (self.shared.budgets.reserve_gb * GIB) as u64;
-            // Freed expert pages can take a moment to show in the system's
-            // memory counters. Count them here. This turn then does not free
-            // the same shortfall twice.
-            let shortfall = reserve.saturating_sub(available).saturating_sub(freed);
-            let shortfall = shortfall.saturating_sub(engine::reclaim(shortfall));
-            if shortfall > 0 {
-                let evicted = self.states.cache.evict_bytes(shortfall);
-                self.states.free_evicted(&self.shared, evicted);
-                self.states.publish_states(&self.shared);
+            if let Some(worker_model) = self.models.first() {
+                let available = worker_model.model.read_stats().available;
+                let reserve = (self.shared.budgets.reserve_gb * GIB) as u64;
+                // Freed expert pages can take a moment to show in the system's
+                // memory counters. Count them here. This turn then does not free
+                // the same shortfall twice.
+                let shortfall = reserve.saturating_sub(available).saturating_sub(freed);
+                let shortfall = shortfall.saturating_sub(engine::reclaim(shortfall));
+                if shortfall > 0 {
+                    let evicted = self.states.cache.evict_bytes(shortfall);
+                    self.states.free_evicted(&self.shared, evicted);
+                    self.states.publish_states(&self.shared);
+                }
             }
         }
         // Maintain the platform guard pool after model idle checks so a guard

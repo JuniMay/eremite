@@ -166,7 +166,7 @@ static uint64_t macos_drop_chunks(MacosPolicy *p, size_t drop) {
     size_t take = drop < SHED_BATCH_SIZE ? drop : SHED_BATCH_SIZE;
     if (take > p->nchunks) take = p->nchunks;
     for (size_t i = 0; i < take; i++) batch[count++] = p->chunks[--p->nchunks];
-    if (count > 0) p->shed_gen++;
+    if (count > 0 || drop == SIZE_MAX) p->shed_gen++;
     pthread_mutex_unlock(&p->lock);
     if (!count) break;
     for (size_t i = 0; i < count; i++) {
@@ -345,17 +345,46 @@ static uint64_t macos_set_occupied(void *context, uint64_t target_bytes,
 // advancing shed_gen (aborting any in-flight chunk allocation) and immediately
 // releasing every guard chunk without waiting for the engine thread.
 static void macos_pressure_event(void *context) {
-  MacosPolicy *p = context;
-  pthread_mutex_lock(&p->lock);
-  p->shed_gen++;
-  pthread_mutex_unlock(&p->lock);
-  macos_drop_chunks(p, SIZE_MAX);
+  macos_drop_chunks(context, SIZE_MAX);
 }
 
 // Signals teardown completion once the memory-pressure dispatch source stops.
 static void macos_pressure_canceled(void *context) {
   MacosPolicy *p = context;
   dispatch_semaphore_signal(p->pressure_cancel_sem);
+}
+
+// Attaches a high-priority GCD listener that drains the guard pool
+// asynchronously when macOS signals warning or critical memory pressure.
+static void setup_pressure_listener(MacosPolicy *p) {
+  if (!p->cfg.enable_occupy || p->cfg.alloc_chunk || p->cfg.read_pressure)
+    return;
+  dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+      DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+  p->pressure_queue = dispatch_queue_create("eremite.memory_pressure", attr);
+  p->pressure_cancel_sem = dispatch_semaphore_create(0);
+  if (p->pressure_queue && p->pressure_cancel_sem) {
+    p->pressure_source = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+        p->pressure_queue);
+  }
+  if (!p->pressure_source) {
+    if (p->pressure_queue) {
+      dispatch_release(p->pressure_queue);
+      p->pressure_queue = NULL;
+    }
+    if (p->pressure_cancel_sem) {
+      dispatch_release(p->pressure_cancel_sem);
+      p->pressure_cancel_sem = NULL;
+    }
+    return;
+  }
+  dispatch_set_context(p->pressure_source, p);
+  dispatch_source_set_event_handler_f(p->pressure_source, macos_pressure_event);
+  dispatch_source_set_cancel_handler_f(p->pressure_source,
+                                       macos_pressure_canceled);
+  dispatch_resume(p->pressure_source);
 }
 #endif
 
@@ -401,35 +430,7 @@ platform_memory_new_macos(const PlatformMemoryMacosConfig *config) {
   p->prng = PRNG_SEED_INIT;
 
 #ifdef __APPLE__
-  if (p->cfg.enable_occupy && !p->cfg.alloc_chunk && !p->cfg.read_pressure) {
-    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
-        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-    p->pressure_queue = dispatch_queue_create("eremite.memory_pressure", attr);
-    p->pressure_cancel_sem = dispatch_semaphore_create(0);
-    if (p->pressure_queue && p->pressure_cancel_sem) {
-      p->pressure_source = dispatch_source_create(
-          DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
-          DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
-          p->pressure_queue);
-    }
-    if (p->pressure_source) {
-      dispatch_set_context(p->pressure_source, p);
-      dispatch_source_set_event_handler_f(p->pressure_source,
-                                          macos_pressure_event);
-      dispatch_source_set_cancel_handler_f(p->pressure_source,
-                                           macos_pressure_canceled);
-      dispatch_resume(p->pressure_source);
-    } else {
-      if (p->pressure_queue) {
-        dispatch_release(p->pressure_queue);
-        p->pressure_queue = NULL;
-      }
-      if (p->pressure_cancel_sem) {
-        dispatch_release(p->pressure_cancel_sem);
-        p->pressure_cancel_sem = NULL;
-      }
-    }
-  }
+  setup_pressure_listener(p);
 #endif
 
   PlatformMemory *pm = calloc(1, sizeof *pm);
@@ -479,12 +480,6 @@ uint64_t platform_memory_hysteresis_bytes(const PlatformMemory *pm) {
   if (!pm || pm->ops != &MACOS_OPS || !pm->context) return 0;
   const MacosPolicy *p = pm->context;
   return p->cfg.hysteresis_bytes;
-}
-
-uint64_t platform_memory_chunk_bytes(const PlatformMemory *pm) {
-  if (!pm || pm->ops != &MACOS_OPS || !pm->context) return 0;
-  const MacosPolicy *p = pm->context;
-  return p->cfg.chunk_bytes;
 }
 
 int platform_memory_occupy_enabled(const PlatformMemory *pm) {
