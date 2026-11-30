@@ -3104,10 +3104,6 @@ impl Worker {
     /// states. Last, it publishes the counters.
     fn keep_reserve_free(&mut self) {
         self.unload_idle_models();
-        // Maintain the platform guard pool first: yields immediately if other
-        // programs pushed available memory below reserve, or occupies idle
-        // headroom above reserve + hysteresis in bounded slices.
-        self.step_guard_pool();
         engine::refresh_stats();
         let mut freed = 0;
         for worker_model in &self.models {
@@ -3133,6 +3129,12 @@ impl Worker {
                 self.states.publish_states(&self.shared);
             }
         }
+        // Maintain the platform guard pool after model idle checks so a guard
+        // growth slice cannot trigger expert-cache eviction on the same tick.
+        // Still runs when no models are loaded to shed on pressure or occupy
+        // clean idle headroom in bounded slices.
+        self.step_guard_pool();
+        engine::refresh_stats();
         self.publish_counters();
         self.reserve_kept_free_at = Instant::now();
     }
