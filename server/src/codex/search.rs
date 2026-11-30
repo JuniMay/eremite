@@ -474,9 +474,15 @@ impl Service {
         let mut counters = Arc::clone(&self.turns).lock_owned().await;
         let id = session_id.to_owned();
         let parent = parent.map(str::to_owned);
-        let turn = tokio::task::spawn_blocking(move || counters.reserve(&id, parent.as_deref()))
-            .await
-            .map_err(std::io::Error::other)??;
+        let (turn, compaction) =
+            tokio::task::spawn_blocking(move || counters.reserve(&id, parent.as_deref()))
+                .await
+                .map_err(std::io::Error::other)??;
+        if let Some(job) = compaction {
+            tokio::task::spawn_blocking(move || {
+                let _ = job.run();
+            });
+        }
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         sessions.retain(|_, s| now.duration_since(s.last_used) < self.times.session_idle);

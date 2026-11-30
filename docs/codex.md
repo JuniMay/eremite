@@ -229,17 +229,19 @@ it copied.
 
 The server keeps each session's next turn in `turns.json` and an append-only
 journal `turns.log` in `search_dir`, keeping every session's entry forever. Each
-call appends and syncs one record in `turns.log` before issuing references, and
-periodically compacts the journal into `turns.json` (syncing a new copy,
-replacing the old file, and syncing the folder before truncating `turns.log`).
-Only one server at a time can use the folder. When the update cannot be saved,
-the call fails with HTTP 500 and its turn number stays unused. Without
-`search_dir` and without a nonempty `HOME`, the counters stay in memory, so a
-restart can give a resumed chat references that it already holds.
+call appends and syncs one record in `turns.log` before issuing references.
+Every 1,024 updates, the server rotates `turns.log` to `turns.log.compacting`,
+opens a fresh `turns.log`, and compacts the snapshot into `turns.json` in a
+background task without holding the turn-counter lock (syncing a new copy,
+replacing the old file, and syncing the folder before removing
+`turns.log.compacting`). Only one server at a time can use the folder. When the
+update cannot be saved, the call fails with HTTP 500 and its turn number stays
+unused. Without `search_dir` and without a nonempty `HOME`, the counters stay in
+memory, so a restart can give a resumed chat references that it already holds.
 
-To move `search_dir`, stop the server first and copy both `turns.json` and
-`turns.log` along. A lost or older copy of those files can also give a chat
-references that it already holds.
+To move `search_dir`, stop the server first and copy the whole folder
+(`turns.json`, `turns.log`, and any `turns.log.compacting`). A lost or older
+copy of those files can also give a chat references that it already holds.
 
 The pages and search results behind the references stay in memory per session
 (up to 400 references per session, dropping the oldest first). The server drops
