@@ -175,8 +175,16 @@ void kv_page_table_init(KvPageTable *t, KvPageBackend backend,
 
 void kv_page_table_free(KvPageTable *t) {
   if (!t) return;
-  for (int p = 0; p < t->npages; p++) page_unref(&t->backend, t->pages[p]);
-  if (t->gpu_addrs.ptr) t->backend.release(t->backend.ctx, &t->gpu_addrs);
+  int released_any = 0;
+  for (int p = 0; p < t->npages; p++) {
+    if (t->pages[p] && t->pages[p]->refs == 1) released_any = 1;
+    page_unref(&t->backend, t->pages[p]);
+  }
+  if (t->gpu_addrs.ptr) {
+    t->backend.release(t->backend.ctx, &t->gpu_addrs);
+    released_any = 1;
+  }
+  if (released_any) commit_backend(&t->backend);
   free(t->pages);
   free(t->host_ptrs);
   t->pages = NULL;
