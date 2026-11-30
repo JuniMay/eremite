@@ -185,6 +185,18 @@ impl Drop for FolderLock {
     }
 }
 
+/// Outcome of writing and syncing a saved state's index file.
+enum IndexCommit {
+    /// The index replaced the destination and the parent directory synced.
+    Committed,
+    /// Writing, syncing, or renaming the temporary index failed before the
+    /// previous index was replaced.
+    FailedBeforeRename(String),
+    /// The new index replaced the destination, but opening or syncing the
+    /// parent directory failed; both generations must remain on disk.
+    DirectorySyncFailed(String),
+}
+
 /// The saved states' folder, locked for this server, and counts of this run's
 /// loads, saves and bytes written.
 pub struct Store {
@@ -194,6 +206,9 @@ pub struct Store {
     _lock: FolderLock,
     /// The id that the next new saved state gets.
     next_id: SavedStateId,
+    /// Superseded snapshot files kept on disk after a directory sync error
+    /// until a subsequent directory sync succeeds.
+    pending_old_files: Vec<PathBuf>,
     /// The saved states loaded in this run.
     pub load_count: u64,
     /// The states saved in this run.
@@ -549,6 +564,7 @@ impl Store {
             folder: dir.to_path_buf(),
             _lock: FolderLock(lock),
             next_id,
+            pending_old_files: Vec::new(),
             load_count: 0,
             save_count: 0,
             bytes_written: 0,
@@ -624,6 +640,19 @@ impl Store {
         Ok(bytes)
     }
 
+    /// Syncs the store's folder so prior index renames reach storage before
+    /// superseded files are deleted.
+    fn sync_folder(&self) -> Result<(), String> {
+        let folder = File::open(&self.folder)
+            .map_err(|e| format!("cannot open {}: {e}", self.folder.display()))?;
+        // Safety: `folder` is an open directory descriptor owned by this scope.
+        if unsafe { libc::fsync(folder.as_raw_fd()) } != 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(format!("cannot sync {}: {error}", self.folder.display()));
+        }
+        Ok(())
+    }
+
     /// Writes the index of saved state `id` under its temporary name. Then it
     /// syncs and renames the index. Last it syncs the folder. The rename then
     /// reaches the SSD before any old file is deleted.
@@ -632,13 +661,19 @@ impl Store {
         id: SavedStateId,
         identity: &[u8; IDENTITY_BYTES],
         saved_state: &SavedState,
-    ) -> Result<(), String> {
-        let temporary = Self::create_temporary_file(&self.folder, &format_index_file_name(id))?;
-        let written = Self::replace_file(temporary, &encode_index(identity, saved_state));
-        if let Ok(folder) = File::open(&self.folder) {
-            unsafe { libc::fsync(folder.as_raw_fd()) };
+    ) -> IndexCommit {
+        let temporary = match Self::create_temporary_file(&self.folder, &format_index_file_name(id))
+        {
+            Ok(temporary) => temporary,
+            Err(message) => return IndexCommit::FailedBeforeRename(message),
+        };
+        if let Err(message) = Self::replace_file(temporary, &encode_index(identity, saved_state)) {
+            return IndexCommit::FailedBeforeRename(message);
         }
-        written
+        match self.sync_folder() {
+            Ok(()) => IndexCommit::Committed,
+            Err(message) => IndexCommit::DirectorySyncFailed(message),
+        }
     }
 
     /// Replaces the destination with a synced copy of the bytes.
@@ -887,22 +922,40 @@ impl Store {
             session: entry.number,
             last_used_time,
         };
-        if let Err(message) = self.write_index(target, &io.read_model_identity(), &saved_state) {
-            self.delete_files(target, &[part], &saved_state.snapshots);
-            return Some(format!("state {number} not saved: {message}"));
-        }
-        self.set_last_used(target, last_used_time);
-        // Once the index is written, it deletes the old snapshots, the saved
-        // state it replaces, and the saved states it takes room from.
-        self.delete_files(target, &[], &old_snapshots);
-        if let SaveDecision::New {
-            replaces: Some(replaced_id),
-        } = decision
+        let dir_sync_error = match self.write_index(target, &io.read_model_identity(), &saved_state)
         {
-            self.delete_saved_state(cache, replaced_id);
-        }
-        for id in to_delete {
-            self.delete_saved_state(cache, id);
+            IndexCommit::Committed => None,
+            IndexCommit::FailedBeforeRename(message) => {
+                self.delete_files(target, &[part], &saved_state.snapshots);
+                return Some(format!("state {number} not saved: {message}"));
+            }
+            IndexCommit::DirectorySyncFailed(message) => Some(message),
+        };
+        self.set_last_used(target, last_used_time);
+        if dir_sync_error.is_none() {
+            for path in self.pending_old_files.drain(..) {
+                let _ = fs::remove_file(path);
+            }
+            // Once the index and folder are synced, delete old snapshots, the
+            // saved state it replaces, and the saved states it takes room from.
+            self.delete_files(target, &[], &old_snapshots);
+            if let SaveDecision::New {
+                replaces: Some(replaced_id),
+            } = decision
+            {
+                self.delete_saved_state(cache, replaced_id);
+            }
+            for id in to_delete {
+                self.delete_saved_state(cache, id);
+            }
+        } else {
+            // Preserve both generations on disk until a directory sync succeeds.
+            for snapshot in &old_snapshots {
+                self.pending_old_files.push(
+                    self.folder
+                        .join(format_snapshot_file_name(target, snapshot)),
+                );
+            }
         }
         let bytes = part.bytes
             + saved_state
@@ -916,19 +969,25 @@ impl Store {
             // clock
             saved_state.last_used = entry.last_used;
         }
-        for id in cache.find_covered_saved_states(target) {
-            self.delete_saved_state(cache, id);
-        }
-        for id in cache
-            .find_saved_states_to_delete(0, Some(target), None)
-            .unwrap_or_default()
-        {
-            self.delete_saved_state(cache, id);
+        if dir_sync_error.is_none() {
+            for id in cache.find_covered_saved_states(target) {
+                self.delete_saved_state(cache, id);
+            }
+            for id in cache
+                .find_saved_states_to_delete(0, Some(target), None)
+                .unwrap_or_default()
+            {
+                self.delete_saved_state(cache, id);
+            }
         }
         self.save_count += 1;
         self.bytes_written += bytes;
+        let sync_note = match dir_sync_error {
+            Some(message) => format!("; directory sync failed ({message}), previous files kept"),
+            None => String::new(),
+        };
         Some(format!(
-            "state {number} saved to the SSD as {target}: {len} tokens{}, {:.2} GiB written in {:.2} s; saved states take {:.1} of {:.1} GiB",
+            "state {number} saved to the SSD as {target}: {len} tokens{}, {:.2} GiB written in {:.2} s; saved states take {:.1} of {:.1} GiB{sync_note}",
             if from > 0 {
                 format!(" (from position {from})")
             } else {
@@ -1689,6 +1748,73 @@ mod tests {
         assert!(found.is_empty());
         assert!(!dir.join("5.state").exists() && !dir.join("5-0.rows").exists());
         assert!(dir.join("notes.txt").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dir_sync_failure_preserves_both_generations_until_sync_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, mut store, mut cache) = open_test_store("dir-sync-fail");
+        write_saved_state(&dir, &mut cache, 4, 0..1000, 1000, 200);
+        assert!(dir.join("4-1-1000.snap").exists());
+
+        // Remove read permission from the folder while keeping write+execute so
+        // creating, writing, and renaming the new index succeeds, while opening
+        // the directory for fsync fails with EACCES.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+
+        let mut entry = make_idle_entry(0..1300, 200);
+        entry.saved_link = Some(SavedLink {
+            saved_id: 4,
+            version: 1,
+            shared_positions: 1000,
+        });
+        let io = FakeState {
+            row_bytes: 300,
+            snapshot_bytes: 500,
+            fails_writes: false,
+        };
+        let _line = store.save_state(&mut cache, &io, &|_| None, &entry, SystemTime::now(), false);
+
+        // Restore readable permissions before assertions and cleanup.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(
+            dir.join("4-1-1000.snap").exists(),
+            "old snapshot must stay on disk when directory sync fails"
+        );
+        assert!(
+            dir.join("4-1.rows").exists() && dir.join("4-2-1300.snap").exists(),
+            "new generation files referenced by the renamed index must also stay on disk"
+        );
+
+        // Once the directory is syncable again, a subsequent save syncs the
+        // directory and cleans up the deferred old snapshot.
+        let mut entry2 = make_idle_entry(0..1600, 200);
+        entry2.saved_link = Some(SavedLink {
+            saved_id: 4,
+            version: 2,
+            shared_positions: 1300,
+        });
+        let _line2 = store.save_state(
+            &mut cache,
+            &io,
+            &|_| None,
+            &entry2,
+            SystemTime::now(),
+            false,
+        );
+        assert!(
+            !dir.join("4-1-1000.snap").exists(),
+            "deferred old snapshot is cleaned up once directory sync succeeds"
+        );
+        assert!(
+            !dir.join("4-2-1300.snap").exists(),
+            "previous snapshot is cleaned up after synced commit"
+        );
+        assert!(dir.join("4-3-1600.snap").exists());
+
+        drop(store);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
