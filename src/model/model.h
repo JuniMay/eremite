@@ -436,6 +436,8 @@ typedef struct {
   // Nonzero in REF2VA to scale reference images to 2048 short edge instead of
   // matching the generation pixel area.
   int ref_image_max;
+  // Deadline in seconds for MP4 encoding waits (<= 0 uses default).
+  double encode_timeout_s;
 } VideoRequest;
 
 // Output of one video generation pass.

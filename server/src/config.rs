@@ -390,6 +390,7 @@ impl ModelConfig {
             }
             "reserve"
             | "gpu_timeout"
+            | "video_encode_timeout"
             | "progress_log"
             | "state_disk"
             | "state_disk_tokens"
@@ -682,6 +683,8 @@ pub struct Budgets {
     /// A wait for the GPU that lasts this many seconds ends the server. Only a
     /// failed command buffer or a stopped GPU takes that long.
     pub gpu_timeout_s: f64,
+    /// The seconds that MP4 video encoding may wait before timing out.
+    pub video_encode_timeout_s: f64,
     /// The seconds between a decoding request's progress lines in the log; 0:
     /// none.
     pub progress_log_s: f64,
@@ -711,6 +714,7 @@ impl Default for Budgets {
             memory_gb: 0.0,
             reserve_gb: 10.0,
             gpu_timeout_s: 60.0,
+            video_encode_timeout_s: 120.0,
             progress_log_s: 10.0,
             idle_unload_s: 600.0,
             state_disk_gb: 32.0,
@@ -762,6 +766,14 @@ impl Budgets {
             }
             "gpu_timeout" if number > 0.0 => self.gpu_timeout_s = number,
             "gpu_timeout" => return Err("gpu_timeout takes a positive number of seconds".into()),
+            "video_encode_timeout" if (0.0..=MAX_SECONDS).contains(&number) && number > 0.0 => {
+                self.video_encode_timeout_s = number
+            }
+            "video_encode_timeout" => {
+                return Err(format!(
+                    "video_encode_timeout takes more than 0 and up to {MAX_SECONDS} seconds"
+                ));
+            }
             "progress_log" if (0.0..=MAX_SECONDS).contains(&number) => self.progress_log_s = number,
             "progress_log" => {
                 return Err(format!(
@@ -803,6 +815,7 @@ impl Budgets {
             memory_gb: self.memory_gb,
             reserve_gb: self.reserve_gb,
             gpu_timeout_seconds: self.gpu_timeout_s,
+            video_encode_timeout_seconds: self.video_encode_timeout_s,
         }
     }
 }
@@ -879,6 +892,7 @@ pub fn parse(root: &Value) -> Result<Config, String> {
             "memory",
             "reserve",
             "gpu_timeout",
+            "video_encode_timeout",
             "progress_log",
             "state_disk",
             "state_disk_tokens",
@@ -917,6 +931,7 @@ pub fn parse(root: &Value) -> Result<Config, String> {
         "memory",
         "reserve",
         "gpu_timeout",
+        "video_encode_timeout",
         "progress_log",
         "state_disk",
         "state_disk_tokens",
@@ -1052,6 +1067,11 @@ mod tests {
         budgets.set("memory", &json!(64)).unwrap();
         budgets.set("reserve", &json!(12)).unwrap();
         budgets.set("gpu_timeout", &json!(120)).unwrap();
+        budgets.set("video_encode_timeout", &json!(45)).unwrap();
+        assert_eq!(
+            budgets.process_settings().video_encode_timeout_seconds,
+            45.0
+        );
         budgets.set("max_waiting_requests", &json!(4)).unwrap();
         assert_eq!(budgets.max_waiting_requests, 4);
         let settings = budgets.process_settings();
@@ -1069,6 +1089,8 @@ mod tests {
             ("reserve", json!(1)),
             ("gpu_timeout", json!(0)),
             ("gpu_timeout", json!("long")),
+            ("video_encode_timeout", json!(0)),
+            ("video_encode_timeout", json!(-5)),
             ("max_waiting_requests", json!(0)),
             ("max_waiting_requests", json!(1.5)),
             ("cache", json!(8)),
@@ -1124,6 +1146,7 @@ mod tests {
         for setting in [
             "reserve",
             "gpu_timeout",
+            "video_encode_timeout",
             "progress_log",
             "http_timeout",
             "keepalive",
