@@ -1155,8 +1155,17 @@ int video_decode_mp4_bounded(const void *data, size_t len, int target_fps,
     goto done;
   }
 
+  if (count < cap) {
+    uint8_t *shrunk = realloc(frames, (size_t)count * dst_frame_bytes);
+    if (shrunk) {
+      frames = shrunk;
+      cap = count;
+    }
+  }
+
   out->rgb = frames;
   out->frame_count = count;
+  out->frame_cap = cap;
   out->width = dst_w;
   out->height = dst_h;
 

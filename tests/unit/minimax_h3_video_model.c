@@ -205,6 +205,18 @@ int main(void) {
             ref_err != NULL,
         "temporary memory pressure refuses reference decode with never_fits=0");
 
+  // Retained memory accounting tracks allocated frame capacity, not only frame
+  // count, so an unshrunk buffer is never undercounted.
+  uint64_t fbytes_768p = 1344ull * 768ull * 3ull;
+  uint64_t exact_retained =
+      minimax_h3_video_retained_ref_bytes(56, 5, 1344, 768, 32000);
+  uint64_t cap_retained =
+      minimax_h3_video_retained_ref_bytes(96, 5, 1344, 768, 32000);
+  check(exact_retained == 61ull * fbytes_768p + 32000ull * 2ull * sizeof(float),
+        "retained ref bytes matches shrunk frame count plus qwen and audio");
+  check(cap_retained - exact_retained == 40ull * fbytes_768p,
+        "retained ref bytes accounts for unshrunk frame capacity");
+
   // 6. Limits export and client input checks without weights loaded.
   VideoLimits lim = {0};
   minimax_h3_video_ops.read_video_limits(&lim);
