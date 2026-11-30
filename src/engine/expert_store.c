@@ -684,11 +684,16 @@ void expert_store_start(ExpertStore *st, uint64_t budget, int layers) {
   if (st->cap > cap_ceiling(st)) st->cap = cap_ceiling(st);
   if (st->cap < st->minimum_slots) st->cap = st->minimum_slots;
   // The mapped slots stay within Metal's recommendation, beside weights that
-  // count as resident only once the GPU uses them. The driver still counts a
-  // slot taken out of the residency sets for up to freed_memory_delay, so
-  // gpu_memory_limit_margin_gib stays unused for such slots.
+  // count as resident only once the GPU uses them. Guard-pool chunks stay out
+  // of Metal residency sets, so subtract them from the process footprint. The
+  // driver still counts a slot taken out of the residency sets for up to
+  // freed_memory_delay, so gpu_memory_limit_margin_gib stays unused for such
+  // slots.
+  uint64_t footprint = system_memory_footprint();
+  uint64_t guard = cache_memory ? memory_occupied(cache_memory) : 0;
+  uint64_t gpu_bound_footprint = footprint > guard ? footprint - guard : 0;
   int64_t room = gpu_room(st) - (int64_t)st->pinned_bytes -
-                 (int64_t)system_memory_footprint() -
+                 (int64_t)gpu_bound_footprint -
                  (int64_t)(cache_settings.gpu_memory_limit_margin_gib * GiB);
   st->mcap = room > st->minimum_slots * (int64_t)st->SLOT_SIZE
                  ? (int)(room / (int64_t)st->SLOT_SIZE)
