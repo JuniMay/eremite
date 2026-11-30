@@ -173,8 +173,9 @@ positions from `start` to before `end`, and holds its `parts` in order:
 `{"text": ...}` for a run of text, and `{"tag": ...}` for every other special
 token, such as the start of thinking or of a tool's result. Each message's
 `role_token` and parts, in order, read as the session's tokens do. Each answer
-first asks the worker for the session's tokens, in memory or on the SSD.
-It answers 404 for a session that neither keeps.
+first asks the worker for the session's tokens, in memory or on the SSD. It
+answers 404 for a session that neither keeps, and 503 when a model load, a
+state save, or server shutdown prevents reading session state right now.
 
 `DELETE /v1/models/{id}/sessions/{session}` asks the worker to delete the
 session's state, and answers 202. While memory keeps the state, the worker

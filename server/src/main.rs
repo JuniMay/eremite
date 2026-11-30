@@ -561,11 +561,35 @@ fn find_role_lookup(format: &Format) -> fn(&str) -> Option<&'static str> {
     }
 }
 
+/// Builds the HTTP error response when a session transcript lookup finds no
+/// session (404) or is temporarily blocked by a long worker operation or
+/// shutdown (503).
+fn build_session_lookup_error(
+    id: &str,
+    session: u64,
+    error: Option<worker::SessionTokensError>,
+) -> Response {
+    match error {
+        None => chat::build_error_response(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            &format!("no session {session} of {id:?} here"),
+        ),
+        Some(worker::SessionTokensError::Unavailable) => chat::build_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            &format!(
+                "session {session} of {id:?} is temporarily unavailable while the model is busy"
+            ),
+        ),
+    }
+}
+
 /// Answers GET /v1/models/{id}/sessions/{session} with the session's text, as
 /// its state holds it: its messages, each from the special token that starts
 /// its role, with the token positions that it spans, its text, and every other
-/// special token as a tag. Answers 404 for an unknown model, and for a session
-/// that the state cache no longer keeps.
+/// special token as a tag. Answers 404 for an unknown model or absent session,
+/// and 503 when a long worker operation or shutdown prevents reading state.
 async fn report_session_text(
     State(shared): App,
     Path((id, session)): Path<(String, u64)>,
@@ -573,12 +597,10 @@ async fn report_session_text(
     let Some(index) = find_served_model(&shared, &id) else {
         return refuse_unknown_model(&id);
     };
-    let Some(tokens) = worker::fetch_session_tokens(index, session).await else {
-        return chat::build_error_response(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            &format!("no session {session} of {id:?} here"),
-        );
+    let tokens = match worker::fetch_session_tokens(index, session).await {
+        Ok(Some(tokens)) => tokens,
+        Ok(None) => return build_session_lookup_error(&id, session, None),
+        Err(error) => return build_session_lookup_error(&id, session, Some(error)),
     };
     let model = &shared.models[index];
     let tokenizer = model.tokenizer;
@@ -2221,5 +2243,16 @@ mod tests {
         assert!(!settings.tui);
         let options = make_view_options(&settings);
         assert_eq!(options.kept_route_tokens, settings.tui_expert_map_tokens);
+    }
+
+    /// A session transcript lookup blocked by a long worker operation answers
+    /// HTTP 503 instead of HTTP 404.
+    #[test]
+    fn session_lookup_unavailable_maps_to_503_and_missing_to_404() {
+        let missing = build_session_lookup_error("model-a", 7, None);
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let busy =
+            build_session_lookup_error("model-a", 7, Some(worker::SessionTokensError::Unavailable));
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

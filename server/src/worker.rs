@@ -827,20 +827,30 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Waits for `shared` to publish fresh counters and states. Returns at once
+/// while the server stops or a long worker operation runs.
+async fn refresh_status_from(shared: &Shared) {
+    // Pin and enable before reading long_operations or waking the worker so a
+    // notify_waiters() call cannot race ahead of registration.
+    let published = shared.status_published.notified();
+    tokio::pin!(published);
+    published.as_mut().enable();
+    if engine::is_stopping() || shared.long_operations.load(Ordering::Acquire) > 0 {
+        return;
+    }
+    shared.status_wanted.store(true, Ordering::Release);
+    let _queue = lock(&shared.queue);
+    notify_worker(shared);
+    drop(_queue);
+    published.await;
+}
+
 /// Asks the worker for fresh counters and states, and returns once it has
 /// published them. While the server stops, and while the worker runs a long
 /// operation, it returns at once: the status is then the last one published.
 pub async fn refresh_status() {
     let shared = clone_shared();
-    // A notified future gets the wake from the time it is made, before it is
-    // polled.
-    let published = shared.status_published.notified();
-    if engine::is_stopping() || shared.long_operations.load(Ordering::Acquire) > 0 {
-        return;
-    }
-    shared.status_wanted.store(true, Ordering::Release);
-    wake_worker();
-    published.await;
+    refresh_status_from(&shared).await;
 }
 
 /// Builds the control's status as JSON.
@@ -919,28 +929,53 @@ pub fn ask_session_tokens(model_index: usize, session: u64) -> SessionTokensRece
     queue_session_token_request(&clone_shared(), model_index, session)
 }
 
-/// Fetches the tokens of session `session` of the model at `model_index` over
-/// a dedicated reply channel, waiting for the worker's next state publish.
-/// Returns None when the session is absent, the server is stopping, or a long
-/// worker operation prevents publishing.
-pub async fn fetch_session_tokens(model_index: usize, session: u64) -> Option<Vec<i32>> {
-    let shared = clone_shared();
+/// Reason a session transcript lookup could not be answered by the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionTokensError {
+    /// A long worker operation (such as model loading or saving state) or
+    /// server shutdown prevented publishing the session state right now.
+    Unavailable,
+}
+
+/// Fetches the tokens of session `session` of the model at `model_index` from
+/// `shared` over a dedicated reply channel, waiting for the worker's next
+/// state publish.
+async fn fetch_session_tokens_from(
+    shared: &Shared,
+    model_index: usize,
+    session: u64,
+) -> Result<Option<Vec<i32>>, SessionTokensError> {
     if engine::is_stopping() || shared.long_operations.load(Ordering::Acquire) > 0 {
-        return None;
+        return Err(SessionTokensError::Unavailable);
     }
-    let mut receiver = queue_session_token_request(&shared, model_index, session);
+    let mut receiver = queue_session_token_request(shared, model_index, session);
     loop {
-        refresh_status().await;
+        refresh_status_from(shared).await;
         match receiver.try_recv() {
-            Ok(tokens) => return tokens,
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return None,
+            Ok(tokens) => return Ok(tokens),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                return Err(SessionTokensError::Unavailable);
+            }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                 if engine::is_stopping() || shared.long_operations.load(Ordering::Acquire) > 0 {
-                    return None;
+                    return Err(SessionTokensError::Unavailable);
                 }
             }
         }
     }
+}
+
+/// Fetches the tokens of session `session` of the model at `model_index` over
+/// a dedicated reply channel, waiting for the worker's next state publish.
+/// Returns `Ok(None)` when the session is absent and
+/// `Err(SessionTokensError::Unavailable)` when a long worker operation or
+/// server shutdown prevents publishing.
+pub async fn fetch_session_tokens(
+    model_index: usize,
+    session: u64,
+) -> Result<Option<Vec<i32>>, SessionTokensError> {
+    let shared = clone_shared();
+    fetch_session_tokens_from(&shared, model_index, session).await
 }
 
 /// Asks the worker to make `change` to the state of session `session` of the
@@ -7231,6 +7266,84 @@ mod tests {
         assert_eq!(
             rx_missing.try_recv().expect("missing lookup answered"),
             None
+        );
+    }
+
+    #[test]
+    fn session_token_lookup_reports_unavailable_during_long_operation() {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue::default()),
+            worker_wakeup: Condvar::new(),
+            models: Vec::new(),
+            budgets: crate::config::Budgets::default(),
+            state_committed_bytes: AtomicU64::new(0),
+            disk_status: Mutex::new(DiskStatus::default()),
+            status_wanted: AtomicBool::new(false),
+            status_published: tokio::sync::Notify::new(),
+            long_operations: AtomicUsize::new(1),
+            view: ViewOptions::default(),
+            session_token_requests: Mutex::new(Vec::new()),
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let busy = rt.block_on(fetch_session_tokens_from(&shared, 0, 7));
+        assert_eq!(busy, Err(SessionTokensError::Unavailable));
+
+        // When the worker finishes its long operation and publishes states, an
+        // existing session returns Ok(Some) while an absent session returns
+        // Ok(None).
+        shared.long_operations.store(0, Ordering::Release);
+        let limits = ModelLimits {
+            bytes: 1 << 30,
+            states: 8,
+        };
+        let mut states = States::new(vec![limits]);
+        let live_session = states.cache.add_state(0, 0);
+        states
+            .cache
+            .add_prefilled_tokens(live_session, &[10, 20], 64);
+
+        let shared_for_publish = Arc::clone(&shared);
+        let found = rt.block_on(async move {
+            let lookup = tokio::spawn(async move {
+                fetch_session_tokens_from(&shared_for_publish, 0, live_session).await
+            });
+            tokio::task::yield_now().await;
+            states.publish_states(&shared);
+            shared.status_published.notify_waiters();
+            let got_live = lookup.await.unwrap();
+
+            let shared_missing = Arc::clone(&shared);
+            let missing_lookup =
+                tokio::spawn(
+                    async move { fetch_session_tokens_from(&shared_missing, 0, 999).await },
+                );
+            tokio::task::yield_now().await;
+            states.publish_states(&shared);
+            shared.status_published.notify_waiters();
+            let got_missing = missing_lookup.await.unwrap();
+
+            // A dropped reply channel (e.g. worker shutting down) also reports
+            // Unavailable rather than missing.
+            let shared_closed = Arc::clone(&shared);
+            let closed_lookup = tokio::spawn(async move {
+                fetch_session_tokens_from(&shared_closed, 0, live_session).await
+            });
+            tokio::task::yield_now().await;
+            lock(&shared.session_token_requests).clear();
+            shared.status_published.notify_waiters();
+            let got_closed = closed_lookup.await.unwrap();
+            (got_live, got_missing, got_closed)
+        });
+        assert_eq!(
+            found,
+            (
+                Ok(Some(vec![10, 20])),
+                Ok(None),
+                Err(SessionTokensError::Unavailable)
+            )
         );
     }
 }
