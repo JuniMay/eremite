@@ -1696,13 +1696,19 @@ void expert_store_cancel_read_aheads(ExpertStore *st, int layer,
 // Minimum increase in this process's own compressed bytes (16 MiB) before
 // treating compression as active squeeze on this process.
 static constexpr uint64_t SELF_COMPRESS_THRESHOLD = 16ull << 20;
+// Multiplier on compression growth when shedding guard-pool bytes ahead of
+// live expert cache slots.
+static constexpr uint64_t GUARD_SQUEEZE_MULTIPLIER = 4;
 
 // Resizes the cache's slot and map limits against available memory, OS
 // pressure, this process's own compressed memory, and GPU residency room.
 // System-wide compressions or swap-outs from unrelated processes do not
-// ratchet kept file cache or shrink the cache.
+// ratchet kept file cache or shrink the cache. When the platform guard pool
+// holds idle filler, compression sheds guard chunks before evicting live
+// expert slots.
 static void resize(ExpertStore *st, int below) {
-  if (cache_memory) memory_yield_if_pressured(cache_memory);
+  uint64_t guard_yielded =
+      cache_memory ? memory_yield_if_pressured(cache_memory) : 0;
   uint64_t avail;
   SystemMemoryCounters counters = read_counters(&avail);
   uint64_t free = counters.free, slot = st->SLOT_SIZE,
@@ -1728,6 +1734,23 @@ static void resize(ExpertStore *st, int below) {
   SystemMemoryPressure level = system_memory_pressure();
   int squeezed =
       comp_delta >= SELF_COMPRESS_THRESHOLD && used > st->minimum_slots;
+  if (squeezed && level < SYSTEM_MEMORY_CRITICAL && cache_memory) {
+    // Shed idle guard-pool memory before evicting live expert slots. Release
+    // remaining guard chunks even when the memory policy already updated its
+    // compression baseline earlier on the same tick.
+    if (guard_yielded > 0) {
+      squeezed = 0;
+    } else if (memory_occupied(cache_memory) > 0) {
+      uint64_t drop = comp_delta <= UINT64_MAX / GUARD_SQUEEZE_MULTIPLIER
+                          ? comp_delta * GUARD_SQUEEZE_MULTIPLIER
+                          : UINT64_MAX;
+      if (memory_release_guard(cache_memory, drop) > 0) {
+        counters = read_counters(&avail);
+        free = counters.free;
+        squeezed = 0;
+      }
+    }
+  }
   int low = level >= SYSTEM_MEMORY_WARNING || squeezed || avail < reserve;
   if (squeezed) st->bad = now();
   int old_cap = st->cap, old_mcap = st->mcap;

@@ -91,8 +91,17 @@ static PlatformMemoryState guard_read(void *ctx) {
 
 static uint64_t guard_occupied(void *ctx) { return *(const uint64_t *)ctx; }
 
+static uint64_t guard_release(void *ctx, uint64_t bytes) {
+  uint64_t *occ = (uint64_t *)ctx;
+  uint64_t drop = bytes > *occ ? *occ : bytes;
+  *occ -= drop;
+  return drop;
+}
+
 static const PlatformMemoryOps GUARD_TEST_OPS = {
-    .read = guard_read, .occupied_bytes = guard_occupied};
+    .read = guard_read,
+    .release_occupied = guard_release,
+    .occupied_bytes = guard_occupied};
 
 static void child_case(int kind) {
   vm_fixture.free_count = (1ull << 30) / vm_page_size;
@@ -134,6 +143,30 @@ static void child_case(int kind) {
     _exit(plain_mcap > guarded->minimum_slots && guarded->mcap == plain_mcap
               ? 0
               : 1);
+  }
+  if (kind == 15) {  // Regression D: when guard pool holds idle filler and
+                     // process-local compression grows (even after
+                     // memory_maintain already updated last_own_compressed),
+                     // resize must shed guard pool first instead of evicting
+                     // live expert cache slots.
+    uint64_t occ = 20ull << 30;
+    PlatformMemory fake_policy = {.ops = &GUARD_TEST_OPS, .context = &occ};
+    memory_set_policy(cache_memory, &fake_policy);
+    vm_fixture.free_count = (8ull << 30) / vm_page_size;
+    vm_fixture.external_page_count = (10ull << 30) / vm_page_size;
+    compressed_fixture = 0;
+    resize(st, -1);  // establish baseline own_compressed = 0
+    int before = st->cap;
+    compressed_fixture = 128ull << 20;
+    // Simulate step_guard_pool() already calling memory_maintain() 1 ms before
+    // run_idle_work() so memory->last_own_compressed is already 128 MiB.
+    memory_maintain(cache_memory, 0);
+    uint64_t occ_before_resize = occ;
+    resize(st, -1);
+    printf("cap %d -> %d, guard %.2f -> %.2f GiB\n", before, st->cap,
+           occ_before_resize / (double)(1ull << 30),
+           occ / (double)(1ull << 30));
+    _exit(st->cap == before && occ < occ_before_resize ? 0 : 1);
   }
   if (kind == 11) {  // a second model's store beside the first, the same
                      // shortfall for both
@@ -310,8 +343,10 @@ int main(void) {
       "system-wide compression while file cache above floor counts keeps the "
       "floor intact and does not shrink the cache",
       "guard pool bytes in process footprint do not shrink initial GPU "
-      "residency limit"};
-  for (int kind = 0; kind < 15; kind++) {
+      "residency limit",
+      "process-local compression sheds guard pool instead of evicting live "
+      "expert cache slots"};
+  for (int kind = 0; kind < 16; kind++) {
     fflush(stdout);
     pid_t pid = fork();
     if (!pid) child_case(kind);

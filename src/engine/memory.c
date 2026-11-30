@@ -393,6 +393,24 @@ uint64_t memory_yield_if_pressured(Memory *memory) {
   return yield_guard_pool(memory, &s, comp_delta, NULL);
 }
 
+uint64_t memory_release_guard(Memory *memory, uint64_t bytes) {
+  if (!memory || !memory->policy || !bytes) return 0;
+  if (!platform_memory_occupied_bytes(memory->policy)) return 0;
+  PlatformMemoryState s = platform_memory_read(memory->policy);
+  platform_memory_raise_file_cache_floor(memory->policy, s.file_cache);
+  if (memory->kept_file_cache == UINT64_MAX ||
+      s.file_cache > memory->kept_file_cache)
+    memory->kept_file_cache = s.file_cache;
+  uint64_t hyst = platform_memory_hysteresis_bytes(memory->policy);
+  uint64_t drop = bytes < hyst ? hyst : bytes;
+  uint64_t freed = platform_memory_release_occupied(memory->policy, drop);
+  if (freed) {
+    memory->read_at = LONG_AGO;
+    bump_squeeze_backoff(memory, freed);
+  }
+  return freed;
+}
+
 uint64_t memory_maintain(Memory *memory, uint64_t max_grow_bytes) {
   if (!memory || !memory->policy) return 0;
   PlatformMemoryState s = platform_memory_read(memory->policy);
