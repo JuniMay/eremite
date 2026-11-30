@@ -7,9 +7,10 @@ use serde_json::{Map, Value};
 
 use super::{
     LEAST_CED_TOKENS, MOST_COUNT, MOST_MEMORY_GIB, MOST_PROPOSALS, MOST_SECONDS, MOST_TOKENS,
-    PathPick, SettingKind, SettingSpec,
+    PathPick, SettingKind, SettingSpec, write_setting_text,
 };
-use crate::feed::ServedModel;
+use crate::feed::{Kind, ServedModel};
+use crate::settings::expand_home;
 
 /// The keys that every model's entry takes, besides its folder, which the
 /// page shows while the server does not serve the model.
@@ -23,6 +24,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "id",
         label: "Name in requests",
         unit: "",
+        default: "",
         kind: SettingKind::Text,
     },
     SettingSpec {
@@ -30,6 +32,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "experts",
         label: "Experts file",
         unit: "",
+        default: "Checkpoint",
         kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
@@ -37,6 +40,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "memory",
         label: "Its own memory, 0 for none",
         unit: "GiB",
+        default: "0",
         kind: SettingKind::Number {
             least: 0.0,
             most: MOST_MEMORY_GIB,
@@ -48,6 +52,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "max_cached_states",
         label: "States kept in memory, at most",
         unit: "",
+        default: "256",
         kind: SettingKind::Number {
             least: 1.0,
             most: MOST_COUNT,
@@ -59,15 +64,15 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "snapshot_prefill",
         label: "Snapshot after every prefill",
         unit: "",
-        kind: SettingKind::Choice {
-            values: &["true", "false"],
-        },
+        default: "off",
+        kind: SettingKind::Switch { default_on: false },
     },
     SettingSpec {
         group: "Memory",
         key: "snapshot_interval",
         label: "Snapshot interval, or off",
         unit: "tok",
+        default: "8192",
         kind: SettingKind::CountOrOff {
             least: 1.0,
             most: MOST_TOKENS,
@@ -78,6 +83,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "state_tag",
         label: "Share saved states under this name",
         unit: "",
+        default: "none",
         kind: SettingKind::Text,
     },
     SettingSpec {
@@ -85,6 +91,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "idle_unload",
         label: "Unload after this long idle, 0 for never",
         unit: "s",
+        default: "600",
         kind: SettingKind::Number {
             least: 0.0,
             most: MOST_SECONDS,
@@ -96,6 +103,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "ctx",
         label: "Context",
         unit: "tok",
+        default: "1048576",
         kind: SettingKind::Number {
             least: 1.0,
             most: MOST_TOKENS,
@@ -107,6 +115,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "draft",
         label: "Draft proposals per pass, at most",
         unit: "",
+        default: "0",
         kind: SettingKind::Number {
             least: 0.0,
             most: MOST_PROPOSALS,
@@ -118,6 +127,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "lookup",
         label: "Context-copy proposals per pass, or off",
         unit: "",
+        default: "15",
         kind: SettingKind::CountOrOff {
             least: 1.0,
             most: MOST_PROPOSALS,
@@ -128,6 +138,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "ced",
         label: "Approximate prefill: tokens to replay, or off",
         unit: "tok",
+        default: "off",
         kind: SettingKind::CountOrOff {
             least: LEAST_CED_TOKENS,
             most: MOST_TOKENS,
@@ -138,15 +149,15 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "fp8_kv",
         label: "Approximate state in FP8",
         unit: "",
-        kind: SettingKind::Choice {
-            values: &["true", "false"],
-        },
+        default: "off",
+        kind: SettingKind::Switch { default_on: false },
     },
     SettingSpec {
         group: "Images and videos",
         key: "text_encoder",
         label: "Text and vision encoder",
         unit: "",
+        default: "",
         kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
@@ -154,6 +165,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "dit",
         label: "Diffusion transformer",
         unit: "",
+        default: "",
         kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
@@ -161,6 +173,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "vae",
         label: "Decoder",
         unit: "",
+        default: "",
         kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
@@ -168,6 +181,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "audio_vae",
         label: "Audio decoder",
         unit: "",
+        default: "",
         kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
@@ -175,6 +189,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "default_size",
         label: "Size of an image whose size is auto",
         unit: "",
+        default: "2048x2048",
         kind: SettingKind::Size,
     },
     SettingSpec {
@@ -182,6 +197,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "steps",
         label: "Denoising steps",
         unit: "",
+        default: "20",
         kind: SettingKind::Number {
             least: 1.0,
             most: MOST_COUNT,
@@ -193,6 +209,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "shift_video",
         label: "Video shift",
         unit: "",
+        default: "12",
         kind: SettingKind::Positive,
     },
     SettingSpec {
@@ -200,6 +217,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "shift_audio",
         label: "Audio shift",
         unit: "",
+        default: "3",
         kind: SettingKind::Positive,
     },
     SettingSpec {
@@ -207,6 +225,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "variant",
         label: "Task",
         unit: "",
+        default: "fl2va",
         kind: SettingKind::Choice {
             values: &["\"fl2va\"", "\"ref2va\""],
         },
@@ -216,6 +235,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "lora",
         label: "Adapter file",
         unit: "",
+        default: "None",
         kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
@@ -223,6 +243,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         key: "lora_strength",
         label: "Adapter strength",
         unit: "",
+        default: "1",
         kind: SettingKind::Positive,
     },
 ];
@@ -291,6 +312,137 @@ pub(super) fn list_shown_keys(
     }
 }
 
+/// Reads `max_position_embeddings` from a checkpoint's `config.json`, checking
+/// `text_config` first and then the top level.
+fn read_checkpoint_context(folder: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(expand_home(folder).join("config.json")).ok()?;
+    let config: Value = serde_json::from_str(&text).ok()?;
+    config
+        .get("text_config")
+        .and_then(|text_config| text_config.get("max_position_embeddings"))
+        .or_else(|| config.get("max_position_embeddings"))
+        .and_then(Value::as_u64)
+        .filter(|&tokens| tokens > 0)
+}
+
+/// Infers a model's default request `id` from its served status, entry keys,
+/// or checkpoint folder name, matching the server's family defaults.
+fn infer_default_model_id(
+    folder: &str,
+    entry: &Map<String, Value>,
+    served: Option<&ServedModel>,
+) -> String {
+    if let Some(served) = served
+        && !entry.contains_key("id")
+        && !served.id.is_empty()
+    {
+        return served.id.clone();
+    }
+    let lower = folder.to_ascii_lowercase();
+    if entry.contains_key("audio_vae") || served.is_some_and(|s| s.kind == Kind::Video) {
+        return "minimax-h3-video".to_string();
+    }
+    if entry.contains_key("dit") || served.is_some_and(|s| s.kind == Kind::Image) {
+        return "minimax-h3-image".to_string();
+    }
+    if served.is_some_and(|s| s.kind == Kind::Transcription) || lower.contains("nemotron") {
+        return "nemotron-3.5-transcribe".to_string();
+    }
+    if lower.contains("deepseek") {
+        return "deepseek-v4.1-flash".to_string();
+    }
+    if lower.contains("inkling") {
+        return "inkling-2-mini".to_string();
+    }
+    let trimmed = folder.trim_end_matches('/');
+    trimmed
+        .rsplit('/')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+/// Returns the effective default boolean for a model switch setting (`key`),
+/// inheriting from `root` (`server.json`) when applicable.
+pub(super) fn resolve_model_switch_default(key: &str, root: &Map<String, Value>) -> bool {
+    match key {
+        "snapshot_prefill" => root
+            .get("snapshot_prefill")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Returns the effective default display text for one model setting (`spec`),
+/// incorporating server-wide settings from `root`, served model metadata from
+/// `served`, and model family defaults.
+pub(super) fn resolve_model_default(
+    spec: &SettingSpec,
+    folder: &str,
+    entry: &Map<String, Value>,
+    root: &Map<String, Value>,
+    served: Option<&ServedModel>,
+) -> String {
+    match spec.key {
+        "id" => infer_default_model_id(folder, entry, served),
+        "snapshot_prefill" => {
+            if resolve_model_switch_default(spec.key, root) {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            }
+        }
+        "snapshot_interval" => root
+            .get("snapshot_interval")
+            .map(write_setting_text)
+            .unwrap_or_else(|| spec.default.to_string()),
+        "idle_unload" => root
+            .get("idle_unload")
+            .map(write_setting_text)
+            .unwrap_or_else(|| spec.default.to_string()),
+        "lookup" => {
+            let is_audio = served.is_some_and(|s| s.kind == Kind::Transcription)
+                || folder.to_ascii_lowercase().contains("nemotron");
+            if is_audio {
+                "off".to_string()
+            } else {
+                spec.default.to_string()
+            }
+        }
+        "ctx" => {
+            if let Some(served) = served
+                && !entry.contains_key("ctx")
+                && served.context_length > 0
+            {
+                return served.context_length.to_string();
+            }
+            let lower = folder.to_ascii_lowercase();
+            let is_media = served.is_some_and(|s| matches!(s.kind, Kind::Image | Kind::Video))
+                || entry.contains_key("dit");
+            if is_media {
+                return "4096".to_string();
+            }
+            let is_audio =
+                served.is_some_and(|s| s.kind == Kind::Transcription) || lower.contains("nemotron");
+            if is_audio {
+                return "65536".to_string();
+            }
+            let is_decision = served.is_some_and(|s| s.kind == Kind::Decision)
+                || (!lower.contains("deepseek")
+                    && !lower.contains("inkling")
+                    && lower.contains("d1"));
+            if is_decision {
+                return read_checkpoint_context(folder)
+                    .map(|tokens| tokens.to_string())
+                    .unwrap_or_else(|| "checkpoint".to_string());
+            }
+            spec.default.to_string()
+        }
+        _ => spec.default.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,5 +500,74 @@ mod tests {
             let has_row = MODEL_SETTINGS.iter().any(|spec| spec.key == key);
             assert!(has_row, "{key} has no row");
         }
+    }
+
+    #[test]
+    fn model_defaults_inherit_server_settings_and_family_limits() {
+        let find = |key: &str| {
+            MODEL_SETTINGS
+                .iter()
+                .find(|spec| spec.key == key)
+                .expect("model setting spec")
+        };
+        let root = json!({
+            "snapshot_prefill": true,
+            "snapshot_interval": 2048,
+            "idle_unload": 300
+        });
+        let root = root.as_object().unwrap();
+        let empty = Map::new();
+        assert!(resolve_model_switch_default("snapshot_prefill", root));
+        assert!(!resolve_model_switch_default("fp8_kv", root));
+        assert_eq!(
+            resolve_model_default(find("snapshot_prefill"), "/m/deepseek", &empty, root, None),
+            "on"
+        );
+        assert_eq!(
+            resolve_model_default(find("snapshot_interval"), "/m/deepseek", &empty, root, None),
+            "2048"
+        );
+        assert_eq!(
+            resolve_model_default(find("idle_unload"), "/m/deepseek", &empty, root, None),
+            "300"
+        );
+        // Family-specific context and lookup defaults.
+        let image_entry = json!({"dit": "/m/image/dit.safetensors"});
+        assert_eq!(
+            resolve_model_default(
+                find("ctx"),
+                "/m/minimax-h3-image",
+                image_entry.as_object().unwrap(),
+                &empty,
+                None
+            ),
+            "4096"
+        );
+        assert_eq!(
+            resolve_model_default(find("ctx"), "/m/nemotron", &empty, &empty, None),
+            "65536"
+        );
+        assert_eq!(
+            resolve_model_default(find("lookup"), "/m/nemotron", &empty, &empty, None),
+            "off"
+        );
+        assert_eq!(
+            resolve_model_default(find("lookup"), "/m/deepseek", &empty, &empty, None),
+            "15"
+        );
+        // Decision model reads text_config.max_position_embeddings from checkpoint config.json.
+        let folder =
+            std::env::temp_dir().join(format!("eremite-d1-ctx-test-{}", std::process::id()));
+        let d1_dir = folder.join("d1-2b");
+        std::fs::create_dir_all(&d1_dir).unwrap();
+        std::fs::write(
+            d1_dir.join("config.json"),
+            r#"{"text_config": {"max_position_embeddings": 128000}}"#,
+        )
+        .unwrap();
+        let d1_ctx =
+            resolve_model_default(find("ctx"), d1_dir.to_str().unwrap(), &empty, &empty, None);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(d1_ctx, "128000");
     }
 }

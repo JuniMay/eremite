@@ -50,6 +50,8 @@ pub struct ServedModel {
     pub id: String,
     /// What the model does.
     pub kind: Kind,
+    /// The model's configured context window in tokens, when reported.
+    pub context_length: usize,
     /// The checkpoint's folder, as the model's entry in the models file
     /// gives it.
     pub folder: String,

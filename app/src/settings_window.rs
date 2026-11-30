@@ -90,13 +90,11 @@ const MODEL_LIST_WIDTH: f32 = 196.0;
 const MODEL_ROW_HEIGHT: f32 = 40.0;
 /// The radius of a model row's corners.
 const MODEL_ROW_RADIUS: f32 = 8.0;
-/// What an empty field shows: the server's own default holds.
-const DEFAULT_PLACEHOLDER: &str = "default";
-/// What the chip of a choice's default says.
-const DEFAULT_CHOICE: &str = "default";
 /// What the last choice of a part's dropdown says: it opens the Mac's
 /// chooser for a file of the user's own.
 const CHOOSE_FILE: &str = "Choose a file…";
+/// Corner radius of the inline "Reset" button left of a customized control.
+const ROW_RESET_RADIUS: f32 = 4.0;
 
 /// The most GiB that the server takes for a memory setting.
 const MOST_MEMORY_GIB: f64 = 1024.0;
@@ -150,16 +148,21 @@ enum SettingKind {
     Seconds,
     /// A width and a height in pixels: WIDTHxHEIGHT.
     Size,
-    /// One of `values`, each a JSON value, chosen from chips; none leaves the
-    /// server's default.
+    /// A boolean on/off option edited with a switch toggle.
+    Switch {
+        /// Default boolean state when no file or server-wide override applies.
+        default_on: bool,
+    },
+    /// One of `values`, each a JSON value, chosen from chips; selecting the
+    /// default value removes the key from the file.
     Choice {
         /// The values, as JSON text.
         values: &'static [&'static str],
     },
-    /// The id of a served decision model, chosen from chips; none leaves the
-    /// server's own choice.
+    /// The id of a served decision model, chosen from a dropdown; none leaves
+    /// the server's own choice.
     DecisionModel {
-        /// What the chip of none says.
+        /// What the choice of none says.
         none: &'static str,
     },
 }
@@ -173,10 +176,13 @@ impl SettingKind {
         const PATH_WIDTH: f32 = 240.0;
         /// The width of a field of a port.
         const PORT_WIDTH: f32 = 80.0;
-        /// The width of a field of a number, with room for its unit.
-        const NUMBER_WIDTH: f32 = 96.0;
+        /// The width of a field of a number, with room for up to 7 digits,
+        /// its unit, and the inline clear button.
+        const NUMBER_WIDTH: f32 = 120.0;
         /// The width of a field of a size: room for two numbers.
-        const SIZE_WIDTH: f32 = 100.0;
+        const SIZE_WIDTH: f32 = 112.0;
+        /// The width of a toggle switch control slot.
+        const SWITCH_WIDTH: f32 = 40.0;
         match self {
             SettingKind::Text | SettingKind::Host => TEXT_WIDTH,
             SettingKind::Path(_)
@@ -188,6 +194,7 @@ impl SettingKind {
             | SettingKind::Positive
             | SettingKind::Seconds => NUMBER_WIDTH,
             SettingKind::Size => SIZE_WIDTH,
+            SettingKind::Switch { .. } => SWITCH_WIDTH,
         }
     }
 
@@ -198,12 +205,6 @@ impl SettingKind {
             self,
             SettingKind::Choice { .. } | SettingKind::DecisionModel { .. }
         )
-    }
-
-    /// Returns whether a setting of the kind can go back to the server's
-    /// default: any but a port, which the server needs.
-    fn takes_default(self) -> bool {
-        !matches!(self, SettingKind::Port)
     }
 }
 
@@ -217,8 +218,28 @@ struct SettingSpec {
     label: &'static str,
     /// The unit after its field, or empty.
     unit: &'static str,
+    /// Default value shown while unset, or empty when required or resolved
+    /// dynamically per model.
+    default: &'static str,
     /// What it holds.
     kind: SettingKind,
+}
+
+impl SettingSpec {
+    /// Returns whether this setting can be omitted to fall back to a default.
+    /// Required server or checkpoint keys return false.
+    fn takes_default(&self) -> bool {
+        !matches!(
+            self.key,
+            "port" | "text_encoder" | "dit" | "vae" | "audio_vae"
+        )
+    }
+
+    /// Returns whether page- or model-wide "Reset to defaults" resets this
+    /// key. Preserves required server auth wiring and checkpoint-coupled keys.
+    fn bulk_resettable(&self) -> bool {
+        self.takes_default() && !matches!(self.key, "api_key_file" | "variant")
+    }
 }
 
 /// Where a setting lies: in the settings file, or in a model's entry in the
@@ -401,6 +422,20 @@ fn save_setting(
     write_settings_file(path, settings)
 }
 
+/// Removes every key in `keys` at `place` in one atomic save of the settings
+/// or models file at `path`.
+fn reset_settings(path: &Path, place: &SettingPlace, keys: &[&str]) -> Result<(), String> {
+    let mut settings = read_settings_file(path)?;
+    let object = match place {
+        SettingPlace::Root => &mut settings,
+        SettingPlace::Model { index, folder } => find_model_entry(&mut settings, (*index, folder))?,
+    };
+    for key in keys {
+        object.shift_remove(*key);
+    }
+    write_settings_file(path, settings)
+}
+
 /// Writes `object` as the JSON file at `path`, with its keys in their order,
 /// unless the file already holds it. A new file takes the place of the old
 /// one at once, so that a reader never sees half of it.
@@ -477,6 +512,7 @@ fn read_setting_text(kind: SettingKind, text: &str) -> Result<Option<Value>, Str
         _ if text.is_empty() => Ok(None),
         SettingKind::Text
         | SettingKind::Path(_)
+        | SettingKind::Switch { .. }
         | SettingKind::Choice { .. }
         | SettingKind::DecisionModel { .. } => Ok(Some(Value::String(text.to_string()))),
         SettingKind::Host => {
@@ -547,28 +583,61 @@ fn list_model_choices(served: &[ServedModel], chosen: &Option<String>) -> Vec<Op
     choices
 }
 
-/// Returns the choices of a setting of `values`, each a JSON value as text:
-/// the default first, then each value, then `chosen`, the file's choice, when
-/// `values` do not hold it. Each choice has what its chip says.
+/// Returns the concrete choices of a segmented setting of `values`, each a
+/// JSON value as text, plus any unrecognized `chosen` value in the file, and
+/// the index currently shown as active. Picking the entry matching `default`
+/// saves `None` so the file returns to the server default.
 fn list_value_choices(
     values: &[&str],
+    default: &str,
     chosen: &Option<Value>,
-) -> Vec<(SharedString, Option<Value>)> {
-    let mut choices = vec![(SharedString::from(DEFAULT_CHOICE), None)];
-    choices.extend(
-        values
-            .iter()
-            .filter_map(|value| serde_json::from_str(value).ok())
-            .map(|value: Value| (describe_value(&value), Some(value))),
-    );
+) -> (Vec<(SharedString, Option<Value>)>, Option<usize>) {
+    let mut choices: Vec<(SharedString, Option<Value>, Value)> = values
+        .iter()
+        .filter_map(|value| serde_json::from_str::<Value>(value).ok())
+        .map(|value| {
+            let label = describe_value(&value);
+            let stored = if label.as_ref() == default {
+                None
+            } else {
+                Some(value.clone())
+            };
+            (label, stored, value)
+        })
+        .collect();
     if let Some(value) = chosen
-        && !choices
-            .iter()
-            .any(|(_, choice)| choice.as_ref() == Some(value))
+        && !choices.iter().any(|(_, _, raw)| raw == value)
     {
-        choices.push((describe_value(value), Some(value.clone())));
+        choices.push((describe_value(value), Some(value.clone()), value.clone()));
     }
-    choices
+    let active = match chosen {
+        Some(value) => choices.iter().position(|(_, _, raw)| raw == value),
+        None => choices
+            .iter()
+            .position(|(label, _, _)| label.as_ref() == default),
+    };
+    let pairs = choices
+        .into_iter()
+        .map(|(label, stored, _)| (label, stored))
+        .collect();
+    (pairs, active)
+}
+
+/// Formats the hover tooltip for resetting one setting to `default` (with
+/// optional `unit` when numeric).
+fn format_reset_tip(default: &str, unit: &str) -> SharedString {
+    if default.is_empty() {
+        return SharedString::from("Reset to default");
+    }
+    let show_unit = !unit.is_empty()
+        && !default.eq_ignore_ascii_case("off")
+        && !default.eq_ignore_ascii_case("none")
+        && !default.eq_ignore_ascii_case("checkpoint");
+    if show_unit {
+        SharedString::from(format!("Reset to default ({default} {unit})"))
+    } else {
+        SharedString::from(format!("Reset to default ({default})"))
+    }
 }
 
 /// Returns what a chip of `value` says: on or off for true or false, and the
@@ -581,10 +650,14 @@ fn describe_value(value: &Value) -> SharedString {
     }
 }
 
-/// Returns a setting's line in a group: `label` at its left, then `control`
-/// at the right of its room, `width` wide, so that the controls of all lines
-/// end at one edge.
-fn render_setting_line(label: impl Into<SharedString>, (control, width): (AnyElement, f32)) -> Div {
+/// Returns a setting's line in a group: `label` at its left, an optional
+/// inline reset button, then `control` at the right of its room, `width` wide,
+/// so that the controls of all lines end at one edge.
+fn render_setting_line(
+    label: impl Into<SharedString>,
+    reset: Option<AnyElement>,
+    (control, width): (AnyElement, f32),
+) -> Div {
     div()
         .h(px(ROW_HEIGHT))
         .px_3()
@@ -592,6 +665,7 @@ fn render_setting_line(label: impl Into<SharedString>, (control, width): (AnyEle
         .items_center()
         .gap_2()
         .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .children(reset)
         .child(
             div()
                 .flex_none()
@@ -642,16 +716,31 @@ fn render_group_box(group: &'static str, lines: Vec<AnyElement>) -> impl IntoEle
 
 /// What edits a row's setting.
 enum Control {
-    /// A field of text.
+    /// A field of text, showing its effective default while empty.
     Field(Entity<TextField>),
-    /// A row of chips, one for each choice, with the value that the file
-    /// gives, if it gives one.
-    Chips(Option<Value>),
+    /// A boolean switch toggle, with the explicit value stored in the file and
+    /// the effective default state when unset.
+    Switch {
+        /// Explicit boolean in the file, or None when using the default.
+        value: Option<bool>,
+        /// Effective default boolean state when unset.
+        default: bool,
+    },
+    /// A segmented control or model dropdown, with the file value and
+    /// effective default text.
+    Chips {
+        /// The value stored in the file, if any.
+        value: Option<Value>,
+        /// Effective default choice label.
+        default: String,
+    },
     /// A dropdown of the files on disk that the catalog's parts give for
-    /// the setting, with the value that the file gives, if it gives one.
+    /// the setting, with the file value and effective default label.
     Parts {
         /// The value that the settings file gives, if it gives one.
         value: Option<Value>,
+        /// Effective default choice label, or empty when the path is required.
+        default: String,
         /// The files on disk that can fill the setting.
         parts: Vec<FillChoice>,
     },
@@ -792,20 +881,30 @@ impl SettingsWindow {
     }
 
     /// Returns the dropdown of the row at `index`, whose setting a part's file
-    /// fills: the server's default first, then `parts`, the files on disk that
-    /// can fill it; then the file that the settings file gives, `value`, when
-    /// it is none of them; and last a choice that opens the Mac's chooser for
-    /// another file.
+    /// fills: the concrete default first (when the setting is optional), then
+    /// `parts`, the files on disk that can fill it; then the file that the
+    /// settings file gives, `value`, when it is none of them; and last a
+    /// choice that opens the Mac's chooser for another file.
     fn render_part_dropdown(
         &self,
         index: usize,
-        (value, parts): (&Option<Value>, &[FillChoice]),
+        (value, default, parts): (&Option<Value>, &str, &[FillChoice]),
         cx: &mut Context<SettingsWindow>,
     ) -> AnyElement {
         let key = format!("settings-row-{index}");
         let open = self.open_dropdown.as_deref() == Some(key.as_str());
-        let mut labels = vec![SharedString::from(DEFAULT_CHOICE)];
-        let mut values: Vec<Option<Value>> = vec![None];
+        let has_default = self
+            .rows
+            .get(index)
+            .is_some_and(|row| row.spec.takes_default());
+        let mut labels: Vec<SharedString> = Vec::new();
+        let mut values: Vec<Option<Value>> = Vec::new();
+        if has_default {
+            let label = if default.is_empty() { "None" } else { default };
+            labels.push(SharedString::from(label.to_string()));
+            values.push(None);
+        }
+        let parts_offset = labels.len();
         for part in parts {
             labels.push(part.name.clone().into());
             values.push(Some(Value::String(part.path.display().to_string())));
@@ -814,7 +913,7 @@ impl SettingsWindow {
         let place = match &given {
             None => 0,
             Some(given) => match parts.iter().position(|part| &part.path == given) {
-                Some(place) => place + 1,
+                Some(place) => place + parts_offset,
                 None => {
                     // A file of the user's own shows by its name.
                     let name = given.file_name().unwrap_or(given.as_os_str());
@@ -964,7 +1063,7 @@ impl SettingsWindow {
             // The home's config.toml may have changed outside the app.
             codex.read_home();
         }
-        let (place, values, shown) = match self.page {
+        let (place, values, shown, served_model) = match self.page {
             SettingsPage::Models => {
                 let count = self.models.len() + self.list_unserved().len();
                 let Some(last) = count.checked_sub(1) else {
@@ -986,10 +1085,15 @@ impl SettingsWindow {
                 let served = self.find_served(&folder, cx);
                 self.served_keys = served.as_ref().map(|served| served.settings.clone());
                 let shown = models_page::list_shown_keys(&entry, served.as_ref());
-                (SettingPlace::Model { index, folder }, entry, Some(shown))
+                (
+                    SettingPlace::Model { index, folder },
+                    entry,
+                    Some(shown),
+                    served,
+                )
             }
             SettingsPage::Server | SettingsPage::Tools | SettingsPage::Clients => {
-                (SettingPlace::Root, settings, None)
+                (SettingPlace::Root, settings.clone(), None, None)
             }
         };
         let specs = self.page.list_settings().iter().filter(|spec| {
@@ -999,6 +1103,16 @@ impl SettingsWindow {
         });
         for spec in specs {
             let value = values.get(spec.key);
+            let default_text = match &place {
+                SettingPlace::Model { folder, .. } => models_page::resolve_model_default(
+                    spec,
+                    folder,
+                    &values,
+                    &settings,
+                    served_model.as_ref(),
+                ),
+                SettingPlace::Root => spec.default.to_string(),
+            };
             // A path that the catalog's parts fill is chosen from them.
             let parts = match (&place, spec.kind) {
                 (SettingPlace::Model { folder, .. }, SettingKind::Path(_)) => {
@@ -1006,15 +1120,30 @@ impl SettingsWindow {
                 }
                 _ => Vec::new(),
             };
-            let control = if spec.kind.takes_chips() {
-                Control::Chips(value.cloned())
+            let control = if let SettingKind::Switch { default_on } = spec.kind {
+                let default = match &place {
+                    SettingPlace::Model { .. } => {
+                        models_page::resolve_model_switch_default(spec.key, &settings)
+                    }
+                    SettingPlace::Root => default_on,
+                };
+                Control::Switch {
+                    value: value.and_then(Value::as_bool),
+                    default,
+                }
+            } else if spec.kind.takes_chips() {
+                Control::Chips {
+                    value: value.cloned(),
+                    default: default_text,
+                }
             } else if !parts.is_empty() {
                 Control::Parts {
                     value: value.cloned(),
+                    default: default_text,
                     parts,
                 }
             } else {
-                Control::Field(self.make_field(spec, value, window, cx))
+                Control::Field(self.make_field(spec, value, &default_text, window, cx))
             };
             let place = place.clone();
             self.rows.push(SettingRow {
@@ -1026,20 +1155,23 @@ impl SettingsWindow {
     }
 
     /// Returns the field of the row at the end of the rows, which edits
-    /// `spec`'s setting, now `value`, and saves it when its editing ends.
+    /// `spec`'s setting, now `value`, showing `default` when unset, and saves
+    /// it when its editing ends.
     fn make_field(
         &mut self,
         spec: &'static SettingSpec,
         value: Option<&Value>,
+        default: &str,
         window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) -> Entity<TextField> {
         let text = value.map(write_setting_text).unwrap_or_default();
+        let reset_tip = format_reset_tip(default, spec.unit);
         let field = cx.new(|cx| {
-            let field = TextField::new(&text, DEFAULT_PLACEHOLDER, window, cx).with_unit(spec.unit);
+            let field = TextField::new(&text, default, window, cx).with_unit(spec.unit);
             // A set field can go back to the server's default.
-            let field = if spec.kind.takes_default() {
-                field.clearable()
+            let field = if spec.takes_default() {
+                field.clearable().with_clear_tip(reset_tip)
             } else {
                 field
             };
@@ -1053,6 +1185,7 @@ impl SettingsWindow {
                 | SettingKind::Size => field.right_aligned(),
                 SettingKind::Text
                 | SettingKind::Host
+                | SettingKind::Switch { .. }
                 | SettingKind::Choice { .. }
                 | SettingKind::DecisionModel { .. } => field,
             }
@@ -1082,7 +1215,7 @@ impl SettingsWindow {
         let keys = served.map(|served| served.settings);
         let editing = self.rows.iter().any(|row| match &row.control {
             Control::Field(field) => field.focus_handle(cx).is_focused(window),
-            Control::Chips(_) | Control::Parts { .. } => false,
+            Control::Switch { .. } | Control::Chips { .. } | Control::Parts { .. } => false,
         });
         if keys != self.served_keys && !editing {
             self.build_rows(window, cx);
@@ -1165,8 +1298,8 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// Saves `choice`, chosen from the chips of the row at `index`, as its
-    /// setting; None leaves the server's default.
+    /// Saves `choice`, chosen from the chips or dropdown of the row at
+    /// `index`, as its setting; None leaves the server's default.
     fn save_choice(
         &mut self,
         index: usize,
@@ -1180,7 +1313,9 @@ impl SettingsWindow {
                 let control = &mut self.rows[index].control;
                 match control {
                     Control::Parts { value, .. } => *value = choice,
-                    _ => *control = Control::Chips(choice),
+                    Control::Chips { value, .. } => *value = choice,
+                    Control::Switch { value, .. } => *value = choice.and_then(|v| v.as_bool()),
+                    Control::Field(_) => {}
                 }
             }
             Err(why) => self.trouble = Some(format!("{}: {why}", spec.label)),
@@ -1188,42 +1323,123 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// Toggles the boolean switch of the row at `index`: writes the new value
+    /// when it differs from the default, or removes the key when toggling back
+    /// to the default.
+    fn toggle_switch(&mut self, index: usize, cx: &mut Context<SettingsWindow>) {
+        let Some(Control::Switch { value, default }) = self.rows.get(index).map(|row| &row.control)
+        else {
+            return;
+        };
+        let effective = value.unwrap_or(*default);
+        let next = !effective;
+        let stored = (next != *default).then_some(Value::Bool(next));
+        self.save_choice(index, stored, cx);
+    }
+
+    /// Resets the single setting at `index` back to its default by removing
+    /// its key from the JSON file.
+    fn reset_row(&mut self, index: usize, cx: &mut Context<SettingsWindow>) {
+        self.save_choice(index, None, cx);
+    }
+
+    /// Returns whether any bulk-resettable setting on the current page holds
+    /// an explicit value in the JSON file.
+    fn has_resettable_overrides(&self, cx: &App) -> bool {
+        self.rows
+            .iter()
+            .filter(|row| row.spec.bulk_resettable())
+            .any(|row| match &row.control {
+                Control::Field(field) => field.read(cx).holds_text(),
+                Control::Switch { value, .. } => value.is_some(),
+                Control::Chips { value, .. } => value.is_some(),
+                Control::Parts { value, .. } => value.is_some(),
+            })
+    }
+
+    /// Resets every bulk-resettable setting on the current page (or chosen
+    /// model entry) back to its default in one atomic file save.
+    fn reset_page_to_defaults(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
+        let Some(place) = self.rows.first().map(|row| row.place.clone()) else {
+            return;
+        };
+        let keys: Vec<&'static str> = self
+            .rows
+            .iter()
+            .filter(|row| row.spec.bulk_resettable())
+            .map(|row| row.spec.key)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        match reset_settings(&self.path, &place, &keys) {
+            Ok(()) => {
+                self.trouble = None;
+                self.open_dropdown = None;
+                self.build_rows(window, cx);
+            }
+            Err(why) => self.trouble = Some(format!("Reset to defaults: {why}")),
+        }
+        cx.notify();
+    }
+
+    /// Returns a subtle inline "Reset" button shown left of a customized
+    /// segmented control or optional dropdown.
+    fn render_row_reset(
+        &self,
+        index: usize,
+        tip: SharedString,
+        cx: &mut Context<SettingsWindow>,
+    ) -> AnyElement {
+        div()
+            .id(("settings-reset-row", index))
+            .flex_none()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(ROW_RESET_RADIUS))
+            .text_size(theme::SMALL_TEXT_SIZE)
+            .text_color(rgb(theme::INK_TERTIARY))
+            .hover(|button| button.bg(rgba(theme::WELL)).text_color(rgb(theme::INK)))
+            .cursor_pointer()
+            .on_hover(show_on_hover(tip))
+            .child("Reset")
+            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.reset_row(index, cx);
+            }))
+            .into_any_element()
+    }
+
     /// Returns the choices of the row at `index`, whose setting is of `kind`
     /// and whose value in the file is `chosen`: a dropdown of models, else a
-    /// row of chips.
+    /// segmented control showing the concrete values.
     fn render_choices(
         &self,
         index: usize,
-        (kind, chosen): (SettingKind, &Option<Value>),
+        (kind, chosen, default): (SettingKind, &Option<Value>, &str),
         window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) -> AnyElement {
-        let choices = match kind {
-            SettingKind::DecisionModel { none } => {
-                let chosen = chosen.as_ref().and_then(Value::as_str).map(String::from);
-                let served = match self.main.upgrade() {
-                    Some(main) => list_model_choices(main.read(cx).list_served_models(), &chosen),
-                    None => list_model_choices(&[], &chosen),
-                };
-                served
-                    .into_iter()
-                    .map(|choice| match choice {
-                        Some(id) => (SharedString::from(id.clone()), Some(Value::String(id))),
-                        None => (SharedString::from(none), None),
-                    })
-                    .collect()
-            }
-            SettingKind::Choice { values } => list_value_choices(values, chosen),
-            _ => Vec::new(),
-        };
-        // Models come from a dropdown, as more of them may come.
-        if let SettingKind::DecisionModel { .. } = kind {
+        if let SettingKind::DecisionModel { none } = kind {
+            let chosen_id = chosen.as_ref().and_then(Value::as_str).map(String::from);
+            let served = match self.main.upgrade() {
+                Some(main) => list_model_choices(main.read(cx).list_served_models(), &chosen_id),
+                None => list_model_choices(&[], &chosen_id),
+            };
+            let choices = served
+                .into_iter()
+                .map(|choice| match choice {
+                    Some(id) => (SharedString::from(id.clone()), Some(Value::String(id))),
+                    None => (SharedString::from(none), None),
+                })
+                .collect();
             let width = kind.find_control_width();
             return self.render_model_dropdown(index, (choices, chosen), width, cx);
         }
-        let look = SegmentedLook {
-            chosen: choices.iter().position(|(_, choice)| choice == chosen),
+        let (choices, active) = match kind {
+            SettingKind::Choice { values } => list_value_choices(values, default, chosen),
+            _ => (Vec::new(), None),
         };
+        let look = SegmentedLook { chosen: active };
         let labels: Vec<SharedString> = choices.iter().map(|(label, _)| label.clone()).collect();
         let values: Vec<Option<Value>> = choices.into_iter().map(|(_, choice)| choice).collect();
         let pick: SegmentPick<SettingsWindow> = Rc::new(move |view, place, _, cx| {
@@ -1281,17 +1497,67 @@ impl SettingsWindow {
         let mut lines: Vec<AnyElement> = Vec::new();
         for &index in &indexes {
             let row = &self.rows[index];
-            let control = match &row.control {
-                Control::Field(field) => field.clone().into_any_element(),
-                Control::Chips(chosen) => self
-                    .render_choices(index, (row.spec.kind, chosen), window, cx)
-                    .into_any_element(),
-                Control::Parts { value, parts } => {
-                    self.render_part_dropdown(index, (value, parts), cx)
+            let (control, reset) = match &row.control {
+                Control::Field(field) => (field.clone().into_any_element(), None),
+                Control::Switch { value, default } => {
+                    let on = value.unwrap_or(*default);
+                    let default_label = if *default { "on" } else { "off" };
+                    let (switch_key, switch_tip) = match &row.place {
+                        SettingPlace::Root => (
+                            format!("settings-switch-root-{}", row.spec.key),
+                            format!("Default: {default_label}"),
+                        ),
+                        SettingPlace::Model { folder, .. } => {
+                            let tip = if row.spec.key == "snapshot_prefill" {
+                                format!("Default: {default_label} (from Server)")
+                            } else {
+                                format!("Default: {default_label}")
+                            };
+                            (
+                                format!("settings-switch-model-{folder}-{}", row.spec.key),
+                                tip,
+                            )
+                        }
+                    };
+                    let switch =
+                        render_switch(&switch_key, SwitchLook { on, armed: false }, window, cx)
+                            .cursor_pointer()
+                            .on_hover(show_on_hover(switch_tip))
+                            .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                                view.toggle_switch(index, cx);
+                            }))
+                            .into_any_element();
+                    (switch, None)
+                }
+                Control::Chips { value, default } => {
+                    let control = self.render_choices(
+                        index,
+                        (row.spec.kind, value, default.as_str()),
+                        window,
+                        cx,
+                    );
+                    let reset = (row.spec.takes_default() && value.is_some()).then(|| {
+                        self.render_row_reset(index, format_reset_tip(default, row.spec.unit), cx)
+                    });
+                    (control, reset)
+                }
+                Control::Parts {
+                    value,
+                    default,
+                    parts,
+                } => {
+                    let control =
+                        self.render_part_dropdown(index, (value, default.as_str(), parts), cx);
+                    let reset = (row.spec.takes_default() && value.is_some()).then(|| {
+                        self.render_row_reset(index, format_reset_tip(default, row.spec.unit), cx)
+                    });
+                    (control, reset)
                 }
             };
             let width = row.spec.kind.find_control_width();
-            lines.push(render_setting_line(row.spec.label, (control, width)).into_any_element());
+            lines.push(
+                render_setting_line(row.spec.label, reset, (control, width)).into_any_element(),
+            );
         }
         render_group_box(group, lines)
     }
@@ -1678,6 +1944,38 @@ impl Render for SettingsWindow {
                 let _ = main.update(cx, |main, cx| main.restart_server(cx));
             },
         );
+        let reset_defaults = self
+            .rows
+            .iter()
+            .any(|row| row.spec.bulk_resettable())
+            .then(|| {
+                let active = self.has_resettable_overrides(cx);
+                let tip = if !active {
+                    "All settings here already use their defaults"
+                } else {
+                    match self.page {
+                        SettingsPage::Server => {
+                            "Reset Server settings to their defaults (keeps port and API key file)"
+                        }
+                        SettingsPage::Models => {
+                            "Reset this model's settings to their defaults (keeps checkpoint files)"
+                        }
+                        SettingsPage::Tools => "Reset Tools settings to their defaults",
+                        SettingsPage::Clients => "",
+                    }
+                };
+                let button = render_card_button("reset-defaults", "Reset to defaults", false)
+                    .on_hover(show_on_hover(tip));
+                if active {
+                    button.cursor_pointer().on_click(cx.listener(
+                        |view, _: &ClickEvent, window, cx| {
+                            view.reset_page_to_defaults(window, cx);
+                        },
+                    ))
+                } else {
+                    button.opacity(theme::DISABLED_OPACITY)
+                }
+            });
         div()
             .track_focus(&self.focus)
             .size_full()
@@ -1695,10 +1993,11 @@ impl Render for SettingsWindow {
                     .px(theme::MARGIN)
                     .flex()
                     .items_center()
-                    .justify_end()
+                    .justify_between()
                     .border_t_1()
                     .border_color(rgba(theme::HAIRLINE))
                     .bg(rgb(theme::GROUND))
+                    .child(div().flex().items_center().children(reset_defaults))
                     .child(restart),
             )
             .child(render_pointer_watch())
@@ -1783,13 +2082,202 @@ mod tests {
             read_setting_text(SettingKind::Text, " a name "),
             Ok(Some(Value::from("a name")))
         );
-        // a switch's chips say on and off; a choice in the file shows too
-        let switch = list_value_choices(&["true", "false"], &None);
-        let labels: Vec<&str> = switch.iter().map(|(label, _)| label.as_ref()).collect();
-        assert_eq!(labels, ["default", "on", "off"]);
-        assert_eq!(switch[1].1, Some(Value::Bool(true)));
+        // A choice control lists only concrete values, highlights the default
+        // when unset, and saves None when the default choice is picked.
+        let (choices, active) = list_value_choices(&["\"fl2va\"", "\"ref2va\""], "fl2va", &None);
+        let labels: Vec<&str> = choices.iter().map(|(label, _)| label.as_ref()).collect();
+        assert_eq!(labels, ["fl2va", "ref2va"]);
+        assert_eq!(active, Some(0));
+        assert_eq!(choices[0].1, None);
+        assert_eq!(choices[1].1, Some(Value::from("ref2va")));
         let other = Some(Value::from("other"));
-        assert_eq!(list_value_choices(&["\"one\""], &other).len(), 3);
+        let (extra, extra_active) = list_value_choices(&["\"one\""], "one", &other);
+        assert_eq!(extra.len(), 2);
+        assert_eq!(extra_active, Some(1));
+    }
+
+    #[test]
+    fn every_optional_setting_has_a_concrete_default() {
+        for spec in server_page::SERVER_SETTINGS
+            .iter()
+            .chain(tools_page::TOOL_SETTINGS.iter())
+        {
+            if spec.takes_default() {
+                assert!(
+                    !spec.default.is_empty(),
+                    "{} has no concrete default",
+                    spec.key
+                );
+                assert_ne!(
+                    spec.default, "default",
+                    "{} must not use an opaque default label",
+                    spec.key
+                );
+            }
+        }
+        for spec in &models_page::MODEL_SETTINGS {
+            if spec.takes_default() && spec.key != "id" {
+                assert!(
+                    !spec.default.is_empty(),
+                    "model setting {} has no concrete default",
+                    spec.key
+                );
+                assert_ne!(
+                    spec.default, "default",
+                    "model setting {} must not use an opaque default label",
+                    spec.key
+                );
+            }
+        }
+        assert_eq!(
+            format_reset_tip("8192", "tok").as_ref(),
+            "Reset to default (8192 tok)"
+        );
+        assert_eq!(
+            format_reset_tip("off", "tok").as_ref(),
+            "Reset to default (off)"
+        );
+        assert_eq!(
+            format_reset_tip("Checkpoint", "").as_ref(),
+            "Reset to default (Checkpoint)"
+        );
+        assert_eq!(format_reset_tip("", "").as_ref(), "Reset to default");
+    }
+
+    #[test]
+    fn resetting_settings_clears_overrides_and_keeps_required_keys() {
+        let folder = std::env::temp_dir().join(format!(
+            "eremite-reset-settings-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("server.json");
+        std::fs::write(
+            &path,
+            r#"{"port": 8008, "api_key_file": "~/.eremite/key", "reserve": 16, "snapshot_prefill": true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join(MODELS_FILE),
+            r#"{"models": [{"model": "/m/video", "dit": "/m/dit.st", "variant": "ref2va", "steps": 30, "fp8_kv": true}]}"#,
+        )
+        .unwrap();
+        let server_keys: Vec<&str> = server_page::SERVER_SETTINGS
+            .iter()
+            .filter(|spec| spec.bulk_resettable())
+            .map(|spec| spec.key)
+            .collect();
+        reset_settings(&path, &SettingPlace::Root, &server_keys).unwrap();
+        let model_keys: Vec<&str> = models_page::MODEL_SETTINGS
+            .iter()
+            .filter(|spec| spec.bulk_resettable())
+            .map(|spec| spec.key)
+            .collect();
+        reset_settings(
+            &path,
+            &SettingPlace::Model {
+                index: 0,
+                folder: "/m/video".into(),
+            },
+            &model_keys,
+        )
+        .unwrap();
+        let saved = read_settings_file(&path).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(saved["port"], 8008);
+        assert_eq!(saved["api_key_file"], "~/.eremite/key");
+        assert!(saved.get("reserve").is_none());
+        assert!(saved.get("snapshot_prefill").is_none());
+        let entry = saved["models"][0].as_object().unwrap();
+        assert_eq!(entry["model"], "/m/video");
+        assert_eq!(entry["dit"], "/m/dit.st");
+        assert_eq!(entry["variant"], "ref2va");
+        assert!(entry.get("steps").is_none());
+        assert!(entry.get("fp8_kv").is_none());
+    }
+
+    /// Toggling a switch writes an explicit boolean when differing from the
+    /// default, removes the key when returning to the default, and respects
+    /// inherited server defaults on the Models page.
+    #[gpui::test]
+    fn toggles_and_resets_use_concrete_defaults(cx: &mut gpui::TestAppContext) {
+        let folder =
+            std::env::temp_dir().join(format!("eremite-switch-reset-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("server.json");
+        std::fs::write(&path, r#"{"port": 8008, "reserve": 16}"#).unwrap();
+        std::fs::write(
+            folder.join(MODELS_FILE),
+            r#"{"models": [{"model": "/m/deepseek-v4.1-flash", "snapshot_prefill": false}]}"#,
+        )
+        .unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let main = gpui::WeakEntity::new_invalid();
+            SettingsWindow::new(path.clone(), main, window, cx)
+        });
+        cx.run_until_parked();
+        // Server page shows concrete default placeholders and detects reserve override.
+        let (reserve_placeholder, has_overrides, switch_index) = view.read_with(cx, |view, cx| {
+            let reserve = view
+                .rows
+                .iter()
+                .find(|row| row.spec.key == "reserve")
+                .expect("reserve row");
+            let placeholder = match &reserve.control {
+                Control::Field(field) => field.read(cx).placeholder().to_string(),
+                _ => panic!("reserve should be a field"),
+            };
+            let switch_index = view
+                .rows
+                .iter()
+                .position(|row| row.spec.key == "snapshot_prefill")
+                .expect("snapshot_prefill row");
+            (placeholder, view.has_resettable_overrides(cx), switch_index)
+        });
+        assert_eq!(reserve_placeholder, "10");
+        assert!(has_overrides);
+        // Toggling snapshot_prefill ON writes true; toggling again removes it.
+        view.update(cx, |view, cx| view.toggle_switch(switch_index, cx));
+        assert_eq!(
+            read_settings_file(&path).unwrap().get("snapshot_prefill"),
+            Some(&Value::Bool(true))
+        );
+        // Switching to Models page inherits snapshot_prefill=true from server.json.
+        view.update_in(cx, |view, window, cx| {
+            view.show_page(SettingsPage::Models, window, cx)
+        });
+        cx.run_until_parked();
+        let (model_switch_index, inherited_default, explicit_value) =
+            view.read_with(cx, |view, _| {
+                let index = view
+                    .rows
+                    .iter()
+                    .position(|row| row.spec.key == "snapshot_prefill")
+                    .expect("model snapshot_prefill row");
+                match &view.rows[index].control {
+                    Control::Switch { value, default } => (index, *default, *value),
+                    _ => panic!("snapshot_prefill should be a switch"),
+                }
+            });
+        assert!(inherited_default);
+        assert_eq!(explicit_value, Some(false));
+        // Toggling the model's switch back to the inherited default removes its override.
+        view.update(cx, |view, cx| view.toggle_switch(model_switch_index, cx));
+        let saved = read_settings_file(&path).unwrap();
+        assert!(saved["models"][0].get("snapshot_prefill").is_none());
+        // Bulk resetting the Server page clears reserve and snapshot_prefill while keeping port.
+        view.update_in(cx, |view, window, cx| {
+            view.show_page(SettingsPage::Server, window, cx);
+            view.reset_page_to_defaults(window, cx);
+        });
+        cx.run_until_parked();
+        let cleared = read_settings_file(&path).unwrap();
+        let has_overrides_after = view.read_with(cx, |view, cx| view.has_resettable_overrides(cx));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(cleared["port"], 8008);
+        assert!(cleared.get("reserve").is_none());
+        assert!(cleared.get("snapshot_prefill").is_none());
+        assert!(!has_overrides_after);
     }
 
     #[test]

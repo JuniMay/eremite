@@ -395,7 +395,7 @@ A served model's settings show under its heading, in up to five groups:
 - Context and decoding: its context in tokens; the most draft proposals per
   pass; the context-copy proposals per pass, or off; the tokens that an
   approximate prefill replays, or off; and whether its state is approximate
-  in FP8, from a segmented control;
+  in FP8, from a switch;
 - Images and videos: its text and vision encoder, its diffusion transformer,
   its decoder and its audio decoder, from the catalog's files on disk; the
   size of an image whose size is auto; its denoising steps; its video and
@@ -481,11 +481,14 @@ chosen. The home's config.toml keeps the other choices.
 Each field saves its setting to its file when its editing ends: at Return,
 or when the focus leaves it, as when another field or the page takes a
 click. A switch, a segment, or a choice in a dropdown, saves its choice when
-clicked. A setting that is on or off has a switch: a round track, in the
-accent while on, with a white knob, which slides as the track takes its new
-color. A choice among more than on and off, such as a setting's default, on
-and off, is a segmented control, as a Mac's: a gray track with a segment for
-each choice, the chosen one raised on white, which slides to a new choice.
+clicked. A setting that is on or off, such as snapshotting after every prefill
+or FP8 state compression, has a switch: a round track, in the accent while on,
+with a white knob, which slides as the track takes its new color. Toggling a
+switch back to its effective default removes the key from the file. A choice
+among named options, such as a video model's task, is a segmented control, as
+a Mac's: a gray track with a segment for each concrete choice, the chosen one
+raised on white, which slides to a new choice; picking the default choice
+removes the key from the file.
 Both move over 150 ms, and neither moves as it first shows. A dropdown is a
 light gray well, as a field is, with a chevron, which shows its choice; a
 click opens its list under it, at least as wide as the button, and a click
@@ -494,8 +497,15 @@ in. Its title names what it chooses; its rows, under it, check the choice in
 a room at their left, shade the row under the pointer, and scroll past eight
 rows. Models are chosen from dropdowns, as more of them may come. Each file
 keeps its other keys in their order, and only a file whose settings change is
-written. An empty field removes its key, so that the server's default holds, and
-shows "default"; a port cannot be empty. A text that does not read as its
+written. An empty field removes its key, so that the server's default holds,
+and shows that concrete default value in muted gray (inheriting server-wide
+defaults on the Models page where applicable); a port cannot be empty. A
+customized segmented control or optional dropdown shows an inline Reset button
+beside it to remove its override and return to the default. Reset to defaults,
+at the left of the window's foot, clears all resettable overrides on the current
+page or chosen model in one save while keeping the server port, API key file,
+required checkpoint paths, and video task; it dims while every resettable
+setting already uses its default. A text that does not read as its
 setting, such as a number past the server's range or an address that is not IPv4
 or localhost, rings its field in red, says at the page's top what it must be,
 and saves nothing. The server reads the files when it starts: Restart server, at
@@ -516,16 +526,18 @@ caret is the accent's, two points wide with round ends.
 A path's field has a folder button inside its right end, which opens the
 Mac's own chooser, for a file or a folder as the setting takes, and saves
 the path chosen; a socket's path, which the server makes, is typed. A
-model's path that the catalog's parts can fill is a dropdown instead: the
-server's default first, then the parts' files that lie in the models folder,
-by their names; the file that the models file gives, by its name, when it
-is none of them; and last Choose a file…, which opens the chooser. A model
-chooses only from the parts that it needs and its optional parts, so a
-family's image model never gets its video model's decoder. A field that
-holds a setting has a clear button inside its right end, before a path's
-folder button, which empties the field and removes the key, so that the
-server's default holds; a port has none. A number's unit follows its text
-inside the field, while it holds one. Every line's control ends at one edge.
+model's path that the catalog's parts can fill is a dropdown instead: its
+concrete default label (`Checkpoint` or `None`) first when the setting is
+optional, then the parts' files that lie in the models folder, by their
+names; the file that the models file gives, by its name, when it is none of
+them; and last Choose a file…, which opens the chooser. A model chooses only
+from the parts that it needs and its optional parts, so a family's image model
+never gets its video model's decoder. A field that holds an explicit setting
+has a clear button inside its right end, before a path's folder button, which
+empties the field and removes the key to reset to default; a port has none. A
+number's unit follows its text inside the field for both explicit values and
+numeric defaults (omitted when the shown default is `off` or `none`). Every
+line's control ends at one edge.
 
 ## Running the server
 
