@@ -158,15 +158,75 @@ int main(void) {
   check(memory_kept_file_cache(mem) == 4 * GIB,
         "drained file cache lowers the floor permanently");
 
-  // Process-local compression growth sheds guard pool.
+  // Process-local compression growth under normal pressure sheds guard pool
+  // proportionally without wiping the entire pool, while warning pressure
+  // still drops everything immediately.
   sim_free = 30 * GIB;
   occ = memory_maintain(mem, 0);
   check(occ == 16 * GIB, "guard pool refills when pressure clears");
   sim_own_compressed = 64 * MIB;
   memory_maintain(mem, 0);
-  sim_own_compressed = 128 * MIB;
+  uint64_t before_comp = memory_occupied(mem);
+  sim_own_compressed = 96 * MIB;
   occ = memory_maintain(mem, 0);
-  check(occ == 0, "process-local compression growth sheds guard pool");
+  check(occ < before_comp && before_comp - occ <= 1 * GIB,
+        "process-local compression growth sheds guard pool proportionally");
+  sim_pressure = SYSTEM_MEMORY_WARNING;
+  occ = memory_maintain(mem, 0);
+  check(occ == 0, "warning pressure still sheds all remaining guard memory");
+  sim_pressure = SYSTEM_MEMORY_NORMAL;
+
+  // Unlimited-memory regression checks: small allocations, virtual minimum
+  // promises, and abundant external free memory must not over-drain guard pool.
+  sim_free = 50 * GIB;
+  sim_file = 12 * GIB;
+  sim_own_compressed = 0;
+  memory_set_limit(mem, UINT64_MAX);
+  memory_release(&model_slot, 16 * GIB);
+  memory_shrink(&model_slot);
+  occ = memory_maintain(mem, 0);
+  uint64_t full_occ = occ;
+  check(full_occ >= 39 * GIB, "guard pool fills idle headroom above reserve");
+
+  // Virtual memory_set_minimum must not release guard chunks before real
+  // physical claims happen.
+  check(memory_set_minimum(&acc, 16 * GIB, MEMORY_REQUIRED),
+        "setting account minimum succeeds");
+  check(memory_occupied(mem) == full_occ,
+        "virtual minimum promise keeps guard pool intact before claims");
+  memory_set_minimum(&acc, 0, MEMORY_REQUIRED);
+
+  // 128 small 8 MiB claims (1 GiB total) must release at most ~1 GiB from the
+  // guard pool, not 128 * 64 MiB = 8 GiB.
+  int all_small_ok = 1;
+  for (int i = 0; i < 128; i++) {
+    if (!memory_claim(&state_slot, 8 * MIB, MEMORY_REQUIRED)) {
+      all_small_ok = 0;
+      break;
+    }
+    sim_free -= 8 * MIB;
+  }
+  check(all_small_ok, "all 128 small 8 MiB claims succeed");
+  uint64_t dropped = full_occ - memory_occupied(mem);
+  check(dropped <= 1 * GIB + CHUNK,
+        "128 x 8 MiB claims release at most 1 GiB + 1 chunk from guard pool");
+  memory_release(&state_slot, 128 * 8 * MIB);
+  sim_free += 128 * 8 * MIB;
+
+  // When external free memory already leaves ample headroom above reserve
+  // (no memory limit breach), claiming memory must not drain the guard pool.
+  platform_memory_set_occupied(pm, 0, 0);
+  sim_free = 60 * GIB;
+  occ = memory_maintain(mem, 4 * GIB);
+  check(occ == 4 * GIB, "bounded refill grows guard pool to 4 GiB");
+  check(memory_claim(&model_slot, 4 * GIB, MEMORY_REQUIRED),
+        "4 GiB claim succeeds with abundant external free memory");
+  sim_free -= 4 * GIB;
+  check(memory_occupied(mem) == 4 * GIB,
+        "claim leaves guard pool intact when external free covers reserve");
+  memory_release(&model_slot, 4 * GIB);
+  memory_shrink(&model_slot);
+  sim_free += 4 * GIB;
 
   platform_memory_free(pm);
   free(mem);
