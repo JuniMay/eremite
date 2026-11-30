@@ -13,6 +13,7 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
         key: "host",
         label: "Address",
         unit: "",
+        default: "127.0.0.1",
         kind: SettingKind::Host,
     },
     SettingSpec {
@@ -20,6 +21,7 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
         key: "port",
         label: "Port",
         unit: "",
+        default: "",
         kind: SettingKind::Port,
     },
     SettingSpec {
@@ -27,13 +29,15 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
         key: "api_key_file",
         label: "API key file",
         unit: "",
+        default: "EREMITE_API_KEY",
         kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
         group: "Memory",
         key: "memory",
-        label: "Memory for all models",
+        label: "Memory for all models, 0 for auto",
         unit: "GiB",
+        default: "0",
         kind: SettingKind::Number {
             least: 0.0,
             most: MOST_MEMORY_GIB,
@@ -45,6 +49,7 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
         key: "reserve",
         label: "Reserve for other programs",
         unit: "GiB",
+        default: "10",
         kind: SettingKind::Number {
             least: LEAST_RESERVE_GIB,
             most: MOST_MEMORY_GIB,
@@ -54,8 +59,9 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
     SettingSpec {
         group: "Saved states",
         key: "state_disk",
-        label: "SSD space for states",
+        label: "SSD space for states, 0 for off",
         unit: "GiB",
+        default: "32",
         kind: SettingKind::Number {
             least: 0.0,
             most: MOST_STATE_DISK_GIB,
@@ -67,6 +73,7 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
         key: "state_dir",
         label: "Folder",
         unit: "",
+        default: "~/.eremite/states",
         kind: SettingKind::Path(PathPick::Folder),
     },
     SettingSpec {
@@ -74,6 +81,7 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
         key: "state_disk_tokens",
         label: "Save a state from",
         unit: "tok",
+        default: "8192",
         kind: SettingKind::Number {
             least: 1.0,
             most: MOST_TOKENS,
@@ -85,15 +93,15 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
         key: "snapshot_prefill",
         label: "Snapshot after every prefill",
         unit: "",
-        kind: SettingKind::Choice {
-            values: &["true", "false"],
-        },
+        default: "off",
+        kind: SettingKind::Switch { default_on: false },
     },
     SettingSpec {
         group: "Saved states",
         key: "snapshot_interval",
         label: "Snapshot interval, or off",
         unit: "tok",
+        default: "8192",
         kind: SettingKind::CountOrOff {
             least: 1.0,
             most: MOST_TOKENS,
@@ -102,8 +110,9 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
     SettingSpec {
         group: "Saved states",
         key: "idle_unload",
-        label: "Unload an idle model after",
+        label: "Unload an idle model after, 0 for never",
         unit: "s",
+        default: "600",
         kind: SettingKind::Number {
             least: 0.0,
             most: MOST_SECONDS,
@@ -115,6 +124,7 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
         key: "gpu_timeout",
         label: "Longest wait for the GPU",
         unit: "s",
+        default: "60",
         kind: SettingKind::Seconds,
     },
     SettingSpec {
@@ -122,6 +132,7 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
         key: "http_timeout",
         label: "Longest step of a request",
         unit: "s",
+        default: "60",
         kind: SettingKind::Seconds,
     },
     SettingSpec {
@@ -129,6 +140,7 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
         key: "max_waiting_requests",
         label: "Most requests waiting for a model",
         unit: "",
+        default: "16",
         kind: SettingKind::Number {
             least: 1.0,
             most: MOST_COUNT,

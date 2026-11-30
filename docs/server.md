@@ -64,7 +64,7 @@ Each entry of the list holds one model's settings:
 | `audio_vae` | MiniMax-H3 Video: the safetensors file of the FP32 stereo Audio VAE | required for MiniMax-H3 Video |
 | `lora` | MiniMax-H3 Video: optional safetensors file of a BF16 LoRA adapter | none |
 | `lora_strength` | MiniMax-H3 Video: positive scaling multiplier for `lora` | `1.0` |
-| `steps` | MiniMax-H3 Video: default Euler denoising step count (1 to 100) | `50` |
+| `steps` | MiniMax-H3 Video: default Euler denoising step count (1 to 100) | `20` |
 | `shift_video` | MiniMax-H3 Video: default video flow-matching shift factor | `12.0` |
 | `shift_audio` | MiniMax-H3 Video: default audio flow-matching shift factor | `3.0` |
 | `variant` | MiniMax-H3 Video: checkpoint task variant, `"fl2va"` or `"ref2va"` | `"fl2va"` |

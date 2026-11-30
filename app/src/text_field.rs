@@ -286,6 +286,8 @@ pub struct TextField {
     /// field that is not a search field then saves its empty text, as a
     /// setting's reset does.
     clearable: bool,
+    /// Optional tooltip shown when hovering the clear button.
+    clear_tip: Option<SharedString>,
     /// What the folder button inside its right end picks in the Mac's
     /// chooser: none while its path is typed.
     pick: PathPick,
@@ -328,6 +330,7 @@ impl TextField {
             search: false,
             unit: None,
             clearable: false,
+            clear_tip: None,
             pick: PathPick::Typed,
             wrong: false,
             line: None,
@@ -370,6 +373,46 @@ impl TextField {
     pub fn clearable(mut self) -> TextField {
         self.clearable = true;
         self
+    }
+
+    /// Returns the field with a hover tooltip on its clear button.
+    pub fn with_clear_tip(mut self, tip: impl Into<SharedString>) -> TextField {
+        self.clear_tip = Some(tip.into());
+        self
+    }
+
+    /// Returns the text shown in the field right now: its own text, or its
+    /// placeholder while empty.
+    fn displayed_text(&self) -> &str {
+        if self.edit.text.is_empty() {
+            self.placeholder.as_ref()
+        } else {
+            &self.edit.text
+        }
+    }
+
+    /// Returns whether the field's unit should show beside its displayed text.
+    /// Non-numeric words such as "off" and "none" omit the unit.
+    pub(crate) fn shows_unit(&self) -> bool {
+        let Some(_) = &self.unit else {
+            return false;
+        };
+        let shown = self.displayed_text().trim();
+        !shown.is_empty()
+            && !shown.eq_ignore_ascii_case("off")
+            && !shown.eq_ignore_ascii_case("none")
+            && !shown.eq_ignore_ascii_case("checkpoint")
+    }
+
+    /// Returns whether the field currently holds non-empty user text.
+    pub fn holds_text(&self) -> bool {
+        !self.edit.text.is_empty()
+    }
+
+    /// Returns the placeholder text shown while the field is empty.
+    #[cfg(test)]
+    pub fn placeholder(&self) -> &str {
+        self.placeholder.as_ref()
     }
 
     /// Returns the field with a folder button inside its right end, which
@@ -566,10 +609,13 @@ impl TextField {
 
     /// Returns the byte offset of the character nearest to `position`.
     fn find_offset_at(&self, position: Point<Pixels>) -> usize {
+        if self.edit.text.is_empty() {
+            return 0;
+        }
         match (&self.bounds, &self.line) {
-            (Some(bounds), Some(line)) => {
-                line.closest_index_for_x(position.x - bounds.left() - self.shift)
-            }
+            (Some(bounds), Some(line)) => line
+                .closest_index_for_x(position.x - bounds.left() - self.shift)
+                .min(self.edit.text.len()),
             _ => self.edit.text.len(),
         }
     }
@@ -710,6 +756,9 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         _: &mut Context<TextField>,
     ) -> Option<usize> {
+        if self.edit.text.is_empty() {
+            return Some(0);
+        }
         let bounds = self.bounds?;
         let line = self.line.as_ref()?;
         let offset = line.index_for_x(position.x - bounds.left() - self.shift)?;
@@ -800,7 +849,7 @@ impl Render for TextField {
         let holds = !self.edit.text.is_empty();
         let clears = (self.search || self.clearable) && holds;
         let chooses = self.pick != PathPick::Typed;
-        let unit = self.unit.clone().filter(|_| holds).map(|unit| {
+        let unit = self.unit.clone().filter(|_| self.shows_unit()).map(|unit| {
             div()
                 .flex_none()
                 .pl_1()
@@ -811,6 +860,13 @@ impl Render for TextField {
         // the field clears, then the folder button. The last one sits as far
         // in from the right edge as from the top and the bottom.
         let clear = clears.then(|| {
+            let tip = self.clear_tip.clone().unwrap_or_else(|| {
+                if self.search {
+                    SharedString::from("Clear")
+                } else {
+                    SharedString::from("Reset to default")
+                }
+            });
             div()
                 .id("clear")
                 .flex_none()
@@ -819,6 +875,8 @@ impl Render for TextField {
                 .rounded_full()
                 .bg(rgb(theme::INK_TERTIARY))
                 .cursor(CursorStyle::Arrow)
+                .on_hover(show_on_hover(tip))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     canvas(
                         |_, _, _| {},
@@ -1031,15 +1089,20 @@ impl Element for TextLine {
             .text_system()
             .shape_line(shown, font_size, &runs, None);
         // A short line at the right sits in from the left; a long one scrolls
-        // so that the caret shows.
+        // so that the caret shows. Right-aligned fields also align default
+        // numeric placeholders at the right so every value lines up cleanly.
+        let room = bounds.size.width - px(CARET_WIDTH);
         let caret_x = if edit.text.is_empty() {
-            px(0.0)
+            if field.right_aligned && line.width <= room {
+                line.width
+            } else {
+                px(0.0)
+            }
         } else {
             line.x_for_index(edit.find_caret())
         };
-        let room = bounds.size.width - px(CARET_WIDTH);
         let shift = if line.width <= room {
-            if field.right_aligned && !edit.text.is_empty() {
+            if field.right_aligned {
                 room - line.width
             } else {
                 px(0.0)
@@ -1258,5 +1321,40 @@ mod tests {
         assert_eq!(edit.selected, 4..4);
         edit.replace(None, "火");
         assert_eq!((edit.text.as_str(), edit.marked.clone()), ("x火", None));
+    }
+
+    /// Units show beside numeric default placeholders, hide for non-numeric
+    /// defaults like "off", and clicking an empty right-aligned field keeps
+    /// the caret at offset 0.
+    #[gpui::test]
+    fn units_follow_default_placeholders_and_empty_clicks_stay_in_bounds(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let field = cx.new(|cx| {
+                TextField::new("", "1048576", window, cx)
+                    .with_unit("tok")
+                    .right_aligned()
+            });
+            OneField { field }
+        });
+        view.update(cx, |_, cx| cx.notify());
+        let field = view.read_with(cx, |view, _| view.field.clone());
+        let shows_numeric = field.read_with(cx, |field, _| field.shows_unit());
+        assert!(shows_numeric);
+        let line = field
+            .read_with(cx, |field, _| field.find_line_bounds())
+            .expect("the field showed no line");
+        cx.simulate_mouse_down(line.center(), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(line.center(), MouseButton::Left, Modifiers::none());
+        let selected = field.read_with(cx, |field, _| field.edit.selected.clone());
+        assert_eq!(selected, 0..0);
+        // Non-numeric placeholder "off" hides the unit until a number is typed.
+        let (off_view, cx) = cx.add_window_view(|window, cx| {
+            let field = cx.new(|cx| TextField::new("", "off", window, cx).with_unit("tok"));
+            OneField { field }
+        });
+        let off_field = off_view.read_with(cx, |view, _| view.field.clone());
+        assert!(!off_field.read_with(cx, |field, _| field.shows_unit()));
+        off_field.update(cx, |field, cx| field.set_text("4096", cx));
+        assert!(off_field.read_with(cx, |field, _| field.shows_unit()));
     }
 }

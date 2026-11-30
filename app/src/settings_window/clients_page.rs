@@ -944,6 +944,7 @@ impl SettingsWindow {
             .child(div().flex_none().child(setup));
         let home = render_setting_line(
             "Codex home",
+            None,
             (codex.home.clone().into_any_element(), HOME_FIELD_WIDTH),
         );
         let codex_group = render_group_box(
@@ -986,7 +987,7 @@ impl SettingsWindow {
             let named = (MODEL_DROPDOWN, MODEL_LABEL);
             render_dropdown(named, (&labels, place), CHOICE_WIDTH, open, actions, cx)
         };
-        let models = render_setting_line(MODEL_LABEL, (model_control, CHOICE_WIDTH));
+        let models = render_setting_line(MODEL_LABEL, None, (model_control, CHOICE_WIDTH));
         // The image tool is off, or on: with the one image model served, by
         // its name.
         let image_tool = codex.find_image_tool(&served);
@@ -1015,7 +1016,7 @@ impl SettingsWindow {
             actions,
             cx,
         );
-        let images = render_setting_line(IMAGE_LABEL, (image_control, CHOICE_WIDTH));
+        let images = render_setting_line(IMAGE_LABEL, None, (image_control, CHOICE_WIDTH));
         let look = SwitchLook {
             on: codex.web_search,
             armed: false,
@@ -1031,7 +1032,11 @@ impl SettingsWindow {
                 cx.notify();
             },
         ));
-        let search = render_setting_line("Web search", (switch.into_any_element(), CHOICE_WIDTH));
+        let search = render_setting_line(
+            "Web search",
+            None,
+            (switch.into_any_element(), CHOICE_WIDTH),
+        );
         let gets = render_group_box(
             "What the home gets",
             vec![
