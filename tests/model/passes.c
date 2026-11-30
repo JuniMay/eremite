@@ -302,9 +302,9 @@ int main(int argc, char **argv) {
                      .decode = decode};
     together[i] = alone[i];
   }
-  // An idle run first: the expert cache and the GPU's clock start warm for
-  // every timed run below.
-  run(&alone[0], 1);
+  // Warm up with pass 1 so every timed run (alone[0], alone[1], and together)
+  // starts with the GPU warm and the other pass's experts in the cache.
+  run(&alone[1], 1);
   double t0 = now(), busy0 = gpu_times(gpu).busy_seconds;
   run(&alone[0], 1);
   double a = now() - t0, a_busy = gpu_times(gpu).busy_seconds - busy0;
