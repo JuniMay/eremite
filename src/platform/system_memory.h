@@ -11,6 +11,8 @@ typedef struct {
   uint64_t free;
   // The file cache: the file pages other than the speculative ones.
   uint64_t file;
+  // Physical bytes currently occupied by the kernel VM compressor.
+  uint64_t compressor;
   // The pages swapped out since boot.
   uint64_t swapouts;
   // The pages compressed since boot.

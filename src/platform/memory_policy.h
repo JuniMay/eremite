@@ -25,6 +25,8 @@ typedef struct {
   uint64_t available;
   // Bytes currently held by this backend's releasable guard pool.
   uint64_t occupied;
+  // Physical bytes currently occupied by the OS VM compressor; 0 when unknown.
+  uint64_t compressor;
   // This process's own memory currently stored in an OS compressor; 0 when
   // inapplicable.
   uint64_t process_compressed;
@@ -48,6 +50,10 @@ typedef struct {
   uint64_t (*release_occupied)(void *context, uint64_t bytes);
   // Returns the bytes currently held by the guard pool. May be null.
   uint64_t (*occupied_bytes)(void *context);
+  // Raises the kept file-cache floor to at least `bytes` when measured
+  // allocation or compression shows macOS will not reclaim those file pages.
+  // May be null.
+  void (*raise_file_cache_floor)(void *context, uint64_t bytes);
   // Releases all guard memory and destroys backend state.
   void (*destroy)(void *context);
 } PlatformMemoryOps;
@@ -120,8 +126,16 @@ uint64_t platform_memory_release_occupied(PlatformMemory *pm, uint64_t bytes);
 // Returns the bytes currently held by `pm`'s guard pool.
 uint64_t platform_memory_occupied_bytes(const PlatformMemory *pm);
 
+// Raises the kept file-cache floor to at least `bytes` when measured growth or
+// compression shows the OS will not reclaim those file-backed pages.
+void platform_memory_raise_file_cache_floor(PlatformMemory *pm, uint64_t bytes);
+
 // Returns the configured hysteresis band in bytes for `pm` (0 if none).
 uint64_t platform_memory_hysteresis_bytes(const PlatformMemory *pm);
+
+// Returns the configured guard-pool chunk granularity in bytes for `pm`
+// (0 if none).
+uint64_t platform_memory_chunk_bytes(const PlatformMemory *pm);
 
 // Returns whether `pm` actively occupies released/idle headroom above reserve.
 int platform_memory_occupy_enabled(const PlatformMemory *pm);
