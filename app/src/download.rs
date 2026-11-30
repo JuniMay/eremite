@@ -6,7 +6,7 @@
 //! which the app reads to show the download in the Library.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
@@ -17,8 +17,9 @@ use futures::channel::mpsc::UnboundedSender;
 use globset::Glob;
 use hf_hub::HFClient;
 use hf_hub::progress::{DownloadEvent, ProgressEvent, ProgressHandler};
-use hf_hub::repository::RepoTreeEntry;
+use hf_hub::repository::{BlobLfsInfo, RepoTreeEntry};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::library::{
     Fetch, MODELS_ARGUMENT, Part, find_models_argument, format_disk_bytes, read_catalog,
@@ -34,15 +35,40 @@ const INCOMPLETE_SUFFIX: &str = ".incomplete";
 /// The exit code of a download that cannot tell its news, as when the app
 /// that started it is gone: it stops.
 const LOST_OUTPUT_EXIT: i32 = 2;
+/// Hexadecimal length of a SHA-256 content digest.
+const SHA256_HEX_LEN: usize = 64;
+/// Hexadecimal length of a Git blob SHA-1 digest.
+const SHA1_HEX_LEN: usize = 40;
+/// Streaming buffer size in bytes used when hashing files on disk.
+const HASH_BUFFER_BYTES: usize = 256 * 1024;
+/// SHA-1 message block length in bytes (512 bits).
+const SHA1_BLOCK_BYTES: usize = 64;
+/// Offset of the 64-bit big-endian bit length inside the final SHA-1 block.
+const SHA1_LENGTH_OFFSET: usize = 56;
+/// FIPS 180-4 SHA-1 initial digest state words.
+const SHA1_INIT_STATE: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+/// FIPS 180-4 SHA-1 round constants for rounds 0..80.
+const SHA1_ROUND_K: [u32; 4] = [0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6];
 
-/// A file of a repository on the Hub: its path in the repository and its
-/// size.
+/// Content digest reported by the Hub for one repository file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileDigest {
+    /// Lowercase hexadecimal SHA-256 of the file's raw bytes (LFS/Xet files).
+    Sha256(String),
+    /// Lowercase hexadecimal Git blob SHA-1 (`blob <len>\0<bytes>`) for Git files.
+    GitBlobSha1(String),
+}
+
+/// A file of a repository on the Hub: its path in the repository, its size,
+/// and its expected content digest at the resolved revision.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HubFile {
     /// Its path in the repository.
     pub path: String,
     /// Its size in bytes.
     pub bytes: u64,
+    /// Expected content digest reported by the Hub, when available.
+    pub digest: Option<FileDigest>,
 }
 
 /// What a download does with the files of a fetch, as they lie on disk.
@@ -132,9 +158,249 @@ fn find_incomplete_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Incremental FIPS 180-4 SHA-1 hasher used solely to verify Git blob object
+/// identifiers reported by the Hub for non-LFS text files.
+struct Sha1Hasher {
+    /// Five 32-bit digest state words.
+    state: [u32; 5],
+    /// Partial 64-byte message block awaiting completion.
+    block: [u8; SHA1_BLOCK_BYTES],
+    /// Valid bytes currently buffered in `block`.
+    buffered: usize,
+    /// Total input bytes hashed so far.
+    total_bytes: u64,
+}
+
+impl Sha1Hasher {
+    /// Creates a new SHA-1 hasher initialized to the FIPS 180-4 IV.
+    fn new() -> Sha1Hasher {
+        Sha1Hasher {
+            state: SHA1_INIT_STATE,
+            block: [0; SHA1_BLOCK_BYTES],
+            buffered: 0,
+            total_bytes: 0,
+        }
+    }
+
+    /// Compresses one 64-byte message block into `self.state`.
+    fn compress_block(state: &mut [u32; 5], block: &[u8; SHA1_BLOCK_BYTES]) {
+        let mut w = [0u32; 80];
+        for (i, &chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(chunk);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), SHA1_ROUND_K[0]),
+                20..=39 => (b ^ c ^ d, SHA1_ROUND_K[1]),
+                40..=59 => ((b & c) | (b & d) | (c & d), SHA1_ROUND_K[2]),
+                _ => (b ^ c ^ d, SHA1_ROUND_K[3]),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+
+    /// Feeds `data` into the SHA-1 stream.
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buffered > 0 {
+            let take = (SHA1_BLOCK_BYTES - self.buffered).min(data.len());
+            self.block[self.buffered..self.buffered + take].copy_from_slice(&data[..take]);
+            self.buffered += take;
+            data = &data[take..];
+            if self.buffered == SHA1_BLOCK_BYTES {
+                Self::compress_block(&mut self.state, &self.block);
+                self.buffered = 0;
+            }
+        }
+        while data.len() >= SHA1_BLOCK_BYTES {
+            let mut full = [0u8; SHA1_BLOCK_BYTES];
+            full.copy_from_slice(&data[..SHA1_BLOCK_BYTES]);
+            Self::compress_block(&mut self.state, &full);
+            data = &data[SHA1_BLOCK_BYTES..];
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.buffered = data.len();
+        }
+    }
+
+    /// Finalizes padding and returns the 20-byte SHA-1 digest.
+    fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.block[self.buffered] = 0x80;
+        self.buffered += 1;
+        if self.buffered > SHA1_LENGTH_OFFSET {
+            self.block[self.buffered..].fill(0);
+            Self::compress_block(&mut self.state, &self.block);
+            self.block.fill(0);
+        } else {
+            self.block[self.buffered..SHA1_LENGTH_OFFSET].fill(0);
+        }
+        self.block[SHA1_LENGTH_OFFSET..].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.state, &self.block);
+        let mut out = [0u8; 20];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Returns whether `text` consists of `len` ASCII hexadecimal characters.
+fn is_hex_of_len(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Formats `bytes` as lowercase hexadecimal text.
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Extracts a content digest from a Hub tree entry. LFS entries without an
+/// explicit SHA-256 return None so callers fetch the real LFS ETag instead of
+/// confusing the Git LFS pointer's SHA-1 with the payload's digest.
+fn digest_from_tree_entry(oid: &str, lfs: Option<&BlobLfsInfo>) -> Option<FileDigest> {
+    if let Some(info) = lfs {
+        return info
+            .sha256
+            .as_deref()
+            .filter(|s| is_hex_of_len(s, SHA256_HEX_LEN))
+            .map(|s| FileDigest::Sha256(s.to_ascii_lowercase()));
+    }
+    if is_hex_of_len(oid, SHA256_HEX_LEN) {
+        return Some(FileDigest::Sha256(oid.to_ascii_lowercase()));
+    }
+    if is_hex_of_len(oid, SHA1_HEX_LEN) {
+        return Some(FileDigest::GitBlobSha1(oid.to_ascii_lowercase()));
+    }
+    None
+}
+
+/// Extracts a SHA-256 or Git blob SHA-1 content digest from a Hub ETag header.
+fn digest_from_etag(etag: &str) -> Option<FileDigest> {
+    let clean = etag
+        .trim()
+        .strip_prefix("W/")
+        .unwrap_or(etag.trim())
+        .trim_matches('"');
+    if is_hex_of_len(clean, SHA256_HEX_LEN) {
+        return Some(FileDigest::Sha256(clean.to_ascii_lowercase()));
+    }
+    if is_hex_of_len(clean, SHA1_HEX_LEN) {
+        return Some(FileDigest::GitBlobSha1(clean.to_ascii_lowercase()));
+    }
+    None
+}
+
+/// Computes the lowercase hexadecimal SHA-256 digest of `path` and returns it
+/// together with the total bytes read.
+fn hash_file_sha256(path: &Path) -> std::io::Result<(String, u64)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_BUFFER_BYTES];
+    let mut read_total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        read_total += n as u64;
+    }
+    Ok((encode_hex(&hasher.finalize()), read_total))
+}
+
+/// Computes the lowercase hexadecimal Git blob SHA-1 digest of `path` with
+/// header `blob <expected_bytes>\0`, returning the digest and total bytes read.
+fn hash_file_git_blob_sha1(path: &Path, expected_bytes: u64) -> std::io::Result<(String, u64)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha1Hasher::new();
+    let header = format!("blob {expected_bytes}\0");
+    hasher.update(header.as_bytes());
+    let mut buf = vec![0u8; HASH_BUFFER_BYTES];
+    let mut read_total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        read_total += n as u64;
+    }
+    Ok((encode_hex(&hasher.finalize()), read_total))
+}
+
+/// Returns whether the file at `path` has length `expected_bytes` and matches
+/// `digest`. Returns false when no expected digest is available.
+fn file_matches_digest(path: &Path, expected_bytes: u64, digest: Option<&FileDigest>) -> bool {
+    let Some(expected) = digest else {
+        return false;
+    };
+    match expected {
+        FileDigest::Sha256(want) => hash_file_sha256(path)
+            .is_ok_and(|(got, read)| read == expected_bytes && got.eq_ignore_ascii_case(want)),
+        FileDigest::GitBlobSha1(want) => hash_file_git_blob_sha1(path, expected_bytes)
+            .is_ok_and(|(got, read)| read == expected_bytes && got.eq_ignore_ascii_case(want)),
+    }
+}
+
+/// Verifies a freshly downloaded file against its expected byte length and
+/// optional Hub content digest. Removes `path` before returning an error if
+/// verification fails.
+fn verify_downloaded_file(path: &Path, expected: &HubFile) -> Result<(), String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|error| format!("cannot inspect downloaded file {}: {error}", expected.path))?;
+    if !meta.is_file() || meta.len() != expected.bytes {
+        let _ = std::fs::remove_file(path);
+        return Err(format!(
+            "{} has {} bytes after download, expected {}",
+            expected.path,
+            meta.len(),
+            expected.bytes
+        ));
+    }
+    if let Some(digest) = expected.digest.as_ref()
+        && !file_matches_digest(path, expected.bytes, Some(digest))
+    {
+        let _ = std::fs::remove_file(path);
+        return Err(format!(
+            "{} failed content digest verification after download",
+            expected.path
+        ));
+    }
+    Ok(())
+}
+
 /// Returns what a download does with `files`, the files of a fetch, in
 /// `folder`, their repository's folder, as they lie on disk. A file whose
-/// path would step out of the folder takes no part.
+/// path would step out of the folder takes no part. A same-length file is kept
+/// only after its content digest matches the Hub's; otherwise it is scheduled
+/// for deletion and re-download.
 pub fn plan_fetch(folder: &Path, files: &[HubFile]) -> FetchPlan {
     let mut plan = FetchPlan::default();
     for file in files.iter().filter(|file| stays_inside(&file.path)) {
@@ -155,7 +421,13 @@ pub fn plan_fetch(folder: &Path, files: &[HubFile]) -> FetchPlan {
                 plan.cut_off.push(file.path.clone());
                 plan.bytes += file.bytes;
             }
-            Ok(_) => plan.whole.push(file.path.clone()),
+            Ok(_) if file_matches_digest(&path, file.bytes, file.digest.as_ref()) => {
+                plan.whole.push(file.path.clone());
+            }
+            Ok(_) => {
+                plan.cut_off.push(file.path.clone());
+                plan.bytes += file.bytes;
+            }
         }
     }
     plan
@@ -426,80 +698,182 @@ fn describe_error(error: hf_hub::HFError) -> String {
     error.to_string()
 }
 
-/// Returns the files of `repository`, by their paths and sizes.
-async fn list_hub_files(client: &HFClient, repository: &str) -> Result<Vec<HubFile>, String> {
-    let (maker, model) = repository
+/// Splits a `maker/model` repository string into its maker and model names.
+fn split_repository(repository: &str) -> Result<(&str, &str), String> {
+    repository
         .split_once('/')
-        .ok_or_else(|| format!("{repository} names no maker"))?;
+        .ok_or_else(|| format!("{repository} names no maker"))
+}
+
+/// Resolves the current commit SHA of `repository` so listing and every file
+/// download use one pinned revision.
+async fn resolve_revision(client: &HFClient, repository: &str) -> Result<String, String> {
+    let (maker, model) = split_repository(repository)?;
+    let info = client
+        .model(maker, model)
+        .info()
+        .send()
+        .await
+        .map_err(describe_error)?;
+    info.sha
+        .filter(|sha| !sha.trim().is_empty())
+        .ok_or_else(|| format!("{repository} reported no commit revision"))
+}
+
+/// Returns the files of `repository` at `revision`, with sizes and digests.
+async fn list_hub_files(
+    client: &HFClient,
+    repository: &str,
+    revision: &str,
+) -> Result<Vec<HubFile>, String> {
+    let (maker, model) = split_repository(repository)?;
     let repo = client.model(maker, model);
     let listing = repo
         .list_tree()
+        .revision(revision)
         .recursive(true)
         .send()
         .map_err(describe_error)?;
     futures::pin_mut!(listing);
     let mut files = Vec::new();
     while let Some(entry) = listing.next().await {
-        if let RepoTreeEntry::File { path, size, .. } = entry.map_err(describe_error)? {
-            files.push(HubFile { path, bytes: size });
+        if let RepoTreeEntry::File {
+            oid,
+            size,
+            path,
+            lfs,
+            ..
+        } = entry.map_err(describe_error)?
+        {
+            let digest = digest_from_tree_entry(&oid, lfs.as_ref());
+            files.push(HubFile {
+                path,
+                bytes: size,
+                digest,
+            });
         }
     }
     Ok(files)
 }
 
-/// Downloads `part` into `models`, the models folder: checks each fetch's
-/// files on disk first, so that the news tells the bytes to fetch, then
-/// clears the cut-off files and fetches them and the missing ones, one at
-/// a time. Returns the files kept that differ from the Hub's.
+/// Populates missing content digests for selected files (such as LFS/Xet files
+/// whose tree entry omitted `lfs.sha256`) via HEAD metadata at `revision`.
+async fn resolve_missing_digests(
+    client: &HFClient,
+    repository: &str,
+    revision: &str,
+    files: &mut [HubFile],
+) -> Result<(), String> {
+    let (maker, model) = split_repository(repository)?;
+    let repo = client.model(maker, model);
+    for file in files.iter_mut().filter(|f| f.digest.is_none()) {
+        let meta = repo
+            .get_file_metadata()
+            .filepath(file.path.clone())
+            .revision(revision)
+            .send()
+            .await
+            .map_err(describe_error)?;
+        if !meta.commit_hash.is_empty() && meta.commit_hash != revision {
+            return Err(format!(
+                "{repository}/{} resolved to commit {} instead of pinned {revision}",
+                file.path, meta.commit_hash
+            ));
+        }
+        file.digest = digest_from_etag(&meta.etag);
+    }
+    Ok(())
+}
+
+/// One repository fetch planned against a single resolved Hub commit SHA.
+struct PlannedFetch<'a> {
+    /// Catalog entry naming the repository and file patterns.
+    fetch: &'a Fetch,
+    /// Commit SHA pinned for both tree listing and every file download.
+    revision: String,
+    /// Destination directory under the models folder.
+    folder: PathBuf,
+    /// Selected repository files with expected sizes and digests at `revision`.
+    files: Vec<HubFile>,
+    /// On-disk plan deciding which files to keep, delete, or download.
+    plan: FetchPlan,
+}
+
+/// Downloads `part` into `models`, the models folder: resolves one Hub commit
+/// SHA per repository, checks each fetch's files on disk against that
+/// revision's sizes and content digests, clears cut-off or corrupt files, and
+/// fetches them and missing files from the pinned revision one at a time,
+/// verifying every downloaded file before finishing. Returns the files kept
+/// that differ from the Hub's.
 async fn download_part(part: &Part, models: &Path) -> Result<Vec<String>, String> {
     let client = HFClient::new().map_err(describe_error)?;
     let mut plans = Vec::new();
     let mut total = 0;
     for fetch in &part.download {
-        let listing = list_hub_files(&client, &fetch.repository).await?;
+        let revision = resolve_revision(&client, &fetch.repository).await?;
+        let listing = list_hub_files(&client, &fetch.repository, &revision).await?;
         let folder = models.join(&fetch.repository);
-        let files = select_files(fetch, &listing);
+        let mut files = select_files(fetch, &listing);
+        resolve_missing_digests(&client, &fetch.repository, &revision, &mut files).await?;
         total += files.iter().map(|file| file.bytes).sum::<u64>();
         let plan = plan_fetch(&folder, &files);
-        plans.push((fetch, folder, plan));
+        plans.push(PlannedFetch {
+            fetch,
+            revision,
+            folder,
+            files,
+            plan,
+        });
     }
     tell(&DownloadNews::Started {
         total,
-        bytes: plans.iter().map(|(_, _, plan)| plan.bytes).sum(),
+        bytes: plans.iter().map(|planned| planned.plan.bytes).sum(),
         files: plans
             .iter()
-            .map(|(_, _, plan)| plan.cut_off.len() + plan.missing.len())
+            .map(|planned| planned.plan.cut_off.len() + planned.plan.missing.len())
             .sum(),
     });
     let mut before = 0;
     let mut differ = Vec::new();
-    for (fetch, folder, plan) in &plans {
-        clear_plan(folder, plan)?;
-        let (maker, model) = fetch.repository.split_once('/').unwrap_or_default();
+    for planned in &plans {
+        clear_plan(&planned.folder, &planned.plan)?;
+        let (maker, model) = split_repository(&planned.fetch.repository)?;
         let reporter = Arc::new(Reporter {
             before,
             fetched: Mutex::default(),
             telling: Mutex::default(),
         });
         let repo = client.model(maker, model);
-        // One file at a time, each written under its own name: a batch of
-        // Xet files takes its names only once the whole batch is done, so a
-        // stop would lose every file of it. A stop leaves at most one file
-        // short, which the next download fetches again.
-        for file in plan.cut_off.iter().chain(&plan.missing) {
-            repo.download_file()
+        let expected_by_path: HashMap<&str, &HubFile> = planned
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file))
+            .collect();
+        // One file at a time from the pinned revision, each written under its
+        // own name: a batch of Xet files takes its names only once the whole
+        // batch is done, so a stop would lose every file of it. A stop leaves
+        // at most one file short, which the next download deletes and fetches
+        // again.
+        for file in planned.plan.cut_off.iter().chain(&planned.plan.missing) {
+            let dest = repo
+                .download_file()
                 .filename(file.clone())
-                .local_dir(folder.clone())
+                .revision(planned.revision.clone())
+                .local_dir(planned.folder.clone())
                 .progress(Arc::clone(&reporter))
                 .send()
                 .await
                 .map_err(describe_error)?;
+            if let Some(expected) = expected_by_path.get(file.as_str()) {
+                verify_downloaded_file(&dest, expected)?;
+            }
         }
-        before += plan.bytes;
-        let named = plan
+        before += planned.plan.bytes;
+        let named = planned
+            .plan
             .differ
             .iter()
-            .map(|path| format!("{}/{path}", fetch.repository));
+            .map(|path| format!("{}/{path}", planned.fetch.repository));
         differ.extend(named);
     }
     Ok(differ)
@@ -579,6 +953,7 @@ mod tests {
         let shard = |path: &str| HubFile {
             path: path.into(),
             bytes: 1,
+            digest: None,
         };
         let listing = [
             shard("UD-IQ2_XXS/set-00001-of-00003.gguf"),
@@ -613,6 +988,10 @@ mod tests {
         let file = |path: &str| HubFile {
             path: path.into(),
             bytes: 4,
+            // SHA-256 of four zero bytes ([0u8; 4]).
+            digest: Some(FileDigest::Sha256(
+                "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119".into(),
+            )),
         };
         let files = [
             file("whole.bin"),
@@ -635,6 +1014,140 @@ mod tests {
             .collect();
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(left, [true, false, true, false]);
+    }
+
+    /// A local file whose length matches the Hub's but whose bytes do not
+    /// match the expected digest must be deleted and re-fetched rather than
+    /// reused as whole.
+    #[test]
+    fn a_corrupt_same_length_file_is_replaced_not_reused() {
+        let folder = make_test_folder("download-corrupt-same-len");
+        std::fs::write(folder.join("corrupt.bin"), [1u8, 2, 3, 4]).unwrap();
+        std::fs::write(folder.join("good.bin"), [0u8; 4]).unwrap();
+        std::fs::write(folder.join("good_git.txt"), b"hello\n").unwrap();
+        std::fs::write(folder.join("bad_git.txt"), b"world\n").unwrap();
+
+        let zeros_sha256 =
+            "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119".to_string();
+        // `git hash-object` for "hello\n" (6 bytes).
+        let hello_git_sha1 = "ce013625030ba8dba906f756967f9e9ca394464a".to_string();
+
+        let files = [
+            HubFile {
+                path: "corrupt.bin".into(),
+                bytes: 4,
+                digest: Some(FileDigest::Sha256(zeros_sha256.clone())),
+            },
+            HubFile {
+                path: "good.bin".into(),
+                bytes: 4,
+                digest: Some(FileDigest::Sha256(zeros_sha256)),
+            },
+            HubFile {
+                path: "good_git.txt".into(),
+                bytes: 6,
+                digest: Some(FileDigest::GitBlobSha1(hello_git_sha1.clone())),
+            },
+            HubFile {
+                path: "bad_git.txt".into(),
+                bytes: 6,
+                digest: Some(FileDigest::GitBlobSha1(hello_git_sha1)),
+            },
+        ];
+
+        let plan = plan_fetch(&folder, &files);
+        assert_eq!(plan.whole, ["good.bin", "good_git.txt"]);
+        assert_eq!(plan.cut_off, ["corrupt.bin", "bad_git.txt"]);
+        assert_eq!(plan.bytes, 10);
+        clear_plan(&folder, &plan).unwrap();
+        assert!(!folder.join("corrupt.bin").exists());
+        assert!(!folder.join("bad_git.txt").exists());
+        assert!(folder.join("good.bin").exists());
+        assert!(folder.join("good_git.txt").exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// SHA-1 matches NIST FIPS 180-4 test vectors across empty, short, and
+    /// multi-block messages.
+    #[test]
+    fn sha1_matches_standard_test_vectors() {
+        let hash = |input: &[u8]| {
+            let mut h = Sha1Hasher::new();
+            h.update(input);
+            encode_hex(&h.finalize())
+        };
+        assert_eq!(hash(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(hash(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            hash(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+    }
+
+    /// Tree-entry and ETag digest parsing distinguishes LFS SHA-256 payloads
+    /// from Git blob SHA-1 files and avoids mistaking LFS pointer OIDs for
+    /// payload digests.
+    #[test]
+    fn hub_digest_parsing_handles_lfs_git_and_etags() {
+        let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sha1 = "0123456789abcdef0123456789abcdef01234567";
+        let lfs_with_sha = BlobLfsInfo {
+            size: Some(100),
+            sha256: Some(sha256.to_uppercase()),
+            pointer_size: Some(130),
+        };
+        assert_eq!(
+            digest_from_tree_entry(sha1, Some(&lfs_with_sha)),
+            Some(FileDigest::Sha256(sha256.into()))
+        );
+        let lfs_without_sha = BlobLfsInfo {
+            size: Some(100),
+            sha256: None,
+            pointer_size: Some(130),
+        };
+        assert_eq!(digest_from_tree_entry(sha1, Some(&lfs_without_sha)), None);
+        assert_eq!(
+            digest_from_tree_entry(sha1, None),
+            Some(FileDigest::GitBlobSha1(sha1.into()))
+        );
+        assert_eq!(
+            digest_from_etag(&format!("W/\"{sha256}\"")),
+            Some(FileDigest::Sha256(sha256.into()))
+        );
+        assert_eq!(
+            digest_from_etag(&format!("\"{sha1}\"")),
+            Some(FileDigest::GitBlobSha1(sha1.into()))
+        );
+        assert_eq!(digest_from_etag("not-a-digest"), None);
+    }
+
+    /// Post-download verification keeps valid files and removes files whose
+    /// byte length or content digest disagrees with the pinned Hub metadata.
+    #[test]
+    fn post_download_verification_deletes_corrupt_files() {
+        let folder = make_test_folder("download-post-verify");
+        let good_path = folder.join("ok.bin");
+        let bad_path = folder.join("bad.bin");
+        std::fs::write(&good_path, [0u8; 4]).unwrap();
+        std::fs::write(&bad_path, [9u8; 4]).unwrap();
+        let expected = HubFile {
+            path: "ok.bin".into(),
+            bytes: 4,
+            digest: Some(FileDigest::Sha256(
+                "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119".into(),
+            )),
+        };
+        verify_downloaded_file(&good_path, &expected).unwrap();
+        assert!(good_path.exists());
+
+        let bad_expected = HubFile {
+            path: "bad.bin".into(),
+            bytes: 4,
+            digest: expected.digest.clone(),
+        };
+        assert!(verify_downloaded_file(&bad_path, &bad_expected).is_err());
+        assert!(!bad_path.exists());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     /// A download follows its news: it fetches once started, counts what
