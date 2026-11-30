@@ -32,9 +32,10 @@ struct Memory {
   // Optional platform memory policy backend (owns OS-specific file-cache floor
   // and guard-pool occupation).
   PlatformMemory *policy;
-  // Last observed process-local compressed bytes, used to detect active local
-  // memory compression.
+  // Last observed process-local compressed bytes and whether a baseline has
+  // been recorded, used to detect active local memory compression.
   uint64_t last_own_compressed;
+  int has_own_compressed;
   // The kernel's count of available memory lags behind this program. So each
   // reading is corrected for what this program used since, and bytes counted
   // but not yet written count as used.
@@ -66,6 +67,10 @@ static constexpr double GIB_F = 1073741824.0;
 static constexpr uint64_t LOGGED_EVICTION = 1ull << 30;
 // Process-local compression increase (16 MiB) treated as active squeeze.
 static constexpr uint64_t OWN_COMPRESSED_DELTA = 16ull << 20;
+// Multiplier on process-local compression growth when shedding guard chunks
+// under normal OS pressure so transient compression stops without emptying the
+// entire guard pool.
+static constexpr uint64_t COMPRESSED_SHED_MULTIPLIER = 4;
 
 static uint64_t in_use(const Memory *memory) { return memory->usage.allocated; }
 
@@ -110,11 +115,11 @@ static uint64_t read_usable(Memory *memory, PlatformMemoryState *out) {
   return avail;
 }
 
-// The available memory. A new reading is taken after
+// Refreshes the cached system memory reading after
 // available_memory_reading_interval, or at once for 1 GiB or more, but not
 // within freed_memory_delay of a release unless the last is
 // available_memory_reading_max_age old.
-static uint64_t available(Memory *memory, uint64_t adding) {
+static void refresh_system_reading(Memory *memory, uint64_t adding) {
   double t = now();
   const MemoryTimes *times = &memory->times;
   if ((t - memory->released_at >= times->freed_memory_delay ||
@@ -127,17 +132,28 @@ static uint64_t available(Memory *memory, uint64_t adding) {
     memory->read_pending =
         memory->read_unwritten ? memory->read_unwritten() : 0;
   }
-  const MemoryUsage *usage = &memory->usage;
+}
+
+// Estimated usable memory (external available plus guard pool) adjusted for
+// physical allocations since the last reading, excluding unallocated promises.
+static uint64_t estimated_usable(const Memory *memory) {
   uint64_t read_bytes = memory->read_bytes, read_used = memory->read_used;
-  uint64_t used = in_use(memory),
-           promised = usage->committed > usage->allocated
-                          ? usage->committed - usage->allocated
-                          : 0;
+  uint64_t used = in_use(memory);
   uint64_t a = used >= read_used ? (read_bytes > used - read_used
                                         ? read_bytes - (used - read_used)
                                         : 0)
                                  : read_bytes + (read_used - used);
-  a = a > memory->read_pending ? a - memory->read_pending : 0;
+  return a > memory->read_pending ? a - memory->read_pending : 0;
+}
+
+// The available memory for admission, subtracting unallocated promises.
+static uint64_t available(Memory *memory, uint64_t adding) {
+  refresh_system_reading(memory, adding);
+  const MemoryUsage *usage = &memory->usage;
+  uint64_t promised = usage->committed > usage->allocated
+                          ? usage->committed - usage->allocated
+                          : 0;
+  uint64_t a = estimated_usable(memory);
   return a > promised ? a - promised : 0;
 }
 
@@ -224,6 +240,7 @@ void memory_set_reserve(Memory *memory, uint64_t bytes,
 void memory_set_policy(Memory *memory, PlatformMemory *policy) {
   memory->policy = policy;
   memory->last_own_compressed = 0;
+  memory->has_own_compressed = 0;
   memory->read_at = LONG_AGO;
 }
 
@@ -233,52 +250,67 @@ uint64_t memory_occupied(const Memory *memory) {
              : 0;
 }
 
-uint64_t memory_yield_if_pressured(Memory *memory) {
-  if (!memory || !memory->policy) return 0;
-  uint64_t held = platform_memory_occupied_bytes(memory->policy);
-  if (!held) return 0;
-  PlatformMemoryState s = platform_memory_read(memory->policy);
-  memory->kept_file_cache = s.file_cache_kept;
-  int compressed_grew =
-      memory->last_own_compressed > 0 &&
-      s.process_compressed > memory->last_own_compressed + OWN_COMPRESSED_DELTA;
-  memory->last_own_compressed = s.process_compressed;
-  uint64_t freed = 0;
-  if (s.pressure >= SYSTEM_MEMORY_WARNING || compressed_grew) {
-    freed = platform_memory_release_occupied(memory->policy, held);
-  } else if (s.available < memory->reserve) {
-    freed = platform_memory_release_occupied(memory->policy,
-                                             memory->reserve - s.available);
+// Returns process-local compression growth since the last observation and
+// updates the stored baseline.
+static uint64_t own_compressed_growth(Memory *memory, uint64_t current) {
+  uint64_t delta =
+      memory->has_own_compressed && current > memory->last_own_compressed
+          ? current - memory->last_own_compressed
+          : 0;
+  memory->last_own_compressed = current;
+  memory->has_own_compressed = 1;
+  return delta;
+}
+
+// Releases guard-pool bytes required by OS pressure, process-local compression
+// growth, or external available memory falling below the reserve. Sets
+// *pressured when guard-pool growth should pause on this turn.
+static uint64_t yield_guard_pool(Memory *memory, const PlatformMemoryState *s,
+                                 uint64_t comp_delta, int *pressured) {
+  int comp_squeezed = comp_delta >= OWN_COMPRESSED_DELTA;
+  if (pressured)
+    *pressured = (s->pressure >= SYSTEM_MEMORY_WARNING) || comp_squeezed;
+  if (!s->occupied) return 0;
+
+  uint64_t shed = 0;
+  if (s->pressure >= SYSTEM_MEMORY_WARNING) {
+    shed = s->occupied;
+  } else {
+    if (s->available < memory->reserve) shed = memory->reserve - s->available;
+    if (comp_squeezed) {
+      uint64_t hyst = platform_memory_hysteresis_bytes(memory->policy);
+      uint64_t comp_shed = comp_delta <= UINT64_MAX / COMPRESSED_SHED_MULTIPLIER
+                               ? comp_delta * COMPRESSED_SHED_MULTIPLIER
+                               : UINT64_MAX;
+      if (comp_shed < hyst) comp_shed = hyst;
+      if (comp_shed > shed) shed = comp_shed;
+    }
   }
+  if (!shed) return 0;
+  if (shed > s->occupied) shed = s->occupied;
+  uint64_t freed = platform_memory_release_occupied(memory->policy, shed);
   if (freed) memory->read_at = LONG_AGO;
   return freed;
+}
+
+uint64_t memory_yield_if_pressured(Memory *memory) {
+  if (!memory || !memory->policy) return 0;
+  if (!platform_memory_occupied_bytes(memory->policy)) return 0;
+  PlatformMemoryState s = platform_memory_read(memory->policy);
+  memory->kept_file_cache = s.file_cache_kept;
+  uint64_t comp_delta = own_compressed_growth(memory, s.process_compressed);
+  return yield_guard_pool(memory, &s, comp_delta, NULL);
 }
 
 uint64_t memory_maintain(Memory *memory, uint64_t max_grow_bytes) {
   if (!memory || !memory->policy) return 0;
   PlatformMemoryState s = platform_memory_read(memory->policy);
   memory->kept_file_cache = s.file_cache_kept;
-  int compressed_grew =
-      memory->last_own_compressed > 0 &&
-      s.process_compressed > memory->last_own_compressed + OWN_COMPRESSED_DELTA;
-  memory->last_own_compressed = s.process_compressed;
-
-  if (s.pressure >= SYSTEM_MEMORY_WARNING || compressed_grew) {
-    if (s.occupied) {
-      platform_memory_set_occupied(memory->policy, 0, 0);
-      memory->read_at = LONG_AGO;
-    }
-    return 0;
-  }
-
-  if (s.available < memory->reserve) {
-    if (s.occupied) {
-      platform_memory_release_occupied(memory->policy,
-                                       memory->reserve - s.available);
-      memory->read_at = LONG_AGO;
-    }
+  uint64_t comp_delta = own_compressed_growth(memory, s.process_compressed);
+  int pressured = 0;
+  uint64_t freed = yield_guard_pool(memory, &s, comp_delta, &pressured);
+  if (freed || pressured || s.available < memory->reserve)
     return platform_memory_occupied_bytes(memory->policy);
-  }
 
   uint64_t used = in_use(memory);
   uint64_t limit_room =
@@ -753,12 +785,6 @@ static int admit(Memory *memory, MemorySlot *const *wanted,
         "slots, %.2f GiB",
         wanted[0]->name, extra / GIB_F, short_by / GIB_F,
         memory->reserve / GIB_F, now() - memory->read_at, taken, freed / GIB_F);
-  if (memory->policy && extra > 0 &&
-      platform_memory_occupied_bytes(memory->policy) > 0) {
-    // Release guard-pool chunks synchronously so physical pages back the
-    // admitted allocation without dipping below the OS reserve.
-    platform_memory_release_occupied(memory->policy, extra);
-  }
   for (size_t i = 0; i < n; i++)
     change(wanted[i],
            sizes[i] > wanted[i]->payload ? sizes[i] : wanted[i]->payload);
@@ -903,6 +929,28 @@ static int make_state_room(MemorySlot *slot, uint64_t bytes,
   return 1;
 }
 
+// Synchronously releases guard-pool chunks only when physical allocations
+// would push total usage past the memory limit or push external available
+// memory below the OS reserve.
+static void release_guard_for_claim(Memory *memory) {
+  if (!memory->policy) return;
+  uint64_t occ = platform_memory_occupied_bytes(memory->policy);
+  if (!occ) return;
+  uint64_t used = in_use(memory);
+  uint64_t limit_room =
+      memory->usage.limit > used ? memory->usage.limit - used : 0;
+  uint64_t need = occ > limit_room ? occ - limit_room : 0;
+  if (has_system_source(memory)) {
+    uint64_t usable = estimated_usable(memory);
+    uint64_t ext = usable > occ ? usable - occ : 0;
+    if (ext < memory->reserve) {
+      uint64_t short_by = memory->reserve - ext;
+      if (short_by > need) need = short_by;
+    }
+  }
+  if (need) platform_memory_release_occupied(memory->policy, need);
+}
+
 int memory_claim(MemorySlot *slot, uint64_t bytes, MemoryAdmission mode) {
   Memory *memory = slot->account->memory;
   if (UINT64_MAX - slot->payload < bytes) return 0;
@@ -915,8 +963,12 @@ int memory_claim(MemorySlot *slot, uint64_t bytes, MemoryAdmission mode) {
   if (wanted_size > slot->bytes &&
       !admit(memory, wanted, &wanted_size, 1, mode))
     return 0;
+  if (memory->policy && platform_memory_occupied_bytes(memory->policy) > 0 &&
+      has_system_source(memory))
+    refresh_system_reading(memory, bytes);
   slot->payload += bytes;
   memory->usage.allocated += bytes;
+  release_guard_for_claim(memory);
   return 1;
 }
 
