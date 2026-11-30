@@ -1440,7 +1440,7 @@ async fn get_video_content(State(shared): App, Path(id): Path<String>, uri: Uri)
             &format!("video {id} content is missing"),
         );
     };
-    match tokio::task::spawn_blocking(move || std::fs::read(&path)).await {
+    match tokio::task::spawn_blocking(move || video::read_regular_file_nofollow(&path)).await {
         Ok(Ok(bytes)) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "video/mp4")
@@ -1465,12 +1465,22 @@ async fn get_video_content(State(shared): App, Path(id): Path<String>, uri: Uri)
 
 /// Answers DELETE /v1/videos/{id}: cancels if active and deletes job and MP4.
 async fn delete_video(State(shared): App, Path(id): Path<String>) -> Response {
-    if !shared.videos.delete(&id) {
-        return chat::build_error_response(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            &format!("no video {id:?}"),
-        );
+    match shared.videos.delete(&id) {
+        Ok(false) => {
+            return chat::build_error_response(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                &format!("no video {id:?}"),
+            );
+        }
+        Err(error) => {
+            return chat::build_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                &format!("cannot delete video {id}: {error}"),
+            );
+        }
+        Ok(true) => {}
     }
     build_json_response(
         json!({
