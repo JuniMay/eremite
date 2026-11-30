@@ -20,6 +20,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -294,6 +295,61 @@ def read_settings(options):
     return base_url.rstrip("/"), key
 
 
+# Standard TCP ports by URL scheme for origin comparison.
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def url_origin(url):
+    """Returns the normalized (scheme, hostname, port) origin of url."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ImageError(f"invalid URL port in {url!r}") from None
+    if port is None:
+        port = DEFAULT_PORTS.get(scheme)
+    if scheme not in DEFAULT_PORTS or not host or port is None:
+        raise ImageError(f"unsupported URL {url!r}")
+    return (scheme, host, port)
+
+
+class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follows redirects only within the configured server origin and keeps
+    the bearer key confined to that origin."""
+
+    def __init__(self, allowed_origin):
+        """Records the single (scheme, hostname, port) origin allowed."""
+        self.allowed_origin = allowed_origin
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Refuses redirects to another origin before opening a connection."""
+        if url_origin(newurl) != self.allowed_origin:
+            raise ImageError(
+                f"refused cross-origin redirect from {req.full_url} to {newurl}"
+            )
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            auth = req.get_header("Authorization")
+            if auth is not None:
+                redirected.add_unredirected_header("Authorization", auth)
+        return redirected
+
+
+def open_authenticated(base_url, request, key, timeout):
+    """Attaches the bearer key as an unredirected header and opens request with
+    redirects limited to base_url's origin."""
+    allowed_origin = url_origin(base_url)
+    if url_origin(request.full_url) != allowed_origin:
+        raise ImageError(
+            f"request URL {request.full_url!r} does not match configured origin {base_url!r}"
+        )
+    request.add_unredirected_header("Authorization", f"Bearer {key}")
+    opener = urllib.request.build_opener(SameOriginRedirectHandler(allowed_origin))
+    return opener.open(request, timeout=timeout)
+
+
 def call_server(options, path, body):
     """Sends body to the server's image API at path and returns the JSON
     answer. Raises ImageError with the server's message when it refuses."""
@@ -301,11 +357,11 @@ def call_server(options, path, body):
     request = urllib.request.Request(
         f"{base_url}/{path}",
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        headers={"Content-Type": "application/json"},
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=options.timeout) as answer:
+        with open_authenticated(base_url, request, key, options.timeout) as answer:
             return json.load(answer)
     except urllib.error.HTTPError as error:
         try:
