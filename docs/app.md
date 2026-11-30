@@ -364,7 +364,8 @@ license; the app holds them from its build. The Server page holds four groups:
 - Memory: the memory for all models and the reserve for other programs, in
   GiB;
 - Saved states: the SSD space for states in GiB, their folder, the tokens
-  from which a state is saved, and the seconds after which an idle model
+  from which a state is saved, whether to snapshot after every prefill, the
+  snapshot interval in tokens or off, and the seconds after which an idle model
   unloads;
 - Waits: the longest wait for the GPU and the longest step of a request, in
   seconds, and the most requests that wait for one model.
@@ -386,7 +387,8 @@ A served model's settings show under its heading, in up to five groups:
 - Model: the name that requests give, and the experts that replace the
   checkpoint's, from the catalog's quantizations on disk;
 - Memory: its own memory in GiB, 0 for none; the most states that it keeps
-  in memory; the name under which it shares its saved states with the other
+  in memory; whether to snapshot after every prefill; its snapshot interval in
+  tokens or off; the name under which it shares its saved states with the other
   models of its family that give the same name (`state_tag`, in
   `docs/server.md`); and the seconds idle after which it unloads, 0 for
   never;

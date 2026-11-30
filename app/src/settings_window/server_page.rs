@@ -7,7 +7,7 @@ use super::{
 };
 
 /// The page's settings, in their groups' order.
-pub(super) static SERVER_SETTINGS: [SettingSpec; 12] = [
+pub(super) static SERVER_SETTINGS: [SettingSpec; 14] = [
     SettingSpec {
         group: "Serving",
         key: "host",
@@ -78,6 +78,25 @@ pub(super) static SERVER_SETTINGS: [SettingSpec; 12] = [
             least: 1.0,
             most: MOST_TOKENS,
             whole: true,
+        },
+    },
+    SettingSpec {
+        group: "Saved states",
+        key: "snapshot_prefill",
+        label: "Snapshot after every prefill",
+        unit: "",
+        kind: SettingKind::Choice {
+            values: &["true", "false"],
+        },
+    },
+    SettingSpec {
+        group: "Saved states",
+        key: "snapshot_interval",
+        label: "Snapshot interval, or off",
+        unit: "tok",
+        kind: SettingKind::CountOrOff {
+            least: 1.0,
+            most: MOST_TOKENS,
         },
     },
     SettingSpec {
