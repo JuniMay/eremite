@@ -2207,8 +2207,6 @@ impl States {
                 .map(|snapshot| snapshot.bytes)
                 .sum::<u64>();
         self.free_snapshots_and_states(Vec::new(), vec![(state_id, entry.snapshots)]);
-        // Immediately occupy released headroom so OS file cache cannot absorb it.
-        engine::maintain_memory(0);
         bytes
     }
 
@@ -2628,6 +2626,55 @@ fn find_session_tokens(cache: &Cache, model_index: usize, number: u64) -> Option
     })
 }
 
+/// Guard-pool growth limit per maintenance slice (128 MiB, two 64 MiB chunks):
+/// short enough to avoid stalling macOS VM or active decoding while still
+/// occupying freed headroom quickly when paced during idle periods.
+const GUARD_POOL_STEP_BYTES: u64 = 128u64 << 20;
+
+/// Paces guard-pool refill slices while the worker is idle using each slice's
+/// measured duration (50% duty cycle) so large releases never stall the system.
+struct GuardPoolPacer {
+    /// Last observed guard-pool size in bytes.
+    occupied: u64,
+    /// Whether idle turns should keep stepping until headroom is occupied.
+    refilling: bool,
+    /// Earliest instant to run the next idle refill slice.
+    next_step_at: Instant,
+}
+
+impl GuardPoolPacer {
+    /// Creates a pacer ready to occupy initial idle headroom.
+    fn new(now: Instant) -> Self {
+        Self {
+            occupied: 0,
+            refilling: true,
+            next_step_at: now,
+        }
+    }
+
+    /// Marks the guard pool ready to take paced refill slices on idle turns.
+    fn request_refill(&mut self, now: Instant) {
+        self.refilling = true;
+        self.next_step_at = now;
+    }
+
+    /// Records one bounded maintenance step from `before` to `after` bytes that
+    /// took `elapsed`, scheduling the next idle slice after the same duration
+    /// when this step hit the per-slice cap.
+    fn record_step(&mut self, before: u64, after: u64, elapsed: Duration, now: Instant) {
+        self.occupied = after;
+        self.refilling = after.saturating_sub(before) >= GUARD_POOL_STEP_BYTES;
+        self.next_step_at = now + elapsed;
+    }
+
+    /// Returns how long to wait before the next idle refill slice, or None when
+    /// no refill is pending.
+    fn wait_until_next_step(&self, now: Instant) -> Option<Duration> {
+        self.refilling
+            .then(|| self.next_step_at.saturating_duration_since(now))
+    }
+}
+
 /// The worker on the engine thread.
 struct Worker {
     /// What the threads share.
@@ -2638,6 +2685,8 @@ struct Worker {
     states: States,
     /// When the worker last kept the memory reserve free.
     reserve_kept_free_at: Instant,
+    /// Pacer for bounded guard-pool refill slices.
+    guard_pool: GuardPoolPacer,
 }
 
 impl Worker {
@@ -2702,11 +2751,13 @@ impl Worker {
         if let Some(dir) = state_dir {
             Self::open_store(&mut states, &models, &shared.budgets, &dir);
         }
+        let now = Instant::now();
         let mut worker = Worker {
             shared,
             models,
             states,
-            reserve_kept_free_at: Instant::now(),
+            reserve_kept_free_at: now,
+            guard_pool: GuardPoolPacer::new(now),
         };
         worker.states.publish_states(&worker.shared);
         worker
@@ -2783,6 +2834,7 @@ impl Worker {
                 .view
                 .write_model_line(model_index, &format!("states: {line}"));
         }
+        self.guard_pool.request_refill(Instant::now());
     }
 
     /// Saves every state to the SSD at the stop, after the requests ended. The
@@ -2869,7 +2921,7 @@ impl Worker {
             }
             let freed = worker_model.model.unload();
             if freed > 0 {
-                engine::maintain_memory(0);
+                self.guard_pool.request_refill(Instant::now());
                 worker_model.log_line(&format!(
                     "{}: unloaded after {after:.0} s without requests; {:.1} GiB back",
                     worker_model.settings.id,
@@ -2879,6 +2931,27 @@ impl Worker {
         }
     }
 
+    /// Reads the guard pool's current byte count before taking a refill step.
+    fn current_guard_pool_bytes(&self) -> u64 {
+        if let Some(first) = self.models.first() {
+            engine::refresh_stats();
+            first.model.read_stats().memory_occupied
+        } else {
+            self.guard_pool.occupied
+        }
+    }
+
+    /// Runs one bounded guard-pool maintenance step and updates the pacer with
+    /// the measured duration of the step.
+    fn step_guard_pool(&mut self) {
+        let before = self.current_guard_pool_bytes();
+        let started = Instant::now();
+        let after = engine::maintain_memory(GUARD_POOL_STEP_BYTES);
+        let now = Instant::now();
+        self.guard_pool
+            .record_step(before, after, now.saturating_duration_since(started), now);
+    }
+
     /// Keeps the memory reserve free, between engine calls. It first unloads
     /// idle models. A model with routed experts then runs its idle work.
     /// Another model runs its idle work only while it has no request. The idle
@@ -2886,13 +2959,11 @@ impl Worker {
     /// the engine frees idle memory. After that, the state cache evicts idle
     /// states. Last, it publishes the counters.
     fn keep_reserve_free(&mut self) {
-        /// Maximum guard-pool growth per periodic maintenance tick (1 GiB).
-        const PERIODIC_OCCUPY_STEP_BYTES: u64 = 1u64 << 30;
         self.unload_idle_models();
         // Maintain the platform guard pool first: yields immediately if other
         // programs pushed available memory below reserve, or occupies idle
-        // headroom above reserve + hysteresis.
-        engine::maintain_memory(PERIODIC_OCCUPY_STEP_BYTES);
+        // headroom above reserve + hysteresis in bounded slices.
+        self.step_guard_pool();
         engine::refresh_stats();
         let mut freed = 0;
         for worker_model in &self.models {
@@ -3205,6 +3276,7 @@ impl Worker {
                         state_bytes: memory_in_use.state_bytes,
                     });
                 engine::log("resumed: the configured memory limit holds again");
+                self.guard_pool.request_refill(Instant::now());
             }
         }
         // Each model's state room follows the limit.
@@ -3280,6 +3352,19 @@ impl Worker {
                     queue = lock(&shared.queue);
                     continue;
                 }
+                let wait = if let Some(refill_wait) =
+                    self.guard_pool.wait_until_next_step(Instant::now())
+                {
+                    if refill_wait.is_zero() {
+                        drop(queue);
+                        self.step_guard_pool();
+                        queue = lock(&shared.queue);
+                        continue;
+                    }
+                    wait.min(refill_wait)
+                } else {
+                    wait
+                };
                 let (guard, _) = shared
                     .worker_wakeup
                     .wait_timeout(queue, wait)
@@ -6856,5 +6941,44 @@ mod tests {
             Err("a request runs in it".into())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The guard-pool pacer runs immediately when requested, paces subsequent
+    /// slices by the measured step duration while hitting the slice cap, and
+    /// stops once growth falls below one slice.
+    #[test]
+    fn guard_pool_pacer_paces_by_measured_step_duration_and_stops_when_full() {
+        let start = Instant::now();
+        let mut pacer = GuardPoolPacer::new(start);
+        assert_eq!(pacer.wait_until_next_step(start), Some(Duration::ZERO));
+
+        let step_time = Duration::from_millis(12);
+        let t1 = start + step_time;
+        pacer.record_step(0, GUARD_POOL_STEP_BYTES, step_time, t1);
+        assert_eq!(pacer.occupied, GUARD_POOL_STEP_BYTES);
+        assert_eq!(pacer.wait_until_next_step(t1), Some(step_time));
+        assert_eq!(
+            pacer.wait_until_next_step(t1 + Duration::from_millis(5)),
+            Some(Duration::from_millis(7))
+        );
+        assert_eq!(
+            pacer.wait_until_next_step(t1 + step_time),
+            Some(Duration::ZERO)
+        );
+
+        // Partial growth below one slice means headroom is filled: stop pacing.
+        let t2 = t1 + step_time + Duration::from_millis(6);
+        pacer.record_step(
+            GUARD_POOL_STEP_BYTES,
+            GUARD_POOL_STEP_BYTES + (GUARD_POOL_STEP_BYTES / 2),
+            Duration::from_millis(6),
+            t2,
+        );
+        assert_eq!(pacer.wait_until_next_step(t2), None);
+
+        // A state deletion or model unload re-arms immediate paced refill.
+        let t3 = t2 + Duration::from_secs(1);
+        pacer.request_refill(t3);
+        assert_eq!(pacer.wait_until_next_step(t3), Some(Duration::ZERO));
     }
 }

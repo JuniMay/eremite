@@ -214,11 +214,14 @@ drains or purges it, while file cache growing above the floor counts as
 available. On macOS unified memory, the server also holds released and idle
 headroom above `reserve` (and within `memory`) in a releasable guard pool of
 incompressible anonymous pages so OS file cache cannot grow into it. The guard
-pool yields synchronously whenever eremite allocates memory, and sheds chunks
-immediately when another program pushes available memory below `reserve`, when
-macOS signals memory pressure, or when eremite's own pages compress. The memory
-view shows the pre-existing floor as file cache, the rest as reclaimable file
-cache, and active guard memory as guard pool.
+pool grows in bounded 128 MiB slices paced by measured slice duration when idle
+so freeing a large KV cache or unloading a model does not stall the system. It
+yields chunks synchronously when physical allocations would cross `memory` or
+`reserve`, sheds the shortfall when another program pushes available memory
+below `reserve`, sheds proportionally when eremite's own pages compress under
+normal pressure, and empties immediately when macOS signals memory pressure. The
+memory view shows the pre-existing floor as file cache, the rest as reclaimable
+file cache, and active guard memory as guard pool.
 
 DeepSeek V4.1 Flash always enables lossless packed state rows (exact FP4 +
 scales in about 28% of BF16's bytes) and dependency-pruned prefills whenever
