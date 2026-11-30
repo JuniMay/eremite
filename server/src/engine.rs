@@ -543,6 +543,8 @@ pub struct MemoryInfo {
     pub state_bytes: u64,
 }
 
+/// eremite_tokenize's mode for ordinary text without added-token recognition.
+const TOKENIZE_TEXT: c_int = 0;
 /// eremite_tokenize's mode that also takes the added tokens' spellings as
 /// those tokens.
 const TOKENIZE_ADDED_TOKENS: c_int = 1;
@@ -2135,6 +2137,81 @@ impl Tokenizer {
         })
     }
 
+    /// Opens a synthetic byte-level BPE tokenizer containing all 256 single
+    /// bytes (ids 0..=255) plus `added` tokens (`(spelling, id, special)`),
+    /// for self-contained tests that do not need a checkpoint on disk.
+    #[cfg(test)]
+    pub fn open_synthetic(
+        name: &str,
+        added: &[(&str, i32, bool)],
+        image: Option<&str>,
+    ) -> Tokenizer {
+        let dir = TestDir::new(name);
+        let mut vocab = serde_json::Map::new();
+        let mut extra = 0u32;
+        for byte in 0u32..=255 {
+            let keep = (33..=126).contains(&byte) || (161..=172).contains(&byte) || byte >= 174;
+            let codepoint = if keep {
+                byte
+            } else {
+                let cp = 256 + extra;
+                extra += 1;
+                cp
+            };
+            let ch = char::from_u32(codepoint).expect("valid GPT-2 byte-level char");
+            vocab.insert(ch.to_string(), serde_json::json!(byte));
+        }
+        let added_tokens: Vec<serde_json::Value> = added
+            .iter()
+            .map(|&(content, id, special)| {
+                serde_json::json!({
+                    "id": id,
+                    "content": content,
+                    "special": special,
+                })
+            })
+            .collect();
+        let document = serde_json::json!({
+            "added_tokens": added_tokens,
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": {"Regex": "\\s+|\\S+"},
+                        "behavior": "Isolated",
+                        "invert": false,
+                    },
+                    {
+                        "type": "ByteLevel",
+                        "add_prefix_space": false,
+                        "trim_offsets": true,
+                        "use_regex": false,
+                    },
+                ],
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "ignore_merges": false,
+                "vocab": vocab,
+                "merges": [],
+            },
+        });
+        std::fs::write(
+            dir.0.join("tokenizer.json"),
+            serde_json::to_vec(&document).expect("synthetic tokenizer serializes"),
+        )
+        .expect("write synthetic tokenizer");
+        Tokenizer::open(dir.0.to_str().expect("UTF-8 test dir"), image)
+    }
+
     /// Returns the token ids of `text` in eremite_tokenize's `mode`.
     fn tokenize_in_mode(&self, text: &[u8], mode: c_int) -> Vec<i32> {
         // A token holds one byte at least, and the tokenizer may add one
@@ -2154,6 +2231,12 @@ impl Tokenizer {
         out
     }
 
+    /// Returns the token ids of `text` as ordinary text, without recognizing
+    /// added-token spellings.
+    pub fn tokenize_text(&self, text: &[u8]) -> Vec<i32> {
+        self.tokenize_in_mode(text, TOKENIZE_TEXT)
+    }
+
     /// Returns the token ids of `text`, in which the added tokens' spellings
     /// are those tokens.
     pub fn tokenize(&self, text: &str) -> Vec<i32> {
@@ -2164,6 +2247,41 @@ impl Tokenizer {
     /// spellings are those tokens, and the byte 0xFF is an image's place.
     pub fn tokenize_prompt(&self, prompt: &[u8]) -> Vec<i32> {
         self.tokenize_in_mode(prompt, TOKENIZE_PROMPT)
+    }
+
+    /// Returns the token ids of `prompt`, encoding each byte range in
+    /// `special_ranges` with added-token lookup and every other byte range as
+    /// ordinary text. `special_ranges` must be sorted and non-overlapping.
+    pub fn tokenize_spans(
+        &self,
+        prompt: &[u8],
+        special_ranges: &[std::ops::Range<usize>],
+    ) -> Vec<i32> {
+        let mut tokens = Vec::with_capacity(prompt.len() / 2 + special_ranges.len());
+        let mut at = 0usize;
+        for range in special_ranges {
+            let start = range.start.max(at).min(prompt.len());
+            let end = range.end.max(start).min(prompt.len());
+            if start > at {
+                tokens.extend(self.tokenize_text(&prompt[at..start]));
+            }
+            let special = &prompt[start..end];
+            if !special.is_empty() {
+                let id = unsafe {
+                    eremite_find_added_token(self.0, special.as_ptr().cast(), special.len())
+                };
+                if id >= 0 {
+                    tokens.push(id);
+                } else {
+                    tokens.extend(self.tokenize_in_mode(special, TOKENIZE_ADDED_TOKENS));
+                }
+            }
+            at = end;
+        }
+        if at < prompt.len() {
+            tokens.extend(self.tokenize_text(&prompt[at..]));
+        }
+        tokens
     }
 
     /// Returns the id of the added token spelled `text`, if there is one.
