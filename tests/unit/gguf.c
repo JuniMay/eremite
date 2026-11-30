@@ -149,6 +149,28 @@ int main(void) {
   check(fcntl(third.fd, F_GETFD) != -1,
         "freeing a set leaves its files open for the tensors found in them");
 
+  // A metadata-only GGUF shard with zero tensors has no data section and
+  // needs no trailing alignment padding past its last key-value pair.
+  {
+    Str s = {0};
+    put(&s, "GGUF", 4);
+    put_u32(&s, 3);
+    put_u64(&s, 0);  // tensors
+    put_u64(&s, 1);  // kv
+    put_string(&s, "general.name");
+    put_u32(&s, 8);
+    put_string(&s, "meta");
+    check(s.n % 32 != 0, "metadata-only test shard is unaligned");
+    write_raw_gguf("meta_only.gguf", s.p, s.n);
+    free(s.p);
+    snprintf(path, sizeof path, "%s/meta_only.gguf", dir);
+    GgufFiles *meta = gguf_files_new();
+    gguf_files_add(meta, path);
+    check(!gguf_files_find(meta, "anything", &t),
+          "unpadded metadata-only GGUF shard opens cleanly");
+    gguf_files_free(meta);
+  }
+
   // Corrupt GGUF files must exit cleanly with status 1 instead of crashing.
   {
     Str s = {0};
@@ -213,11 +235,16 @@ int main(void) {
                     "GGUF string length overflow dies cleanly");
   }
 
-  const char *names[] = {
-      "single.gguf",  "set-00001-of-00003.gguf", "set-00003-of-00003.gguf",
-      "not.gguf",     "bad_arr_type.gguf",       "bad_align.gguf",
-      "bad_off.gguf", "bad_strlen.gguf"};
-  for (int i = 0; i < 8; i++)
+  const char *names[] = {"single.gguf",
+                         "set-00001-of-00003.gguf",
+                         "set-00003-of-00003.gguf",
+                         "not.gguf",
+                         "meta_only.gguf",
+                         "bad_arr_type.gguf",
+                         "bad_align.gguf",
+                         "bad_off.gguf",
+                         "bad_strlen.gguf"};
+  for (size_t i = 0; i < sizeof names / sizeof *names; i++)
     snprintf(path, sizeof path, "%s/%s", dir, names[i]), unlink(path);
   rmdir(dir);
   return failures != 0;

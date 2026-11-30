@@ -185,17 +185,19 @@ static void add_file(GgufFiles *files, const char *path) {
     e->t.off = rd_u(&r, 8);
     e->t.fd = r.fd;
   }
-  uint64_t rem = r.at % align;
-  uint64_t pad = rem ? (align - rem) : 0;
-  uint64_t data = 0;
-  if (__builtin_add_overflow(r.at, pad, &data) || data > r.file_size)
-    die("%s: GGUF data section starts past end of file", path);
-  uint64_t data_bytes = r.file_size - data;
-  for (int i = first_index; i < files->ngg; i++) {
-    GgEntry *e = &files->gg[i];
-    if (e->t.off > data_bytes)
-      die("%s: tensor %s offset past end of file", path, e->name);
-    e->t.off += data;
+  if (nt > 0) {
+    uint64_t rem = r.at % align;
+    uint64_t pad = rem ? (align - rem) : 0;
+    uint64_t data = 0;
+    if (__builtin_add_overflow(r.at, pad, &data) || data > r.file_size)
+      die("%s: GGUF data section starts past end of file", path);
+    uint64_t data_bytes = r.file_size - data;
+    for (int i = first_index; i < files->ngg; i++) {
+      GgEntry *e = &files->gg[i];
+      if (e->t.off > data_bytes)
+        die("%s: tensor %s offset past end of file", path, e->name);
+      e->t.off += data;
+    }
   }
   free(r.b);
   fcntl(r.fd, F_NOCACHE, 1);
