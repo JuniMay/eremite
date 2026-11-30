@@ -104,9 +104,10 @@ typedef struct {
 
 typedef struct {
   // Active rows, head-major Q stride, row-0 pos, ring capacity, flags, page
-  // shift and K/V slice byte offsets inside each page.
+  // shift, K/V slice byte offsets inside each page and replay global-write
+  // suppression flag.
   uint32_t rows, q_stride, pos0, ring_rows, is_global, batched, page_shift,
-      k_slice_off, v_slice_off;
+      k_slice_off, v_slice_off, skip_kv;
 } QkvrParam;
 
 typedef struct {
@@ -2542,6 +2543,81 @@ static void test_paged_global_kv(Gpu *gpu, MemorySlot *slot) {
   check_err("paged FP8 decode matches flat bit-exact", fp8_dec_diff, 1e-6f);
   check_err("paged FP8 slab prefill matches paged decode", fp8_pref_diff,
             TOL_ATTN);
+
+  // Replay skip_kv check: global ink2_qkvr_prep and ink2_qkvr_prep_fp8 with
+  // skip_kv = 1 must emit bit-exact Q and R while leaving paged K/V untouched.
+  Buf q_ref = gpu_alloc(gpu, slot, (size_t)HEADS * q_stride * HEAD_DIM * 2);
+  Buf r_ref =
+      gpu_alloc(gpu, slot, (size_t)qrows * HEADS * D_REL * sizeof(float));
+  uint8_t *bf_page0 = xmalloc(bf_layout.page_bytes);
+  uint8_t *fp8_page0 = xmalloc(fp8_layout.page_bytes);
+  memcpy(bf_page0, pt_b.host_ptrs[0], bf_layout.page_bytes);
+  memcpy(fp8_page0, pt_fp8.host_ptrs[0], fp8_layout.page_bytes);
+  QkvrParam qp_ref = {.rows = qrows,
+                      .q_stride = q_stride,
+                      .pos0 = 0,
+                      .ring_rows = 0,
+                      .is_global = 1,
+                      .batched = 0};
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_prep,
+         (Buf[]){q_in, k_in, v_in, r_in, q_sc, r_sc, q_ref, k_flat, v_flat,
+                 r_ref, dummy_tgt},
+         11, &qp_ref, sizeof qp_ref, QKVR_HEADS, qrows, 1, QKVR_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  for (uint32_t i = 0; i < qrows * KV_DIM; i++) {
+    ((float *)k_in.ptr)[i] = 99.0f;
+    ((float *)v_in.ptr)[i] = -99.0f;
+  }
+  QkvrParam qp_skip_bf = {.rows = qrows,
+                          .q_stride = q_stride,
+                          .pos0 = 0,
+                          .ring_rows = 0,
+                          .is_global = 1,
+                          .batched = 0,
+                          .page_shift = page_shift,
+                          .k_slice_off = k_off_bf,
+                          .v_slice_off = v_off_bf,
+                          .skip_kv = 1};
+  QkvrParam qp_skip_fp8 = qp_skip_bf;
+  qp_skip_fp8.k_slice_off = k_off_fp8;
+  qp_skip_fp8.v_slice_off = v_off_fp8;
+  size_t r_bytes = (size_t)qrows * HEADS * D_REL * sizeof(float);
+  memset(q_hm.ptr, 0, (size_t)HEADS * q_stride * HEAD_DIM * 2);
+  memset(r_out.ptr, 0, r_bytes);
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_prep,
+         (Buf[]){q_in, k_in, v_in, r_in, q_sc, r_sc, q_hm, pt_b.gpu_addrs,
+                 pt_b.gpu_addrs, r_out, dummy_tgt},
+         11, &qp_skip_bf, sizeof qp_skip_bf, QKVR_HEADS, qrows, 1, QKVR_THREADS,
+         1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  check(memcmp(q_hm.ptr, q_ref.ptr, (size_t)HEADS * q_stride * HEAD_DIM * 2) ==
+                0 &&
+            memcmp(r_out.ptr, r_ref.ptr, r_bytes) == 0 &&
+            memcmp(pt_b.host_ptrs[0], bf_page0, bf_layout.page_bytes) == 0,
+        "ink2_qkvr_prep with skip_kv keeps BF16 global KV untouched");
+  memset(q_hm.ptr, 0, (size_t)HEADS * q_stride * HEAD_DIM * 2);
+  memset(r_out.ptr, 0, r_bytes);
+  cmd = gpu_begin(gpu);
+  run_op(&cmd, k_prep_fp8,
+         (Buf[]){q_in, k_in, v_in, r_in, q_sc, r_sc, q_hm, pt_fp8.gpu_addrs,
+                 pt_fp8.gpu_addrs, r_out, dummy_tgt},
+         11, &qp_skip_fp8, sizeof qp_skip_fp8, QKVR_HEADS, qrows, 1,
+         QKVR_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(gpu);
+  check(memcmp(q_hm.ptr, q_ref.ptr, (size_t)HEADS * q_stride * HEAD_DIM * 2) ==
+                0 &&
+            memcmp(r_out.ptr, r_ref.ptr, r_bytes) == 0 &&
+            memcmp(pt_fp8.host_ptrs[0], fp8_page0, fp8_layout.page_bytes) == 0,
+        "ink2_qkvr_prep_fp8 with skip_kv keeps FP8 global KV untouched");
+  free(bf_page0);
+  free(fp8_page0);
+  gpu_free(&q_ref);
+  gpu_free(&r_ref);
 
   kv_page_table_free(&pt_a);
   kv_page_table_free(&pt_b);

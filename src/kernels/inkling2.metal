@@ -133,6 +133,8 @@ struct Ink2QkvrParam {
   uint page_shift;
   // Byte offsets of this layer's K and V slices within each KV page.
   uint k_slice_off, v_slice_off;
+  // Nonzero to keep existing global KV rows untouched during exact replay.
+  uint skip_kv;
 };
 
 // Parameters for FlashDecoding attention over sliding or global KV.
@@ -1620,6 +1622,7 @@ kernel void ink2_qkvr_prep(device const float *q_in [[buffer(0)]],
 
   // Key heads 24..31: unweighted L2 clip -> BF16 KV cache.
   if (head < INK2_HEADS + INK2_KV_HEADS) {
+    if (p.skip_kv) return;
     uint h = head - INK2_HEADS;
     float v = k_in[(ulong)row * INK2_KV_DIM + h * INK2_HEAD_DIM + t];
     float norm = sqrt(tg_sum(v * v, tmp, t, INK2_HEAD_DIM));
@@ -1639,6 +1642,7 @@ kernel void ink2_qkvr_prep(device const float *q_in [[buffer(0)]],
 
   // Value heads 32..39: unweighted RMSNorm -> BF16 KV cache.
   if (head < INK2_HEADS + 2 * INK2_KV_HEADS) {
+    if (p.skip_kv) return;
     uint h = head - INK2_HEADS - INK2_KV_HEADS;
     float v = v_in[(ulong)row * INK2_KV_DIM + h * INK2_HEAD_DIM + t];
     float inv = rsqrt(tg_sum(v * v, tmp, t, INK2_HEAD_DIM) / float(INK2_HEAD_DIM) + INK2_RMS_EPS);
@@ -1710,6 +1714,7 @@ kernel void ink2_qkvr_prep_fp8(device const float *q_in [[buffer(0)]],
 
   // Key heads 24..31: unweighted L2 clip -> packed FP8 E4M3 KV cache.
   if (head < INK2_HEADS + INK2_KV_HEADS) {
+    if (p.skip_kv) return;
     uint h = head - INK2_HEADS;
     float v = k_in[(ulong)row * INK2_KV_DIM + h * INK2_HEAD_DIM + t];
     float norm = sqrt(tg_sum(v * v, tmp, t, INK2_HEAD_DIM));
@@ -1734,6 +1739,7 @@ kernel void ink2_qkvr_prep_fp8(device const float *q_in [[buffer(0)]],
 
   // Value heads 32..39: unweighted RMSNorm -> packed FP8 E4M3 KV cache.
   if (head < INK2_HEADS + 2 * INK2_KV_HEADS) {
+    if (p.skip_kv) return;
     uint h = head - INK2_HEADS - INK2_KV_HEADS;
     float v = v_in[(ulong)row * INK2_KV_DIM + h * INK2_HEAD_DIM + t];
     float inv = rsqrt(tg_sum(v * v, tmp, t, INK2_HEAD_DIM) / float(INK2_HEAD_DIM) + INK2_RMS_EPS);

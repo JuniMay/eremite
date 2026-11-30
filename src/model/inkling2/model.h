@@ -123,6 +123,13 @@ typedef struct {
 // Populates the 48-entry unrolled execution schedule for Inkling-2-Mini.
 void inkling2_build_schedule(Ink2Visit out[INK2_TOTAL_LAYERS]);
 
+// Computes the earliest token position each logical visit must recompute for an
+// exact rolling-ring replay ending at `k`, given `sched` and whether MTP
+// drafting is active (`mtp_on`).
+void inkling2_replay_starts(int k, int mtp_on,
+                            const Ink2Visit sched[INK2_TOTAL_LAYERS],
+                            int out[INK2_TOTAL_LAYERS]);
+
 // Groups `rows * INK2_TOPK` routed (token, expert) pairs by expert into tiles
 // of at most `max_tile` pairs. Writes per-pair token indices (`ptok`), routing
 // weights (`pw`), inverse token-slot map (`tp`), and tile descriptors

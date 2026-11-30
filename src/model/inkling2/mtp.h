@@ -130,10 +130,13 @@ void inkling2_mtp_capture_tap(GpuCommandBuffer *cmd, const Buf *src,
 // and the rolling f_rnn ring for one sequence (batched == 0) or multiple
 // states (batched == 1). During prefill, rem_after is the number of tokens
 // still to follow before the next read or snapshot capture, allowing rolling
-// ring writes that will be completely overwritten to be skipped.
+// ring writes that will be completely overwritten to be skipped. When
+// skip_global is nonzero, global draft layer 1 is skipped so existing shared
+// global KV pages stay untouched during exact replay.
 void inkling2_mtp_inject(GpuCommandBuffer *cmd, Ink2MtpWork *w,
                          Ink2MtpState *const *states, const int *pos, int rows,
-                         int batched, int is_prefill, int rem_after);
+                         int batched, int is_prefill, int rem_after,
+                         int skip_global);
 
 // Runs the 3-layer DSpark draft block and sequential Markov RNN head after
 // `token` at `pos`, writing `n` draft token IDs into `drafts`.

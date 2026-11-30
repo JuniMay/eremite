@@ -224,9 +224,10 @@ typedef struct {
 
 typedef struct {
   // Active rows, head-major Q stride, row-0 pos, ring capacity, flags, page
-  // shift and K/V slice byte offsets inside each page.
+  // shift, K/V slice byte offsets inside each page and replay global-write
+  // suppression flag.
   uint32_t rows, q_stride, pos0, ring_rows, is_global, batched, page_shift,
-      k_slice_off, v_slice_off;
+      k_slice_off, v_slice_off, skip_kv;
 } QkvrParam;
 
 typedef struct {
@@ -2937,7 +2938,8 @@ static void encode_moe_m1_fused(GpuCommandBuffer *c, const PhysLayer *pl,
 // missing experts from SSD otherwise.
 static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
                       int max_pos, const Ink2State *s, int batched,
-                      int is_prefill, int *nblocks, const PassWait *wait,
+                      int is_prefill, int skip_global, int *nblocks,
+                      const PassWait *wait,
                       uint8_t fast_visits[INK2_TOTAL_LAYERS]) {
   const Ink2Visit *vis = &schedule[v];
   int l = vis->phys;
@@ -3053,7 +3055,8 @@ static void run_visit(GpuCommandBuffer *cmd, int v, int rows, int pos0,
                   (uint32_t)batched,
                   page_shift,
                   k_slice_off,
-                  v_slice_off};
+                  v_slice_off,
+                  (uint32_t)(pl->is_global ? skip_global : 0)};
   uint32_t slide_hist_n = 0u;
   if (is_prefill && !pl->is_global) {
     uint32_t hist_lo =
@@ -3590,13 +3593,16 @@ static void inject_media_rows(const int *tokens, int pos0, int rows) {
   }
 }
 
-// Runs the complete 48-visit Inkling-2-Mini forward pass over `rows` tokens.
-// Computes logits for all `rows` rows when `logits_mode == 2`, for the last
-// row only when `logits_mode == 1`, or skips unembed when `logits_mode == 0`.
-// Returns 1 on completion, or 0 if shutdown interrupted a prefill pass.
+// Runs visits 0..max_visit-1 of the 48-visit Inkling-2-Mini forward pass over
+// `rows` tokens. When `skip_global` is nonzero (replay prefix chunks), existing
+// shared global KV pages stay read-only and untouched. Computes logits for all
+// `rows` rows when `logits_mode == 2`, for the last row only when
+// `logits_mode == 1`, or skips unembed when `logits_mode == 0`. Returns 1 on
+// completion, or 0 if shutdown interrupted a prefill pass.
 static int run_forward(Ink2State *const *states, const int *tokens,
                        const int *pos, int rows, int batched, int is_prefill,
-                       int logits_mode, int rem_after, const PassWait *wait) {
+                       int logits_mode, int rem_after, int max_visit,
+                       int skip_global, const PassWait *wait) {
   int need_logits = logits_mode == 2 ? rows : (logits_mode == 1 ? 1 : 0);
   ensure_work(rows, need_logits);
   memcpy(work.ids.ptr, tokens, (size_t)rows * sizeof(int32_t));
@@ -3640,7 +3646,7 @@ static int run_forward(Ink2State *const *states, const int *tokens,
       }
     }
   } else {
-    state_prepare_write(states[0], pos0, rows);
+    if (!skip_global) state_prepare_write(states[0], pos0, rows);
     max_pos = pos0 + rows - 1;
     inject_media_rows(tokens, pos0, rows);
   }
@@ -3654,6 +3660,7 @@ static int run_forward(Ink2State *const *states, const int *tokens,
   size_t stride_bytes = (size_t)work.cap_rows * INK2_DIM * sizeof(float);
   uint8_t fast_visits[INK2_TOTAL_LAYERS] = {0};
   int stopped = 0;
+  int full_pass = (max_visit == INK2_TOTAL_LAYERS);
   GpuCommandBuffer cmd = gpu_begin(gpu);
 
   // Embedding lookup + embed_norm (BF16-rounded).
@@ -3668,16 +3675,17 @@ static int run_forward(Ink2State *const *states, const int *tokens,
 
   int nblocks = 0;
   // Prelude visits 0..5.
-  for (int v = 0; v < INK2_CORE_START; v++) {
+  int pre_end = max_visit < INK2_CORE_START ? max_visit : INK2_CORE_START;
+  for (int v = 0; v < pre_end; v++) {
     if (is_prefill && shutdown_requested()) {
       stopped = 1;
       break;
     }
     if (is_prefill) prefill_layer_now = v + 1;
-    if (v == INK2_MTP_TAP_0)
+    if (full_pass && v == INK2_MTP_TAP_0)
       inkling2_mtp_capture_tap(&cmd, &work.cur, &work.mtp, 0, rows);
     run_visit(&cmd, v, rows, pos0, max_pos, states[0], batched, is_prefill,
-              &nblocks, wait, fast_visits);
+              skip_global, &nblocks, wait, fast_visits);
     if (v == EARLY_COMMIT_VISIT) {
       model_commit(&cmd);
       cmd = gpu_begin(gpu);
@@ -3685,7 +3693,7 @@ static int run_forward(Ink2State *const *states, const int *tokens,
   }
 
   int pre_loop_blocks = nblocks;
-  if (!stopped) {
+  if (!stopped && max_visit > INK2_CORE_START) {
     // Save pre-loop hidden state; blk[0] (h_embed) stays untouched across
     // loops.
     run_copy(&cmd, &work.cur, 0, &work.pre_loop_cur, 0, (uint32_t)row_floats);
@@ -3693,7 +3701,8 @@ static int run_forward(Ink2State *const *states, const int *tokens,
 
   // Core loop passes 0, 1, 2 (visits 6..41).
   int visit = INK2_CORE_START;
-  for (int pass = 0; pass < INK2_LOOP_PASSES && !stopped; pass++) {
+  for (int pass = 0; pass < INK2_LOOP_PASSES && !stopped && visit < max_visit;
+       pass++) {
     if (pass > 0) {
       // Previous pass's blocks past pre_loop_blocks + 1 is blk[2]; restart
       // hidden state from pre_loop_cur and blk[0..pre_loop_blocks-1].
@@ -3710,34 +3719,35 @@ static int run_forward(Ink2State *const *states, const int *tokens,
                      ELEM_THREADS, 1, 1);
       nblocks = pre_loop_blocks;
     }
-    for (int li = 0; li < INK2_CORE_LAYERS; li++, visit++) {
+    for (int li = 0; li < INK2_CORE_LAYERS && visit < max_visit;
+         li++, visit++) {
       if (is_prefill && shutdown_requested()) {
         stopped = 1;
         break;
       }
       if (is_prefill) prefill_layer_now = visit + 1;
-      if (visit == INK2_MTP_TAP_1)
+      if (full_pass && visit == INK2_MTP_TAP_1)
         inkling2_mtp_capture_tap(&cmd, &work.cur, &work.mtp, 1, rows);
-      if (visit == INK2_MTP_TAP_2)
+      if (full_pass && visit == INK2_MTP_TAP_2)
         inkling2_mtp_capture_tap(&cmd, &work.cur, &work.mtp, 2, rows);
       run_visit(&cmd, visit, rows, pos0, max_pos, states[0], batched,
-                is_prefill, &nblocks, wait, fast_visits);
+                is_prefill, skip_global, &nblocks, wait, fast_visits);
     }
   }
 
   // Postlude visits 42..47.
-  for (; visit < INK2_TOTAL_LAYERS && !stopped; visit++) {
+  for (; visit < max_visit && !stopped; visit++) {
     if (is_prefill && shutdown_requested()) {
       stopped = 1;
       break;
     }
     if (is_prefill) prefill_layer_now = visit + 1;
     run_visit(&cmd, visit, rows, pos0, max_pos, states[0], batched, is_prefill,
-              &nblocks, wait, fast_visits);
+              skip_global, &nblocks, wait, fast_visits);
   }
 
   int mtp_on = inkling2_mtp_active_drafts() > 0;
-  if (!stopped && (logits_mode > 0 || mtp_on)) {
+  if (!stopped && full_pass && (logits_mode > 0 || mtp_on)) {
     if (mtp_on) {
       run_attn_res_rmsnorm(&cmd, &work.blk, 0, &work.cur, 0, &output_query, 0,
                            &final_norm, NULL, NULL, &work.q_in, NULL, NULL,
@@ -3747,7 +3757,7 @@ static int run_forward(Ink2State *const *states, const int *tokens,
       int mcount = batched ? rows : 1;
       for (int r = 0; r < mcount; r++) mtp_states[r] = &states[r]->mtp;
       inkling2_mtp_inject(&cmd, &work.mtp, mtp_states, pos, rows, batched,
-                          is_prefill, rem_after);
+                          is_prefill, rem_after, skip_global);
       if (logits_mode == 1) {
         size_t last_off = (size_t)(rows - 1) * INK2_DIM * sizeof(float);
         run_unembed_softcap(&cmd, &work.q_in, last_off, &work.logits, 1, 0);
@@ -4160,6 +4170,7 @@ static void bench_cb_qkvr_rel(GpuCommandBuffer *c, int r) {
                   (uint32_t)work.q_stride,
                   (uint32_t)BENCH_KV_POS,
                   (uint32_t)INK2_SLIDE_RING,
+                  0u,
                   0u,
                   0u,
                   0u,
@@ -4661,14 +4672,15 @@ static void ink2_run_bench(void) {
   int toks[BENCH_PREFILL_ROWS];
   for (int i = 0; i < BENCH_PREFILL_ROWS; i++) toks[i] = 100 + (i % 1000);
   int pos0 = 0;
-  run_forward(&s, toks, &pos0, BENCH_PREFILL_ROWS, 0, 1, 1, 0, NULL);
+  run_forward(&s, toks, &pos0, BENCH_PREFILL_ROWS, 0, 1, 1, 0,
+              INK2_TOTAL_LAYERS, 0, NULL);
 
   int pos1 = BENCH_PREFILL_ROWS;
   double g0 = gpu_times(gpu).busy_seconds;
   double w0 = now();
   for (int i = 0; i < 8; i++) {
     int p = pos1 + i;
-    run_forward(&s, toks + i, &p, 1, 0, 0, 1, 0, NULL);
+    run_forward(&s, toks + i, &p, 1, 0, 0, 1, 0, INK2_TOTAL_LAYERS, 0, NULL);
   }
   double w1 = (now() - w0) / 8.0;
   double g1 = (gpu_times(gpu).busy_seconds - g0) / 8.0;
@@ -4677,7 +4689,8 @@ static void ink2_run_bench(void) {
   w0 = now();
   for (int i = 0; i < 4; i++) {
     int p = pos1;
-    run_forward(&s, toks, &p, BENCH_VERIFY_ROWS, 0, 0, 2, 0, NULL);
+    run_forward(&s, toks, &p, BENCH_VERIFY_ROWS, 0, 0, 2, 0, INK2_TOTAL_LAYERS,
+                0, NULL);
   }
   double w8 = (now() - w0) / 4.0;
   double g8 = (gpu_times(gpu).busy_seconds - g0) / 4.0;
@@ -4685,7 +4698,8 @@ static void ink2_run_bench(void) {
   g0 = gpu_times(gpu).busy_seconds;
   w0 = now();
   int p512 = BENCH_PREFILL_ROWS;
-  run_forward(&s, toks, &p512, BENCH_PREFILL_ROWS, 0, 1, 1, 0, NULL);
+  run_forward(&s, toks, &p512, BENCH_PREFILL_ROWS, 0, 1, 1, 0,
+              INK2_TOTAL_LAYERS, 0, NULL);
   double w512 = now() - w0;
   double g512 = gpu_times(gpu).busy_seconds - g0;
 
@@ -4695,7 +4709,8 @@ static void ink2_run_bench(void) {
   ensure_work(PREFILL_CHUNK, BENCH_VERIFY_ROWS);
   g0 = gpu_times(gpu).busy_seconds;
   w0 = now();
-  run_forward(&s, toks1024, &p1024, PREFILL_CHUNK, 0, 1, 1, 0, NULL);
+  run_forward(&s, toks1024, &p1024, PREFILL_CHUNK, 0, 1, 1, 0,
+              INK2_TOTAL_LAYERS, 0, NULL);
   double w1024 = now() - w0;
   double g1024 = gpu_times(gpu).busy_seconds - g0;
 
@@ -4743,57 +4758,147 @@ static int ink2_rewind_margin(void) { return INK2_REWIND_MARGIN; }
 // Returns whether `token` ends a model reply.
 static int ink2_is_stop_token(int token) { return token == eos_token; }
 
-// Indicates that Inkling-2-Mini resumes only from a saved snapshot, not replay.
+// Computes the earliest token position each logical visit must recompute for an
+// exact rolling-ring replay ending at `k`, given `sched` and whether MTP
+// drafting is active (`mtp_on`). Global visits read already-exact global KV for
+// positions below `k` and shift backward only by their post-attention and
+// post-MLP short convolutions; sliding visits also shift backward by one SWA
+// window plus their K/V short convolutions.
+void inkling2_replay_starts(int k, int mtp_on,
+                            const Ink2Visit sched[INK2_TOTAL_LAYERS],
+                            int out[INK2_TOTAL_LAYERS]) {
+  if (k <= 0) {
+    for (int v = 0; v < INK2_TOTAL_LAYERS; v++) out[v] = 0;
+    return;
+  }
+  int out_req = k;
+  if (mtp_on) {
+    int mtp_req = k - INK2_MTP_SLIDE_RING;
+    if (mtp_req < out_req) out_req = mtp_req;
+  }
+  for (int v = INK2_TOTAL_LAYERS - 1; v >= 0; v--) {
+    if (mtp_on && (v == INK2_MTP_TAP_0 - 1 || v == INK2_MTP_TAP_1 - 1 ||
+                   v == INK2_MTP_TAP_2 - 1)) {
+      int mtp_req = k - INK2_MTP_SLIDE_RING;
+      if (mtp_req < out_req) out_req = mtp_req;
+    }
+    int c_req = out_req - 2 * INK2_SCONV_HIST;
+    int conv_c = k - INK2_SCONV_RING - INK2_SCONV_HIST;
+    if (conv_c < c_req) c_req = conv_c;
+    int a_req;
+    if (sched[v].is_global) {
+      a_req = c_req;
+    } else {
+      int b_req = c_req - (INK2_WINDOW - 1);
+      int ring_b = k - INK2_SLIDE_RING;
+      if (ring_b < b_req) b_req = ring_b;
+      a_req = b_req - INK2_SCONV_HIST;
+    }
+    int conv_a = k - INK2_SCONV_RING;
+    if (conv_a < a_req) a_req = conv_a;
+    if (a_req < 0) a_req = 0;
+    out[v] = a_req;
+    out_req = a_req;
+  }
+}
+
+// Returns the average rows per logical visit an exact replay at `k` recomputes.
 static int ink2_replay_rows(int k) {
-  (void)k;
-  return -1;
+  if (k <= 0) return 0;
+  Ink2Visit sched[INK2_TOTAL_LAYERS];
+  inkling2_build_schedule(sched);
+  int first[INK2_TOTAL_LAYERS];
+  inkling2_replay_starts(k, inkling2_mtp_active_drafts() > 0, sched, first);
+  long rows = 0;
+  for (int v = 0; v < INK2_TOTAL_LAYERS; v++) rows += k - first[v];
+  return (int)((rows + INK2_TOTAL_LAYERS - 1) / INK2_TOTAL_LAYERS);
+}
+
+// Returns the earliest position an exact replay at `k` reads (visit 0's start).
+static int ink2_replay_start(int k) {
+  if (k <= 0) return 0;
+  Ink2Visit sched[INK2_TOTAL_LAYERS];
+  inkling2_build_schedule(sched);
+  int first[INK2_TOTAL_LAYERS];
+  inkling2_replay_starts(k, inkling2_mtp_active_drafts() > 0, sched, first);
+  return first[0];
 }
 
 // Prefills positions `from` through `n - 1` of state `ms` in memory-admitted
-// chunks of up to PREFILL_CHUNK tokens, capturing a snapshot at `capture` if
-// requested. Returns null if memory cannot fit or shutdown interrupts prefill.
+// chunks of up to PREFILL_CHUNK tokens, optionally rebuilding rolling rings
+// exactly from `from`'s causal prefix when `replay` is nonzero, and capturing a
+// snapshot at `capture` if requested. Returns null if memory cannot fit or
+// shutdown interrupts prefill.
 static const float *ink2_prefill(ModelState *ms, const int *tokens, int n,
                                  int from, int replay, int capture,
                                  ModelSnapshot **captured, float *every,
                                  const PassWait *wait) {
-  if (replay && from > 0)
-    die("Inkling-2-Mini does not support replay without a snapshot");
   if (from < 0 || n <= from || n > opt.ctx)
     die("invalid Inkling-2-Mini prefill range %d..%d (ctx %d)", from, n,
         opt.ctx);
-  if (capture >= 0 && (capture <= from || capture >= n || !captured))
-    die("invalid Inkling-2-Mini capture %d in %d..%d", capture, from, n);
+  if (!from) replay = 0;
+  int replay_first[INK2_TOTAL_LAYERS];
+  int start = from;
+  if (replay) {
+    inkling2_replay_starts(from, inkling2_mtp_active_drafts() > 0, schedule,
+                           replay_first);
+    start = replay_first[0];
+  }
+  if (capture >= 0 && (capture <= start || capture >= n || !captured))
+    die("invalid Inkling-2-Mini capture %d in %d..%d", capture, start, n);
   if (captured) *captured = NULL;
 
   Ink2State *s = (Ink2State *)ms;
-  prefill_rows_now = n - from;
+  if (replay) {
+    model_sync();
+    memset(s->slide_kv.ptr, 0, slide_kv_bytes());
+    memset(s->conv_ring.ptr, 0, CONV_TOTAL_BYTES);
+    if (inkling2_mtp_active_drafts()) {
+      memset(s->mtp.slide_kv.ptr, 0, inkling2_mtp_slide_kv_bytes());
+      memset(s->mtp.frnn.ptr, 0, INK2_MTP_FRNN_BYTES);
+    }
+  }
+  prefill_rows_now = (n - from) + (replay ? ink2_replay_rows(from) : 0);
   ExpertStoreCounts c0 = *expert_stats();
   int stopped = 0;
-  for (int pos = from; pos < n;) {
+  for (int pos = start; pos < n;) {
     if (shutdown_requested()) {
       stopped = 1;
       break;
     }
-    int rem = n - pos;
+    int in_replay = (pos < from);
+    int rem = in_replay ? (from - pos) : (n - pos);
     if (capture > pos && pos + rem > capture) rem = capture - pos;
     int chunk = prepare_rows(rem, 1);
     if (!chunk) {
       stopped = 1;
       break;
     }
-    int is_last = (pos + chunk == n);
-    int logits_mode = every ? 2 : (is_last ? 1 : 0);
-    if (!run_forward(&s, tokens + pos, &pos, chunk, 0, 1, logits_mode,
-                     rem - chunk, wait)) {
+    int max_visit = INK2_TOTAL_LAYERS;
+    if (in_replay) {
+      max_visit = 0;
+      while (max_visit < INK2_TOTAL_LAYERS &&
+             replay_first[max_visit] < pos + chunk)
+        max_visit++;
+    }
+    int is_last = (!in_replay && pos + chunk == n);
+    int logits_mode = in_replay ? 0 : (every ? 2 : (is_last ? 1 : 0));
+    int mtp_end = (capture > pos) ? capture : n;
+    int mtp_rem = mtp_end - (pos + chunk);
+    if (!run_forward(&s, tokens + pos, &pos, chunk, 0, 1, logits_mode, mtp_rem,
+                     max_visit, in_replay, wait)) {
       stopped = 1;
       break;
     }
-    if (every) {
+    if (every && !in_replay) {
       memcpy(every + (size_t)(pos - from) * INK2_VOCAB, work.logits.ptr,
              (size_t)chunk * LOGITS_BYTES);
     }
     pos += chunk;
-    prefill_rows_count += (uint64_t)chunk;
+    prefill_rows_count +=
+        in_replay ? (uint64_t)((chunk * max_visit + INK2_TOTAL_LAYERS - 1) /
+                               INK2_TOTAL_LAYERS)
+                  : (uint64_t)chunk;
     if (capture >= 0 && pos == capture && captured)
       *captured = ink2_snapshot_take(ms, capture, NULL);
   }
@@ -4826,7 +4931,8 @@ static const float *ink2_decode_rows(ModelState *const *states,
   Ink2State *s_arr[INK2_MAX_BATCH_ROWS];
   for (int i = 0; i < m; i++) s_arr[i] = (Ink2State *)states[i];
   int batched = m > 1 ? 1 : 0;
-  run_forward(s_arr, tokens, pos, m, batched, 0, m == 1 ? 1 : 2, 0, NULL);
+  run_forward(s_arr, tokens, pos, m, batched, 0, m == 1 ? 1 : 2, 0,
+              INK2_TOTAL_LAYERS, 0, NULL);
   expert_store_age_and_resize(experts_store);
   stats_add(&decode_stats, &c0);
   GpuTimes g1 = gpu_times(gpu);
@@ -4859,7 +4965,7 @@ static const float *ink2_verify(ModelState *ms, const int *tokens, int m,
   GpuTimes g0 = gpu_times(gpu);
   route_steps++;
   Ink2State *s = (Ink2State *)ms;
-  run_forward(&s, tokens, &pos, m, 0, 0, 2, 0, NULL);
+  run_forward(&s, tokens, &pos, m, 0, 0, 2, 0, INK2_TOTAL_LAYERS, 0, NULL);
   expert_store_age_and_resize(experts_store);
   stats_add(&decode_stats, &c0);
   GpuTimes g1 = gpu_times(gpu);
@@ -5005,6 +5111,7 @@ const ModelOps inkling2_ops = {.family = "Inkling-2-Mini",
                                .snapshot_new_empty = ink2_snapshot_new_empty,
                                .prefill = ink2_prefill,
                                .replay_rows = ink2_replay_rows,
+                               .replay_start = ink2_replay_start,
                                .decode_rows = ink2_decode_rows,
                                .propose_drafts = ink2_propose_drafts,
                                .verify = ink2_verify,
