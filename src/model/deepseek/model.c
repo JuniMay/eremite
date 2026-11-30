@@ -918,7 +918,8 @@ typedef struct {
   uint32_t m, topk, num_experts, up_x, down_x;
   // Whether to copy RT into FAST_RT for host stats after sync.
   uint32_t copy_rt;
-  // Number of ExpertGroups processed per threadgroup (4 for GGUF, 1 for MXFP4).
+  // Number of ExpertGroups processed per threadgroup (1 for both GGUF and
+  // MXFP4).
   uint32_t grp_div;
 } ResolveParams;
 
@@ -2474,13 +2475,6 @@ static void experts_go_grouped(GpuCommandBuffer *c, int l, size_t eo, int ng,
   if (ng <= 0) return;
   int gg = l < LAYERS && gk[l].up_g != 0;
   uint32_t grid_y = (uint32_t)ng;
-  if (gg) {
-    uint32_t ng_y = ((uint32_t)ng + 3u) / 4u;
-    ExpertGroup *groups = (ExpertGroup *)(ETAB.ptr + eo);
-    for (uint32_t z = (uint32_t)ng; z < ng_y * 4u; z++)
-      groups[z] = (ExpertGroup){0};
-    grid_y = ng_y;
-  }
   gpu_select_kernel(c, gg ? gk[l].up_g : K_moe_up_g);
   gpu_bind_buffer(c, 0, &ETAB, eo);
   gpu_bind_buffer(c, 1, &XQ, 0);
@@ -3126,8 +3120,8 @@ static void encode_fast_layer(GpuCommandBuffer *c, const Batch *b, int l) {
   } else {
     size_t ind_off = (size_t)l * 6 * sizeof(uint32_t);
     int gg = gk[l].up_g != 0;
-    ResolveParams rp = {(uint32_t)b->m, TOPK, EXPERTS,     INTER / 32,
-                        DIM / 32,       1u,   gg ? 4u : 1u};
+    ResolveParams rp = {(uint32_t)b->m, TOPK, EXPERTS, INTER / 32,
+                        DIM / 32,       1u,   1u};
     gpu_select_kernel(c, K_resolve_expert_groups);
     gpu_bind_buffer(c, 0, &RT, 0);
     gpu_bind_buffer(c, 1, &LAYER_ADDRS, addr_off);
