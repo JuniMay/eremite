@@ -404,10 +404,11 @@ static void test_grouped_experts(Gpu *gpu, MemorySlot *slot) {
         .pad = 0};
   }
 
-  // Routing table covering cnt=1, 2, 3, 4, and 5 (split into 4+1) groups.
+  // Routing table covering cnt=1, 2, 3 (expert 2), 4 (expert 3), and 5
+  // (experts 0, 1 split into 4+1) groups.
   static const int route_ids[M][TOPK] = {
       {12, 3, 0, 7, 1, 9},   {0, 1, 2, 4, 5, 6},  {0, 1, 3, 8, 10, 11},
-      {0, 1, 3, 13, 14, 15}, {0, 2, 3, 7, 9, 11}, {1, 4, 6, 8, 12, 14},
+      {0, 1, 3, 13, 14, 15}, {0, 2, 3, 7, 9, 11}, {1, 2, 4, 6, 8, 12},
   };
   Buf rt = gpu_alloc(gpu, slot, (size_t)M * 16u * sizeof(int));
   Buf fast_rt = gpu_alloc(gpu, slot, (size_t)M * 16u * sizeof(int));
@@ -496,8 +497,7 @@ static void test_grouped_experts(Gpu *gpu, MemorySlot *slot) {
                      32u * TOPK * (use_iq1 ? 2u : 1u), 1, 1);
     }
 
-    ResolveParams rp = {M,         TOPK, NUM_EXPERTS,      INTER / 32u,
-                        DIM / 32u, 1u,   use_iq1 ? 4u : 1u};
+    ResolveParams rp = {M, TOPK, NUM_EXPERTS, INTER / 32u, DIM / 32u, 1u, 1u};
     gpu_select_kernel(&cmd, k_res_grp);
     gpu_bind_buffer(&cmd, 0, &rt, 0);
     gpu_bind_buffer(&cmd, 1, addr_buf, 0);

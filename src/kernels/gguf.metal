@@ -507,33 +507,38 @@ kernel void act_quant_h(device const float *x [[buffer(0)]], device half *y [[bu
   y[i] = half(fp8_act(x[i]));
 }
 
-// Accumulator streaming 1..4 pair dot products through one sub-block decode
-// without materializing float4 v[8] in registers.
-struct Dot4 {
+// Compile-time specialized accumulator streaming CNT (2..4) pair dot products
+// through one sub-block decode without runtime count branches.
+template <uint CNT>
+struct DotN {
   float s0, s1, s2, s3;
-  uint cnt, base;
+  uint base;
   device const float4 *x0, *x1, *x2, *x3;
   inline void add(uint i, float4 v) {
     s0 += dot(v, x0[base + i]);
-    if (cnt > 1u) s1 += dot(v, x1[base + i]);
-    if (cnt > 2u) s2 += dot(v, x2[base + i]);
-    if (cnt > 3u) s3 += dot(v, x3[base + i]);
+    if (CNT > 1u) s1 += dot(v, x1[base + i]);
+    if (CNT > 2u) s2 += dot(v, x2[base + i]);
+    if (CNT > 3u) s3 += dot(v, x3[base + i]);
   }
 };
 
-inline void dq32_acc(device const block_iq2_xxs *b, uint ib, Tab tab, thread Dot4 &a) {
+template <uint CNT>
+inline void dq32_acc(device const block_iq2_xxs *b, uint ib, Tab tab, thread DotN<CNT> &a) {
   device const ushort *q = b->qs + 4 * ib;
   uint g = q[0] | uint(q[1]) << 16, s = q[2] | uint(q[3]) << 16;
   float db = float(b->d) * (0.5f + (s >> 28)) * 0.25f;
+#pragma unroll
   for (uint l = 0; l < 4; l++) {
     uint4 w = tab[(g >> 8 * l) & 255] ^ tab[256 + ((s >> 7 * l) & 127)];
     a.add(2 * l, half4x(w.xy) * db);
     a.add(2 * l + 1, half4x(w.zw) * db);
   }
 }
-inline void dq32_acc(device const block_iq2_xs *b, uint ib, Tab tab, thread Dot4 &a) {
+template <uint CNT>
+inline void dq32_acc(device const block_iq2_xs *b, uint ib, Tab tab, thread DotN<CNT> &a) {
   uint sc = b->scales[ib];
   float d = float(b->d) * 0.25f, db0 = d * (0.5f + (sc & 15)), db1 = d * (0.5f + (sc >> 4));
+#pragma unroll
   for (uint l = 0; l < 4; l++) {
     uint q = b->qs[4 * ib + l];
     uint4 w = tab[q & 511] ^ tab[512 + (q >> 9)];
@@ -542,10 +547,12 @@ inline void dq32_acc(device const block_iq2_xs *b, uint ib, Tab tab, thread Dot4
     a.add(2 * l + 1, half4x(w.zw) * db);
   }
 }
-inline void dq32_acc(device const block_iq2_s *b, uint ib, Tab tab, thread Dot4 &a) {
+template <uint CNT>
+inline void dq32_acc(device const block_iq2_s *b, uint ib, Tab tab, thread DotN<CNT> &a) {
   device const ushort *q = (device const ushort *)(b->qs + 4 * ib), *p = (device const ushort *)(b->qs + 32 + 4 * ib);
   uint g = q[0] | uint(q[1]) << 16, sg = p[0] | uint(p[1]) << 16, sc = b->scales[ib], qh = b->qh[ib];
   float d = float(b->d) * 0.25f, db0 = d * (0.5f + (sc & 15)), db1 = d * (0.5f + (sc >> 4));
+#pragma unroll
   for (uint l = 0; l < 4; l++) {
     uint4 w = tab[((g >> 8 * l) & 255) | ((qh << (8 - 2 * l)) & 0x300)] ^ tab[1024 + ((sg >> 8 * l) & 255)];
     float db = l < 2 ? db0 : db1;
@@ -553,11 +560,13 @@ inline void dq32_acc(device const block_iq2_s *b, uint ib, Tab tab, thread Dot4 
     a.add(2 * l + 1, half4x(w.zw) * db);
   }
 }
-inline void dq32_acc(device const block_iq3_xxs *b, uint ib, Tab tab, thread Dot4 &a) {
+template <uint CNT>
+inline void dq32_acc(device const block_iq3_xxs *b, uint ib, Tab tab, thread DotN<CNT> &a) {
   device const ushort *q = (device const ushort *)(b->qs + 8 * ib), *p = (device const ushort *)(b->qs + 64 + 4 * ib);
   uint g0 = q[0] | uint(q[1]) << 16, g1 = q[2] | uint(q[3]) << 16, s = p[0] | uint(p[1]) << 16;
   float db = float(b->d) * (0.5f + (s >> 28)) * 0.5f;
   threadgroup const uint2 *grid = (threadgroup const uint2 *)tab;
+#pragma unroll
   for (uint l = 0; l < 4; l++) {
     uint k = (l < 2 ? g0 : g1) >> 16 * (l & 1);
     uint4 w = uint4(grid[k & 255], grid[(k >> 8) & 255]) ^ tab[128 + ((s >> 7 * l) & 127)];
@@ -565,19 +574,22 @@ inline void dq32_acc(device const block_iq3_xxs *b, uint ib, Tab tab, thread Dot
     a.add(2 * l + 1, half4x(w.zw) * db);
   }
 }
-inline void dq32_acc(device const block_iq1_s *b, uint ib, Tab tab, thread Dot4 &a) {
+template <uint CNT>
+inline void dq32_acc(device const block_iq1_s *b, uint ib, Tab tab, thread DotN<CNT> &a) {
   device const ushort *q = (device const ushort *)(b->qs + 4 * ib);
   uint qs = q[0] | uint(q[1]) << 16, qh = b->qh[ib];
   float dl = float(b->d) * (2 * ((qh >> 12) & 7) + 1), dl24 = dl * 0x1p24f;
   float ml = dl * (qh & 0x8000 ? -1.125f : -0.875f);
   threadgroup const uint *grid = (threadgroup const uint *)tab;
+#pragma unroll
   for (uint l = 0; l < 4; l++) {
     uint g = grid[((qs >> 8 * l) & 255) | (((qh >> 3 * l) & 7) << 8)];
     a.add(2 * l, sub4(g, 0, 0x000f000fu) * dl24 + ml);
     a.add(2 * l + 1, sub4(g, 4, 0x000f000fu) * dl24 + ml);
   }
 }
-inline void dq32_acc(device const block_iq1_m *b, uint ib, Tab tab, thread Dot4 &a) {
+template <uint CNT>
+inline void dq32_acc(device const block_iq1_m *b, uint ib, Tab tab, thread DotN<CNT> &a) {
   ushort4 sc = *(device const ushort4 *)b->scales;
   uint qs = *(device const uint *)(b->qs + 4 * ib);
   uint qh = ((device const ushort *)b->qh)[ib];
@@ -587,6 +599,7 @@ inline void dq32_acc(device const block_iq1_m *b, uint ib, Tab tab, thread Dot4 
   float dl0 = df * (2 * (sw & 7) + 1), dl1 = df * (2 * ((sw >> 3) & 7) + 1);
   float dl0_24 = dl0 * 0x1p24f, dl1_24 = dl1 * 0x1p24f;
   threadgroup const uint *grid = (threadgroup const uint *)tab;
+#pragma unroll
   for (uint l = 0; l < 4; l++) {
     uint h = qh >> 4 * l, g = grid[((qs >> 8 * l) & 255) | ((h & 7) << 8)];
     float dl = l < 2 ? dl0 : dl1;
@@ -596,87 +609,52 @@ inline void dq32_acc(device const block_iq1_m *b, uint ib, Tab tab, thread Dot4 
     a.add(2 * l + 1, sub4(g, 4, 0x000f000fu) * dl24 + ml);
   }
 }
-inline void dq32_acc(device const block_q2_K *b, uint ib, Tab tab, thread Dot4 &a) {
+template <uint CNT>
+inline void dq32_acc(device const block_q2_K *b, uint ib, Tab tab, thread DotN<CNT> &a) {
   (void)tab;
   uint n = ib / 4, j = ib % 4;
   float d = float(b->d), m = float(b->dmin);
   device const uint *qs = (device const uint *)(b->qs + 32 * n);
+#pragma unroll
   for (uint h = 0; h < 2; h++) {
     uint sc = b->scales[8 * n + 2 * j + h];
     float dl24 = (d * (sc & 15)) * 0x1p24f, ml = m * (sc >> 4);
+#pragma unroll
     for (uint i = 0; i < 4; i++)
       a.add(4 * h + i, sub4(qs[4 * h + i], 2 * j, 0x00030003u) * dl24 - ml);
   }
 }
 
-// Expert-grouped GGUF up projection for m >= 2 small batches, bit-exact with gg_up.
-// Each threadgroup amortizes tables<B> across up to 4 ExpertGroups (zero-padded).
-template <typename B>
-kernel void gg_up_g(device const ExpertGroup *groups [[buffer(0)]], device const float *x [[buffer(1)]],
-                    device float *h [[buffer(2)]], constant uint &topk [[buffer(3)]],
-                    uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
-                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup uint4 tab[Code<B>::tab];
-  threadgroup float block[4][32];
-  if (Code<B>::tab > 1) {
-    tables<B>(tab, t, 256);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  uint row = (tg.x * 8 + sg) * 4;
+// Specialized helper computing CNT (2..4) grouped GGUF up projections without
+// runtime count branches inside the dequantization loop.
+template <typename B, uint CNT>
+inline void gg_up_g_cnt(device const B *w1, device const B *w3, Tab tab, ExpertGroup eg,
+                        device const float *x, device float *h, uint topk, uint tg_x,
+                        uint sg, uint lane, threadgroup float (&block)[4][32]) {
   constexpr uint NB = 5120 / 256;
-  for (uint gi = 0; gi < 4u; gi++) {
-    ExpertGroup eg = groups[tg.y * 4u + gi];
-    uint cnt = eg.count;
-    if (!cnt) break;
-    if (!eg.p[0]) continue;
-    device const B *w1 = (device const B *)eg.p[0] + row * NB, *w3 = (device const B *)eg.p[1] + row * NB;
-    device const float4 *x0 = (device const float4 *)(x + (ulong)eg.row[0] * 5120);
-    if (cnt == 1u) {
-      float4 a0 = 0, b0 = 0;
-      for (uint c = lane; c < NB * 8; c += 32) {
-        float4 xc[8];
-        for (uint i = 0; i < 8; i++) xc[i] = x0[8u * c + i];
-        for (uint r = 0; r < 4; r++) {
-          a0[r] += dq32_dot(w1 + r * NB + c / 8, c % 8, tab, xc);
-          b0[r] += dq32_dot(w3 + r * NB + c / 8, c % 8, tab, xc);
-        }
-      }
-      a0 = float4(simd_sum(a0.x), simd_sum(a0.y), simd_sum(a0.z), simd_sum(a0.w));
-      b0 = float4(simd_sum(b0.x), simd_sum(b0.y), simd_sum(b0.z), simd_sum(b0.w));
-      if (lane < 4u) {
-        float g = min(bf(a0[lane]), 10.0f), u = clamp(bf(b0[lane]), -10.0f, 10.0f);
-        block[0][sg * 4 + lane] = bf(g / (1.0f + exp(-g)) * u * eg.weight[0]);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sg == 0u) {
-        ulong pair = (ulong)eg.row[0] * topk + eg.slot[0];
-        h[pair * 2304 + tg.x * 32 + lane] = fp8_act(block[0][lane]);
-      }
-      if (gi < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
-      continue;
+  device const float4 *x0 = (device const float4 *)(x + (ulong)eg.row[0] * 5120);
+  device const float4 *x1 = (device const float4 *)(x + (ulong)eg.row[1] * 5120);
+  device const float4 *x2 = CNT > 2u ? (device const float4 *)(x + (ulong)eg.row[2] * 5120) : x0;
+  device const float4 *x3 = CNT > 3u ? (device const float4 *)(x + (ulong)eg.row[3] * 5120) : x0;
+  float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+  float4 b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+  for (uint c = lane; c < NB * 8; c += 32) {
+    uint base = 8u * c;
+    for (uint r = 0; r < 4; r++) {
+      DotN<CNT> d1 = {0, 0, 0, 0, base, x0, x1, x2, x3};
+      dq32_acc(w1 + r * NB + c / 8, c % 8, tab, d1);
+      a0[r] += d1.s0;
+      a1[r] += d1.s1;
+      if (CNT > 2u) a2[r] += d1.s2;
+      if (CNT > 3u) a3[r] += d1.s3;
+      DotN<CNT> d3 = {0, 0, 0, 0, base, x0, x1, x2, x3};
+      dq32_acc(w3 + r * NB + c / 8, c % 8, tab, d3);
+      b0[r] += d3.s0;
+      b1[r] += d3.s1;
+      if (CNT > 2u) b2[r] += d3.s2;
+      if (CNT > 3u) b3[r] += d3.s3;
     }
-    device const float4 *x1 = (device const float4 *)(x + (ulong)eg.row[1] * 5120);
-    device const float4 *x2 = cnt > 2u ? (device const float4 *)(x + (ulong)eg.row[2] * 5120) : x0;
-    device const float4 *x3 = cnt > 3u ? (device const float4 *)(x + (ulong)eg.row[3] * 5120) : x0;
-    float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-    float4 b0 = 0, b1 = 0, b2 = 0, b3 = 0;
-    for (uint c = lane; c < NB * 8; c += 32) {
-      uint base = 8u * c;
-      for (uint r = 0; r < 4; r++) {
-        Dot4 d1 = {0, 0, 0, 0, cnt, base, x0, x1, x2, x3};
-        dq32_acc(w1 + r * NB + c / 8, c % 8, tab, d1);
-        a0[r] += d1.s0;
-        a1[r] += d1.s1;
-        if (cnt > 2u) a2[r] += d1.s2;
-        if (cnt > 3u) a3[r] += d1.s3;
-        Dot4 d3 = {0, 0, 0, 0, cnt, base, x0, x1, x2, x3};
-        dq32_acc(w3 + r * NB + c / 8, c % 8, tab, d3);
-        b0[r] += d3.s0;
-        b1[r] += d3.s1;
-        if (cnt > 2u) b2[r] += d3.s2;
-        if (cnt > 3u) b3[r] += d3.s3;
-      }
-    }
+  }
 #define GG_UP_G_STORE(j, av, bv)                                                          \
   {                                                                                       \
     float4 ar = float4(simd_sum(av.x), simd_sum(av.y), simd_sum(av.z), simd_sum(av.w));   \
@@ -686,95 +664,107 @@ kernel void gg_up_g(device const ExpertGroup *groups [[buffer(0)]], device const
       block[j][sg * 4 + lane] = bf(g / (1.0f + exp(-g)) * u * eg.weight[j]);              \
     }                                                                                     \
   }
-    GG_UP_G_STORE(0, a0, b0);
-    GG_UP_G_STORE(1, a1, b1);
-    if (cnt > 2u) GG_UP_G_STORE(2, a2, b2);
-    if (cnt > 3u) GG_UP_G_STORE(3, a3, b3);
+  GG_UP_G_STORE(0, a0, b0);
+  GG_UP_G_STORE(1, a1, b1);
+  if (CNT > 2u) GG_UP_G_STORE(2, a2, b2);
+  if (CNT > 3u) GG_UP_G_STORE(3, a3, b3);
 #undef GG_UP_G_STORE
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg < cnt) {
-      ulong pair = (ulong)eg.row[sg] * topk + eg.slot[sg];
-      h[pair * 2304 + tg.x * 32 + lane] = fp8_act(block[sg][lane]);
-    }
-    if (gi < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < CNT) {
+    ulong pair = (ulong)eg.row[sg] * topk + eg.slot[sg];
+    h[pair * 2304 + tg_x * 32 + lane] = fp8_act(block[sg][lane]);
   }
 }
 
-// Expert-grouped GGUF down projection writing per-(row, slot) parts for moe_parts_m.
-// Each threadgroup amortizes tables<B> across up to 4 ExpertGroups (zero-padded).
+// Expert-grouped GGUF up projection for m >= 2 small batches, bit-exact with gg_up.
+// One threadgroup per ExpertGroup balances variable group sizes across GPU cores.
 template <typename B>
-kernel void gg_down_g(device const ExpertGroup *groups [[buffer(0)]], device const float *h [[buffer(1)]],
-                      device float *parts [[buffer(2)]], constant uint &topk [[buffer(3)]],
-                      uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
-                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void gg_up_g(device const ExpertGroup *groups [[buffer(0)]], device const float *x [[buffer(1)]],
+                    device float *h [[buffer(2)]], constant uint &topk [[buffer(3)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup uint4 tab[Code<B>::tab];
+  threadgroup float block[4][32];
+  ExpertGroup eg = groups[tg.y];
+  uint cnt = eg.count;
+  if (!cnt || !eg.p[0]) return;
   if (Code<B>::tab > 1) {
     tables<B>(tab, t, 256);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  uint d = (tg.x * 8 + sg) * 4;
+  uint row = (tg.x * 8 + sg) * 4;
+  constexpr uint NB = 5120 / 256;
+  device const B *w1 = (device const B *)eg.p[0] + row * NB, *w3 = (device const B *)eg.p[1] + row * NB;
+  if (cnt == 1u) {
+    device const float4 *x0 = (device const float4 *)(x + (ulong)eg.row[0] * 5120);
+    float4 a0 = 0, b0 = 0;
+    for (uint c = lane; c < NB * 8; c += 32) {
+      float4 xc[8];
+      for (uint i = 0; i < 8; i++) xc[i] = x0[8u * c + i];
+      for (uint r = 0; r < 4; r++) {
+        a0[r] += dq32_dot(w1 + r * NB + c / 8, c % 8, tab, xc);
+        b0[r] += dq32_dot(w3 + r * NB + c / 8, c % 8, tab, xc);
+      }
+    }
+    a0 = float4(simd_sum(a0.x), simd_sum(a0.y), simd_sum(a0.z), simd_sum(a0.w));
+    b0 = float4(simd_sum(b0.x), simd_sum(b0.y), simd_sum(b0.z), simd_sum(b0.w));
+    if (lane < 4u) {
+      float g = min(bf(a0[lane]), 10.0f), u = clamp(bf(b0[lane]), -10.0f, 10.0f);
+      block[0][sg * 4 + lane] = bf(g / (1.0f + exp(-g)) * u * eg.weight[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      ulong pair = (ulong)eg.row[0] * topk + eg.slot[0];
+      h[pair * 2304 + tg.x * 32 + lane] = fp8_act(block[0][lane]);
+    }
+  } else if (cnt == 2u) {
+    gg_up_g_cnt<B, 2u>(w1, w3, tab, eg, x, h, topk, tg.x, sg, lane, block);
+  } else if (cnt == 3u) {
+    gg_up_g_cnt<B, 3u>(w1, w3, tab, eg, x, h, topk, tg.x, sg, lane, block);
+  } else {
+    gg_up_g_cnt<B, 4u>(w1, w3, tab, eg, x, h, topk, tg.x, sg, lane, block);
+  }
+}
+
+// Specialized helper computing CNT (2..4) grouped GGUF down projections without
+// runtime count branches inside the dequantization loop.
+template <typename B, uint CNT>
+inline void gg_down_g_cnt(device const B *w2, Tab tab, ExpertGroup eg, device const float *h,
+                          device float *parts, uint topk, uint d, uint lane) {
   constexpr uint NB = 2304 / 256;
-  for (uint gi = 0; gi < 4u; gi++) {
-    ExpertGroup eg = groups[tg.y * 4u + gi];
-    uint cnt = eg.count;
-    if (!cnt) break;
-    if (!eg.p[0]) continue;
-    device const B *w2 = (device const B *)eg.p[2] + d * NB;
-    device const float4 *h0 = (device const float4 *)(h + ((ulong)eg.row[0] * topk + eg.slot[0]) * 2304);
-    if (cnt == 1u) {
-      float4 a0 = 0, hc[8];
-      for (uint c = lane; c < 64u; c += 32u) {
-        for (uint i = 0; i < 8; i++) hc[i] = h0[8u * c + i];
-        for (uint r = 0; r < 4; r++)
-          a0[r] += dq32_dot(w2 + r * NB + c / 8, c % 8, tab, hc);
-      }
-      uint c_tail = 64u + (lane & 7u);
-      for (uint i = 0; i < 8; i++) hc[i] = h0[8u * c_tail + i];
-      float ts = dq32_dot(w2 + (lane >> 3) * NB + c_tail / 8, c_tail % 8, tab, hc);
-#pragma unroll
-      for (uint r = 0; r < 4; r++) {
-        float o0 = simd_shuffle(ts, 8u * r + (lane & 7u));
-        if (lane < 8u) a0[r] += o0;
-      }
-      float4 ar = float4(bf(simd_sum(a0.x)), bf(simd_sum(a0.y)), bf(simd_sum(a0.z)), bf(simd_sum(a0.w)));
-      if (lane == 0u) {
-        ulong base_p = ((ulong)eg.row[0] * 5120 + d) * 8 + eg.slot[0];
-        for (uint r = 0; r < 4; r++) parts[base_p + r * 8] = ar[r];
-      }
-      continue;
-    }
-    device const float4 *h1 = (device const float4 *)(h + ((ulong)eg.row[1] * topk + eg.slot[1]) * 2304);
-    device const float4 *h2 = cnt > 2u ? (device const float4 *)(h + ((ulong)eg.row[2] * topk + eg.slot[2]) * 2304) : h0;
-    device const float4 *h3 = cnt > 3u ? (device const float4 *)(h + ((ulong)eg.row[3] * topk + eg.slot[3]) * 2304) : h0;
-    float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-    for (uint c = lane; c < 64u; c += 32u) {
-      uint base = 8u * c;
-      for (uint r = 0; r < 4; r++) {
-        Dot4 acc = {0, 0, 0, 0, cnt, base, h0, h1, h2, h3};
-        dq32_acc(w2 + r * NB + c / 8, c % 8, tab, acc);
-        a0[r] += acc.s0;
-        a1[r] += acc.s1;
-        if (cnt > 2u) a2[r] += acc.s2;
-        if (cnt > 3u) a3[r] += acc.s3;
-      }
-    }
-    uint c_tail = 64u + (lane & 7u);
-    Dot4 tail = {0, 0, 0, 0, cnt, 8u * c_tail, h0, h1, h2, h3};
-    dq32_acc(w2 + (lane >> 3) * NB + c_tail / 8, c_tail % 8, tab, tail);
-#pragma unroll
+  device const float4 *h0 = (device const float4 *)(h + ((ulong)eg.row[0] * topk + eg.slot[0]) * 2304);
+  device const float4 *h1 = (device const float4 *)(h + ((ulong)eg.row[1] * topk + eg.slot[1]) * 2304);
+  device const float4 *h2 = CNT > 2u ? (device const float4 *)(h + ((ulong)eg.row[2] * topk + eg.slot[2]) * 2304) : h0;
+  device const float4 *h3 = CNT > 3u ? (device const float4 *)(h + ((ulong)eg.row[3] * topk + eg.slot[3]) * 2304) : h0;
+  float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+  for (uint c = lane; c < 64u; c += 32u) {
+    uint base = 8u * c;
     for (uint r = 0; r < 4; r++) {
-      uint src_lane = 8u * r + (lane & 7u);
-      float o0 = simd_shuffle(tail.s0, src_lane);
-      float o1 = simd_shuffle(tail.s1, src_lane);
-      float o2 = cnt > 2u ? simd_shuffle(tail.s2, src_lane) : 0;
-      float o3 = cnt > 3u ? simd_shuffle(tail.s3, src_lane) : 0;
-      if (lane < 8u) {
-        a0[r] += o0;
-        a1[r] += o1;
-        if (cnt > 2u) a2[r] += o2;
-        if (cnt > 3u) a3[r] += o3;
-      }
+      DotN<CNT> acc = {0, 0, 0, 0, base, h0, h1, h2, h3};
+      dq32_acc(w2 + r * NB + c / 8, c % 8, tab, acc);
+      a0[r] += acc.s0;
+      a1[r] += acc.s1;
+      if (CNT > 2u) a2[r] += acc.s2;
+      if (CNT > 3u) a3[r] += acc.s3;
     }
+  }
+  uint c_tail = 64u + (lane & 7u);
+  DotN<CNT> tail = {0, 0, 0, 0, 8u * c_tail, h0, h1, h2, h3};
+  dq32_acc(w2 + (lane >> 3) * NB + c_tail / 8, c_tail % 8, tab, tail);
+#pragma unroll
+  for (uint r = 0; r < 4; r++) {
+    uint src_lane = 8u * r + (lane & 7u);
+    float o0 = simd_shuffle(tail.s0, src_lane);
+    float o1 = simd_shuffle(tail.s1, src_lane);
+    float o2 = CNT > 2u ? simd_shuffle(tail.s2, src_lane) : 0;
+    float o3 = CNT > 3u ? simd_shuffle(tail.s3, src_lane) : 0;
+    if (lane < 8u) {
+      a0[r] += o0;
+      a1[r] += o1;
+      if (CNT > 2u) a2[r] += o2;
+      if (CNT > 3u) a3[r] += o3;
+    }
+  }
 #define GG_DOWN_G_STORE(j, av)                                                                          \
   {                                                                                                     \
     float4 ar = float4(bf(simd_sum(av.x)), bf(simd_sum(av.y)), bf(simd_sum(av.z)), bf(simd_sum(av.w))); \
@@ -783,11 +773,58 @@ kernel void gg_down_g(device const ExpertGroup *groups [[buffer(0)]], device con
       for (uint r = 0; r < 4; r++) parts[base_p + r * 8] = ar[r];                                       \
     }                                                                                                   \
   }
-    GG_DOWN_G_STORE(0, a0);
-    GG_DOWN_G_STORE(1, a1);
-    if (cnt > 2u) GG_DOWN_G_STORE(2, a2);
-    if (cnt > 3u) GG_DOWN_G_STORE(3, a3);
+  GG_DOWN_G_STORE(0, a0);
+  GG_DOWN_G_STORE(1, a1);
+  if (CNT > 2u) GG_DOWN_G_STORE(2, a2);
+  if (CNT > 3u) GG_DOWN_G_STORE(3, a3);
 #undef GG_DOWN_G_STORE
+}
+
+// Expert-grouped GGUF down projection writing per-(row, slot) parts for moe_parts_m.
+// One threadgroup per ExpertGroup balances variable group sizes across GPU cores.
+template <typename B>
+kernel void gg_down_g(device const ExpertGroup *groups [[buffer(0)]], device const float *h [[buffer(1)]],
+                      device float *parts [[buffer(2)]], constant uint &topk [[buffer(3)]],
+                      uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup uint4 tab[Code<B>::tab];
+  ExpertGroup eg = groups[tg.y];
+  uint cnt = eg.count;
+  if (!cnt || !eg.p[0]) return;
+  if (Code<B>::tab > 1) {
+    tables<B>(tab, t, 256);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  uint d = (tg.x * 8 + sg) * 4;
+  constexpr uint NB = 2304 / 256;
+  device const B *w2 = (device const B *)eg.p[2] + d * NB;
+  if (cnt == 1u) {
+    device const float4 *h0 = (device const float4 *)(h + ((ulong)eg.row[0] * topk + eg.slot[0]) * 2304);
+    float4 a0 = 0, hc[8];
+    for (uint c = lane; c < 64u; c += 32u) {
+      for (uint i = 0; i < 8; i++) hc[i] = h0[8u * c + i];
+      for (uint r = 0; r < 4; r++)
+        a0[r] += dq32_dot(w2 + r * NB + c / 8, c % 8, tab, hc);
+    }
+    uint c_tail = 64u + (lane & 7u);
+    for (uint i = 0; i < 8; i++) hc[i] = h0[8u * c_tail + i];
+    float ts = dq32_dot(w2 + (lane >> 3) * NB + c_tail / 8, c_tail % 8, tab, hc);
+#pragma unroll
+    for (uint r = 0; r < 4; r++) {
+      float o0 = simd_shuffle(ts, 8u * r + (lane & 7u));
+      if (lane < 8u) a0[r] += o0;
+    }
+    float4 ar = float4(bf(simd_sum(a0.x)), bf(simd_sum(a0.y)), bf(simd_sum(a0.z)), bf(simd_sum(a0.w)));
+    if (lane == 0u) {
+      ulong base_p = ((ulong)eg.row[0] * 5120 + d) * 8 + eg.slot[0];
+      for (uint r = 0; r < 4; r++) parts[base_p + r * 8] = ar[r];
+    }
+  } else if (cnt == 2u) {
+    gg_down_g_cnt<B, 2u>(w2, tab, eg, h, parts, topk, d, lane);
+  } else if (cnt == 3u) {
+    gg_down_g_cnt<B, 3u>(w2, tab, eg, h, parts, topk, d, lane);
+  } else {
+    gg_down_g_cnt<B, 4u>(w2, tab, eg, h, parts, topk, d, lane);
   }
 }
 

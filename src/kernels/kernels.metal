@@ -794,13 +794,16 @@ kernel void moe_down(constant Expert *ex [[buffer(0)]], device const float *h [[
   }
 }
 
-// Helper for 2..4 pairs sharing one 32-value FP4 chunk of 4 weight rows.
+// Compile-time specialized helper for CNT (2..4) pairs sharing one 32-value FP4
+// chunk of 4 weight rows without runtime count branches.
+template <uint CNT>
 inline void fp4_chunk4_g(device const uchar *w, device const uchar *s, uint stride,
-                         uint c, uint cnt,
+                         uint c,
                          device const float4 *x0, device const float4 *x1,
                          device const float4 *x2, device const float4 *x3,
                          thread float4 &a0, thread float4 &a1, thread float4 &a2, thread float4 &a3) {
   uint sstride = stride / 16, base = 8u * c;
+#pragma unroll
   for (uint r = 0; r < 4; r++) {
     uint4 q = ((device const uint4 *)(w + r * stride))[c];
     float s_row = e8m0(s[r * sstride + c]);
@@ -808,27 +811,66 @@ inline void fp4_chunk4_g(device const uchar *w, device const uchar *s, uint stri
     fp4x8_raw(q.x, wa, wb);
     d0 += wa * x0[base + 0] + wb * x0[base + 1];
     d1 += wa * x1[base + 0] + wb * x1[base + 1];
-    if (cnt > 2u) d2 += wa * x2[base + 0] + wb * x2[base + 1];
-    if (cnt > 3u) d3 += wa * x3[base + 0] + wb * x3[base + 1];
+    if (CNT > 2u) d2 += wa * x2[base + 0] + wb * x2[base + 1];
+    if (CNT > 3u) d3 += wa * x3[base + 0] + wb * x3[base + 1];
     fp4x8_raw(q.y, wa, wb);
     d0 += wa * x0[base + 2] + wb * x0[base + 3];
     d1 += wa * x1[base + 2] + wb * x1[base + 3];
-    if (cnt > 2u) d2 += wa * x2[base + 2] + wb * x2[base + 3];
-    if (cnt > 3u) d3 += wa * x3[base + 2] + wb * x3[base + 3];
+    if (CNT > 2u) d2 += wa * x2[base + 2] + wb * x2[base + 3];
+    if (CNT > 3u) d3 += wa * x3[base + 2] + wb * x3[base + 3];
     fp4x8_raw(q.z, wa, wb);
     d0 += wa * x0[base + 4] + wb * x0[base + 5];
     d1 += wa * x1[base + 4] + wb * x1[base + 5];
-    if (cnt > 2u) d2 += wa * x2[base + 4] + wb * x2[base + 5];
-    if (cnt > 3u) d3 += wa * x3[base + 4] + wb * x3[base + 5];
+    if (CNT > 2u) d2 += wa * x2[base + 4] + wb * x2[base + 5];
+    if (CNT > 3u) d3 += wa * x3[base + 4] + wb * x3[base + 5];
     fp4x8_raw(q.w, wa, wb);
     d0 += wa * x0[base + 6] + wb * x0[base + 7];
     d1 += wa * x1[base + 6] + wb * x1[base + 7];
-    if (cnt > 2u) d2 += wa * x2[base + 6] + wb * x2[base + 7];
-    if (cnt > 3u) d3 += wa * x3[base + 6] + wb * x3[base + 7];
+    if (CNT > 2u) d2 += wa * x2[base + 6] + wb * x2[base + 7];
+    if (CNT > 3u) d3 += wa * x3[base + 6] + wb * x3[base + 7];
     a0[r] += ((d0.x + d0.y + d0.z + d0.w) * 16384.0f) * s_row;
     a1[r] += ((d1.x + d1.y + d1.z + d1.w) * 16384.0f) * s_row;
-    if (cnt > 2u) a2[r] += ((d2.x + d2.y + d2.z + d2.w) * 16384.0f) * s_row;
-    if (cnt > 3u) a3[r] += ((d3.x + d3.y + d3.z + d3.w) * 16384.0f) * s_row;
+    if (CNT > 2u) a2[r] += ((d2.x + d2.y + d2.z + d2.w) * 16384.0f) * s_row;
+    if (CNT > 3u) a3[r] += ((d3.x + d3.y + d3.z + d3.w) * 16384.0f) * s_row;
+  }
+}
+
+// Specialized helper computing CNT (2..4) grouped MXFP4 up projections.
+template <uint CNT>
+inline void moe_up_g_cnt(device const uchar *w1, device const uchar *s1,
+                         device const uchar *w3, device const uchar *s3,
+                         ExpertGroup eg, device const float *x, device float *h,
+                         uint topk, uint tg_x, uint sg, uint lane,
+                         threadgroup float (&block)[4][32]) {
+  constexpr uint K = 5120;
+  device const float4 *x0 = (device const float4 *)(x + (ulong)eg.row[0] * K);
+  device const float4 *x1 = (device const float4 *)(x + (ulong)eg.row[1] * K);
+  device const float4 *x2 = CNT > 2u ? (device const float4 *)(x + (ulong)eg.row[2] * K) : x0;
+  device const float4 *x3 = CNT > 3u ? (device const float4 *)(x + (ulong)eg.row[3] * K) : x0;
+  float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+  float4 b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+  for (uint c = lane; c < K / 32; c += 32) {
+    fp4_chunk4_g<CNT>(w1, s1, K / 2, c, x0, x1, x2, x3, a0, a1, a2, a3);
+    fp4_chunk4_g<CNT>(w3, s3, K / 2, c, x0, x1, x2, x3, b0, b1, b2, b3);
+  }
+#define MOE_UP_G_STORE(j, av, bv)                                                          \
+  {                                                                                        \
+    float4 ar = float4(simd_sum(av.x), simd_sum(av.y), simd_sum(av.z), simd_sum(av.w));    \
+    float4 br = float4(simd_sum(bv.x), simd_sum(bv.y), simd_sum(bv.z), simd_sum(bv.w));    \
+    if (lane < 4u) {                                                                       \
+      float g = min(bf(ar[lane]), 10.0f), u = clamp(bf(br[lane]), -10.0f, 10.0f);          \
+      block[j][sg * 4 + lane] = bf(g / (1.0f + exp(-g)) * u * eg.weight[j]);               \
+    }                                                                                      \
+  }
+  MOE_UP_G_STORE(0, a0, b0);
+  MOE_UP_G_STORE(1, a1, b1);
+  if (CNT > 2u) MOE_UP_G_STORE(2, a2, b2);
+  if (CNT > 3u) MOE_UP_G_STORE(3, a3, b3);
+#undef MOE_UP_G_STORE
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < CNT) {
+    ulong pair = (ulong)eg.row[sg] * topk + eg.slot[sg];
+    h[pair * 2304 + tg_x * 32 + lane] = fp8_act(block[sg][lane]);
   }
 }
 
@@ -845,8 +887,8 @@ kernel void moe_up_g(device const ExpertGroup *groups [[buffer(0)]], device cons
   constexpr uint K = 5120, W = K / 2 * 2304, S = K / 32 * 2304;
   device const uchar *w1 = eg.p[0] + row * (K / 2), *s1 = eg.p[1] + row * (K / 32);
   device const uchar *w3 = w1 + 2 * W, *s3 = s1 + 2 * S;
-  device const float4 *x0 = (device const float4 *)(x + (ulong)eg.row[0] * K);
   if (cnt == 1u) {
+    device const float4 *x0 = (device const float4 *)(x + (ulong)eg.row[0] * K);
     float4 a0 = 0, b0 = 0;
     for (uint c = lane; c < K / 32; c += 32) {
       float4 xc[8];
@@ -865,36 +907,84 @@ kernel void moe_up_g(device const ExpertGroup *groups [[buffer(0)]], device cons
       ulong pair = (ulong)eg.row[0] * topk + eg.slot[0];
       h[pair * 2304 + tg.x * 32 + lane] = fp8_act(block[0][lane]);
     }
-    return;
+  } else if (cnt == 2u) {
+    moe_up_g_cnt<2u>(w1, s1, w3, s3, eg, x, h, topk, tg.x, sg, lane, block);
+  } else if (cnt == 3u) {
+    moe_up_g_cnt<3u>(w1, s1, w3, s3, eg, x, h, topk, tg.x, sg, lane, block);
+  } else {
+    moe_up_g_cnt<4u>(w1, s1, w3, s3, eg, x, h, topk, tg.x, sg, lane, block);
   }
-  device const float4 *x1 = (device const float4 *)(x + (ulong)eg.row[1] * K);
-  device const float4 *x2 = cnt > 2u ? (device const float4 *)(x + (ulong)eg.row[2] * K) : x0;
-  device const float4 *x3 = cnt > 3u ? (device const float4 *)(x + (ulong)eg.row[3] * K) : x0;
+}
+
+// Specialized helper computing CNT (2..4) grouped MXFP4 down projections.
+template <uint CNT>
+inline void moe_down_g_cnt(device const uchar *w2, device const uchar *s2,
+                           ExpertGroup eg, device const float *h, device float *parts,
+                           uint topk, uint d, uint lane) {
+  constexpr uint K = 2304;
+  device const float4 *h0 = (device const float4 *)(h + ((ulong)eg.row[0] * topk + eg.slot[0]) * K);
+  device const float4 *h1 = (device const float4 *)(h + ((ulong)eg.row[1] * topk + eg.slot[1]) * K);
+  device const float4 *h2 = CNT > 2u ? (device const float4 *)(h + ((ulong)eg.row[2] * topk + eg.slot[2]) * K) : h0;
+  device const float4 *h3 = CNT > 3u ? (device const float4 *)(h + ((ulong)eg.row[3] * topk + eg.slot[3]) * K) : h0;
   float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-  float4 b0 = 0, b1 = 0, b2 = 0, b3 = 0;
-  for (uint c = lane; c < K / 32; c += 32) {
-    fp4_chunk4_g(w1, s1, K / 2, c, cnt, x0, x1, x2, x3, a0, a1, a2, a3);
-    fp4_chunk4_g(w3, s3, K / 2, c, cnt, x0, x1, x2, x3, b0, b1, b2, b3);
+  for (uint c = lane; c < 64u; c += 32u)
+    fp4_chunk4_g<CNT>(w2, s2, K / 2, c, h0, h1, h2, h3, a0, a1, a2, a3);
+  uint c_tail = 64u + (lane & 7u), r_tail = lane >> 3, base = 8u * c_tail;
+  uint4 qt = ((device const uint4 *)(w2 + r_tail * (K / 2)))[c_tail];
+  uchar st = s2[r_tail * (K / 32) + c_tail];
+  float4 d0 = 0, d1 = 0, d2 = 0, d3 = 0, wa, wb;
+  fp4x8_raw(qt.x, wa, wb);
+  d0 += wa * h0[base + 0] + wb * h0[base + 1];
+  d1 += wa * h1[base + 0] + wb * h1[base + 1];
+  if (CNT > 2u) d2 += wa * h2[base + 0] + wb * h2[base + 1];
+  if (CNT > 3u) d3 += wa * h3[base + 0] + wb * h3[base + 1];
+  fp4x8_raw(qt.y, wa, wb);
+  d0 += wa * h0[base + 2] + wb * h0[base + 3];
+  d1 += wa * h1[base + 2] + wb * h1[base + 3];
+  if (CNT > 2u) d2 += wa * h2[base + 2] + wb * h2[base + 3];
+  if (CNT > 3u) d3 += wa * h3[base + 2] + wb * h3[base + 3];
+  fp4x8_raw(qt.z, wa, wb);
+  d0 += wa * h0[base + 4] + wb * h0[base + 5];
+  d1 += wa * h1[base + 4] + wb * h1[base + 5];
+  if (CNT > 2u) d2 += wa * h2[base + 4] + wb * h2[base + 5];
+  if (CNT > 3u) d3 += wa * h3[base + 4] + wb * h3[base + 5];
+  fp4x8_raw(qt.w, wa, wb);
+  d0 += wa * h0[base + 6] + wb * h0[base + 7];
+  d1 += wa * h1[base + 6] + wb * h1[base + 7];
+  if (CNT > 2u) d2 += wa * h2[base + 6] + wb * h2[base + 7];
+  if (CNT > 3u) d3 += wa * h3[base + 6] + wb * h3[base + 7];
+  float s_row = e8m0(st);
+  float t0 = ((d0.x + d0.y + d0.z + d0.w) * 16384.0f) * s_row;
+  float t1 = ((d1.x + d1.y + d1.z + d1.w) * 16384.0f) * s_row;
+  float t2 = CNT > 2u ? ((d2.x + d2.y + d2.z + d2.w) * 16384.0f) * s_row : 0;
+  float t3 = CNT > 3u ? ((d3.x + d3.y + d3.z + d3.w) * 16384.0f) * s_row : 0;
+#pragma unroll
+  for (uint r = 0; r < 4; r++) {
+    uint src_lane = 8u * r + (lane & 7u);
+    float o0 = simd_shuffle(t0, src_lane);
+    float o1 = simd_shuffle(t1, src_lane);
+    float o2 = CNT > 2u ? simd_shuffle(t2, src_lane) : 0;
+    float o3 = CNT > 3u ? simd_shuffle(t3, src_lane) : 0;
+    if (lane < 8u) {
+      a0[r] += o0;
+      a1[r] += o1;
+      if (CNT > 2u) a2[r] += o2;
+      if (CNT > 3u) a3[r] += o3;
+    }
   }
-#define MOE_UP_G_STORE(j, av, bv)                                                          \
-  {                                                                                        \
-    float4 ar = float4(simd_sum(av.x), simd_sum(av.y), simd_sum(av.z), simd_sum(av.w));    \
-    float4 br = float4(simd_sum(bv.x), simd_sum(bv.y), simd_sum(bv.z), simd_sum(bv.w));    \
-    if (lane < 4u) {                                                                       \
-      float g = min(bf(ar[lane]), 10.0f), u = clamp(bf(br[lane]), -10.0f, 10.0f);          \
-      block[j][sg * 4 + lane] = bf(g / (1.0f + exp(-g)) * u * eg.weight[j]);               \
-    }                                                                                      \
+#define MOE_DOWN_G_STORE(j, av)                                                                          \
+  {                                                                                                      \
+    float4 ar = float4(bf(simd_sum(av.x)), bf(simd_sum(av.y)), bf(simd_sum(av.z)), bf(simd_sum(av.w)));  \
+    if (lane == 0u) {                                                                                    \
+      ulong base_p = ((ulong)eg.row[j] * 5120 + d) * 8 + eg.slot[j];                                     \
+      for (uint r = 0; r < 4; r++) parts[base_p + r * 8] = ar[r];                                        \
+    }                                                                                                    \
   }
-  MOE_UP_G_STORE(0, a0, b0);
-  MOE_UP_G_STORE(1, a1, b1);
-  if (cnt > 2u) MOE_UP_G_STORE(2, a2, b2);
-  if (cnt > 3u) MOE_UP_G_STORE(3, a3, b3);
-#undef MOE_UP_G_STORE
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg < cnt) {
-    ulong pair = (ulong)eg.row[sg] * topk + eg.slot[sg];
-    h[pair * 2304 + tg.x * 32 + lane] = fp8_act(block[sg][lane]);
-  }
+  MOE_DOWN_G_STORE(0, a0);
+  MOE_DOWN_G_STORE(1, a1);
+  if (CNT > 2u) MOE_DOWN_G_STORE(2, a2);
+  if (CNT > 3u) MOE_DOWN_G_STORE(3, a3);
+#undef MOE_DOWN_G_STORE
 }
 
 // Expert-grouped MXFP4 down projection writing per-(row, slot) parts for moe_parts_m.
@@ -909,8 +999,8 @@ kernel void moe_down_g(device const ExpertGroup *groups [[buffer(0)]], device co
   constexpr uint K = 2304, W = 5120 * 2304 / 2, S = 5120 * 2304 / 32;
   device const uchar *w2 = eg.p[0] + W + d * (K / 2);
   device const uchar *s2 = eg.p[1] + S + d * (K / 32);
-  device const float4 *h0 = (device const float4 *)(h + ((ulong)eg.row[0] * topk + eg.slot[0]) * K);
   if (cnt == 1u) {
+    device const float4 *h0 = (device const float4 *)(h + ((ulong)eg.row[0] * topk + eg.slot[0]) * K);
     float4 a0 = 0;
     for (uint c = lane; c < 64u; c += 32u) {
       float4 xv[8];
@@ -936,70 +1026,13 @@ kernel void moe_down_g(device const ExpertGroup *groups [[buffer(0)]], device co
       ulong base_p = ((ulong)eg.row[0] * 5120 + d) * 8 + eg.slot[0];
       for (uint r = 0; r < 4; r++) parts[base_p + r * 8] = ar[r];
     }
-    return;
+  } else if (cnt == 2u) {
+    moe_down_g_cnt<2u>(w2, s2, eg, h, parts, topk, d, lane);
+  } else if (cnt == 3u) {
+    moe_down_g_cnt<3u>(w2, s2, eg, h, parts, topk, d, lane);
+  } else {
+    moe_down_g_cnt<4u>(w2, s2, eg, h, parts, topk, d, lane);
   }
-  device const float4 *h1 = (device const float4 *)(h + ((ulong)eg.row[1] * topk + eg.slot[1]) * K);
-  device const float4 *h2 = cnt > 2u ? (device const float4 *)(h + ((ulong)eg.row[2] * topk + eg.slot[2]) * K) : h0;
-  device const float4 *h3 = cnt > 3u ? (device const float4 *)(h + ((ulong)eg.row[3] * topk + eg.slot[3]) * K) : h0;
-  float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-  for (uint c = lane; c < 64u; c += 32u)
-    fp4_chunk4_g(w2, s2, K / 2, c, cnt, h0, h1, h2, h3, a0, a1, a2, a3);
-  uint c_tail = 64u + (lane & 7u), r_tail = lane >> 3, base = 8u * c_tail;
-  uint4 qt = ((device const uint4 *)(w2 + r_tail * (K / 2)))[c_tail];
-  uchar st = s2[r_tail * (K / 32) + c_tail];
-  float4 d0 = 0, d1 = 0, d2 = 0, d3 = 0, wa, wb;
-  fp4x8_raw(qt.x, wa, wb);
-  d0 += wa * h0[base + 0] + wb * h0[base + 1];
-  d1 += wa * h1[base + 0] + wb * h1[base + 1];
-  if (cnt > 2u) d2 += wa * h2[base + 0] + wb * h2[base + 1];
-  if (cnt > 3u) d3 += wa * h3[base + 0] + wb * h3[base + 1];
-  fp4x8_raw(qt.y, wa, wb);
-  d0 += wa * h0[base + 2] + wb * h0[base + 3];
-  d1 += wa * h1[base + 2] + wb * h1[base + 3];
-  if (cnt > 2u) d2 += wa * h2[base + 2] + wb * h2[base + 3];
-  if (cnt > 3u) d3 += wa * h3[base + 2] + wb * h3[base + 3];
-  fp4x8_raw(qt.z, wa, wb);
-  d0 += wa * h0[base + 4] + wb * h0[base + 5];
-  d1 += wa * h1[base + 4] + wb * h1[base + 5];
-  if (cnt > 2u) d2 += wa * h2[base + 4] + wb * h2[base + 5];
-  if (cnt > 3u) d3 += wa * h3[base + 4] + wb * h3[base + 5];
-  fp4x8_raw(qt.w, wa, wb);
-  d0 += wa * h0[base + 6] + wb * h0[base + 7];
-  d1 += wa * h1[base + 6] + wb * h1[base + 7];
-  if (cnt > 2u) d2 += wa * h2[base + 6] + wb * h2[base + 7];
-  if (cnt > 3u) d3 += wa * h3[base + 6] + wb * h3[base + 7];
-  float s_row = e8m0(st);
-  float t0 = ((d0.x + d0.y + d0.z + d0.w) * 16384.0f) * s_row;
-  float t1 = ((d1.x + d1.y + d1.z + d1.w) * 16384.0f) * s_row;
-  float t2 = cnt > 2u ? ((d2.x + d2.y + d2.z + d2.w) * 16384.0f) * s_row : 0;
-  float t3 = cnt > 3u ? ((d3.x + d3.y + d3.z + d3.w) * 16384.0f) * s_row : 0;
-#pragma unroll
-  for (uint r = 0; r < 4; r++) {
-    uint src_lane = 8u * r + (lane & 7u);
-    float o0 = simd_shuffle(t0, src_lane);
-    float o1 = simd_shuffle(t1, src_lane);
-    float o2 = cnt > 2u ? simd_shuffle(t2, src_lane) : 0;
-    float o3 = cnt > 3u ? simd_shuffle(t3, src_lane) : 0;
-    if (lane < 8u) {
-      a0[r] += o0;
-      a1[r] += o1;
-      if (cnt > 2u) a2[r] += o2;
-      if (cnt > 3u) a3[r] += o3;
-    }
-  }
-#define MOE_DOWN_G_STORE(j, av)                                                                          \
-  {                                                                                                      \
-    float4 ar = float4(bf(simd_sum(av.x)), bf(simd_sum(av.y)), bf(simd_sum(av.z)), bf(simd_sum(av.w)));  \
-    if (lane == 0u) {                                                                                    \
-      ulong base_p = ((ulong)eg.row[j] * 5120 + d) * 8 + eg.slot[j];                                     \
-      for (uint r = 0; r < 4; r++) parts[base_p + r * 8] = ar[r];                                        \
-    }                                                                                                    \
-  }
-  MOE_DOWN_G_STORE(0, a0);
-  MOE_DOWN_G_STORE(1, a1);
-  if (cnt > 2u) MOE_DOWN_G_STORE(2, a2);
-  if (cnt > 3u) MOE_DOWN_G_STORE(3, a3);
-#undef MOE_DOWN_G_STORE
 }
 
 // Batched reduction of m rows' expert parts in ascending expert-ID order,
