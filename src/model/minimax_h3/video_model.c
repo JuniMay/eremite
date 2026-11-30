@@ -167,6 +167,115 @@ void minimax_h3_video_adapt_canvas(int width, int height, int *out_w,
   *out_h = round_patch_px(nom_h);
 }
 
+// Multiplies two uint64_t values with overflow detection. Returns 1 on success.
+static int mul_u64_checked(uint64_t a, uint64_t b, uint64_t *out) {
+  if (a != 0 && b > UINT64_MAX / a) return 0;
+  *out = a * b;
+  return 1;
+}
+
+// Adds two uint64_t values with overflow detection. Returns 1 on success.
+static int add_u64_checked(uint64_t a, uint64_t b, uint64_t *out) {
+  if (b > UINT64_MAX - a) return 0;
+  *out = a + b;
+  return 1;
+}
+
+// Scratch destination frames held during on-arrival resize (curr and Lanczos
+// output buffer, beside prev).
+static constexpr uint64_t REF_VIDEO_RESIZE_SCRATCH_FRAMES = 2;
+
+void minimax_h3_video_plan_ref_size(int src_w, int src_h, int *out_w,
+                                    int *out_h) {
+  int cw = 0, ch = 0;
+  minimax_h3_video_adapt_canvas(src_w, src_h, &cw, &ch);
+  if ((int64_t)src_w * (int64_t)src_h < (int64_t)cw * (int64_t)ch) {
+    cw = round_patch_px((double)src_w);
+    ch = round_patch_px((double)src_h);
+  }
+  if (out_w) *out_w = cw;
+  if (out_h) *out_h = ch;
+}
+
+int minimax_h3_video_reserve_ref_decode(MemorySlot *slot, int src_w, int src_h,
+                                        int max_frames, int include_audio,
+                                        int *out_w, int *out_h,
+                                        uint64_t *claimed_bytes,
+                                        int *never_fits, const char **error) {
+  if (claimed_bytes) *claimed_bytes = 0;
+  if (never_fits) *never_fits = 0;
+  if (src_w < 1 || src_h < 1 || max_frames < 1) {
+    if (error) *error = "reference video geometry is invalid";
+    if (never_fits) *never_fits = 1;
+    return 0;
+  }
+
+  int cw = 0, ch = 0;
+  minimax_h3_video_plan_ref_size(src_w, src_h, &cw, &ch);
+  if (out_w) *out_w = cw;
+  if (out_h) *out_h = ch;
+
+  uint64_t dst_pixels = 0, dst_frame = 0, src_pixels = 0, src_frame = 0;
+  uint64_t frames_bytes = 0, qwen_bytes = 0, need_bytes = 0;
+  int qwen_frames =
+      (max_frames + REF_VIDEO_QWEN_STRIDE - 1) / REF_VIDEO_QWEN_STRIDE;
+  if (!mul_u64_checked((uint64_t)cw, (uint64_t)ch, &dst_pixels) ||
+      !mul_u64_checked(dst_pixels, (uint64_t)MINIMAX_H3_RGB_CHANNELS,
+                       &dst_frame) ||
+      !mul_u64_checked((uint64_t)src_w, (uint64_t)src_h, &src_pixels) ||
+      !mul_u64_checked(src_pixels, (uint64_t)MINIMAX_H3_RGB_CHANNELS,
+                       &src_frame) ||
+      !mul_u64_checked((uint64_t)max_frames, dst_frame, &frames_bytes) ||
+      !mul_u64_checked((uint64_t)qwen_frames, dst_frame, &qwen_bytes) ||
+      !add_u64_checked(frames_bytes, dst_frame, &need_bytes) ||
+      !add_u64_checked(need_bytes, qwen_bytes, &need_bytes)) {
+    if (error) *error = "reference video memory requirement overflows";
+    if (never_fits) *never_fits = 1;
+    return 0;
+  }
+  if (cw != src_w || ch != src_h) {
+    uint64_t resize_dst = 0;
+    if (!mul_u64_checked(REF_VIDEO_RESIZE_SCRATCH_FRAMES, dst_frame,
+                         &resize_dst) ||
+        !add_u64_checked(need_bytes, src_frame, &need_bytes) ||
+        !add_u64_checked(need_bytes, resize_dst, &need_bytes)) {
+      if (error) *error = "reference video memory requirement overflows";
+      if (never_fits) *never_fits = 1;
+      return 0;
+    }
+  }
+  if (include_audio) {
+    uint64_t audio_bytes = (uint64_t)VIDEO_MAX_DECODE_AUDIO_SECONDS *
+                           (uint64_t)MINIMAX_H3_AUDIO_SAMPLE_RATE *
+                           (uint64_t)VIDEO_AUDIO_CHANNELS * sizeof(float);
+    if (!add_u64_checked(need_bytes, audio_bytes, &need_bytes)) {
+      if (error) *error = "reference video memory requirement overflows";
+      if (never_fits) *never_fits = 1;
+      return 0;
+    }
+  }
+
+  if (!slot) return 1;
+
+  uint64_t ceiling = memory_ceiling(slot->account->memory);
+  if (slot->account->limit < ceiling) ceiling = slot->account->limit;
+  if (need_bytes > ceiling || slot->payload > ceiling - need_bytes) {
+    if (error) *error = "reference video exceeds available memory limit";
+    if (never_fits) *never_fits = 1;
+    return 0;
+  }
+  if (!memory_wait_for_claim(slot, need_bytes)) {
+    if (error)
+      *error = shutdown_requested()
+                   ? "the server is stopping"
+                   : "reference video does not fit in memory now";
+    if (never_fits) *never_fits = 0;
+    return 0;
+  }
+  if (claimed_bytes) *claimed_bytes = need_bytes;
+  return 1;
+}
+
 int minimax_h3_video_plan_canvas(int width, int height, int *out_w, int *out_h,
                                  char *error, size_t error_cap) {
   if (width == 0 && height == 0) {
@@ -699,30 +808,82 @@ typedef struct {
   MinimaxH3VideoRef dit_refs[MINIMAX_H3_VIDEO_MAX_TOTAL_REFS];
   // Active entry count in dit_refs.
   int dit_ref_count;
+  // Host conditioning bytes currently claimed in video_work_slot.
+  uint64_t reserved_work_bytes;
 } VideoCondState;
 
-// Frees all heap buffers owned by VideoCondState.
-static void video_cond_free(VideoCondState *st) {
+// Frees raw decoded RGB and PCM conditioning buffers and releases their
+// reservation in video_work_slot while keeping encoded latents intact.
+static void video_cond_free_media(VideoCondState *st) {
   for (int i = 0; i < MAX_FL2VA_KEYFRAMES; i++) {
     free(st->kf_rgb[i]);
-    free(st->kf_latents[i]);
+    st->kf_rgb[i] = NULL;
   }
   for (int i = 0; i < MINIMAX_H3_VIDEO_MAX_REF_IMAGES; i++) {
     free(st->ref_img_rgb[i]);
-    free(st->ref_img_lat[i]);
+    st->ref_img_rgb[i] = NULL;
   }
   for (int i = 0; i < MINIMAX_H3_VIDEO_MAX_REF_VIDEOS; i++) {
     free(st->ref_vid_rgb[i]);
+    st->ref_vid_rgb[i] = NULL;
     free(st->ref_vid_qwen_rgb[i]);
+    st->ref_vid_qwen_rgb[i] = NULL;
     free(st->ref_vid_pcm[i]);
-    free(st->ref_vid_lat[i]);
-    free(st->ref_vid_aud_lat[i]);
+    st->ref_vid_pcm[i] = NULL;
   }
   for (int i = 0; i < MINIMAX_H3_VIDEO_MAX_REF_AUDIOS; i++) {
     free(st->ref_aud_pcm[i]);
-    free(st->ref_aud_lat[i]);
+    st->ref_aud_pcm[i] = NULL;
   }
+  if (st->reserved_work_bytes > 0 && video_work_slot) {
+    memory_release(video_work_slot, st->reserved_work_bytes);
+    memory_shrink(video_work_slot);
+  }
+  st->reserved_work_bytes = 0;
+}
+
+// Frees all heap buffers owned by VideoCondState and releases reserved bytes.
+static void video_cond_free(VideoCondState *st) {
+  video_cond_free_media(st);
+  for (int i = 0; i < MAX_FL2VA_KEYFRAMES; i++) free(st->kf_latents[i]);
+  for (int i = 0; i < MINIMAX_H3_VIDEO_MAX_REF_IMAGES; i++)
+    free(st->ref_img_lat[i]);
+  for (int i = 0; i < MINIMAX_H3_VIDEO_MAX_REF_VIDEOS; i++) {
+    free(st->ref_vid_lat[i]);
+    free(st->ref_vid_aud_lat[i]);
+  }
+  for (int i = 0; i < MINIMAX_H3_VIDEO_MAX_REF_AUDIOS; i++)
+    free(st->ref_aud_lat[i]);
   memset(st, 0, sizeof *st);
+}
+
+// Context passed to configure_ref_video_decode during REF2VA video decoding.
+typedef struct {
+  // Workspace slot against which decode memory is claimed, or null.
+  MemorySlot *slot;
+  // Nonzero to reserve room for stereo soundtrack PCM alongside RGB frames.
+  int include_audio;
+  // Bytes claimed in slot by the pre-decode reservation hook.
+  uint64_t claimed_bytes;
+  // Nonzero when decoding was refused due to memory limits rather than media.
+  int memory_refused;
+  // Nonzero when the memory refusal exceeds the model ceiling permanently.
+  int never_fits;
+} RefVideoDecodeCtx;
+
+// Plans resized target geometry and claims peak decode memory before frame
+// buffers are allocated for a REF2VA reference video.
+static int configure_ref_video_decode(int src_w, int src_h, int max_frames,
+                                      int *out_w, int *out_h, void *context,
+                                      const char **error) {
+  RefVideoDecodeCtx *ctx = context;
+  if (!minimax_h3_video_reserve_ref_decode(
+          ctx->slot, src_w, src_h, max_frames, ctx->include_audio, out_w, out_h,
+          &ctx->claimed_bytes, &ctx->never_fits, error)) {
+    ctx->memory_refused = 1;
+    return 0;
+  }
+  return 1;
 }
 
 // Decodes and prepares all FL2VA or REF2VA conditioning inputs on CPU. Returns
@@ -877,16 +1038,31 @@ static int prepare_conditioning(const VideoRequest *req, int canvas_w,
       snprintf(out->error, sizeof out->error, "ref_video %d is empty", i + 1);
       return 0;
     }
+    int has_override_audio = req->ref_video_audios &&
+                             req->ref_video_audios[i].data &&
+                             req->ref_video_audios[i].len > 0;
+    RefVideoDecodeCtx dctx = {.slot = video_work_slot, .include_audio = 1};
+    VideoDecodeOptions dopts = {.max_frames = frame_count,
+                                .configure = configure_ref_video_decode,
+                                .configure_ctx = &dctx,
+                                .resize_rgb = image_resize_rgb_lanczos};
     VideoDecoded dec = {0};
     const char *why = NULL;
-    if (!video_decode_mp4(req->ref_videos[i].data, req->ref_videos[i].len,
-                          MINIMAX_H3_VIDEO_FPS, MINIMAX_H3_AUDIO_SAMPLE_RATE,
-                          &dec, &why)) {
-      out->invalid_input = 1;
+    int dec_sr = has_override_audio ? 0 : MINIMAX_H3_AUDIO_SAMPLE_RATE;
+    if (!video_decode_mp4_bounded(req->ref_videos[i].data,
+                                  req->ref_videos[i].len, MINIMAX_H3_VIDEO_FPS,
+                                  dec_sr, &dopts, &dec, &why)) {
+      if (dctx.claimed_bytes > 0 && video_work_slot) {
+        memory_release(video_work_slot, dctx.claimed_bytes);
+        memory_shrink(video_work_slot);
+      }
+      out->invalid_input = dctx.memory_refused ? dctx.never_fits : 1;
       snprintf(out->error, sizeof out->error, "ref_video %d: %s", i + 1,
                why ? why : "decode failed");
       return 0;
     }
+    st->reserved_work_bytes += dctx.claimed_bytes;
+
     int n = dec.frame_count > frame_count ? frame_count : dec.frame_count;
     if (n < REF_VIDEO_CLIP_MIN) {
       video_decoded_free(&dec);
@@ -898,36 +1074,21 @@ static int prepare_conditioning(const VideoRequest *req, int canvas_w,
     }
     while (n % REF_VIDEO_CLIP_STEP != REF_VIDEO_CLIP_MIN) n--;
 
-    int cw = 0, ch = 0;
-    minimax_h3_video_adapt_canvas(dec.width, dec.height, &cw, &ch);
-    if ((int64_t)dec.width * (int64_t)dec.height < (int64_t)cw * (int64_t)ch) {
-      cw = round_patch_px((double)dec.width);
-      ch = round_patch_px((double)dec.height);
-    }
+    int cw = dec.width, ch = dec.height;
     size_t dst_frame_bytes =
         (size_t)cw * (size_t)ch * (size_t)MINIMAX_H3_RGB_CHANNELS;
-    size_t src_frame_bytes = (size_t)dec.width * (size_t)dec.height *
-                             (size_t)MINIMAX_H3_RGB_CHANNELS;
-    uint8_t *resized = xmalloc((size_t)n * dst_frame_bytes);
-    for (int f = 0; f < n; f++) {
-      const uint8_t *sf = dec.rgb + (size_t)f * src_frame_bytes;
-      uint8_t *df = resized + (size_t)f * dst_frame_bytes;
-      if (dec.width == cw && dec.height == ch) {
-        memcpy(df, sf, dst_frame_bytes);
-      } else {
-        uint8_t *rf =
-            image_resize_rgb_lanczos(sf, dec.width, dec.height, cw, ch);
-        memcpy(df, rf, dst_frame_bytes);
-        free(rf);
-      }
+    uint8_t *resized = dec.rgb;
+    dec.rgb = NULL;
+    if (n < dec.frame_count) {
+      uint8_t *shrunk = realloc(resized, (size_t)n * dst_frame_bytes);
+      if (shrunk) resized = shrunk;
     }
 
     // Paired soundtrack: explicit ref_video_audios[i] overrides container
     // audio.
     float *pcm = NULL;
     int pcm_samples = 0;
-    if (req->ref_video_audios && req->ref_video_audios[i].data &&
-        req->ref_video_audios[i].len > 0) {
+    if (has_override_audio) {
       pcm = audio_decode_pcm(req->ref_video_audios[i].data,
                              req->ref_video_audios[i].len,
                              MINIMAX_H3_AUDIO_SAMPLE_RATE, &pcm_samples, &why);
@@ -954,6 +1115,20 @@ static int prepare_conditioning(const VideoRequest *req, int canvas_w,
       memcpy(qwen_rgb + (size_t)q * dst_frame_bytes,
              resized + (size_t)(q * REF_VIDEO_QWEN_STRIDE) * dst_frame_bytes,
              dst_frame_bytes);
+
+    // Shrink the pre-decode memory claim down to the retained clip buffers.
+    if (video_work_slot && dctx.claimed_bytes > 0) {
+      uint64_t retained = (uint64_t)n * (uint64_t)dst_frame_bytes +
+                          (uint64_t)qwen_n * (uint64_t)dst_frame_bytes +
+                          (uint64_t)pcm_samples *
+                              (uint64_t)VIDEO_AUDIO_CHANNELS * sizeof(float);
+      if (dctx.claimed_bytes > retained) {
+        uint64_t excess = dctx.claimed_bytes - retained;
+        memory_release(video_work_slot, excess);
+        memory_shrink(video_work_slot);
+        st->reserved_work_bytes -= excess;
+      }
+    }
 
     int idx = st->ref_vid_count++;
     st->ref_vid_rgb[idx] = resized;
@@ -1054,7 +1229,7 @@ plan_stage_bytes(const MinimaxH3VideoPromptLayout *qwen_layout,
                                        hidden);
 
   return (MinimaxH3VideoStageBytes){
-      .encode = encode_ws,
+      .encode = encode_ws + st->reserved_work_bytes,
       .sample = minimax_h3_dit_video_workspace_bytes(
                     qwen_layout->seq_len, dit_layout->total_vis,
                     dit_layout->target_video_rows, dit_layout->total_audio,
@@ -1350,6 +1525,9 @@ static int minimax_h3_video_generate(const VideoRequest *req,
     set_runtime_error(out, &hooks);
     return 0;
   }
+  // Release decoded RGB and PCM conditioning buffers now that all latents are
+  // encoded, freeing memory before DiT sampling allocates output latents.
+  video_cond_free_media(&cond);
 
   size_t video_lat_floats = (size_t)MINIMAX_H3_VAE_LATENT_CHANNELS *
                             (size_t)t_lat * (size_t)h_lat * (size_t)w_lat;

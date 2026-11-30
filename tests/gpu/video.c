@@ -1,6 +1,7 @@
 // Tests native macOS H.264/AAC MP4 encoding, decoding and standalone audio
 // decoding through AVFoundation and VideoToolbox.
 #include "check.h"
+#include "engine/resample.h"
 #include "platform/video.h"
 #include <math.h>
 #include <stdint.h>
@@ -229,10 +230,129 @@ static void test_mp4_encode_failure_returns_promptly(void) {
   free(rgb);
 }
 
+// Target geometry passed to configure_resize_target in bounded decode tests.
+typedef struct {
+  // Desired output frame width and height in pixels.
+  int dst_w, dst_h;
+  // Nonzero to refuse before frame buffer allocation.
+  int refuse;
+  // Observed source dimensions and frame limit reported by the decoder.
+  int seen_src_w, seen_src_h, seen_max_frames;
+} ResizeTestCtx;
+
+// Configures bounded video decoding to resize frames or refuse pre-allocation.
+static int configure_resize_target(int src_w, int src_h, int max_frames,
+                                   int *out_w, int *out_h, void *context,
+                                   const char **error) {
+  ResizeTestCtx *ctx = context;
+  ctx->seen_src_w = src_w;
+  ctx->seen_src_h = src_h;
+  ctx->seen_max_frames = max_frames;
+  if (ctx->refuse) {
+    if (error) *error = "budget refused before decode";
+    return 0;
+  }
+  *out_w = ctx->dst_w;
+  *out_h = ctx->dst_h;
+  return 1;
+}
+
+// Builds a gradient RGB frame sequence so resizing produces distinct pixel
+// values across frames and coordinates.
+static uint8_t *make_gradient_frames(int count, int w, int h) {
+  size_t fbytes = (size_t)w * (size_t)h * VIDEO_RGB_CHANNELS;
+  uint8_t *rgb = malloc((size_t)count * fbytes);
+  check(rgb != NULL, "gradient frame buffer allocated");
+  for (int f = 0; f < count; f++) {
+    uint8_t *dst = rgb + (size_t)f * fbytes;
+    for (int y = 0; y < h; y++) {
+      for (int x = 0; x < w; x++) {
+        size_t off = ((size_t)y * (size_t)w + (size_t)x) * VIDEO_RGB_CHANNELS;
+        dst[off + 0] = (uint8_t)((x * 2 + f * 5) & 0xff);
+        dst[off + 1] = (uint8_t)((y * 2 + f * 3) & 0xff);
+        dst[off + 2] = (uint8_t)(((x + y) + f * 7) & 0xff);
+      }
+    }
+  }
+  return rgb;
+}
+
+// Verifies bounded decoding stops at max_frames, resizes frames on arrival
+// bit-identically to post-decode Lanczos, and honors pre-allocation refusal.
+static void test_mp4_bounded_decode_and_resize(void) {
+  static constexpr int SRC_FRAMES = 48, SRC_W = 128, SRC_H = 128;
+  static constexpr int MAX_FRAMES = 12, DST_W = 64, DST_H = 64;
+
+  uint8_t *src_rgb = make_gradient_frames(SRC_FRAMES, SRC_W, SRC_H);
+  size_t mp4_len = 0;
+  const char *err = NULL;
+  uint8_t *mp4 = video_encode_mp4(src_rgb, SRC_FRAMES, SRC_W, SRC_H, TEST_FPS,
+                                  NULL, 0, 0, &mp4_len, &err);
+  check(mp4 != NULL && mp4_len > MIN_MP4_BYTES, "48-frame test mp4 encoded");
+
+  VideoDecoded full = {0};
+  check(video_decode_mp4(mp4, mp4_len, TEST_FPS, 0, &full, &err) == 1 &&
+            full.frame_count >= MAX_FRAMES && full.width == SRC_W &&
+            full.height == SRC_H,
+        "unbounded reference decode succeeds");
+
+  ResizeTestCtx ctx = {.dst_w = DST_W, .dst_h = DST_H, .refuse = 0};
+  VideoDecodeOptions opts = {.max_frames = MAX_FRAMES,
+                             .configure = configure_resize_target,
+                             .configure_ctx = &ctx,
+                             .resize_rgb = image_resize_rgb_lanczos};
+  VideoDecoded bounded = {0};
+  err = NULL;
+  check(video_decode_mp4_bounded(mp4, mp4_len, TEST_FPS, 0, &opts, &bounded,
+                                 &err) == 1,
+        "bounded resized decode succeeds");
+  check(ctx.seen_src_w == SRC_W && ctx.seen_src_h == SRC_H &&
+            ctx.seen_max_frames == MAX_FRAMES,
+        "configure callback receives source geometry and frame limit");
+  check(bounded.frame_count == MAX_FRAMES && bounded.width == DST_W &&
+            bounded.height == DST_H,
+        "bounded decode returns exact frame cap and target dimensions");
+
+  size_t src_fbytes = (size_t)SRC_W * (size_t)SRC_H * VIDEO_RGB_CHANNELS;
+  size_t dst_fbytes = (size_t)DST_W * (size_t)DST_H * VIDEO_RGB_CHANNELS;
+  int exact = bounded.frame_count == MAX_FRAMES && bounded.width == DST_W &&
+              bounded.height == DST_H;
+  for (int f = 0; exact && f < MAX_FRAMES; f++) {
+    uint8_t *expected = image_resize_rgb_lanczos(
+        full.rgb + (size_t)f * src_fbytes, SRC_W, SRC_H, DST_W, DST_H);
+    if (!expected ||
+        memcmp(expected, bounded.rgb + (size_t)f * dst_fbytes, dst_fbytes) != 0)
+      exact = 0;
+    free(expected);
+  }
+  check(exact,
+        "on-arrival resized frames match post-decode Lanczos bit-for-bit");
+
+  ResizeTestCtx refuse_ctx = {.dst_w = DST_W, .dst_h = DST_H, .refuse = 1};
+  VideoDecodeOptions refuse_opts = {.max_frames = MAX_FRAMES,
+                                    .configure = configure_resize_target,
+                                    .configure_ctx = &refuse_ctx,
+                                    .resize_rgb = image_resize_rgb_lanczos};
+  VideoDecoded refused = {0};
+  err = NULL;
+  check(video_decode_mp4_bounded(mp4, mp4_len, TEST_FPS, 0, &refuse_opts,
+                                 &refused, &err) == 0 &&
+            refused.rgb == NULL && err != NULL &&
+            strstr(err, "budget refused") != NULL,
+        "pre-allocation configure refusal stops decode without allocating");
+
+  video_decoded_free(&refused);
+  video_decoded_free(&bounded);
+  video_decoded_free(&full);
+  free(mp4);
+  free(src_rgb);
+}
+
 // Runs native MP4 encoding, decoding and standalone audio decoding tests.
 int main(void) {
   test_mp4_av_roundtrip();
   test_mp4_video_only_and_corrupt();
   test_mp4_encode_failure_returns_promptly();
+  test_mp4_bounded_decode_and_resize();
   return failures != 0;
 }

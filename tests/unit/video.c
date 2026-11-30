@@ -2,6 +2,7 @@
 #include "check.h"
 #include "platform/video.h"
 #include <stdint.h>
+#include <string.h>
 
 // Verifies invalid encoding and decoding arguments are refused before touching
 // AVFoundation or VideoToolbox hardware services.
@@ -52,6 +53,19 @@ int main(void) {
   check(video_decode_mp4(pixel, sizeof pixel, 0, 32000, &dec, &err) == 0 &&
             err != NULL,
         "bad decode fps refused");
+  err = NULL;
+  VideoDecodeOptions neg_frames = {.max_frames = -1};
+  check(video_decode_mp4_bounded(pixel, sizeof pixel, 24, 32000, &neg_frames,
+                                 &dec, &err) == 0 &&
+            err != NULL && strstr(err, "frame count") != NULL,
+        "negative decode max_frames refused");
+  err = NULL;
+  VideoDecodeOptions too_many_frames = {.max_frames =
+                                            VIDEO_MAX_DECODE_FRAMES + 1};
+  check(video_decode_mp4_bounded(pixel, sizeof pixel, 24, 32000,
+                                 &too_many_frames, &dec, &err) == 0 &&
+            err != NULL && strstr(err, "frame count") != NULL,
+        "excessive decode max_frames refused");
 
   err = NULL;
   int samples = 0;
