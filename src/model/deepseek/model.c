@@ -3202,57 +3202,73 @@ static void step_rows(GpuCommandBuffer *c, const int *tokens, int m, int pos) {
   phase_s[0] += now() - ts;
   Batch b = {m, pos, 0};
   int ahead = opt.dump_fd < 0;
-  ts = now();
-  expert_store_age_and_resize(experts_store);
-  phase_s[5] += now() - ts;
   int can_fast =
       opt.deepseek.substitute <= 0 && opt.routes_fd < 0 && opt.dump_fd < 0;
-  int all_fast = can_fast;
-  uint64_t fast_gen[LAYERS] = {0};
-  for (int l = 0; l < LAYERS; l++) {
-    step_layer_fast[l] =
-        (uint8_t)(can_fast && expert_store_layer_is_reachable(experts_store, l,
-                                                              &fast_gen[l]));
-    if (!step_layer_fast[l]) all_fast = 0;
-  }
-  if (all_fast) {
-    double te = now();
+  int aged = 0;
+  if (can_fast && expert_store_slot_count(experts_store) >= LAYERS * EXPERTS) {
+    ts = now();
+    expert_store_age_and_resize(experts_store);
+    phase_s[5] += now() - ts;
+    aged = 1;
+    int all_fast = 1;
+    uint64_t fast_gen[LAYERS] = {0};
     for (int l = 0; l < LAYERS; l++) {
-      refresh_layer_addrs(l, fast_gen[l]);
-      hold_layer_if_needed(l);
+      step_layer_fast[l] = (uint8_t)expert_store_layer_is_reachable(
+          experts_store, l, &fast_gen[l]);
+      if (!step_layer_fast[l]) all_fast = 0;
     }
-    *c = gpu_begin(gpu);
-    encode_fast_layer(c, &b, 0);
-    model_commit(c);
-    double tw = now();
-    pass_wait_group(rr.read[0]);
-    phase_s[0] += now() - tw;
-    *c = gpu_begin(gpu);
-    for (int l = 1; l < 14; l++) encode_fast_layer(c, &b, l);
-    model_commit(c);
-    tw = now();
-    pass_wait_group(rr.read[1]);
-    phase_s[0] += now() - tw;
-    *c = gpu_begin(gpu);
-    for (int l = 14; l < LAYERS; l++) encode_fast_layer(c, &b, l);
-    hc_pre_norm(c, m, &HS, 0, &MF, 0, &final_norm);
-    head_out(c, m, &logits);
-    if (opt.draft && !verifying) draft_encode_step(c, m, pos);
-    model_commit(c);
-    phase_s[4] += now() - te;
-    double ta = now();
-    model_sync();
-    record_fast_stats(&b);
-    held_release();
-    phase_s[1] += now() - ta;
-    memset(step_layer_fast, 0, sizeof step_layer_fast);
-    for (int e = 0; e < 2; e++) threads_group_free(rr.read[e]);
-    rows_end(&rr);
-    return;
+    if (all_fast) {
+      double te = now();
+      for (int l = 0; l < LAYERS; l++) {
+        refresh_layer_addrs(l, fast_gen[l]);
+        hold_layer_if_needed(l);
+      }
+      *c = gpu_begin(gpu);
+      encode_fast_layer(c, &b, 0);
+      model_commit(c);
+      double tw = now();
+      pass_wait_group(rr.read[0]);
+      phase_s[0] += now() - tw;
+      *c = gpu_begin(gpu);
+      for (int l = 1; l < 14; l++) encode_fast_layer(c, &b, l);
+      model_commit(c);
+      tw = now();
+      pass_wait_group(rr.read[1]);
+      phase_s[0] += now() - tw;
+      *c = gpu_begin(gpu);
+      for (int l = 14; l < LAYERS; l++) encode_fast_layer(c, &b, l);
+      hc_pre_norm(c, m, &HS, 0, &MF, 0, &final_norm);
+      head_out(c, m, &logits);
+      if (opt.draft && !verifying) draft_encode_step(c, m, pos);
+      model_commit(c);
+      phase_s[4] += now() - te;
+      double ta = now();
+      model_sync();
+      record_fast_stats(&b);
+      held_release();
+      phase_s[1] += now() - ta;
+      memset(step_layer_fast, 0, sizeof step_layer_fast);
+      for (int e = 0; e < 2; e++) threads_group_free(rr.read[e]);
+      rows_end(&rr);
+      return;
+    }
   }
   // The next layer's front is encoded while the current front runs, and
   // joins the queue right after this layer's experts: no gap between them.
   uint64_t sig = layer_front(c, &b, 0), next = 0;
+  if (!aged) {
+    ts = now();
+    expert_store_age_and_resize(
+        experts_store);  // no slot is in use between tokens; layer 0's
+                         // front uses none
+    phase_s[5] += now() - ts;
+    if (can_fast && expert_store_mapped_count(experts_store) >= EXPERTS) {
+      uint64_t fast_gen = 0;
+      for (int l = 1; l < LAYERS; l++)
+        step_layer_fast[l] = (uint8_t)expert_store_layer_is_reachable(
+            experts_store, l, &fast_gen);
+    }
+  }
   for (int l = 0; l < LAYERS; l++) {
     GpuCommandBuffer front = ahead && l + 1 < LAYERS
                                  ? front_ahead(&b, l + 1, &next)
