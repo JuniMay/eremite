@@ -327,7 +327,7 @@ static int mock_replay_start(int from) { return from; }
     return mocks[IDX].logits;                                                  \
   }                                                                            \
   static int mock_video_##IDX(const VideoRequest *req, const PassWait *wait,   \
-                              const int *cancelled, VideoResult *out) {        \
+                              const atomic_int *cancelled, VideoResult *out) { \
     (void)req, (void)cancelled;                                                \
     memset(out, 0, sizeof *out);                                               \
     mock_run_steps(IDX, wait);                                                 \

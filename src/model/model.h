@@ -6,6 +6,7 @@
 #include "engine/pass.h"
 #include "engine/sampling.h"
 #include "gpu/gpu.h"
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -616,7 +617,7 @@ typedef struct {
   // *cancelled requests early stop when nonzero; either may be null. Returns 1
   // on success or 0 on failure. Null for a model that generates no images.
   int (*generate_image)(const ImageRequest *request, const PassWait *wait,
-                        const int *cancelled, ImageResult *out);
+                        const atomic_int *cancelled, ImageResult *out);
   // Writes the image model's request and output limits into out. Null for a
   // model that generates no images.
   void (*read_image_limits)(ImageLimits *out);
@@ -631,7 +632,7 @@ typedef struct {
   // *cancelled requests early stop when nonzero; either may be null. Returns 1
   // on success or 0 on failure. Null for a model that generates no videos.
   int (*generate_video)(const VideoRequest *request, const PassWait *wait,
-                        const int *cancelled, VideoResult *out);
+                        const atomic_int *cancelled, VideoResult *out);
   // Writes the video model's request and output limits into out. Null for a
   // model that generates no videos.
   void (*read_video_limits)(VideoLimits *out);

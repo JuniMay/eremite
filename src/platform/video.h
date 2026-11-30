@@ -1,5 +1,6 @@
 #ifndef EREMITE_PLATFORM_VIDEO_H
 #define EREMITE_PLATFORM_VIDEO_H
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -27,6 +28,14 @@ static constexpr int AUDIO_MAX_DECODE_SECONDS = 3600;
 
 // Default deadline in seconds for MP4 video and audio encoding waits.
 static constexpr double VIDEO_ENCODE_DEFAULT_TIMEOUT_S = 120.0;
+
+// Default deadline in seconds for AVFoundation media track discovery waits.
+static constexpr double VIDEO_TRACK_LOAD_DEFAULT_TIMEOUT_S = 30.0;
+
+// Sets the default deadline in seconds for AVFoundation media track discovery
+// waits across audio and video decoders. Ignores non-positive or non-finite
+// values.
+void video_set_track_load_timeout(double timeout_seconds);
 
 // Decoded video frames and optional stereo soundtrack from an input clip.
 typedef struct {
@@ -64,8 +73,8 @@ uint8_t *video_encode_mp4_with_timeout(const uint8_t *rgb, int frame_count,
                                        const float *audio_pcm,
                                        int audio_samples, int sample_rate,
                                        double timeout_seconds,
-                                       const int *cancelled, size_t *length,
-                                       const char **error);
+                                       const atomic_int *cancelled,
+                                       size_t *length, const char **error);
 
 // Resizes one src_width by src_height RGB24 frame into a newly allocated
 // dst_width by dst_height RGB24 buffer freed with free, or returns null.
@@ -82,7 +91,8 @@ typedef int (*VideoDecodeConfigureFn)(int src_width, int src_height,
                                       int *out_height, void *context,
                                       const char **error);
 
-// Frame bound, pre-allocation hook, and resizer for video_decode_mp4_bounded.
+// Frame bound, pre-allocation hook, resizer, and track discovery controls for
+// video_decode_mp4_bounded.
 typedef struct {
   // Maximum frames to decode; 0 uses VIDEO_MAX_DECODE_FRAMES and rejects
   // longer clips, while a positive value stops once that many frames are read.
@@ -94,6 +104,11 @@ typedef struct {
   void *configure_ctx;
   // Frame resizer required whenever configure changes output dimensions.
   VideoResizeRgbFn resize_rgb;
+  // Optional deadline in seconds for AVFoundation track discovery; 0 uses the
+  // configured process default (VIDEO_TRACK_LOAD_DEFAULT_TIMEOUT_S).
+  double track_timeout_seconds;
+  // Optional atomic cancellation flag polled while waiting for track discovery.
+  const atomic_int *cancelled;
 } VideoDecodeOptions;
 
 // Decodes an encoded video clip into target_fps RGB24 frames and optional
@@ -116,6 +131,16 @@ int video_decode_mp4_bounded(const void *data, size_t len, int target_fps,
 // failure.
 float *audio_decode_pcm(const void *data, size_t len, int target_sample_rate,
                         int *out_samples, const char **error);
+
+// Decodes an encoded audio clip into planar stereo FP32 PCM [2, *out_samples]
+// at target_sample_rate in a new buffer, bounding track discovery to
+// timeout_seconds (0 uses the configured default) and aborting early when
+// *cancelled becomes nonzero. Returns null with *error set on failure.
+float *audio_decode_pcm_with_timeout(const void *data, size_t len,
+                                     int target_sample_rate,
+                                     double timeout_seconds,
+                                     const atomic_int *cancelled,
+                                     int *out_samples, const char **error);
 
 // Decodes an encoded audio or video clip into mono FP32 PCM [*out_samples] in
 // [-1, 1] at target_sample_rate in a new buffer, rejecting clips longer than

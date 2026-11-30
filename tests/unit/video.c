@@ -1,6 +1,8 @@
 // Tests CPU-side validation of platform video and audio helpers.
 #include "check.h"
 #include "platform/video.h"
+#include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -39,7 +41,7 @@ int main(void) {
             err != NULL,
         "non-positive encode timeout refused");
   err = NULL;
-  int cancelled = 1;
+  atomic_int cancelled = 1;
   check(video_encode_mp4_with_timeout(pixel, 1, 16, 16, 24, NULL, 0, 0, 5.0,
                                       &cancelled, &len, &err) == NULL &&
             err != NULL,
@@ -66,6 +68,24 @@ int main(void) {
                                  &too_many_frames, &dec, &err) == 0 &&
             err != NULL && strstr(err, "frame count") != NULL,
         "excessive decode max_frames refused");
+  err = NULL;
+  VideoDecodeOptions bad_timeout = {.track_timeout_seconds = -1.0};
+  check(video_decode_mp4_bounded(pixel, sizeof pixel, 24, 32000, &bad_timeout,
+                                 &dec, &err) == 0 &&
+            err != NULL && strstr(err, "timeout") != NULL,
+        "negative decode track timeout refused");
+  err = NULL;
+  VideoDecodeOptions nan_timeout = {.track_timeout_seconds = NAN};
+  check(video_decode_mp4_bounded(pixel, sizeof pixel, 24, 32000, &nan_timeout,
+                                 &dec, &err) == 0 &&
+            err != NULL && strstr(err, "timeout") != NULL,
+        "non-finite decode track timeout refused");
+  err = NULL;
+  VideoDecodeOptions cancelled_decode = {.cancelled = &cancelled};
+  check(video_decode_mp4_bounded(pixel, sizeof pixel, 24, 32000,
+                                 &cancelled_decode, &dec, &err) == 0 &&
+            err != NULL && strstr(err, "cancelled") != NULL,
+        "already-cancelled video decode refuses promptly");
 
   err = NULL;
   int samples = 0;
@@ -75,6 +95,16 @@ int main(void) {
   check(audio_decode_pcm(pixel, sizeof pixel, 100, &samples, &err) == NULL &&
             err != NULL,
         "bad decode sample rate refused");
+  err = NULL;
+  check(audio_decode_pcm_with_timeout(pixel, sizeof pixel, 32000, -1.0, NULL,
+                                      &samples, &err) == NULL &&
+            err != NULL && strstr(err, "timeout") != NULL,
+        "negative audio track timeout refused");
+  err = NULL;
+  check(audio_decode_pcm_with_timeout(pixel, sizeof pixel, 32000, 5.0,
+                                      &cancelled, &samples, &err) == NULL &&
+            err != NULL && strstr(err, "cancelled") != NULL,
+        "already-cancelled audio decode refuses promptly");
 
   err = NULL;
   check(audio_decode_pcm_mono(NULL, 0, 16000, 60, &samples, &err) == NULL &&

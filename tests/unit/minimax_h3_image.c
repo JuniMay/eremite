@@ -104,12 +104,12 @@ int main(void) {
             err[0] != '\0',
         "canvas above 24 MP pixel limit is rejected");
 
-  // Cooperative stop hooks honor the cancellation flag.
-  int cancelled = 0;
+  // Cooperative stop hooks honor the atomic cancellation flag.
+  atomic_int cancelled = 0;
   MinimaxH3RunHooks hooks = {.yield_wait = NULL, .cancelled = &cancelled};
   check(!minimax_h3_should_stop(NULL), "null hooks do not request stop");
   check(!minimax_h3_should_stop(&hooks), "uncancelled hooks do not stop");
-  cancelled = 1;
+  atomic_store_explicit(&cancelled, 1, memory_order_release);
   check(minimax_h3_should_stop(&hooks), "cancelled hooks request stop");
 
   // Null model returns 0 (no hardcoded family fallback); MiniMax-H3's ops

@@ -24,7 +24,7 @@
 // runs on the engine thread between passes; the caller publishes a copy for its
 // HTTP handlers and terminal.
 
-#define EREMITE_ABI 18
+#define EREMITE_ABI 19
 
 // ---- the process ----
 
@@ -42,6 +42,9 @@ typedef struct {
   // Seconds that MP4 video encoding may wait before timing out. 0: default
   // 120.
   double video_encode_timeout_seconds;
+  // Seconds that audio or video track discovery may wait before timing out. 0:
+  // default 30.
+  double media_track_timeout_seconds;
   // How the memory follows the system's counts, and how the expert caches
   // give memory back and grow; 0 takes each default. Seconds that freed memory
   // takes to show in the system's memory counts: no reading within this time

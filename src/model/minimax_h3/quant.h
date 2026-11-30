@@ -3,6 +3,7 @@
 #include "engine/pass.h"
 #include "engine/safetensors.h"
 #include "engine/weights.h"
+#include <stdatomic.h>
 #include <stdint.h>
 
 // Quantization helpers for MiniMax-H3 checkpoints: unswizzling cuBLASLt
@@ -71,8 +72,8 @@ typedef struct {
   // Optional pointer to the remaining measured turn budget in seconds while
   // sharing the GPU, or 0 when alone or before a peer turn is measured.
   const double *turn_budget;
-  // Optional pointer to a nonzero flag set on the engine thread to cancel.
-  const int *cancelled;
+  // Optional pointer to an atomic flag set to cancel the request.
+  const atomic_int *cancelled;
   // Optional pointer updated with the running 1-based text-encoder layer.
   int *prefill_layer;
   // Optional pointer updated with the running text-encoder token count.

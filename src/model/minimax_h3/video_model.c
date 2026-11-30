@@ -104,9 +104,9 @@ typedef struct {
   const float *pcm;
   // Frame count, canvas dimensions, frame rate, sample count and sample rate.
   int frames, width, height, fps, samples, sample_rate;
-  // Encode wait deadline in seconds and optional cancellation flag.
+  // Encode wait deadline in seconds and optional atomic cancellation flag.
   double timeout_seconds;
-  const int *cancelled;
+  const atomic_int *cancelled;
   // Encoded MP4 output buffer, length and error string.
   uint8_t *mp4;
   size_t mp4_len;
@@ -741,7 +741,8 @@ static void minimax_h3_video_read_limits(VideoLimits *out) {
 // Writes a runtime failure message matching cancellation, shutdown or OOM.
 static void set_runtime_error(VideoResult *out,
                               const MinimaxH3RunHooks *hooks) {
-  if (hooks && hooks->cancelled && *hooks->cancelled)
+  if (hooks && hooks->cancelled &&
+      atomic_load_explicit(hooks->cancelled, memory_order_acquire) != 0)
     write_error(out->error, sizeof out->error, "request cancelled");
   else if (shutdown_requested())
     write_error(out->error, sizeof out->error, "the server is stopping");
@@ -899,11 +900,23 @@ static int configure_ref_video_decode(int src_w, int src_h, int max_frames,
   return 1;
 }
 
+// Returns nonzero when a media decode failed due to cancellation, shutdown, or
+// timeout rather than invalid client input.
+static int is_runtime_decode_abort(const atomic_int *cancelled,
+                                   const char *why) {
+  if ((cancelled &&
+       atomic_load_explicit(cancelled, memory_order_acquire) != 0) ||
+      shutdown_requested())
+    return 1;
+  return why && strstr(why, "timed out") != NULL;
+}
+
 // Decodes and prepares all FL2VA or REF2VA conditioning inputs on CPU. Returns
 // 1 on success or 0 with invalid_input and error set on client input error.
 static int prepare_conditioning(const VideoRequest *req, int canvas_w,
                                 int canvas_h, int frame_count,
-                                VideoCondState *st, VideoResult *out) {
+                                const atomic_int *cancelled, VideoCondState *st,
+                                VideoResult *out) {
   int has_first = req->first_frame.data != NULL && req->first_frame.len > 0;
   int has_last = req->last_frame.data != NULL && req->last_frame.len > 0;
   int has_refs = req->ref_image_count > 0 || req->ref_video_count > 0 ||
@@ -1058,7 +1071,8 @@ static int prepare_conditioning(const VideoRequest *req, int canvas_w,
     VideoDecodeOptions dopts = {.max_frames = frame_count,
                                 .configure = configure_ref_video_decode,
                                 .configure_ctx = &dctx,
-                                .resize_rgb = image_resize_rgb_lanczos};
+                                .resize_rgb = image_resize_rgb_lanczos,
+                                .cancelled = cancelled};
     VideoDecoded dec = {0};
     const char *why = NULL;
     int dec_sr = has_override_audio ? 0 : MINIMAX_H3_AUDIO_SAMPLE_RATE;
@@ -1069,7 +1083,9 @@ static int prepare_conditioning(const VideoRequest *req, int canvas_w,
         memory_release(video_work_slot, dctx.claimed_bytes);
         memory_shrink(video_work_slot);
       }
-      out->invalid_input = dctx.memory_refused ? dctx.never_fits : 1;
+      out->invalid_input = is_runtime_decode_abort(cancelled, why)
+                               ? 0
+                               : (dctx.memory_refused ? dctx.never_fits : 1);
       snprintf(out->error, sizeof out->error, "ref_video %d: %s", i + 1,
                why ? why : "decode failed");
       return 0;
@@ -1107,13 +1123,13 @@ static int prepare_conditioning(const VideoRequest *req, int canvas_w,
     float *pcm = NULL;
     int pcm_samples = 0;
     if (has_override_audio) {
-      pcm = audio_decode_pcm(req->ref_video_audios[i].data,
-                             req->ref_video_audios[i].len,
-                             MINIMAX_H3_AUDIO_SAMPLE_RATE, &pcm_samples, &why);
+      pcm = audio_decode_pcm_with_timeout(
+          req->ref_video_audios[i].data, req->ref_video_audios[i].len,
+          MINIMAX_H3_AUDIO_SAMPLE_RATE, 0.0, cancelled, &pcm_samples, &why);
       if (!pcm) {
         free(resized);
         video_decoded_free(&dec);
-        out->invalid_input = 1;
+        out->invalid_input = is_runtime_decode_abort(cancelled, why) ? 0 : 1;
         snprintf(out->error, sizeof out->error, "ref_video_audio %d: %s", i + 1,
                  why ? why : "decode failed");
         return 0;
@@ -1189,11 +1205,11 @@ static int prepare_conditioning(const VideoRequest *req, int canvas_w,
     }
     int samples = 0;
     const char *why = NULL;
-    float *pcm =
-        audio_decode_pcm(req->ref_audios[i].data, req->ref_audios[i].len,
-                         MINIMAX_H3_AUDIO_SAMPLE_RATE, &samples, &why);
+    float *pcm = audio_decode_pcm_with_timeout(
+        req->ref_audios[i].data, req->ref_audios[i].len,
+        MINIMAX_H3_AUDIO_SAMPLE_RATE, 0.0, cancelled, &samples, &why);
     if (!pcm) {
-      out->invalid_input = 1;
+      out->invalid_input = is_runtime_decode_abort(cancelled, why) ? 0 : 1;
       snprintf(out->error, sizeof out->error, "ref_audio %d: %s", i + 1,
                why ? why : "decode failed");
       return 0;
@@ -1358,7 +1374,8 @@ static int encode_condition_latents(VideoCondState *st, int canvas_w,
 
 // Runs one MiniMax-H3 audio-video generation call (T2VA, FL2VA or REF2VA).
 static int minimax_h3_video_generate(const VideoRequest *req,
-                                     const PassWait *wait, const int *cancelled,
+                                     const PassWait *wait,
+                                     const atomic_int *cancelled,
                                      VideoResult *out) {
   memset(out, 0, sizeof *out);
   if (!req || !req->prompt) {
@@ -1413,7 +1430,8 @@ static int minimax_h3_video_generate(const VideoRequest *req,
   }
 
   VideoCondState cond = {0};
-  if (!prepare_conditioning(req, canvas_w, canvas_h, frame_count, &cond, out)) {
+  if (!prepare_conditioning(req, canvas_w, canvas_h, frame_count, cancelled,
+                            &cond, out)) {
     video_cond_free(&cond);
     return 0;
   }
