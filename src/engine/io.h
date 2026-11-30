@@ -14,10 +14,17 @@ static constexpr uint64_t IO_SECTOR = 16384, IO_PIECE = 2ull << 20;
 // The most bytes of the sectors that hold len bytes.
 #define IO_REGION(len) (((len) + 3 * IO_SECTOR - 1) / IO_SECTOR * IO_SECTOR)
 
-// A piece of a read: len bytes at off in the file fd, to dst.
+// A piece of a read: len sector-aligned bytes at off in fd, to dst. The first
+// min_len bytes are required payload; bytes past min_len are optional trailing
+// sector-alignment padding.
 typedef struct {
+  // Open file descriptor to read from.
   int fd;
+  // Sector-aligned byte offset and total read length of this piece.
   uint64_t off, len;
+  // Required payload bytes within len that must arrive before EOF.
+  uint64_t min_len;
+  // Destination buffer for this piece's bytes.
   uint8_t *dst;
 } IoPiece;
 

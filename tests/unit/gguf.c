@@ -26,7 +26,7 @@ static void put_string(Str *s, const char *text) {
 }
 
 // Writes a GGUF file with a 64-byte alignment and one tensor, called name, of
-// 2 by 3 values of the type, at offset 128 of the data.
+// 256 by 3 values of the type, at offset 128 of the data.
 static void write_gguf(const char *file, const char *name, uint32_t type) {
   Str s = {0};
   put(&s, "GGUF", 4);
@@ -39,10 +39,11 @@ static void write_gguf(const char *file, const char *name, uint32_t type) {
   for (uint32_t i = 0; i < 3; i++) put_u32(&s, i);
   put_string(&s, "general.alignment"), put_u32(&s, 4), put_u32(&s, 64);
   put_string(&s, name);
-  put_u32(&s, 2), put_u64(&s, 2), put_u64(&s, 3);
+  put_u32(&s, 2), put_u64(&s, 256), put_u64(&s, 3);
   put_u32(&s, type), put_u64(&s, 128);
+  uint64_t block_bytes = type == GG_Q2_K ? 84 : (type == GG_IQ1_M ? 56 : 66);
   uint64_t aligned = (s.n + 63) / 64 * 64;
-  uint64_t total = aligned + 128;
+  uint64_t total = aligned + 128 + 3 * block_bytes;
   while (s.n < total) {
     uint8_t zero = 0;
     put(&s, &zero, 1);
@@ -105,8 +106,10 @@ int main(void) {
   GgufTensor t;
   check(gguf_files_find(files, "blk.0.ffn_up_exps.weight", &t),
         "the tensor is found");
-  check(t.type == GG_IQ2_XXS && t.ne[0] == 2 && t.ne[1] == 3 && t.ne[2] == 0,
+  check(t.type == GG_IQ2_XXS && t.ne[0] == 256 && t.ne[1] == 3 && t.ne[2] == 0,
         "its type and dimensions come from the header");
+  check(gguf_tensor_fits(&t, 3 * 66) && !gguf_tensor_fits(&t, 3 * 66 + 1),
+        "gguf_tensor_fits checks exact end-of-file range");
   check(t.off == data_start("blk.0.ffn_up_exps.weight") + 128,
         "its offset counts from the aligned start of the data, past the "
         "skipped values");
@@ -226,6 +229,29 @@ int main(void) {
     Str s = {0};
     put(&s, "GGUF", 4);
     put_u32(&s, 3);
+    put_u64(&s, 1);  // tensors
+    put_u64(&s, 0);  // kv
+    put_string(&s, "trunc");
+    put_u32(&s, 2);
+    put_u64(&s, 256);
+    put_u64(&s, 4);  // 4 * 56 = 224 bytes needed
+    put_u32(&s, GG_IQ1_M);
+    put_u64(&s, 0);  // starts in-bounds at data offset 0
+    uint64_t aligned = (s.n + 31) / 32 * 32;
+    uint64_t total = aligned + 100;  // truncated: only 100 of 224 payload bytes
+    while (s.n < total) {
+      uint8_t zero = 0;
+      put(&s, &zero, 1);
+    }
+    write_raw_gguf("trunc_tensor.gguf", s.p, s.n);
+    free(s.p);
+    check_gguf_dies("trunc_tensor.gguf",
+                    "GGUF tensor extending past end of file dies cleanly");
+  }
+  {
+    Str s = {0};
+    put(&s, "GGUF", 4);
+    put_u32(&s, 3);
     put_u64(&s, 0);  // tensors
     put_u64(&s, 1);  // kv
     put_u64(&s, UINT64_MAX);  // string length overflow
@@ -243,6 +269,7 @@ int main(void) {
                          "bad_arr_type.gguf",
                          "bad_align.gguf",
                          "bad_off.gguf",
+                         "trunc_tensor.gguf",
                          "bad_strlen.gguf"};
   for (size_t i = 0; i < sizeof names / sizeof *names; i++)
     snprintf(path, sizeof path, "%s/%s", dir, names[i]), unlink(path);

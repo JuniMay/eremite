@@ -49,8 +49,15 @@ int main(void) {
   int follow = count > 0;
   uint64_t covered = 0;
   for (int i = 0; i < count; i++) {
+    uint64_t p_end = start + covered + pieces[i].len;
+    uint64_t expected_min =
+        off + len <= start + covered
+            ? 0
+            : (off + len < p_end ? off + len - (start + covered)
+                                 : pieces[i].len);
     follow &= pieces[i].fd == 7 && pieces[i].len <= IO_PIECE &&
               pieces[i].off == start + covered &&
+              pieces[i].min_len == expected_min &&
               pieces[i].dst == region + covered;
     covered += pieces[i].len;
   }
@@ -144,6 +151,19 @@ int main(void) {
   check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
             WEXITSTATUS(status) == 1,
         "a read into a buffer that is too small ends the program");
+
+  fflush(stdout);
+  child = fork();
+  if (!child) {
+    size_t size = IO_REGION(2000);
+    Buf dst = {.ptr = aligned_alloc(IO_SECTOR, size), .size = size};
+    io_read(fd, FILE_BYTES - 1000, 2000, &dst);
+    _exit(0);
+  }
+  status = 0;
+  check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+            WEXITSTATUS(status) == 1,
+        "a read whose required payload extends past EOF ends the program");
 
   close(fd);
   unlink(path);

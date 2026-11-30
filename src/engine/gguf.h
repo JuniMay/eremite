@@ -10,8 +10,9 @@
 typedef struct {
   // The file that holds the tensor, and the tensor's ggml type.
   int fd, type;
-  // The tensor's offset in the file, and its dimensions, the fastest first.
-  uint64_t off, ne[4];
+  // The tensor's offset in the file, the file's total length in bytes, and
+  // its dimensions, the fastest first.
+  uint64_t off, file_size, ne[4];
 } GgufTensor;
 
 // The ggml types of the supported expert sets' tensors, with ggml's numbers.
@@ -48,6 +49,10 @@ void gguf_files_add(GgufFiles *files, const char *path);
 // Finds the added tensor called name, and writes it to *t. Returns 0 when there
 // is none.
 int gguf_files_find(const GgufFiles *files, const char *name, GgufTensor *t);
+
+// Returns 1 when bytes of payload starting at t->off fit within t->file_size,
+// or 0 if the range overflows or runs past end of file.
+int gguf_tensor_fits(const GgufTensor *t, uint64_t bytes);
 
 // Frees the set. Its files stay open, since the tensors found in them read
 // them later.
