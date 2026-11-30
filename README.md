@@ -16,7 +16,7 @@ Decoding generates 256 tokens of C code.
 
 | Experts | Prefill (11,216 tokens) | Decoding (`draft` 0) | Decoding (`draft` 3) |
 |---|---|---|---|
-| UD-IQ1_M | 857.5 token/s | 24.1 token/s | 28.8 token/s |
+| UD-IQ1_M | 849.9 token/s | 25.1 token/s | 29.6 token/s |
 | MXFP4 | 492.0 token/s | — | — |
 
 `docs/performance/deepseek-v4.1-flash.md` gives the setup, kernel scaling,
