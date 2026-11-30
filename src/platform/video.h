@@ -32,8 +32,9 @@ static constexpr double VIDEO_ENCODE_DEFAULT_TIMEOUT_S = 120.0;
 typedef struct {
   // Heap-allocated 8-bit RGB frames [frame_count, height, width, 3].
   uint8_t *rgb;
-  // Number of decoded frames and frame dimensions in pixels.
-  int frame_count, width, height;
+  // Number of decoded frames, allocated frame capacity of rgb, and frame
+  // dimensions in pixels.
+  int frame_count, frame_cap, width, height;
   // Heap-allocated planar stereo FP32 PCM [2, audio_samples] in [-1, 1], or
   // null when the input clip carries no audio track.
   float *audio_pcm;

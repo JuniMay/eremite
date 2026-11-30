@@ -136,6 +136,13 @@ int minimax_h3_video_reserve_ref_decode(MemorySlot *slot, int src_w, int src_h,
                                         uint64_t *claimed_bytes,
                                         int *never_fits, const char **error);
 
+// Computes retained host memory bytes for one decoded REF2VA reference video
+// from its allocated RGB frame capacity, Qwen frame count, resized dimensions,
+// and paired stereo audio samples.
+uint64_t minimax_h3_video_retained_ref_bytes(int rgb_frame_cap, int qwen_frames,
+                                             int width, int height,
+                                             int pcm_samples);
+
 // Reserves GPU memory in account for a planned video before running the text
 // encoder. Returns MINIMAX_H3_ADMITTED (setting *out_use_full),
 // MINIMAX_H3_NOT_NOW or MINIMAX_H3_NEVER_FITS (writing error and keeping

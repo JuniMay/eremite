@@ -3,6 +3,7 @@
 #include "check.h"
 #include "engine/resample.h"
 #include "platform/video.h"
+#include <malloc/malloc.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -309,8 +310,8 @@ static void test_mp4_bounded_decode_and_resize(void) {
   check(ctx.seen_src_w == SRC_W && ctx.seen_src_h == SRC_H &&
             ctx.seen_max_frames == MAX_FRAMES,
         "configure callback receives source geometry and frame limit");
-  check(bounded.frame_count == MAX_FRAMES && bounded.width == DST_W &&
-            bounded.height == DST_H,
+  check(bounded.frame_count == MAX_FRAMES && bounded.frame_cap == MAX_FRAMES &&
+            bounded.width == DST_W && bounded.height == DST_H,
         "bounded decode returns exact frame cap and target dimensions");
 
   size_t src_fbytes = (size_t)SRC_W * (size_t)SRC_H * VIDEO_RGB_CHANNELS;
@@ -348,11 +349,46 @@ static void test_mp4_bounded_decode_and_resize(void) {
   free(src_rgb);
 }
 
+// Verifies that decoding a clip shorter than the frame limit shrinks the
+// dynamically grown frame buffer instead of retaining doubling slack.
+static void test_mp4_decode_shrinks_buffer_capacity(void) {
+  static constexpr int CLIP_FRAMES = 56, LIMIT_FRAMES = 124;
+  static constexpr int SLACK_FRAMES = 4;
+
+  uint8_t *src_rgb = make_gradient_frames(CLIP_FRAMES, TEST_W, TEST_H);
+  size_t mp4_len = 0;
+  const char *err = NULL;
+  uint8_t *mp4 = video_encode_mp4(src_rgb, CLIP_FRAMES, TEST_W, TEST_H,
+                                  TEST_FPS, NULL, 0, 0, &mp4_len, &err);
+  check(mp4 != NULL && mp4_len > MIN_MP4_BYTES, "56-frame test mp4 encoded");
+
+  VideoDecodeOptions opts = {.max_frames = LIMIT_FRAMES};
+  VideoDecoded dec = {0};
+  err = NULL;
+  check(video_decode_mp4_bounded(mp4, mp4_len, TEST_FPS, 0, &opts, &dec,
+                                 &err) == 1,
+        "56-frame bounded decode succeeds");
+  size_t fbytes = (size_t)TEST_W * (size_t)TEST_H * VIDEO_RGB_CHANNELS;
+  size_t alloc_bytes = malloc_size(dec.rgb);
+  size_t max_expected = (size_t)(dec.frame_count + SLACK_FRAMES) * fbytes;
+  check(
+      dec.frame_count >= CLIP_FRAMES - 1 &&
+          dec.frame_count <= CLIP_FRAMES + 1 &&
+          dec.frame_cap == dec.frame_count && alloc_bytes <= max_expected,
+      "decoded frame buffer shrinks to frame_count without retaining 96-frame "
+      "doubling capacity");
+
+  video_decoded_free(&dec);
+  free(mp4);
+  free(src_rgb);
+}
+
 // Runs native MP4 encoding, decoding and standalone audio decoding tests.
 int main(void) {
   test_mp4_av_roundtrip();
   test_mp4_video_only_and_corrupt();
   test_mp4_encode_failure_returns_promptly();
   test_mp4_bounded_decode_and_resize();
+  test_mp4_decode_shrinks_buffer_capacity();
   return failures != 0;
 }

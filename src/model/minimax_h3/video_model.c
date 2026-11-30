@@ -197,6 +197,19 @@ void minimax_h3_video_plan_ref_size(int src_w, int src_h, int *out_w,
   if (out_h) *out_h = ch;
 }
 
+uint64_t minimax_h3_video_retained_ref_bytes(int rgb_frame_cap, int qwen_frames,
+                                             int width, int height,
+                                             int pcm_samples) {
+  if (width < 1 || height < 1 || rgb_frame_cap < 0 || qwen_frames < 0 ||
+      pcm_samples < 0)
+    return 0;
+  uint64_t frame_bytes =
+      (uint64_t)width * (uint64_t)height * (uint64_t)MINIMAX_H3_RGB_CHANNELS;
+  return (uint64_t)rgb_frame_cap * frame_bytes +
+         (uint64_t)qwen_frames * frame_bytes +
+         (uint64_t)pcm_samples * (uint64_t)VIDEO_AUDIO_CHANNELS * sizeof(float);
+}
+
 int minimax_h3_video_reserve_ref_decode(MemorySlot *slot, int src_w, int src_h,
                                         int max_frames, int include_audio,
                                         int *out_w, int *out_h,
@@ -1075,13 +1088,18 @@ static int prepare_conditioning(const VideoRequest *req, int canvas_w,
     while (n % REF_VIDEO_CLIP_STEP != REF_VIDEO_CLIP_MIN) n--;
 
     int cw = dec.width, ch = dec.height;
+    int retained_cap =
+        dec.frame_cap > dec.frame_count ? dec.frame_cap : dec.frame_count;
     size_t dst_frame_bytes =
         (size_t)cw * (size_t)ch * (size_t)MINIMAX_H3_RGB_CHANNELS;
     uint8_t *resized = dec.rgb;
     dec.rgb = NULL;
-    if (n < dec.frame_count) {
+    if (n < retained_cap) {
       uint8_t *shrunk = realloc(resized, (size_t)n * dst_frame_bytes);
-      if (shrunk) resized = shrunk;
+      if (shrunk) {
+        resized = shrunk;
+        retained_cap = n;
+      }
     }
 
     // Paired soundtrack: explicit ref_video_audios[i] overrides container
@@ -1116,12 +1134,11 @@ static int prepare_conditioning(const VideoRequest *req, int canvas_w,
              resized + (size_t)(q * REF_VIDEO_QWEN_STRIDE) * dst_frame_bytes,
              dst_frame_bytes);
 
-    // Shrink the pre-decode memory claim down to the retained clip buffers.
+    // Shrink the pre-decode memory claim down to the actual allocated clip
+    // buffers so unshrunk capacity is never undercounted.
     if (video_work_slot && dctx.claimed_bytes > 0) {
-      uint64_t retained = (uint64_t)n * (uint64_t)dst_frame_bytes +
-                          (uint64_t)qwen_n * (uint64_t)dst_frame_bytes +
-                          (uint64_t)pcm_samples *
-                              (uint64_t)VIDEO_AUDIO_CHANNELS * sizeof(float);
+      uint64_t retained = minimax_h3_video_retained_ref_bytes(
+          retained_cap, qwen_n, cw, ch, pcm_samples);
       if (dctx.claimed_bytes > retained) {
         uint64_t excess = dctx.claimed_bytes - retained;
         memory_release(video_work_slot, excess);
