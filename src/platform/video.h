@@ -66,12 +66,49 @@ uint8_t *video_encode_mp4_with_timeout(const uint8_t *rgb, int frame_count,
                                        const int *cancelled, size_t *length,
                                        const char **error);
 
+// Resizes one src_width by src_height RGB24 frame into a newly allocated
+// dst_width by dst_height RGB24 buffer freed with free, or returns null.
+typedef uint8_t *(*VideoResizeRgbFn)(const uint8_t *src_rgb, int src_width,
+                                     int src_height, int dst_width,
+                                     int dst_height);
+
+// Inspects source video track dimensions before frame buffers are allocated.
+// out_width and out_height start at src_width and src_height and may be
+// changed to request on-arrival resizing. Returns 1 to proceed or 0 with
+// *error set to refuse before allocating frame buffers.
+typedef int (*VideoDecodeConfigureFn)(int src_width, int src_height,
+                                      int max_frames, int *out_width,
+                                      int *out_height, void *context,
+                                      const char **error);
+
+// Frame bound, pre-allocation hook, and resizer for video_decode_mp4_bounded.
+typedef struct {
+  // Maximum frames to decode; 0 uses VIDEO_MAX_DECODE_FRAMES and rejects
+  // longer clips, while a positive value stops once that many frames are read.
+  int max_frames;
+  // Optional hook called after reading track dimensions and before allocating
+  // frame buffers.
+  VideoDecodeConfigureFn configure;
+  // Caller context passed to configure.
+  void *configure_ctx;
+  // Frame resizer required whenever configure changes output dimensions.
+  VideoResizeRgbFn resize_rgb;
+} VideoDecodeOptions;
+
 // Decodes an encoded video clip into target_fps RGB24 frames and optional
 // planar stereo FP32 audio at target_sample_rate (when > 0). Returns 1 on
 // success or 0 with *error set on failure.
 int video_decode_mp4(const void *data, size_t len, int target_fps,
                      int target_sample_rate, VideoDecoded *out,
                      const char **error);
+
+// Decodes an encoded video clip with optional frame count bound, pre-decode
+// configuration hook, and on-arrival RGB24 frame resizing. Returns 1 on
+// success or 0 with *error set on failure.
+int video_decode_mp4_bounded(const void *data, size_t len, int target_fps,
+                             int target_sample_rate,
+                             const VideoDecodeOptions *options,
+                             VideoDecoded *out, const char **error);
 
 // Decodes an encoded audio clip into planar stereo FP32 PCM [2, *out_samples]
 // at target_sample_rate in a new buffer. Returns null with *error set on

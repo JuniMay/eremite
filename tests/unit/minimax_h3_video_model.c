@@ -150,7 +150,62 @@ int main(void) {
                                            sizeof err) == MINIMAX_H3_NOT_NOW,
         "another model holding 15 GiB of 40 GiB returns NOT_NOW");
 
-  // 5. Limits export and client input checks without weights loaded.
+  // 5. Reference video pre-decode sizing and memory reservation.
+  int ref_w = 0, ref_h = 0;
+  minimax_h3_video_plan_ref_size(1920, 1080, &ref_w, &ref_h);
+  check(ref_w == 1344 && ref_h == 768,
+        "1080p reference video plans 1344x768 target size");
+  minimax_h3_video_plan_ref_size(320, 240, &ref_w, &ref_h);
+  check(ref_w == 320 && ref_h == 256,
+        "small reference video rounds to 32 px without upscaling");
+
+  Memory *ref_mem = memory_new();
+  MemoryAccount ref_acct = {0};
+  MemorySlot ref_slot = {0};
+  memory_account_init(ref_mem, &ref_acct, "ref-video-test", 0);
+  memory_slot_init(&ref_slot, &ref_acct, MEMORY_MODEL, NULL, "video-work", NULL,
+                   NULL);
+  const char *ref_err = NULL;
+  uint64_t claimed = 0;
+  int never_fits = 0;
+
+  // Tight 128 MiB limit must refuse a 124-frame 1080p clip before allocation.
+  memory_set_limit(ref_mem, 128ull << 20);
+  check(!minimax_h3_video_reserve_ref_decode(&ref_slot, 1920, 1080, 124, 1,
+                                             &ref_w, &ref_h, &claimed,
+                                             &never_fits, &ref_err) &&
+            never_fits == 1 && claimed == 0 && ref_slot.payload == 0 &&
+            ref_err != NULL,
+        "128 MiB limit refuses 124-frame 1080p reference decode early");
+
+  // 1 GiB limit admits the resized 124-frame 1344x768 decode (< 600 MiB).
+  memory_set_limit(ref_mem, 1ull << 30);
+  ref_err = NULL;
+  check(minimax_h3_video_reserve_ref_decode(&ref_slot, 1920, 1080, 124, 1,
+                                            &ref_w, &ref_h, &claimed,
+                                            &never_fits, &ref_err) &&
+            ref_w == 1344 && ref_h == 768 && claimed > 0 &&
+            claimed < (600ull << 20) && ref_slot.payload == claimed,
+        "1 GiB limit reserves resized 124-frame 1080p reference decode");
+  memory_release(&ref_slot, claimed);
+  memory_shrink(&ref_slot);
+
+  // Another account occupying 700 MiB of 1 GiB makes refusal temporary.
+  MemoryAccount busy_acct = {0};
+  memory_account_init(ref_mem, &busy_acct, "busy", 0);
+  check(memory_set_minimum(&busy_acct, 700ull << 20, MEMORY_REQUIRED) == 1,
+        "busy account holds 700 MiB");
+  ref_err = NULL;
+  claimed = 0;
+  never_fits = -1;
+  check(!minimax_h3_video_reserve_ref_decode(&ref_slot, 1920, 1080, 124, 1,
+                                             &ref_w, &ref_h, &claimed,
+                                             &never_fits, &ref_err) &&
+            never_fits == 0 && claimed == 0 && ref_slot.payload == 0 &&
+            ref_err != NULL,
+        "temporary memory pressure refuses reference decode with never_fits=0");
+
+  // 6. Limits export and client input checks without weights loaded.
   VideoLimits lim = {0};
   minimax_h3_video_ops.read_video_limits(&lim);
   check(lim.fps == 24 && lim.default_width == 1344 &&

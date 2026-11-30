@@ -119,6 +119,23 @@ MinimaxH3RequestMemory minimax_h3_video_plan_request_memory(
     MinimaxH3VideoWeightBytes weights, MinimaxH3VideoStageBytes stages,
     int needs_vision, int needs_video_enc, int needs_audio_enc);
 
+// Computes resized target dimensions (multiples of 32 px) for a REF2VA
+// reference video of source size (src_w, src_h).
+void minimax_h3_video_plan_ref_size(int src_w, int src_h, int *out_w,
+                                    int *out_h);
+
+// Computes resized dimensions and reserves peak host decode and retention
+// memory in slot before decoding a REF2VA reference video of (src_w, src_h)
+// capped at max_frames frames. When slot is null, computes dimensions and
+// sets *claimed_bytes to 0 without reserving. Sets *never_fits to 1 when the
+// decode peak exceeds the memory ceiling. Returns 1 on success or 0 with
+// *error set on refusal.
+int minimax_h3_video_reserve_ref_decode(MemorySlot *slot, int src_w, int src_h,
+                                        int max_frames, int include_audio,
+                                        int *out_w, int *out_h,
+                                        uint64_t *claimed_bytes,
+                                        int *never_fits, const char **error);
+
 // Reserves GPU memory in account for a planned video before running the text
 // encoder. Returns MINIMAX_H3_ADMITTED (setting *out_use_full),
 // MINIMAX_H3_NOT_NOW or MINIMAX_H3_NEVER_FITS (writing error and keeping

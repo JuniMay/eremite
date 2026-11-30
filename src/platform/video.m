@@ -880,9 +880,29 @@ uint8_t *video_encode_mp4_with_timeout(const uint8_t *rgb, int frame_count,
   return result;
 }
 
-int video_decode_mp4(const void *data, size_t len, int target_fps,
-                     int target_sample_rate, VideoDecoded *out,
-                     const char **error) {
+// Copies one BGRA pixel buffer into dst_rgb at dst_w by dst_h, resizing from
+// src_w by src_h with resize_rgb when dimensions differ. Returns 1 on success.
+static int decode_frame_resized(CVImageBufferRef img, uint8_t *src_scratch,
+                                uint8_t *dst_rgb, int src_w, int src_h,
+                                int dst_w, int dst_h,
+                                VideoResizeRgbFn resize_rgb) {
+  if (src_w == dst_w && src_h == dst_h) {
+    copy_bgra_to_rgb(img, dst_rgb, src_w, src_h);
+    return 1;
+  }
+  copy_bgra_to_rgb(img, src_scratch, src_w, src_h);
+  uint8_t *resized = resize_rgb(src_scratch, src_w, src_h, dst_w, dst_h);
+  if (!resized) return 0;
+  size_t dst_bytes = (size_t)dst_w * (size_t)dst_h * VIDEO_RGB_CHANNELS;
+  memcpy(dst_rgb, resized, dst_bytes);
+  free(resized);
+  return 1;
+}
+
+int video_decode_mp4_bounded(const void *data, size_t len, int target_fps,
+                             int target_sample_rate,
+                             const VideoDecodeOptions *options,
+                             VideoDecoded *out, const char **error) {
   if (!out) {
     set_error(error, "missing video output buffer");
     return 0;
@@ -901,6 +921,15 @@ int video_decode_mp4(const void *data, size_t len, int target_fps,
     set_error(error, "target audio sample rate is out of range");
     return 0;
   }
+  if (options && (options->max_frames < 0 ||
+                  options->max_frames > VIDEO_MAX_DECODE_FRAMES)) {
+    set_error(error, "maximum video frame count is out of range");
+    return 0;
+  }
+
+  int stop_at_limit = options && options->max_frames > 0;
+  int frame_limit =
+      stop_at_limit ? options->max_frames : VIDEO_MAX_DECODE_FRAMES;
 
   char path[TEMP_PATH_CAP];
   const char *suffix = sniff_media_suffix(data, len, 1);
@@ -921,12 +950,35 @@ int video_decode_mp4(const void *data, size_t len, int target_fps,
   }
   AVAssetTrack *v_track = v_tracks[0];
   CGSize nat = v_track.naturalSize;
-  int width = (int)llround(fabs(nat.width));
-  int height = (int)llround(fabs(nat.height));
-  if (width < 1 || height < 1 || width > MAX_VIDEO_DIM ||
-      height > MAX_VIDEO_DIM) {
+  int src_w = (int)llround(fabs(nat.width));
+  int src_h = (int)llround(fabs(nat.height));
+  if (src_w < 1 || src_h < 1 || src_w > MAX_VIDEO_DIM ||
+      src_h > MAX_VIDEO_DIM) {
     [v_tracks release];
     set_error(error, "video dimensions are out of range");
+    goto done;
+  }
+
+  int dst_w = src_w, dst_h = src_h;
+  if (options && options->configure) {
+    const char *cfg_err = NULL;
+    if (!options->configure(src_w, src_h, frame_limit, &dst_w, &dst_h,
+                            options->configure_ctx, &cfg_err)) {
+      [v_tracks release];
+      set_error(error, cfg_err ? cfg_err : "video decode refused");
+      goto done;
+    }
+    if (dst_w < 1 || dst_h < 1 || dst_w > MAX_VIDEO_DIM ||
+        dst_h > MAX_VIDEO_DIM) {
+      [v_tracks release];
+      set_error(error, "target video dimensions are out of range");
+      goto done;
+    }
+  }
+  int need_resize = dst_w != src_w || dst_h != src_h;
+  if (need_resize && (!options || !options->resize_rgb)) {
+    [v_tracks release];
+    set_error(error, "missing video frame resizer");
     goto done;
   }
 
@@ -940,8 +992,8 @@ int video_decode_mp4(const void *data, size_t len, int target_fps,
   }
   NSDictionary *v_settings = @{
     (NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
-    (NSString *)kCVPixelBufferWidthKey : @(width),
-    (NSString *)kCVPixelBufferHeightKey : @(height),
+    (NSString *)kCVPixelBufferWidthKey : @(src_w),
+    (NSString *)kCVPixelBufferHeightKey : @(src_h),
   };
   AVAssetReaderTrackOutput *v_out =
       [[AVAssetReaderTrackOutput alloc] initWithTrack:v_track
@@ -956,14 +1008,19 @@ int video_decode_mp4(const void *data, size_t len, int target_fps,
     goto done;
   }
 
-  size_t frame_bytes = (size_t)width * (size_t)height * VIDEO_RGB_CHANNELS;
-  int cap = target_fps;
+  size_t src_frame_bytes = (size_t)src_w * (size_t)src_h * VIDEO_RGB_CHANNELS;
+  size_t dst_frame_bytes = (size_t)dst_w * (size_t)dst_h * VIDEO_RGB_CHANNELS;
+  int cap = target_fps < frame_limit ? target_fps : frame_limit;
   int count = 0;
-  uint8_t *frames = malloc((size_t)cap * frame_bytes);
-  uint8_t *prev = malloc(frame_bytes);
-  if (!frames || !prev) {
+  uint8_t *frames = malloc((size_t)cap * dst_frame_bytes);
+  uint8_t *prev = malloc(dst_frame_bytes);
+  uint8_t *curr = need_resize ? malloc(dst_frame_bytes) : NULL;
+  uint8_t *src_scratch = need_resize ? malloc(src_frame_bytes) : NULL;
+  if (!frames || !prev || (need_resize && (!curr || !src_scratch))) {
     free(frames);
     free(prev);
+    free(curr);
+    free(src_scratch);
     [reader cancelReading];
     [v_out release];
     [reader release];
@@ -971,10 +1028,13 @@ int video_decode_mp4(const void *data, size_t len, int target_fps,
     goto done;
   }
 
+  VideoResizeRgbFn resize_fn = options ? options->resize_rgb : NULL;
   int have_prev = 0;
   double prev_pts = 0.0;
   double first_pts = 0.0;
   int overflow = 0;
+  int reached_limit = 0;
+  int resize_failed = 0;
   CMSampleBufferRef sb = NULL;
   while ((sb = [v_out copyNextSampleBuffer]) != NULL) {
     CVImageBufferRef img = CMSampleBufferGetImageBuffer(sb);
@@ -984,26 +1044,37 @@ int video_decode_mp4(const void *data, size_t len, int target_fps,
       if (!have_prev) {
         first_pts = pts;
         prev_pts = 0.0;
-        copy_bgra_to_rgb(img, prev, width, height);
-        have_prev = 1;
-        memcpy(frames, prev, frame_bytes);
-        count = 1;
+        if (!decode_frame_resized(img, src_scratch, prev, src_w, src_h, dst_w,
+                                  dst_h, resize_fn)) {
+          resize_failed = 1;
+        } else {
+          have_prev = 1;
+          memcpy(frames, prev, dst_frame_bytes);
+          count = 1;
+          if (stop_at_limit && count >= frame_limit) reached_limit = 1;
+        }
       } else {
         double rel = pts - first_pts;
         if (rel < prev_pts) rel = prev_pts;
+        int have_curr = 0;
         while ((double)count / (double)target_fps <=
                rel + HALF_STEP / target_fps) {
-          if (count >= VIDEO_MAX_DECODE_FRAMES) {
-            overflow = 1;
+          if (count >= frame_limit) {
+            if (stop_at_limit)
+              reached_limit = 1;
+            else
+              overflow = 1;
             break;
           }
           if (count >= cap) {
             int next = cap * 2;
-            if (next > VIDEO_MAX_DECODE_FRAMES) next = VIDEO_MAX_DECODE_FRAMES;
-            uint8_t *nf = realloc(frames, (size_t)next * frame_bytes);
+            if (next > frame_limit) next = frame_limit;
+            uint8_t *nf = realloc(frames, (size_t)next * dst_frame_bytes);
             if (!nf) {
               free(frames);
               free(prev);
+              free(curr);
+              free(src_scratch);
               CFRelease(sb);
               [reader cancelReading];
               [v_out release];
@@ -1015,26 +1086,64 @@ int video_decode_mp4(const void *data, size_t len, int target_fps,
             cap = next;
           }
           double target_t = (double)count / (double)target_fps;
-          if (fabs(target_t - prev_pts) < fabs(rel - target_t))
-            memcpy(frames + (size_t)count * frame_bytes, prev, frame_bytes);
-          else
-            copy_bgra_to_rgb(img, frames + (size_t)count * frame_bytes, width,
-                             height);
+          if (fabs(target_t - prev_pts) < fabs(rel - target_t)) {
+            memcpy(frames + (size_t)count * dst_frame_bytes, prev,
+                   dst_frame_bytes);
+          } else if (need_resize) {
+            if (!have_curr) {
+              if (!decode_frame_resized(img, src_scratch, curr, src_w, src_h,
+                                        dst_w, dst_h, resize_fn)) {
+                resize_failed = 1;
+                break;
+              }
+              have_curr = 1;
+            }
+            memcpy(frames + (size_t)count * dst_frame_bytes, curr,
+                   dst_frame_bytes);
+          } else {
+            copy_bgra_to_rgb(img, frames + (size_t)count * dst_frame_bytes,
+                             src_w, src_h);
+          }
           count++;
+          if (stop_at_limit && count >= frame_limit) {
+            reached_limit = 1;
+            break;
+          }
         }
-        copy_bgra_to_rgb(img, prev, width, height);
-        prev_pts = rel;
+        if (!overflow && !reached_limit && !resize_failed) {
+          if (need_resize) {
+            if (have_curr) {
+              uint8_t *tmp = prev;
+              prev = curr;
+              curr = tmp;
+            } else if (!decode_frame_resized(img, src_scratch, prev, src_w,
+                                             src_h, dst_w, dst_h, resize_fn)) {
+              resize_failed = 1;
+            }
+          } else {
+            copy_bgra_to_rgb(img, prev, src_w, src_h);
+          }
+          prev_pts = rel;
+        }
       }
     }
     CFRelease(sb);
-    if (overflow) break;
+    if (overflow || reached_limit || resize_failed) break;
   }
 
+  if (overflow || reached_limit || resize_failed) [reader cancelReading];
   AVAssetReaderStatus status = reader.status;
   [v_out release];
   [reader release];
+  free(src_scratch);
+  free(curr);
   free(prev);
 
+  if (resize_failed) {
+    free(frames);
+    set_error(error, "video buffer allocation failed");
+    goto done;
+  }
   if (overflow) {
     free(frames);
     set_error(error, "video clip exceeds maximum supported frame count");
@@ -1048,8 +1157,8 @@ int video_decode_mp4(const void *data, size_t len, int target_fps,
 
   out->rgb = frames;
   out->frame_count = count;
-  out->width = width;
-  out->height = height;
+  out->width = dst_w;
+  out->height = dst_h;
 
   if (target_sample_rate > 0) {
     NSArray<AVAssetTrack *> *a_tracks = load_tracks(asset, AVMediaTypeAudio);
@@ -1077,6 +1186,13 @@ done:
   objc_autoreleasePoolPop(pool);
   unlink(path);
   return ok;
+}
+
+int video_decode_mp4(const void *data, size_t len, int target_fps,
+                     int target_sample_rate, VideoDecoded *out,
+                     const char **error) {
+  return video_decode_mp4_bounded(data, len, target_fps, target_sample_rate,
+                                  NULL, out, error);
 }
 
 // Decodes an encoded audio clip into FP32 PCM with the requested channel count
