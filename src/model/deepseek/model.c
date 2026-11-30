@@ -2125,8 +2125,12 @@ static void attention(GpuCommandBuffer *c, const Batch *b, int l) {
            m, &QRQ, 0, QRANK, 1);
   if (y->index_source)
     linear(c, &y->i_wproj, m, &X, 0, DIM, &IW, 0, IDX_HEADS, 1);
-  if (nrows) {  // each row with its own sequence's state
+  if (nrows > 1) {  // each row with its own sequence's state
     attend_multi_states(c, l, m, b->row);
+  } else if (nrows == 1) {
+    if (row_state[0] != bound) bind(row_state[0]);
+    attend_rows(c, l, 1, row_pos[0], 0, b->row);
+    if (active && active != bound) bind(active);
   } else {
     attend_rows(c, l, m, b->pos, 0, b->row);
   }

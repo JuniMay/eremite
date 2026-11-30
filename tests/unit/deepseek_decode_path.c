@@ -18,6 +18,7 @@ static uint64_t fixture_cmd_seq, fixture_sig_seq;
 static int fixture_commits, fixture_age_calls, fixture_commits_at_age;
 static int fixture_slot_count, fixture_mapped_count, fixture_layers_reachable;
 static int fixture_reachable_calls;
+static int fixture_kernel_hits[16];
 static ExpertStoreCounts fixture_es_counts;
 static Buf fixture_dummy_buf, fixture_bias_buf;
 
@@ -59,9 +60,12 @@ static void fixture_commit(GpuCommandBuffer *c) {
   c->buffer = NULL;
 }
 
-// Stands in for gpu_select_kernel.
+// Stands in for gpu_select_kernel and counts dispatches per tracked kernel ID.
 static void fixture_select_kernel(GpuCommandBuffer *c, int k) {
-  (void)c, (void)k;
+  (void)c;
+  if (k > 0 &&
+      k < (int)(sizeof fixture_kernel_hits / sizeof *fixture_kernel_hits))
+    fixture_kernel_hits[k]++;
 }
 
 // Stands in for gpu_bind_buffer.
@@ -525,6 +529,50 @@ int main(void) {
         "all-resident step ages the cache before the zero-sync fast check");
   check(fixture_commits == 3,
         "all-resident step uses the 3-commit zero-sync path");
+
+  // Single-row server decoding (nrows == 1) must use direct single-row
+  // attention kernels instead of batched descriptor-based kernels; nrows > 1
+  // must keep using the batched kernels.
+  K_kv_window = 1;
+  K_kv_window_batch = 2;
+  K_attend_scores = 3;
+  K_attend_scores_batch = 4;
+  K_attn_out = 5;
+  K_attn_out_batch = 6;
+  State s0 = {0}, s1 = {0};
+  row_state[0] = &s0;
+  row_state[1] = &s1;
+  row_pos[0] = 4;
+  row_pos[1] = 7;
+
+  memset(fixture_kernel_hits, 0, sizeof fixture_kernel_hits);
+  nrows = 1;
+  attention(&cmd, &(Batch){1, 4, 0}, 0);
+  nrows = 0;
+  check(fixture_kernel_hits[K_kv_window] == 1 &&
+            fixture_kernel_hits[K_kv_window_batch] == 0,
+        "nrows == 1 uses direct kv_window instead of kv_window_batch");
+  check(fixture_kernel_hits[K_attend_scores] == 1 &&
+            fixture_kernel_hits[K_attend_scores_batch] == 0,
+        "nrows == 1 uses direct attend_scores instead of attend_scores_batch");
+  check(fixture_kernel_hits[K_attn_out] == 1 &&
+            fixture_kernel_hits[K_attn_out_batch] == 0,
+        "nrows == 1 uses direct attn_out instead of attn_out_batch");
+  check(bound == active, "nrows == 1 restores active state binding");
+
+  memset(fixture_kernel_hits, 0, sizeof fixture_kernel_hits);
+  nrows = 2;
+  attention(&cmd, &(Batch){2, 4, 0}, 0);
+  nrows = 0;
+  check(fixture_kernel_hits[K_kv_window_batch] == 1 &&
+            fixture_kernel_hits[K_kv_window] == 0,
+        "nrows == 2 uses kv_window_batch");
+  check(fixture_kernel_hits[K_attend_scores_batch] == 1 &&
+            fixture_kernel_hits[K_attend_scores] == 0,
+        "nrows == 2 uses attend_scores_batch");
+  check(fixture_kernel_hits[K_attn_out_batch] == 1 &&
+            fixture_kernel_hits[K_attn_out] == 0,
+        "nrows == 2 uses attn_out_batch");
 
   cleanup_fixture();
   check(fixture_live_bytes == 0, "all fixture allocations are released");
