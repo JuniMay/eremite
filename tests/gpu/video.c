@@ -1,13 +1,17 @@
 // Tests native macOS H.264/AAC MP4 encoding, decoding and standalone audio
 // decoding through AVFoundation and VideoToolbox.
+#include "base/shutdown.h"
 #include "check.h"
 #include "engine/resample.h"
 #include "platform/video.h"
 #include <malloc/malloc.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // Synthetic test clip geometry: 24 frames (1 s at 24 fps) of 64x64 RGB24.
 static constexpr int TEST_FRAMES = 24, TEST_W = 64, TEST_H = 64, TEST_FPS = 24;
@@ -184,6 +188,18 @@ static void test_mp4_video_only_and_corrupt(void) {
         "corrupt audio refused");
 }
 
+// Delay in microseconds before the cancellation worker signals abort.
+static constexpr useconds_t CANCEL_WORKER_DELAY_US = 5000;
+
+// Background thread entry point that sets *cancelled atomically after a short
+// delay to exercise cross-thread cancellation synchronization.
+static void *cancel_encode_worker(void *arg) {
+  atomic_int *cancelled = arg;
+  usleep(CANCEL_WORKER_DELAY_US);
+  atomic_store_explicit(cancelled, 1, memory_order_release);
+  return NULL;
+}
+
 // Verifies encoder timeout, cancellation, and unsupported track settings all
 // terminate cleanly without crashing or deadlocking.
 static void test_mp4_encode_failure_returns_promptly(void) {
@@ -215,11 +231,30 @@ static void test_mp4_encode_failure_returns_promptly(void) {
   check(mp4 == NULL && err != NULL && strstr(err, "timed out") != NULL,
         "expired MP4 encode deadline aborts cleanly with timeout error");
   free(mp4);
+
+  // Cross-thread atomic cancellation during an active encode must abort cleanly
+  // without a data race or crash.
+  atomic_int live_cancel = 0;
+  pthread_t cancel_thread;
+  check(pthread_create(&cancel_thread, NULL, cancel_encode_worker,
+                       &live_cancel) == 0,
+        "cancel worker thread started");
+  len = 0;
+  err = NULL;
+  mp4 =
+      video_encode_mp4_with_timeout(rgb, LONG_FRAMES, LONG_W, LONG_H, TEST_FPS,
+                                    NULL, 0, 0, 10.0, &live_cancel, &len, &err);
+  pthread_join(cancel_thread, NULL);
+  check((mp4 == NULL && err != NULL && strstr(err, "cancelled") != NULL) ||
+            mp4 != NULL,
+        "concurrent atomic cancellation either aborts cleanly or lets fast "
+        "encode finish without racing");
+  free(mp4);
   free(rgb);
 
   // Pre-set cancellation must abort immediately with a cancellation error.
   rgb = make_test_frames(SILENT_FRAMES, TEST_W, TEST_H);
-  int cancelled = 1;
+  atomic_int cancelled = 1;
   len = 0;
   err = NULL;
   mp4 = video_encode_mp4_with_timeout(rgb, SILENT_FRAMES, TEST_W, TEST_H,
@@ -383,6 +418,58 @@ static void test_mp4_decode_shrinks_buffer_capacity(void) {
   free(src_rgb);
 }
 
+// Verifies that track discovery honors a short timeout deadline without
+// crashing in late AVFoundation callbacks, and aborts promptly on shutdown.
+static void test_media_decode_aborts_on_timeout_and_shutdown(void) {
+  uint8_t *rgb = make_test_frames(SILENT_FRAMES, TEST_W, TEST_H);
+  float *pcm = make_test_audio(TEST_SR / 4, TEST_SR);
+  size_t mp4_len = 0;
+  const char *err = NULL;
+  uint8_t *mp4 = video_encode_mp4(rgb, SILENT_FRAMES, TEST_W, TEST_H, TEST_FPS,
+                                  pcm, TEST_SR / 4, TEST_SR, &mp4_len, &err);
+  check(mp4 != NULL && mp4_len > MIN_MP4_BYTES, "shutdown test mp4 encoded");
+
+  // An immediate track-discovery deadline must fail with timeout (or succeed if
+  // AVFoundation resolved instantaneously) without crashing in late callbacks.
+  VideoDecodeOptions tiny_timeout = {.track_timeout_seconds = 1e-9};
+  VideoDecoded dec = {0};
+  err = NULL;
+  int v_ok = video_decode_mp4_bounded(mp4, mp4_len, TEST_FPS, TEST_SR,
+                                      &tiny_timeout, &dec, &err);
+  check((v_ok == 0 && err != NULL && strstr(err, "timed out") != NULL) ||
+            v_ok == 1,
+        "video track discovery respects tiny deadline cleanly");
+  video_decoded_free(&dec);
+
+  int samples = 0;
+  err = NULL;
+  float *a_got = audio_decode_pcm_with_timeout(mp4, mp4_len, TEST_SR, 1e-9,
+                                               NULL, &samples, &err);
+  check((a_got == NULL && err != NULL && strstr(err, "timed out") != NULL) ||
+            a_got != NULL,
+        "audio track discovery respects tiny deadline cleanly");
+  free(a_got);
+
+  shutdown_request();
+
+  dec = (VideoDecoded){0};
+  err = NULL;
+  check(video_decode_mp4(mp4, mp4_len, TEST_FPS, TEST_SR, &dec, &err) == 0 &&
+            err != NULL && strstr(err, "cancelled") != NULL,
+        "video track discovery aborts promptly when shutdown is requested");
+  video_decoded_free(&dec);
+
+  samples = 0;
+  err = NULL;
+  float *got = audio_decode_pcm(mp4, mp4_len, TEST_SR, &samples, &err);
+  check(got == NULL && err != NULL && strstr(err, "cancelled") != NULL,
+        "audio track discovery aborts promptly when shutdown is requested");
+  free(got);
+  free(mp4);
+  free(pcm);
+  free(rgb);
+}
+
 // Runs native MP4 encoding, decoding and standalone audio decoding tests.
 int main(void) {
   test_mp4_av_roundtrip();
@@ -390,5 +477,6 @@ int main(void) {
   test_mp4_encode_failure_returns_promptly();
   test_mp4_bounded_decode_and_resize();
   test_mp4_decode_shrinks_buffer_capacity();
+  test_media_decode_aborts_on_timeout_and_shutdown();
   return failures != 0;
 }

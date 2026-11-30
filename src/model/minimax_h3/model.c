@@ -503,7 +503,8 @@ static int minimax_h3_image_run_idle_work(void) { return 0; }
 // Writes a runtime failure message matching cancellation, shutdown or OOM.
 static void set_runtime_error(ImageResult *out,
                               const MinimaxH3RunHooks *hooks) {
-  if (hooks && hooks->cancelled && *hooks->cancelled)
+  if (hooks && hooks->cancelled &&
+      atomic_load_explicit(hooks->cancelled, memory_order_acquire) != 0)
     write_error(out->error, sizeof out->error, "request cancelled");
   else if (shutdown_requested())
     write_error(out->error, sizeof out->error, "the server is stopping");
@@ -757,7 +758,8 @@ static int send_partial_image(void *context, const float *latents,
 // partial images as they come, and writes the encoded image and stage timings
 // into out.
 static int minimax_h3_image_generate(const ImageRequest *req,
-                                     const PassWait *wait, const int *cancelled,
+                                     const PassWait *wait,
+                                     const atomic_int *cancelled,
                                      ImageResult *out) {
   memset(out, 0, sizeof *out);
   if (!req || !req->prompt) {

@@ -137,6 +137,68 @@ typedef enum {
 
 @end
 
+// Heap-owned Objective-C state shared between load_tracks and AVAsset's async
+// track-loading callback so late callbacks after timeout or cancellation never
+// touch caller stack memory or leak returned track arrays.
+@interface EremiteTrackLoadState : NSObject {
+@public
+  // Protects abandoned and tracks between the caller and AVFoundation.
+  pthread_mutex_t lock;
+  // Set by the caller when the wait ends before the callback completes.
+  int abandoned;
+  // Retained track array returned by AVFoundation, or nil.
+  NSArray<AVAssetTrack *> *tracks;
+  // Signaled once when AVFoundation invokes its completion handler.
+  dispatch_semaphore_t done;
+}
+// Initializes state with its lock and completion semaphore.
+- (instancetype)init;
+@end
+
+@implementation EremiteTrackLoadState
+
+- (instancetype)init {
+  self = [super init];
+  if (!self) return nil;
+  pthread_mutex_init(&lock, NULL);
+  done = dispatch_semaphore_create(0);
+  return self;
+}
+
+- (void)dealloc {
+  [tracks release];
+  if (done) dispatch_release(done);
+  pthread_mutex_destroy(&lock);
+  [super dealloc];
+}
+
+@end
+
+// Process-wide default deadline in seconds for AVFoundation track discovery.
+static _Atomic double default_track_load_timeout_s =
+    VIDEO_TRACK_LOAD_DEFAULT_TIMEOUT_S;
+
+void video_set_track_load_timeout(double timeout_seconds) {
+  if (!isfinite(timeout_seconds) || timeout_seconds <= 0.0) return;
+  atomic_store_explicit(&default_track_load_timeout_s, timeout_seconds,
+                        memory_order_release);
+}
+
+// Resolves a caller track timeout (0 falls back to the configured default).
+static double resolve_track_load_timeout(double timeout_seconds) {
+  if (timeout_seconds > 0.0 && isfinite(timeout_seconds))
+    return timeout_seconds;
+  return atomic_load_explicit(&default_track_load_timeout_s,
+                              memory_order_acquire);
+}
+
+// Returns nonzero when atomic request cancellation or process shutdown is set.
+static int media_stop_requested(const atomic_int *cancelled) {
+  return (cancelled &&
+          atomic_load_explicit(cancelled, memory_order_acquire) != 0) ||
+         shutdown_requested();
+}
+
 // Marks a writer input finished if writer is still writing and signals its
 // completion semaphore at most once. Caller holds state->lock.
 static void finish_encode_track(AVAssetWriter *writer,
@@ -152,10 +214,9 @@ static void finish_encode_track(AVAssetWriter *writer,
 // nonzero, or process shutdown is requested.
 static EncodeWaitResult wait_encode_semaphore(dispatch_semaphore_t sem,
                                               double deadline,
-                                              const int *cancelled) {
+                                              const atomic_int *cancelled) {
   for (;;) {
-    if ((cancelled && *cancelled) || shutdown_requested())
-      return ENCODE_WAIT_CANCELLED;
+    if (media_stop_requested(cancelled)) return ENCODE_WAIT_CANCELLED;
     double left = deadline - now();
     if (left <= 0.0) {
       return dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW) == 0
@@ -278,21 +339,50 @@ static const char *sniff_media_suffix(const void *data, size_t len,
   return is_video ? ".mp4" : ".m4a";
 }
 
-// Synchronously loads asset's tracks of media_type using AVFoundation's async
-// loader. Returns a retained NSArray or nil on failure.
-static NSArray<AVAssetTrack *> *load_tracks(AVAsset *asset,
-                                            AVMediaType media_type) {
-  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-  __block NSArray<AVAssetTrack *> *result = nil;
+// Loads asset's tracks of media_type using AVFoundation's async loader with a
+// bounded deadline and optional atomic cancellation. Returns a retained
+// NSArray on completion, or nil on error, timeout, or cancellation.
+static NSArray<AVAssetTrack *> *
+load_tracks(AVAsset *asset, AVMediaType media_type, double timeout_seconds,
+            const atomic_int *cancelled, EncodeWaitResult *wait_result) {
+  double budget = resolve_track_load_timeout(timeout_seconds);
+  if (media_stop_requested(cancelled)) {
+    if (wait_result) *wait_result = ENCODE_WAIT_CANCELLED;
+    return nil;
+  }
+  EremiteTrackLoadState *state = [[EremiteTrackLoadState alloc] init];
+  if (!state) {
+    if (wait_result) *wait_result = ENCODE_WAIT_TIMEOUT;
+    return nil;
+  }
+  [state retain];
   [asset
       loadTracksWithMediaType:media_type
             completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *err) {
               (void)err;
-              if (tracks) result = [tracks retain];
-              dispatch_semaphore_signal(sem);
+              pthread_mutex_lock(&state->lock);
+              if (!state->abandoned && tracks) state->tracks = [tracks retain];
+              pthread_mutex_unlock(&state->lock);
+              dispatch_semaphore_signal(state->done);
+              [state release];
             }];
-  dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-  dispatch_release(sem);
+  double deadline = now() + budget;
+  EncodeWaitResult res =
+      wait_encode_semaphore(state->done, deadline, cancelled);
+  if (wait_result) *wait_result = res;
+  NSArray<AVAssetTrack *> *result = nil;
+  pthread_mutex_lock(&state->lock);
+  if (res == ENCODE_WAIT_OK) {
+    result = state->tracks;
+    state->tracks = nil;
+  } else {
+    state->abandoned = 1;
+    [state->tracks release];
+    state->tracks = nil;
+  }
+  pthread_mutex_unlock(&state->lock);
+  if (res != ENCODE_WAIT_OK) [asset cancelLoading];
+  [state release];
   return result;
 }
 
@@ -568,14 +658,14 @@ uint8_t *video_encode_mp4_with_timeout(const uint8_t *rgb, int frame_count,
                                        const float *audio_pcm,
                                        int audio_samples, int sample_rate,
                                        double timeout_seconds,
-                                       const int *cancelled, size_t *length,
-                                       const char **error) {
+                                       const atomic_int *cancelled,
+                                       size_t *length, const char **error) {
   if (length) *length = 0;
   if (!isfinite(timeout_seconds) || timeout_seconds <= 0.0) {
     set_error(error, "video encode timeout must be positive");
     return NULL;
   }
-  if ((cancelled && *cancelled) || shutdown_requested()) {
+  if (media_stop_requested(cancelled)) {
     set_error(error, "MP4 encoding cancelled");
     return NULL;
   }
@@ -926,6 +1016,17 @@ int video_decode_mp4_bounded(const void *data, size_t len, int target_fps,
     set_error(error, "maximum video frame count is out of range");
     return 0;
   }
+  if (options && (!isfinite(options->track_timeout_seconds) ||
+                  options->track_timeout_seconds < 0.0)) {
+    set_error(error, "media track timeout is out of range");
+    return 0;
+  }
+  double track_timeout_s = options ? options->track_timeout_seconds : 0.0;
+  const atomic_int *cancelled = options ? options->cancelled : NULL;
+  if (media_stop_requested(cancelled)) {
+    set_error(error, "video decoding cancelled");
+    return 0;
+  }
 
   int stop_at_limit = options && options->max_frames > 0;
   int frame_limit =
@@ -942,7 +1043,16 @@ int video_decode_mp4_bounded(const void *data, size_t len, int target_fps,
   int ok = 0;
   NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
   AVURLAsset *asset = [[AVURLAsset alloc] initWithURL:url options:nil];
-  NSArray<AVAssetTrack *> *v_tracks = load_tracks(asset, AVMediaTypeVideo);
+  EncodeWaitResult v_wait = ENCODE_WAIT_OK;
+  NSArray<AVAssetTrack *> *v_tracks =
+      load_tracks(asset, AVMediaTypeVideo, track_timeout_s, cancelled, &v_wait);
+  if (v_wait != ENCODE_WAIT_OK) {
+    [v_tracks release];
+    set_error(error, v_wait == ENCODE_WAIT_TIMEOUT
+                         ? "timed out inspecting video tracks"
+                         : "video decoding cancelled");
+    goto done;
+  }
   if (!v_tracks || v_tracks.count == 0) {
     [v_tracks release];
     set_error(error, "file contains no video track");
@@ -1170,7 +1280,17 @@ int video_decode_mp4_bounded(const void *data, size_t len, int target_fps,
   out->height = dst_h;
 
   if (target_sample_rate > 0) {
-    NSArray<AVAssetTrack *> *a_tracks = load_tracks(asset, AVMediaTypeAudio);
+    EncodeWaitResult a_wait = ENCODE_WAIT_OK;
+    NSArray<AVAssetTrack *> *a_tracks = load_tracks(
+        asset, AVMediaTypeAudio, track_timeout_s, cancelled, &a_wait);
+    if (a_wait != ENCODE_WAIT_OK) {
+      [a_tracks release];
+      video_decoded_free(out);
+      set_error(error, a_wait == ENCODE_WAIT_TIMEOUT
+                           ? "timed out inspecting audio tracks"
+                           : "video decoding cancelled");
+      goto done;
+    }
     if (a_tracks && a_tracks.count > 0) {
       int a_samples = 0;
       float *pcm = read_audio_track(
@@ -1204,12 +1324,14 @@ int video_decode_mp4(const void *data, size_t len, int target_fps,
                                   NULL, out, error);
 }
 
-// Decodes an encoded audio clip into FP32 PCM with the requested channel count
-// and duration limit in seconds.
+// Decodes an encoded audio clip into FP32 PCM with the requested channel count,
+// duration limit in seconds, track discovery timeout, and optional
+// cancellation.
 static float *decode_audio_pcm_common(const void *data, size_t len,
                                       int target_sample_rate, int channels,
-                                      int max_seconds, int *out_samples,
-                                      const char **error) {
+                                      int max_seconds, double timeout_seconds,
+                                      const atomic_int *cancelled,
+                                      int *out_samples, const char **error) {
   if (out_samples) *out_samples = 0;
   if (!data || len == 0) {
     set_error(error, "audio data is empty");
@@ -1224,6 +1346,14 @@ static float *decode_audio_pcm_common(const void *data, size_t len,
     set_error(error, "maximum audio duration is out of range");
     return NULL;
   }
+  if (!isfinite(timeout_seconds) || timeout_seconds < 0.0) {
+    set_error(error, "media track timeout is out of range");
+    return NULL;
+  }
+  if (media_stop_requested(cancelled)) {
+    set_error(error, "audio decoding cancelled");
+    return NULL;
+  }
 
   char path[TEMP_PATH_CAP];
   const char *suffix = sniff_media_suffix(data, len, 0);
@@ -1236,8 +1366,14 @@ static float *decode_audio_pcm_common(const void *data, size_t len,
   float *pcm = NULL;
   NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
   AVURLAsset *asset = [[AVURLAsset alloc] initWithURL:url options:nil];
-  NSArray<AVAssetTrack *> *a_tracks = load_tracks(asset, AVMediaTypeAudio);
-  if (!a_tracks || a_tracks.count == 0) {
+  EncodeWaitResult a_wait = ENCODE_WAIT_OK;
+  NSArray<AVAssetTrack *> *a_tracks =
+      load_tracks(asset, AVMediaTypeAudio, timeout_seconds, cancelled, &a_wait);
+  if (a_wait != ENCODE_WAIT_OK) {
+    set_error(error, a_wait == ENCODE_WAIT_TIMEOUT
+                         ? "timed out inspecting audio tracks"
+                         : "audio decoding cancelled");
+  } else if (!a_tracks || a_tracks.count == 0) {
     set_error(error, "file contains no audio track");
   } else {
     int samples = 0;
@@ -1256,13 +1392,24 @@ float *audio_decode_pcm(const void *data, size_t len, int target_sample_rate,
                         int *out_samples, const char **error) {
   return decode_audio_pcm_common(
       data, len, target_sample_rate, VIDEO_AUDIO_CHANNELS,
-      VIDEO_MAX_DECODE_AUDIO_SECONDS, out_samples, error);
+      VIDEO_MAX_DECODE_AUDIO_SECONDS, 0.0, NULL, out_samples, error);
+}
+
+float *audio_decode_pcm_with_timeout(const void *data, size_t len,
+                                     int target_sample_rate,
+                                     double timeout_seconds,
+                                     const atomic_int *cancelled,
+                                     int *out_samples, const char **error) {
+  return decode_audio_pcm_common(
+      data, len, target_sample_rate, VIDEO_AUDIO_CHANNELS,
+      VIDEO_MAX_DECODE_AUDIO_SECONDS, timeout_seconds, cancelled, out_samples,
+      error);
 }
 
 float *audio_decode_pcm_mono(const void *data, size_t len,
                              int target_sample_rate, int max_seconds,
                              int *out_samples, const char **error) {
   return decode_audio_pcm_common(data, len, target_sample_rate,
-                                 MONO_AUDIO_CHANNELS, max_seconds, out_samples,
-                                 error);
+                                 MONO_AUDIO_CHANNELS, max_seconds, 0.0, NULL,
+                                 out_samples, error);
 }

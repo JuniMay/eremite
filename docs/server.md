@@ -28,6 +28,7 @@ in its object:
 | `max_waiting_requests` | the most requests that wait for one model; another gets HTTP 429 | 16 |
 | `gpu_timeout` | seconds that a wait for the GPU may last before the server ends | 60 |
 | `video_encode_timeout` | seconds that MP4 video encoding may wait before timing out | 120 |
+| `media_track_timeout` | seconds that audio or video track discovery may wait before timing out | 30 |
 | `progress_log` | seconds between a decoding request's progress lines in the log; 0: none | 10 |
 | `http_timeout` | seconds that a request's head, each part of its body and a stalled write may take | 60 |
 | `keepalive` | seconds between the comment lines of a streamed response that waits for its first token | 15 |

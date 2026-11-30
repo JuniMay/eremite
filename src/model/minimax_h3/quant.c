@@ -187,7 +187,8 @@ static void gpu_wait_block(void *context) {
 
 int minimax_h3_should_stop(const MinimaxH3RunHooks *hooks) {
   return shutdown_requested() ||
-         (hooks && hooks->cancelled && *hooks->cancelled);
+         (hooks && hooks->cancelled &&
+          atomic_load_explicit(hooks->cancelled, memory_order_acquire) != 0);
 }
 
 int minimax_h3_hooks_contended(const MinimaxH3RunHooks *hooks) {

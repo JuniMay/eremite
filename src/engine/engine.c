@@ -20,6 +20,7 @@
 #include "platform/memory_policy.h"
 #include "platform/system_memory.h"
 #include "platform/threads.h"
+#include "platform/video.h"
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -148,6 +149,7 @@ int eremite_init(const eremite_process *p) {
     return -1;
   const double settings[] = {p->gpu_timeout_seconds,
                              p->video_encode_timeout_seconds,
+                             p->media_track_timeout_seconds,
                              p->freed_memory_delay_seconds,
                              p->available_memory_reading_interval_seconds,
                              p->available_memory_reading_max_age_seconds,
@@ -178,6 +180,8 @@ int eremite_init(const eremite_process *p) {
           .gpu_memory_limit_margin_gib = p->gpu_memory_limit_margin_gb});
   memory_set_policy(memory, memory_policy);
   proc = *p;
+  if (proc.media_track_timeout_seconds > 0)
+    video_set_track_load_timeout(proc.media_track_timeout_seconds);
   die_hook = p->on_die;
   log_hook = p->on_log;
   threads_set_priority(
@@ -561,7 +565,8 @@ int eremite_image_fit_size(const eremite_model *m, int width, int height,
 // Converts an eremite_image_request and runs the image model's generation pass.
 static int run_image_generation(eremite_model *m,
                                 const eremite_image_request *request,
-                                const PassWait *wait, const int *cancelled,
+                                const PassWait *wait,
+                                const atomic_int *cancelled,
                                 eremite_image_result *out) {
   if (!m->ops->generate_image) die("%s: not an image model", m->dir);
   static_assert(sizeof(eremite_image_input) == sizeof(ImageInput),
@@ -651,7 +656,8 @@ int eremite_video_model_limits(const eremite_model *m,
 // Converts an eremite_video_request and runs the video model's generation pass.
 static int run_video_generation(eremite_model *m,
                                 const eremite_video_request *request,
-                                const PassWait *wait, const int *cancelled,
+                                const PassWait *wait,
+                                const atomic_int *cancelled,
                                 eremite_video_result *out) {
   if (!m->ops->generate_video) die("%s: not a video model", m->dir);
   static_assert(sizeof(eremite_video_media_input) == sizeof(VideoMediaInput),
@@ -942,7 +948,9 @@ struct eremite_stream {
   // A video call's request and result.
   eremite_video_request video_request;
   eremite_video_result video_result;
-  int cancelled;
+  // Atomic cooperative cancellation flag read by GPU loops and background media
+  // workers.
+  atomic_int cancelled;
   // its results
   const float *logits;
   eremite_snapshot *captured;
@@ -1411,7 +1419,7 @@ void eremite_stream_generate_image(eremite_stream *x,
   if (!x->m->ops->generate_image) die("%s: not an image model", x->m->dir);
   eremite_image_result_free(&x->image_result);
   x->image_request = *request;
-  x->cancelled = 0;
+  atomic_store_explicit(&x->cancelled, 0, memory_order_release);
   post_call(x, STREAM_IMAGE);
 }
 
@@ -1420,12 +1428,12 @@ void eremite_stream_generate_video(eremite_stream *x,
   if (!x->m->ops->generate_video) die("%s: not a video model", x->m->dir);
   eremite_video_result_free(&x->video_result);
   x->video_request = *request;
-  x->cancelled = 0;
+  atomic_store_explicit(&x->cancelled, 0, memory_order_release);
   post_call(x, STREAM_VIDEO);
 }
 
 void eremite_stream_cancel(eremite_stream *x) {
-  if (x) x->cancelled = 1;
+  if (x) atomic_store_explicit(&x->cancelled, 1, memory_order_release);
 }
 
 // What the streams with a call wait for while none can go on (THREAD_*): the

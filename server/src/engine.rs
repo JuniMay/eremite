@@ -13,7 +13,7 @@ use deepseek_recipe::stream::StreamTokenizer;
 
 /// The version of src/eremite.h's interface that these declarations follow
 /// (EREMITE_ABI).
-const ABI: c_int = 18;
+const ABI: c_int = 19;
 
 /// The process's settings and hooks (eremite_process).
 #[repr(C)]
@@ -23,6 +23,7 @@ struct RawProcess {
     reserve_gb: f64,
     gpu_timeout_seconds: f64,
     video_encode_timeout_seconds: f64,
+    media_track_timeout_seconds: f64,
     freed_memory_delay_seconds: f64,
     available_memory_reading_interval_seconds: f64,
     available_memory_reading_max_age_seconds: f64,
@@ -840,6 +841,9 @@ pub struct ProcessSettings {
     /// Seconds that MP4 video encoding may wait before timing out; 0 uses the
     /// engine default (120 s).
     pub video_encode_timeout_seconds: f64,
+    /// Seconds that audio or video track discovery may wait before timing out;
+    /// 0 uses the engine default (30 s).
+    pub media_track_timeout_seconds: f64,
 }
 
 /// Installs the log (on_log receives its lines, with their time, under the
@@ -860,6 +864,7 @@ pub fn init(
         reserve_gb: settings.reserve_gb,
         gpu_timeout_seconds: settings.gpu_timeout_seconds,
         video_encode_timeout_seconds: settings.video_encode_timeout_seconds,
+        media_track_timeout_seconds: settings.media_track_timeout_seconds,
         freed_memory_delay_seconds: 0.0,
         available_memory_reading_interval_seconds: 0.0,
         available_memory_reading_max_age_seconds: 0.0,
