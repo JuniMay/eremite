@@ -518,69 +518,79 @@ mod tests {
 
     #[test]
     fn invalid_json_terminates_process() {
-        // SAFETY: Short-lived child process verifies fatal `die` exit status on invalid JSON.
-        unsafe {
-            let pid = libc::fork();
-            if pid == 0 {
-                libc::close(2);
-                let mut bad = CString::new("{\"layers\": ").unwrap().into_bytes_with_nul();
+        const ENV_KEY: &str = "EREMITE_TEST_INVALID_JSON";
+        if std::env::var_os(ENV_KEY).is_some() {
+            let mut bad = CString::new("{\"layers\": ").unwrap().into_bytes_with_nul();
+            // SAFETY: Valid NUL-terminated malformed JSON expected to call `die`.
+            unsafe {
                 let _ = json_parse(bad.as_mut_ptr().cast::<c_char>());
-                libc::_exit(0);
             }
-            assert!(pid > 0);
-            let mut status: c_int = 0;
-            assert_eq!(libc::waitpid(pid, &raw mut status, 0), pid);
-            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 1);
+            return;
         }
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .args(["--exact", "base::tests::invalid_json_terminates_process"])
+            .env(ENV_KEY, "1")
+            .output()
+            .expect("spawn child test");
+        assert_eq!(output.status.code(), Some(1));
     }
 
     #[test]
     fn shutdown_signal_sets_flag_counts_and_runs_hook_off_thread() {
         use std::sync::{Condvar, Mutex};
-        static HOOK_STATE: Mutex<(u32, Option<std::thread::ThreadId>)> = Mutex::new((0, None));
-        static HOOK_CV: Condvar = Condvar::new();
+        const ENV_KEY: &str = "EREMITE_TEST_SHUTDOWN_SIG";
+        if let Ok(sig_name) = std::env::var(ENV_KEY) {
+            static HOOK_STATE: Mutex<(u32, Option<std::thread::ThreadId>)> = Mutex::new((0, None));
+            static HOOK_CV: Condvar = Condvar::new();
 
-        extern "C" fn record_hook() {
-            let mut st = HOOK_STATE.lock().unwrap();
-            st.0 += 1;
-            st.1 = Some(std::thread::current().id());
-            HOOK_CV.notify_all();
-        }
-
-        for sig in [libc::SIGINT, libc::SIGTERM] {
-            // SAFETY: Child process isolates global signal state per signal tested.
-            unsafe {
-                let pid = libc::fork();
-                if pid == 0 {
-                    let main_tid = std::thread::current().id();
-                    shutdown_watch(Some(record_hook));
-                    assert_eq!(shutdown_requested(), 0);
-                    assert_eq!(libc::raise(sig), 0);
-                    assert_eq!(shutdown_requested(), 1);
-                    {
-                        let mut st = HOOK_STATE.lock().unwrap();
-                        while st.0 < 1 {
-                            st = HOOK_CV.wait(st).unwrap();
-                        }
-                        assert_ne!(st.1, Some(main_tid));
-                    }
-                    shutdown_watch(None);
-                    assert_eq!(shutdown_requested(), 1);
-                    shutdown_request();
-                    assert_eq!(shutdown_requests(), 2);
-                    {
-                        let mut st = HOOK_STATE.lock().unwrap();
-                        while st.0 < 2 {
-                            st = HOOK_CV.wait(st).unwrap();
-                        }
-                    }
-                    libc::_exit(0);
-                }
-                assert!(pid > 0);
-                let mut status: c_int = 0;
-                assert_eq!(libc::waitpid(pid, &raw mut status, 0), pid);
-                assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+            extern "C" fn record_hook() {
+                let mut st = HOOK_STATE.lock().unwrap();
+                st.0 += 1;
+                st.1 = Some(std::thread::current().id());
+                HOOK_CV.notify_all();
             }
+
+            let sig = match sig_name.as_str() {
+                "SIGINT" => libc::SIGINT,
+                "SIGTERM" => libc::SIGTERM,
+                other => panic!("unexpected signal: {other}"),
+            };
+            let main_tid = std::thread::current().id();
+            shutdown_watch(Some(record_hook));
+            assert_eq!(shutdown_requested(), 0);
+            // SAFETY: Self-signal inside isolated re-exec child process.
+            assert_eq!(unsafe { libc::raise(sig) }, 0);
+            assert_eq!(shutdown_requested(), 1);
+            {
+                let mut st = HOOK_STATE.lock().unwrap();
+                while st.0 < 1 {
+                    st = HOOK_CV.wait(st).unwrap();
+                }
+                assert_ne!(st.1, Some(main_tid));
+            }
+            shutdown_watch(None);
+            assert_eq!(shutdown_requested(), 1);
+            shutdown_request();
+            assert_eq!(shutdown_requests(), 2);
+            let mut st = HOOK_STATE.lock().unwrap();
+            while st.0 < 2 {
+                st = HOOK_CV.wait(st).unwrap();
+            }
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test binary");
+        for sig_name in ["SIGINT", "SIGTERM"] {
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "base::tests::shutdown_signal_sets_flag_counts_and_runs_hook_off_thread",
+                    "--test-threads=1",
+                ])
+                .env(ENV_KEY, sig_name)
+                .output()
+                .expect("spawn signal child test");
+            assert!(output.status.success(), "{sig_name} failed: {output:?}");
         }
     }
 }

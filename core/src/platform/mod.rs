@@ -1,12 +1,12 @@
-//! Platform-specific runtime modules for Apple silicon / macOS.
-//!
-//! All raw OS syscalls (Mach VM statistics, `IOKit`, `sysctl`, `mmap`/`munmap`,
-//! Grand Central Dispatch memory-pressure sources, and arm64 cooperative stack
-//! switching) live here behind narrow, typed Rust interfaces.
+//! Platform adapters for macOS and `aarch64` execution.
 
-/// Cooperative arm64 stack switching for interleaved forward passes.
+/// Cooperative `aarch64` stack context switching.
 pub mod context;
-/// Layered platform memory policy and macOS incompressible guard pool.
+/// Image decoding and encoding via ImageIO, CoreGraphics, libjpeg-turbo, and libwebp.
+pub mod image;
+/// macOS unified-memory file-cache floor and releasable incompressible guard pool.
 pub mod memory_policy;
-/// Kernel VM counter, swap, pressure, process footprint, and GPU driver queries.
+/// macOS kernel page counters, pressure levels, footprint, and GPU driver queries.
 pub mod system_memory;
+/// Background task dispatch, parallel loops, task groups, and one-shot events.
+pub mod threads;

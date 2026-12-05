@@ -9,13 +9,22 @@
 pub mod base;
 /// Strongly typed byte counts, row counts, draft ceilings, and token indices.
 pub mod bytes;
+/// Safe Rust wrappers over the Metal 4.1 Objective-C shim.
+#[cfg(feature = "engine")]
+pub mod gpu;
+/// Embedded Metal 4.1 shader library concatenated in deterministic order.
+#[cfg(feature = "engine")]
+pub mod kernels;
 /// Memory accounting, admission control, eviction, and owned host allocations.
 #[cfg(feature = "engine")]
 pub mod memory;
-/// Platform-specific context switching, kernel counters, and macOS guard pool.
+/// Platform-specific context switching, image codecs, kernel counters, guard pool, and threads.
 #[cfg(feature = "engine")]
 pub mod platform;
 /// Trait-based model contracts, typestate handles, and RAII proof tokens.
 pub mod traits;
+/// Safe Rust wrappers over the AVFoundation video and audio shim.
+#[cfg(feature = "engine")]
+pub mod video;
 /// Shared status-reading and history-sampling models for the TUI and app.
 pub mod view;

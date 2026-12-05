@@ -1,0 +1,477 @@
+//! Safe Rust wrappers around the thin Metal 4.1 Objective-C shim (`core/objc/metal.m`).
+//!
+//! [`ClaimedGpuBuf`] has a private constructor so callers cannot forge an
+//! uncounted Metal buffer, and frees its buffer on drop (or defers release via
+//! [`ClaimedGpuBuf::mark_to_free`]). Concurrent encoders implement
+//! [`ConcurrentEncoderBackend`] so parallel dispatch groups are enforced to be
+//! strictly balanced via closure-scoped [`ParallelScope`].
+//!
+//! ```compile_fail
+//! use eremite_core::gpu::{Buf, ClaimedGpuBuf};
+//! let _forged = ClaimedGpuBuf { raw: Buf::default() };
+//! ```
+
+use core::ffi::{CStr, c_char, c_double, c_int, c_void};
+use core::ptr;
+
+use crate::bytes::PageAlignedBytes;
+use crate::memory::{MemoryAdmission, MemorySlot};
+use crate::platform::threads::ThreadsEvent;
+use crate::traits::{ConcurrentCommandEncoder, ConcurrentEncoderBackend, ParallelScope};
+
+/// Maximum tracked committing-thread states reported inside [`GpuTimes`].
+pub const GPU_THREAD_STATES: usize = 8;
+
+/// Opaque Metal GPU handle managed by `core/objc/metal.m`.
+#[repr(C)]
+pub struct Gpu {
+    _private: [u8; 0],
+}
+
+/// Opaque GPU event counter managed by `core/objc/metal.m`.
+#[repr(C)]
+pub struct GpuEvent {
+    _private: [u8; 0],
+}
+
+/// Opaque GPU clock-keeper handle managed by `core/objc/metal.m`.
+#[repr(C)]
+pub struct GpuClockKeeper {
+    _private: [u8; 0],
+}
+
+/// Compiled Metal compute pipeline handle returned by [`find_kernel`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct KernelId(c_int);
+
+impl KernelId {
+    /// Returns the raw integer kernel table index.
+    pub const fn raw(self) -> c_int {
+        self.0
+    }
+}
+
+/// ABI-compatible GPU buffer or view descriptor matching `Buf` in `src/gpu/gpu.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Buf {
+    /// Owning GPU handle.
+    pub gpu: *mut Gpu,
+    /// Underlying `id<MTLBuffer>` pointer.
+    pub obj: *mut c_void,
+    /// CPU-visible base pointer of this view.
+    pub ptr: *mut u8,
+    /// Byte length of this view.
+    pub size: usize,
+    /// Byte offset from the start of the underlying Metal buffer.
+    pub off: u32,
+    /// 64-bit GPU virtual address of byte 0 of the underlying Metal buffer.
+    pub address: u64,
+    /// Accounting slot owning this buffer (`null` for unowned views).
+    pub memory: *mut MemorySlot,
+    /// Counted allocation size (`0` for views).
+    pub allocated: usize,
+}
+
+impl Default for Buf {
+    fn default() -> Self {
+        Self {
+            gpu: ptr::null_mut(),
+            obj: ptr::null_mut(),
+            ptr: ptr::null_mut(),
+            size: 0,
+            off: 0,
+            address: 0,
+            memory: ptr::null_mut(),
+            allocated: 0,
+        }
+    }
+}
+
+impl Buf {
+    /// Returns whether this descriptor carries a live Metal buffer object.
+    pub const fn is_valid(&self) -> bool {
+        !self.obj.is_null()
+    }
+
+    /// Returns a zero-cost sub-view starting at `offset` with `len` bytes.
+    pub fn slice(&self, offset: usize, len: usize) -> Option<Self> {
+        let end = offset.checked_add(len)?;
+        if !self.is_valid() || end > self.size {
+            return None;
+        }
+        let off = u32::try_from(usize::try_from(self.off).ok()?.checked_add(offset)?).ok()?;
+        // SAFETY: `offset <= self.size` stays within the single mapped Metal allocation.
+        let ptr_sub = if self.ptr.is_null() {
+            ptr::null_mut()
+        } else {
+            unsafe { self.ptr.add(offset) }
+        };
+        Some(Self {
+            gpu: self.gpu,
+            obj: self.obj,
+            ptr: ptr_sub,
+            size: len,
+            off,
+            address: self.address,
+            memory: self.memory,
+            allocated: 0,
+        })
+    }
+}
+
+/// ABI-compatible command buffer state matching `GpuCommandBuffer`.
+#[repr(C)]
+pub struct GpuCommandBuffer {
+    /// Owning GPU handle.
+    pub gpu: *mut Gpu,
+    /// Active Metal command buffer (`null` after commit).
+    pub buffer: *mut c_void,
+    /// Active compute encoder (`null` after commit).
+    pub encoder: *mut c_void,
+    /// Monotonic command buffer sequence number.
+    pub number: u64,
+    /// Non-zero when begun inside the main queue order.
+    pub in_queue: c_int,
+    /// Non-zero when using a concurrent compute encoder.
+    pub concurrent: c_int,
+    /// Active parallel-group nesting depth.
+    pub parallel_depth: c_int,
+    /// Non-zero when a prior dispatch requires a barrier before the next one.
+    pub needs_barrier: c_int,
+}
+
+/// Residency set summary matching `GpuResidency`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GpuResidency {
+    /// Count of active Metal residency sets.
+    pub sets: u32,
+    /// Count of buffers currently attached to residency sets.
+    pub buffers: u32,
+    /// Total bytes across all residency sets after the next commit.
+    pub bytes: u64,
+    /// Byte size of the largest single residency set.
+    pub largest_set: u64,
+}
+
+/// GPU busy and idle timing breakdown matching `GpuTimes`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuTimes {
+    /// Seconds the GPU ran checked command buffers.
+    pub busy_seconds: c_double,
+    /// Seconds the GPU sat idle between checked command buffers.
+    pub idle_seconds: c_double,
+    /// Seconds spent by the committing thread in each state index.
+    pub thread_seconds: [c_double; GPU_THREAD_STATES],
+    /// GPU idle seconds accumulated while the thread was in each state index.
+    pub idle_by_state: [c_double; GPU_THREAD_STATES],
+}
+
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    /// Opens the default Metal device and compiles `source[..len]` as Metal 4.1.
+    pub fn gpu_new(source: *const c_char, len: usize) -> *mut Gpu;
+    /// Resolves a kernel by NUL-terminated name or terminates on missing symbol.
+    pub fn gpu_find_kernel(gpu: *mut Gpu, name: *const c_char) -> c_int;
+    /// Rounds `size` up to whole hardware pages.
+    pub fn gpu_round_up_to_pages(size: usize) -> usize;
+    /// Allocates a buffer under `Required` admission with wait-for-return retries.
+    pub fn gpu_try_alloc_required(gpu: *mut Gpu, slot: *mut MemorySlot, size: usize) -> Buf;
+    /// Allocates a required buffer or aborts if it does not fit.
+    pub fn gpu_alloc(gpu: *mut Gpu, slot: *mut MemorySlot, size: usize) -> Buf;
+    /// Allocates a buffer under `mode`, returning an empty `Buf` on refusal.
+    pub fn gpu_try_alloc(
+        gpu: *mut Gpu,
+        slot: *mut MemorySlot,
+        size: usize,
+        mode: MemoryAdmission,
+    ) -> Buf;
+    /// Returns Metal's recommended working-set size in bytes.
+    pub fn gpu_recommended_working_set(gpu: *mut Gpu) -> u64;
+    /// Frees `b`, releases its memory claim, and clears `*b`.
+    pub fn gpu_free(b: *mut Buf);
+    /// Defers freeing `b` until all previously begun command buffers complete.
+    pub fn gpu_mark_to_free(b: *mut Buf);
+    /// Marks `b`'s underlying buffer resident (`resident != 0`) or non-resident.
+    pub fn gpu_set_resident(b: *const Buf, resident: c_int);
+    /// Commits pending residency-set updates.
+    pub fn gpu_commit_residency(gpu: *mut Gpu);
+    /// Sets the target maximum byte size per residency set.
+    pub fn gpu_set_residency_set_bytes(gpu: *mut Gpu, bytes: u64);
+    /// Returns current residency-set totals.
+    pub fn gpu_residency(gpu: *mut Gpu) -> GpuResidency;
+    /// Begins an in-order serial command buffer.
+    pub fn gpu_begin(gpu: *mut Gpu) -> GpuCommandBuffer;
+    /// Begins a detached serial command buffer.
+    pub fn gpu_begin_detached(gpu: *mut Gpu) -> GpuCommandBuffer;
+    /// Begins an in-order concurrent command buffer.
+    pub fn gpu_begin_concurrent(gpu: *mut Gpu) -> GpuCommandBuffer;
+    /// Begins a detached concurrent command buffer.
+    pub fn gpu_begin_detached_concurrent(gpu: *mut Gpu) -> GpuCommandBuffer;
+    /// Inserts a memory barrier on a concurrent compute encoder.
+    pub fn gpu_barrier(c: *mut GpuCommandBuffer);
+    /// Opens a parallel dispatch group on a concurrent compute encoder.
+    pub fn gpu_parallel_begin(c: *mut GpuCommandBuffer);
+    /// Closes a parallel dispatch group on a concurrent compute encoder.
+    pub fn gpu_parallel_end(c: *mut GpuCommandBuffer);
+    /// Ends encoding and commits `c`.
+    pub fn gpu_commit(c: *mut GpuCommandBuffer);
+    /// Selects compiled kernel `k`.
+    pub fn gpu_select_kernel(c: *mut GpuCommandBuffer, k: c_int);
+    /// Binds buffer `b` at byte offset `off` to argument index `idx`.
+    pub fn gpu_bind_buffer(c: *mut GpuCommandBuffer, idx: c_int, b: *const Buf, off: usize);
+    /// Copies `n` inline parameter bytes to argument index `idx`.
+    pub fn gpu_copy_bytes(c: *mut GpuCommandBuffer, idx: c_int, p: *const c_void, n: usize);
+    /// Declares device-address read usage of `b`.
+    pub fn gpu_declare_read(c: *mut GpuCommandBuffer, b: *const Buf);
+    /// Dispatches a compute grid of threadgroups.
+    pub fn gpu_run_kernel(
+        c: *mut GpuCommandBuffer,
+        groups_x: u32,
+        groups_y: u32,
+        groups_z: u32,
+        threads_x: u32,
+        threads_y: u32,
+        threads_z: u32,
+    );
+    /// Dispatches an indirect compute grid from `(u32, u32, u32)` at `off` in `indirect`.
+    pub fn gpu_run_kernel_indirect(
+        c: *mut GpuCommandBuffer,
+        indirect: *const Buf,
+        off: usize,
+        threads_x: u32,
+        threads_y: u32,
+        threads_z: u32,
+    );
+    /// Creates a GPU shared event initialized to 0.
+    pub fn gpu_event_new(gpu: *mut Gpu) -> *mut GpuEvent;
+    /// Frees a GPU shared event.
+    pub fn gpu_event_free(event: *mut GpuEvent);
+    /// Encodes a signal increment on `event` and returns the signaled value.
+    pub fn gpu_signal(c: *mut GpuCommandBuffer, event: *mut GpuEvent) -> u64;
+    /// Waits for `event` to reach `value`.
+    pub fn gpu_wait_signal(event: *mut GpuEvent, value: u64);
+    /// Polls whether `event` has reached `value`.
+    pub fn gpu_has_signaled(event: *mut GpuEvent, value: u64) -> c_int;
+    /// Signals `target` once `event` reaches `value`.
+    pub fn gpu_event_notify(event: *mut GpuEvent, value: u64, target: *mut ThreadsEvent);
+    /// Sets the GPU signal wait timeout in seconds.
+    pub fn gpu_set_signal_timeout(gpu: *mut Gpu, seconds: c_double);
+    /// Creates a GPU clock keeper backed by `slot`.
+    pub fn gpu_clock_keeper_new(gpu: *mut Gpu, slot: *mut MemorySlot) -> *mut GpuClockKeeper;
+    /// Schedules a low-overhead clock-keep spin for `seconds`.
+    pub fn gpu_keep_clock_up(keeper: *mut GpuClockKeeper, seconds: c_double);
+    /// Waits for pending clock-keeper spins to finish.
+    pub fn gpu_wait_for_clock_keeper(keeper: *mut GpuClockKeeper);
+    /// Waits for all committed command buffers on `gpu`.
+    pub fn gpu_sync(gpu: *mut Gpu);
+    /// Polls finished command buffers and reclaims eligible deferred buffers.
+    pub fn gpu_check_finished(gpu: *mut Gpu);
+    /// Returns the last committed command buffer number.
+    pub fn gpu_last_committed(gpu: *mut Gpu) -> u64;
+    /// Polls whether command buffer `number` finished.
+    pub fn gpu_has_finished(gpu: *mut Gpu, number: u64) -> c_int;
+    /// Waits until command buffer `number` finishes.
+    pub fn gpu_wait_until_finished(gpu: *mut Gpu, number: u64);
+    /// Signals `target` when command buffer `number` finishes.
+    pub fn gpu_notify_finished(gpu: *mut Gpu, number: u64, target: *mut ThreadsEvent);
+    /// Returns count of uncommitted in-queue command buffers.
+    pub fn gpu_count_uncommitted_in_queue(gpu: *mut Gpu) -> c_int;
+    /// Sets the active thread state index for GPU idle attribution.
+    pub fn gpu_set_thread_state(gpu: *mut Gpu, state: c_int);
+    /// Returns accumulated GPU timing counters.
+    pub fn gpu_times(gpu: *mut Gpu) -> GpuTimes;
+    /// Reclaims deferred buffers, commits residency sets, and drains autorelease pool.
+    pub fn gpu_return_freed_memory(gpu: *mut Gpu);
+}
+
+/// Owned Metal GPU buffer counted in a [`MemorySlot`] and freed on [`Drop`].
+///
+/// The `raw` field is private so callers can obtain a [`ClaimedGpuBuf`] only
+/// through [`ClaimedGpuBuf::try_alloc`], [`ClaimedGpuBuf::try_alloc_required`],
+/// or [`ClaimedGpuBuf::alloc_required`].
+pub struct ClaimedGpuBuf {
+    /// Underlying counted Metal buffer descriptor.
+    raw: Buf,
+}
+
+impl ClaimedGpuBuf {
+    /// Attempts to allocate `size` bytes under `mode`, returning `None` if refused.
+    ///
+    /// # Safety
+    /// `gpu` and `slot` must point to live objects that outlive the returned buffer.
+    pub unsafe fn try_alloc(
+        gpu: *mut Gpu,
+        slot: *mut MemorySlot,
+        size: usize,
+        mode: MemoryAdmission,
+    ) -> Option<Self> {
+        // SAFETY: Caller guarantees `gpu` and `slot` are live.
+        let raw = unsafe { gpu_try_alloc(gpu, slot, size, mode) };
+        if raw.is_valid() {
+            Some(Self { raw })
+        } else {
+            None
+        }
+    }
+
+    /// Attempts to allocate `size` bytes as required memory, waiting while RAM returns.
+    ///
+    /// # Safety
+    /// `gpu` and `slot` must point to live objects that outlive the returned buffer.
+    pub unsafe fn try_alloc_required(
+        gpu: *mut Gpu,
+        slot: *mut MemorySlot,
+        size: usize,
+    ) -> Option<Self> {
+        // SAFETY: Caller guarantees `gpu` and `slot` are live.
+        let raw = unsafe { gpu_try_alloc_required(gpu, slot, size) };
+        if raw.is_valid() {
+            Some(Self { raw })
+        } else {
+            None
+        }
+    }
+
+    /// Allocates `size` page-aligned bytes as required memory or aborts.
+    ///
+    /// # Safety
+    /// `gpu` and `slot` must point to live objects that outlive the returned buffer.
+    pub unsafe fn alloc_aligned_required(
+        gpu: *mut Gpu,
+        slot: *mut MemorySlot,
+        size: PageAlignedBytes,
+    ) -> Self {
+        // SAFETY: Caller guarantees `gpu` and `slot` are live.
+        let raw = unsafe { gpu_alloc(gpu, slot, size.get() as usize) };
+        Self { raw }
+    }
+
+    /// Borrows the underlying raw [`Buf`] descriptor.
+    pub const fn as_buf(&self) -> &Buf {
+        &self.raw
+    }
+
+    /// Returns the CPU-mapped byte slice (`size` bytes).
+    pub fn as_slice(&self) -> &[u8] {
+        if self.raw.ptr.is_null() || self.raw.size == 0 {
+            &[]
+        } else {
+            // SAFETY: Unified-memory Metal buffer stays valid for `&self`.
+            unsafe { core::slice::from_raw_parts(self.raw.ptr, self.raw.size) }
+        }
+    }
+
+    /// Returns the mutable CPU-mapped byte slice (`size` bytes).
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.raw.ptr.is_null() || self.raw.size == 0 {
+            &mut []
+        } else {
+            // SAFETY: Unified-memory Metal buffer stays exclusively owned for `&mut self`.
+            unsafe { core::slice::from_raw_parts_mut(self.raw.ptr, self.raw.size) }
+        }
+    }
+
+    /// Sets whether this buffer belongs to a Metal residency set.
+    pub fn set_resident(&self, resident: bool) {
+        // SAFETY: `self.raw` is a valid live `Buf`.
+        unsafe { gpu_set_resident(&raw const self.raw, c_int::from(resident)) };
+    }
+
+    /// Defers buffer release until all earlier GPU command buffers finish,
+    /// consuming `self` so it cannot be used after marking.
+    pub fn mark_to_free(mut self) {
+        if self.raw.is_valid() {
+            // SAFETY: Transfers ownership to Metal's deferred-free queue and clears `self.raw`.
+            unsafe { gpu_mark_to_free(&raw mut self.raw) };
+        }
+    }
+}
+
+impl Drop for ClaimedGpuBuf {
+    fn drop(&mut self) {
+        if self.raw.is_valid() {
+            // SAFETY: Releases the Metal buffer and its `MemorySlot` claim once.
+            unsafe { gpu_free(&raw mut self.raw) };
+        }
+    }
+}
+
+/// Resolves a named Metal kernel into a typed [`KernelId`].
+///
+/// # Safety
+/// `gpu` must point to a live [`Gpu`] handle.
+pub unsafe fn find_kernel(gpu: *mut Gpu, name: &'static CStr) -> KernelId {
+    // SAFETY: `name` has `'static` lifetime matching `gpu_find_kernel`'s contract.
+    KernelId(unsafe { gpu_find_kernel(gpu, name.as_ptr()) })
+}
+
+/// Adapter backing [`ConcurrentCommandEncoder`] with a live Metal concurrent encoder.
+pub struct MetalConcurrentBackend {
+    /// Active Metal command buffer with `concurrent == 1`.
+    cmd: GpuCommandBuffer,
+}
+
+impl MetalConcurrentBackend {
+    /// Begins an in-queue concurrent Metal command buffer wrapped in [`ConcurrentCommandEncoder`].
+    ///
+    /// # Safety
+    /// `gpu` must point to a live [`Gpu`].
+    pub unsafe fn begin(gpu: *mut Gpu) -> ConcurrentCommandEncoder<Self> {
+        // SAFETY: Caller provides a live `Gpu`.
+        ConcurrentCommandEncoder::new(Self {
+            cmd: unsafe { gpu_begin_concurrent(gpu) },
+        })
+    }
+
+    /// Begins a detached concurrent Metal command buffer wrapped in [`ConcurrentCommandEncoder`].
+    ///
+    /// # Safety
+    /// `gpu` must point to a live [`Gpu`].
+    pub unsafe fn begin_detached(gpu: *mut Gpu) -> ConcurrentCommandEncoder<Self> {
+        // SAFETY: Caller provides a live `Gpu`.
+        ConcurrentCommandEncoder::new(Self {
+            cmd: unsafe { gpu_begin_detached_concurrent(gpu) },
+        })
+    }
+
+    /// Returns the raw [`GpuCommandBuffer`] pointer for kernel dispatch helpers.
+    pub fn raw_mut(&mut self) -> *mut GpuCommandBuffer {
+        &raw mut self.cmd
+    }
+
+    /// Commits the command buffer, consuming `self` so post-commit encoding cannot compile.
+    pub fn commit(mut self) {
+        if !self.cmd.buffer.is_null() {
+            // SAFETY: Valid uncommitted command buffer.
+            unsafe { gpu_commit(&raw mut self.cmd) };
+        }
+    }
+}
+
+impl ConcurrentEncoderBackend for MetalConcurrentBackend {
+    fn parallel_begin(&mut self) {
+        // SAFETY: `self.cmd` is an active concurrent command buffer.
+        unsafe { gpu_parallel_begin(&raw mut self.cmd) };
+    }
+
+    fn parallel_end(&mut self) {
+        // SAFETY: Called strictly paired with `parallel_begin` by `ParallelScope`.
+        unsafe { gpu_parallel_end(&raw mut self.cmd) };
+    }
+
+    fn barrier(&mut self) {
+        // SAFETY: `self.cmd` is an active concurrent command buffer.
+        unsafe { gpu_barrier(&raw mut self.cmd) };
+    }
+}
+
+/// Encodes a typed kernel dispatch inside a [`ParallelScope`].
+pub fn dispatch_in_scope<F>(scope: &mut ParallelScope<'_, MetalConcurrentBackend>, encode: F)
+where
+    F: FnOnce(*mut GpuCommandBuffer),
+{
+    encode(scope.encoder_mut().raw_mut());
+}

@@ -2701,26 +2701,6 @@ mod tests {
         entry
     }
 
-    fn exit_status_in_child(f: impl FnOnce()) -> i32 {
-        // SAFETY: Forks a short-lived test child process with stderr silenced.
-        unsafe {
-            let pid = libc::fork();
-            if pid == 0 {
-                libc::close(2);
-                f();
-                libc::_exit(0);
-            }
-            assert!(pid > 0);
-            let mut status: c_int = 0;
-            assert_eq!(libc::waitpid(pid, &raw mut status, 0), pid);
-            if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status)
-            } else {
-                -1
-            }
-        }
-    }
-
     #[test]
     fn dependents_are_evicted_before_roots_and_pins_hold() {
         let _clock = SimClockGuard::install();
@@ -3146,110 +3126,122 @@ mod tests {
 
     #[test]
     fn fatal_misuse_and_shutdown_stop_checks() {
-        let _guard = CALLBACK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(
-            exit_status_in_child(|| unsafe {
-                let _ = memory_host_alloc(ptr::null_mut(), 60);
-            }),
-            1
-        );
-        assert_eq!(
-            exit_status_in_child(|| unsafe {
-                let mem = memory_new();
-                let mut acc = MemoryAccount::default();
-                memory_account_init(mem, &raw mut acc, c"m".as_ptr(), 0);
-                let mut s1 = MemorySlot::default();
-                let mut s2 = MemorySlot::default();
-                memory_slot_init(
-                    &raw mut s1,
-                    &raw mut acc,
-                    MemoryKind::Model,
-                    ptr::null_mut(),
-                    c"s1".as_ptr(),
-                    None,
-                    ptr::null_mut(),
-                );
-                memory_slot_init(
-                    &raw mut s2,
-                    &raw mut acc,
-                    MemoryKind::Model,
-                    ptr::null_mut(),
-                    c"s2".as_ptr(),
-                    None,
-                    ptr::null_mut(),
-                );
-                memory_host_free(&raw mut s2, memory_host_alloc(&raw mut s1, 60));
-            }),
-            1
-        );
-        assert_eq!(
-            exit_status_in_child(|| unsafe {
-                let mem = memory_new();
-                memory_set_limit(mem, 100);
-                let mut acc = MemoryAccount::default();
-                memory_account_init(mem, &raw mut acc, c"m".as_ptr(), 0);
-                let mut work = MemorySlot::default();
-                memory_slot_init(
-                    &raw mut work,
-                    &raw mut acc,
-                    MemoryKind::Model,
-                    ptr::null_mut(),
-                    c"w".as_ptr(),
-                    None,
-                    ptr::null_mut(),
-                );
-                let _ = memory_host_alloc_required(&raw mut work, 101);
-            }),
-            1
-        );
-        assert_eq!(
-            exit_status_in_child(|| unsafe {
-                let m1 = memory_new();
-                let m2 = memory_new();
-                let mut a1 = MemoryAccount::default();
-                let mut a2 = MemoryAccount::default();
-                memory_account_init(m1, &raw mut a1, c"A".as_ptr(), 0);
-                memory_account_init(m2, &raw mut a2, c"B".as_ptr(), 0);
-                let mut s1 = MemorySlot::default();
-                let mut s2 = MemorySlot::default();
-                memory_slot_init(
-                    &raw mut s1,
-                    &raw mut a1,
-                    MemoryKind::Model,
-                    ptr::null_mut(),
-                    c"s1".as_ptr(),
-                    None,
-                    ptr::null_mut(),
-                );
-                memory_slot_init(
-                    &raw mut s2,
-                    &raw mut a2,
-                    MemoryKind::Model,
-                    &raw mut s1,
-                    c"s2".as_ptr(),
-                    None,
-                    ptr::null_mut(),
-                );
-            }),
-            1
-        );
-        assert_eq!(
-            exit_status_in_child(|| unsafe {
-                let _clock = SimClockGuard::install();
-                let mem = memory_new();
-                let mut acc = MemoryAccount::default();
-                memory_account_init(mem, &raw mut acc, c"m".as_ptr(), 0);
-                SIM_FREE_TL.with(|f| f.set(120));
-                SIM_RETURNING.with(|r| r.set(80));
-                SIM_RETURNING_STEP.with(|s| s.set(50));
-                memory_set_reserve(mem, 100, Some(sim_tl_counters), None);
-                request_shutdown();
-                let t0 = sim_clock_now();
-                assert_eq!(memory_wait_for_minimum(&raw mut acc, 100), 0);
-                assert_eq!(sim_clock_now(), t0);
-            }),
-            0
-        );
+        const ENV_KEY: &str = "EREMITE_TEST_MEMORY_CASE";
+        if let Ok(case) = std::env::var(ENV_KEY) {
+            unsafe {
+                match case.as_str() {
+                    "null_slot" => {
+                        let _ = memory_host_alloc(ptr::null_mut(), 60);
+                    }
+                    "wrong_slot" => {
+                        let mem = memory_new();
+                        let mut acc = MemoryAccount::default();
+                        memory_account_init(mem, &raw mut acc, c"m".as_ptr(), 0);
+                        let mut s1 = MemorySlot::default();
+                        let mut s2 = MemorySlot::default();
+                        memory_slot_init(
+                            &raw mut s1,
+                            &raw mut acc,
+                            MemoryKind::Model,
+                            ptr::null_mut(),
+                            c"s1".as_ptr(),
+                            None,
+                            ptr::null_mut(),
+                        );
+                        memory_slot_init(
+                            &raw mut s2,
+                            &raw mut acc,
+                            MemoryKind::Model,
+                            ptr::null_mut(),
+                            c"s2".as_ptr(),
+                            None,
+                            ptr::null_mut(),
+                        );
+                        memory_host_free(&raw mut s2, memory_host_alloc(&raw mut s1, 60));
+                    }
+                    "required_over_limit" => {
+                        let mem = memory_new();
+                        memory_set_limit(mem, 100);
+                        let mut acc = MemoryAccount::default();
+                        memory_account_init(mem, &raw mut acc, c"m".as_ptr(), 0);
+                        let mut work = MemorySlot::default();
+                        memory_slot_init(
+                            &raw mut work,
+                            &raw mut acc,
+                            MemoryKind::Model,
+                            ptr::null_mut(),
+                            c"w".as_ptr(),
+                            None,
+                            ptr::null_mut(),
+                        );
+                        let _ = memory_host_alloc_required(&raw mut work, 101);
+                    }
+                    "cross_memory_dep" => {
+                        let m1 = memory_new();
+                        let m2 = memory_new();
+                        let mut a1 = MemoryAccount::default();
+                        let mut a2 = MemoryAccount::default();
+                        memory_account_init(m1, &raw mut a1, c"A".as_ptr(), 0);
+                        memory_account_init(m2, &raw mut a2, c"B".as_ptr(), 0);
+                        let mut s1 = MemorySlot::default();
+                        let mut s2 = MemorySlot::default();
+                        memory_slot_init(
+                            &raw mut s1,
+                            &raw mut a1,
+                            MemoryKind::Model,
+                            ptr::null_mut(),
+                            c"s1".as_ptr(),
+                            None,
+                            ptr::null_mut(),
+                        );
+                        memory_slot_init(
+                            &raw mut s2,
+                            &raw mut a2,
+                            MemoryKind::Model,
+                            &raw mut s1,
+                            c"s2".as_ptr(),
+                            None,
+                            ptr::null_mut(),
+                        );
+                    }
+                    "shutdown_stops_wait" => {
+                        let _clock = SimClockGuard::install();
+                        let mem = memory_new();
+                        let mut acc = MemoryAccount::default();
+                        memory_account_init(mem, &raw mut acc, c"m".as_ptr(), 0);
+                        SIM_FREE_TL.with(|f| f.set(120));
+                        SIM_RETURNING.with(|r| r.set(80));
+                        SIM_RETURNING_STEP.with(|s| s.set(50));
+                        memory_set_reserve(mem, 100, Some(sim_tl_counters), None);
+                        request_shutdown();
+                        let t0 = sim_clock_now();
+                        assert_eq!(memory_wait_for_minimum(&raw mut acc, 100), 0);
+                        assert_eq!(sim_clock_now(), t0);
+                    }
+                    other => panic!("unexpected case: {other}"),
+                }
+            }
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test binary");
+        for (case, expected) in [
+            ("null_slot", 1),
+            ("wrong_slot", 1),
+            ("required_over_limit", 1),
+            ("cross_memory_dep", 1),
+            ("shutdown_stops_wait", 0),
+        ] {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "memory::tests::fatal_misuse_and_shutdown_stop_checks",
+                    "--test-threads=1",
+                ])
+                .env(ENV_KEY, case)
+                .output()
+                .expect("spawn child test");
+            assert_eq!(out.status.code(), Some(expected), "case {case}: {out:?}");
+        }
     }
 
     // ---- Simulated macOS guard-pool policy harness (ports tests/unit/memory_policy.c) ----
