@@ -113,6 +113,63 @@ impl Defaults {
     }
 }
 
+impl super::PreparedChatRequest for PreparedRequest {
+    fn summary(&self) -> super::RequestSummary {
+        super::RequestSummary {
+            message_count: self.message_count,
+            tool_count: self.tool_count,
+            dropped_tool_count: self.dropped_tool_count,
+            is_streamed: self.is_streamed,
+        }
+    }
+
+    fn describe_thinking(&self) -> String {
+        self.describe_thinking()
+    }
+
+    fn to_worker_request(
+        &self,
+        model_index: usize,
+        note: String,
+    ) -> Result<worker::Request, Error> {
+        self.build_worker_request(model_index, note)
+    }
+}
+
+impl super::ChatFormat for Defaults {
+    type Prepared = PreparedRequest;
+
+    fn role_of_token(token: &str) -> Option<&'static str> {
+        find_role_of_token(token)
+    }
+
+    fn prepare(
+        &self,
+        body: &[u8],
+        tokenizer: engine::Tokenizer,
+        api: Api,
+    ) -> Result<PreparedRequest, Error> {
+        prepare_request(body, self, tokenizer, api)
+    }
+
+    fn stream(
+        request: PreparedRequest,
+        cancel: worker::CancelGuard,
+        events: UnboundedReceiver<Event>,
+        keepalive: Duration,
+    ) -> Response {
+        stream_response(request, cancel, events, keepalive)
+    }
+
+    fn collect(
+        request: PreparedRequest,
+        cancel: worker::CancelGuard,
+        events: UnboundedReceiver<Event>,
+    ) -> impl std::future::Future<Output = Response> + Send {
+        collect_response(request, cancel, events)
+    }
+}
+
 /// Returns the conversation role whose block `token` begins, or None for any
 /// other token.
 pub fn find_role_of_token(token: &str) -> Option<&'static str> {
@@ -1536,12 +1593,10 @@ enum BlockState {
     Stopped,
 }
 
-/// Streaming token parser for Inkling-2-Mini's response template.
-struct OutputParser {
+/// Move-consuming token state machine backing [`OutputParser`].
+struct InklingParserMachine {
     /// Delimiter token ids for this checkpoint.
     ids: SpecialIds,
-    /// Active block state.
-    state: BlockState,
     /// Multibyte UTF-8 accumulator for streaming thinking and text deltas.
     utf8: Utf8Buffer,
     /// Non-empty client stop sequences.
@@ -1556,35 +1611,16 @@ struct OutputParser {
     reasoning_tokens: usize,
 }
 
-impl OutputParser {
-    /// Creates a new parser for `ids` and optional client `stops`.
-    fn new(ids: SpecialIds, stops: Vec<String>) -> OutputParser {
-        let stops: Vec<String> = stops.into_iter().filter(|s| !s.is_empty()).collect();
-        let max_stop_bytes = stops.iter().map(String::len).max().unwrap_or(0);
-        OutputParser {
-            ids,
-            state: BlockState::Header {
-                saw_model: false,
-                header_bytes: Vec::new(),
-            },
-            utf8: Utf8Buffer::default(),
-            stops,
-            max_stop_bytes,
-            stop_holdback: String::new(),
-            stopped_by_sequence: false,
-            reasoning_tokens: 0,
-        }
-    }
-
-    /// Feeds text into the active text block, applying client stop sequences
-    /// and emitting safe text deltas into `out`.
-    fn push_text(&mut self, text: &str, out: &mut Vec<ParsedEvent>) {
+impl InklingParserMachine {
+    /// Feeds text into the active text block, applying client stop sequences.
+    /// Returns `true` when a stop sequence ended parsing.
+    fn push_text(&mut self, text: &str, out: &mut Vec<ParsedEvent>) -> bool {
         if text.is_empty() {
-            return;
+            return false;
         }
         if self.stops.is_empty() {
             out.push(ParsedEvent::TextDelta(text.to_string()));
-            return;
+            return false;
         }
         self.stop_holdback.push_str(text);
         if let Some(pos) = self
@@ -1600,8 +1636,7 @@ impl OutputParser {
             }
             out.push(ParsedEvent::TextEnd);
             self.stopped_by_sequence = true;
-            self.state = BlockState::Stopped;
-            return;
+            return true;
         }
         let keep = self.max_stop_bytes.saturating_sub(1);
         if self.stop_holdback.len() > keep {
@@ -1615,23 +1650,22 @@ impl OutputParser {
                 out.push(ParsedEvent::TextDelta(emit));
             }
         }
+        false
     }
 
     /// Flushes any buffered UTF-8 and stop-sequence holdback when closing the
-    /// active text block.
-    fn close_text(&mut self, out: &mut Vec<ParsedEvent>) {
+    /// active text block. Returns `true` if a stop sequence matched.
+    fn close_text(&mut self, out: &mut Vec<ParsedEvent>) -> bool {
         let tail = self.utf8.finish();
-        if !tail.is_empty() {
-            self.push_text(&tail, out);
-            if matches!(self.state, BlockState::Stopped) {
-                return;
-            }
+        if !tail.is_empty() && self.push_text(&tail, out) {
+            return true;
         }
         if !self.stop_holdback.is_empty() {
             let remaining = std::mem::take(&mut self.stop_holdback);
             out.push(ParsedEvent::TextDelta(remaining));
         }
         out.push(ParsedEvent::TextEnd);
+        false
     }
 
     /// Flushes any buffered UTF-8 and closes the active thinking block.
@@ -1645,13 +1679,13 @@ impl OutputParser {
 
     /// Parses a completed `<|content_invoke_tool_json|>` payload into a
     /// `ParsedEvent::ToolCall`, or emits raw text if the payload is not valid
-    /// JSON.
+    /// JSON. Returns `true` if a stop sequence matched while emitting fallback text.
     fn emit_tool_json(
         &mut self,
         header_name: String,
         json_bytes: Vec<u8>,
         out: &mut Vec<ParsedEvent>,
-    ) {
+    ) -> bool {
         let raw = String::from_utf8_lossy(&json_bytes);
         if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw.trim()) {
             let name = obj
@@ -1676,160 +1710,174 @@ impl OutputParser {
                     arguments,
                     args_value,
                 });
-                return;
+                return false;
             }
         }
         if !raw.is_empty() {
             out.push(ParsedEvent::TextStart);
-            self.push_text(&raw, out);
-            if !matches!(self.state, BlockState::Stopped) {
-                self.close_text(out);
+            if self.push_text(&raw, out) {
+                return true;
             }
+            return self.close_text(out);
         }
+        false
     }
 
-    /// Processes one generated token `(token_id, bytes)` and appends resulting
-    /// `ParsedEvent` items to `out`.
-    fn feed_token(&mut self, token_id: i32, bytes: &[u8], out: &mut Vec<ParsedEvent>) {
-        if matches!(self.state, BlockState::Stopped) {
-            return;
+    /// Closes any currently open block before entering a header or new block.
+    /// Returns `true` if closing hit a client stop sequence.
+    fn close_open(&mut self, state: BlockState, out: &mut Vec<ParsedEvent>) -> bool {
+        match state {
+            BlockState::Thinking => {
+                self.close_thinking(out);
+                false
+            }
+            BlockState::Text => self.close_text(out),
+            BlockState::ToolJson {
+                header_name,
+                json_bytes,
+            } => self.emit_tool_json(header_name, json_bytes, out),
+            BlockState::Header { .. } | BlockState::Stopped => false,
+        }
+    }
+}
+
+impl eremite_core::traits::TokenStateMachine for InklingParserMachine {
+    type State = BlockState;
+    type Event = ParsedEvent;
+
+    fn step(
+        &mut self,
+        state: BlockState,
+        token: eremite_core::bytes::TokenId,
+        bytes: &[u8],
+        out: &mut Vec<ParsedEvent>,
+    ) -> BlockState {
+        let token_id = token.0;
+        if matches!(state, BlockState::Stopped) {
+            return BlockState::Stopped;
         }
         if Some(token_id) == self.ids.end_sampling || Some(token_id) == self.ids.endoftext {
-            self.finish(out);
-            self.state = BlockState::Stopped;
-            return;
+            self.finish(state, out);
+            return BlockState::Stopped;
         }
         if Some(token_id) == self.ids.end_message {
-            match std::mem::replace(
-                &mut self.state,
+            return if self.close_open(state, out) {
+                BlockState::Stopped
+            } else {
                 BlockState::Header {
                     saw_model: false,
                     header_bytes: Vec::new(),
-                },
-            ) {
-                BlockState::Thinking => self.close_thinking(out),
-                BlockState::Text => self.close_text(out),
-                BlockState::ToolJson {
-                    header_name,
-                    json_bytes,
-                } => self.emit_tool_json(header_name, json_bytes, out),
-                BlockState::Header { .. } | BlockState::Stopped => {}
-            }
-            return;
+                }
+            };
         }
         if Some(token_id) == self.ids.model {
-            match std::mem::replace(
-                &mut self.state,
+            return if self.close_open(state, out) {
+                BlockState::Stopped
+            } else {
                 BlockState::Header {
                     saw_model: true,
                     header_bytes: Vec::new(),
-                },
-            ) {
-                BlockState::Thinking => self.close_thinking(out),
-                BlockState::Text => self.close_text(out),
-                BlockState::ToolJson {
-                    header_name,
-                    json_bytes,
-                } => self.emit_tool_json(header_name, json_bytes, out),
-                BlockState::Header { .. } | BlockState::Stopped => {}
-            }
-            return;
+                }
+            };
         }
         if Some(token_id) == self.ids.thinking {
-            if matches!(self.state, BlockState::Text) {
-                self.close_text(out);
+            if matches!(state, BlockState::Thinking) {
+                return BlockState::Thinking;
             }
-            if !matches!(self.state, BlockState::Thinking) {
-                self.state = BlockState::Thinking;
-                out.push(ParsedEvent::ThinkingStart);
+            if self.close_open(state, out) {
+                return BlockState::Stopped;
             }
-            return;
+            out.push(ParsedEvent::ThinkingStart);
+            return BlockState::Thinking;
         }
         if Some(token_id) == self.ids.text
             || Some(token_id) == self.ids.tool_error
             || Some(token_id) == self.ids.invoke_tool_text
         {
-            if matches!(self.state, BlockState::Thinking) {
-                self.close_thinking(out);
+            if matches!(state, BlockState::Text) {
+                return BlockState::Text;
             }
-            if !matches!(self.state, BlockState::Text) {
-                self.state = BlockState::Text;
-                out.push(ParsedEvent::TextStart);
+            if self.close_open(state, out) {
+                return BlockState::Stopped;
             }
-            return;
+            out.push(ParsedEvent::TextStart);
+            return BlockState::Text;
         }
         if Some(token_id) == self.ids.invoke_tool_json {
-            let header_name = match std::mem::replace(
-                &mut self.state,
-                BlockState::Header {
-                    saw_model: false,
-                    header_bytes: Vec::new(),
-                },
-            ) {
-                BlockState::Header { header_bytes, .. } => {
-                    String::from_utf8_lossy(&header_bytes).trim().to_string()
-                }
-                BlockState::Thinking => {
-                    self.close_thinking(out);
-                    String::new()
-                }
-                BlockState::Text => {
-                    self.close_text(out);
-                    String::new()
-                }
+            let (header_name, stopped) = match state {
+                BlockState::Header { header_bytes, .. } => (
+                    String::from_utf8_lossy(&header_bytes).trim().to_string(),
+                    false,
+                ),
+                other => (String::new(), self.close_open(other, out)),
+            };
+            return if stopped {
+                BlockState::Stopped
+            } else {
                 BlockState::ToolJson {
                     header_name,
-                    json_bytes,
-                } => {
-                    self.emit_tool_json(header_name, json_bytes, out);
-                    String::new()
+                    json_bytes: Vec::new(),
                 }
-                BlockState::Stopped => return,
             };
-            self.state = BlockState::ToolJson {
-                header_name,
-                json_bytes: Vec::new(),
-            };
-            return;
         }
 
-        match &mut self.state {
+        match state {
             BlockState::Thinking => {
                 self.reasoning_tokens += 1;
                 let text = self.utf8.push(bytes);
                 if !text.is_empty() {
                     out.push(ParsedEvent::ThinkingDelta(text));
                 }
+                BlockState::Thinking
             }
             BlockState::Text => {
                 let text = self.utf8.push(bytes);
-                self.push_text(&text, out);
+                if self.push_text(&text, out) {
+                    BlockState::Stopped
+                } else {
+                    BlockState::Text
+                }
             }
-            BlockState::ToolJson { json_bytes, .. } => {
+            BlockState::ToolJson {
+                header_name,
+                mut json_bytes,
+            } => {
                 json_bytes.extend_from_slice(bytes);
+                BlockState::ToolJson {
+                    header_name,
+                    json_bytes,
+                }
             }
             BlockState::Header {
                 saw_model,
-                header_bytes,
+                mut header_bytes,
             } => {
-                if *saw_model {
+                if saw_model {
                     header_bytes.extend_from_slice(bytes);
+                    BlockState::Header {
+                        saw_model,
+                        header_bytes,
+                    }
                 } else {
-                    self.state = BlockState::Text;
                     out.push(ParsedEvent::TextStart);
                     let text = self.utf8.push(bytes);
-                    self.push_text(&text, out);
+                    if self.push_text(&text, out) {
+                        BlockState::Stopped
+                    } else {
+                        BlockState::Text
+                    }
                 }
             }
-            BlockState::Stopped => {}
+            BlockState::Stopped => BlockState::Stopped,
         }
     }
 
-    /// Closes any open block at the end of the token stream.
-    fn finish(&mut self, out: &mut Vec<ParsedEvent>) {
-        match std::mem::replace(&mut self.state, BlockState::Stopped) {
+    fn finish(&mut self, state: BlockState, out: &mut Vec<ParsedEvent>) {
+        match state {
             BlockState::Thinking => self.close_thinking(out),
-            BlockState::Text => self.close_text(out),
+            BlockState::Text => {
+                let _ = self.close_text(out);
+            }
             BlockState::ToolJson {
                 header_name,
                 json_bytes,
@@ -1837,21 +1885,73 @@ impl OutputParser {
                 // Only emit a complete JSON object if the stream ended cleanly
                 // or truncated right after the closing brace.
                 if serde_json::from_slice::<Value>(&json_bytes).is_ok() {
-                    self.emit_tool_json(header_name, json_bytes, out);
+                    let _ = self.emit_tool_json(header_name, json_bytes, out);
                 }
             }
             BlockState::Header { header_bytes, .. } => {
                 if !header_bytes.is_empty() {
                     let text = String::from_utf8_lossy(&header_bytes).into_owned();
                     out.push(ParsedEvent::TextStart);
-                    self.push_text(&text, out);
-                    if !matches!(self.state, BlockState::Stopped) {
-                        self.close_text(out);
+                    if !self.push_text(&text, out) {
+                        let _ = self.close_text(out);
                     }
                 }
             }
             BlockState::Stopped => {}
         }
+    }
+}
+
+/// Streaming token parser for Inkling-2-Mini's response template driven by
+/// [`eremite_core::traits::StateMachineDriver`].
+struct OutputParser {
+    /// Owning move-based state machine driver.
+    driver: eremite_core::traits::StateMachineDriver<InklingParserMachine>,
+    /// True once a client stop sequence matched.
+    stopped_by_sequence: bool,
+    /// Count of tokens generated inside `<|content_thinking|>` blocks.
+    reasoning_tokens: usize,
+}
+
+impl OutputParser {
+    /// Creates a new parser for `ids` and optional client `stops`.
+    fn new(ids: SpecialIds, stops: Vec<String>) -> OutputParser {
+        let stops: Vec<String> = stops.into_iter().filter(|s| !s.is_empty()).collect();
+        let max_stop_bytes = stops.iter().map(String::len).max().unwrap_or(0);
+        let machine = InklingParserMachine {
+            ids,
+            utf8: Utf8Buffer::default(),
+            stops,
+            max_stop_bytes,
+            stop_holdback: String::new(),
+            stopped_by_sequence: false,
+            reasoning_tokens: 0,
+        };
+        let initial = BlockState::Header {
+            saw_model: false,
+            header_bytes: Vec::new(),
+        };
+        OutputParser {
+            driver: eremite_core::traits::StateMachineDriver::new(machine, initial),
+            stopped_by_sequence: false,
+            reasoning_tokens: 0,
+        }
+    }
+
+    /// Processes one generated token `(token_id, bytes)` and appends resulting
+    /// `ParsedEvent` items to `out`.
+    fn feed_token(&mut self, token_id: i32, bytes: &[u8], out: &mut Vec<ParsedEvent>) {
+        self.driver
+            .feed(eremite_core::bytes::TokenId(token_id), bytes, out);
+        self.stopped_by_sequence = self.driver.machine().stopped_by_sequence;
+        self.reasoning_tokens = self.driver.machine().reasoning_tokens;
+    }
+
+    /// Closes any open block at the end of the token stream.
+    fn finish(&mut self, out: &mut Vec<ParsedEvent>) {
+        self.driver.finish(out);
+        self.stopped_by_sequence = self.driver.machine().stopped_by_sequence;
+        self.reasoning_tokens = self.driver.machine().reasoning_tokens;
     }
 }
 

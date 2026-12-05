@@ -89,6 +89,63 @@ impl Defaults {
     }
 }
 
+impl super::PreparedChatRequest for PreparedRequest {
+    fn summary(&self) -> super::RequestSummary {
+        super::RequestSummary {
+            message_count: self.message_count,
+            tool_count: self.tool_count,
+            dropped_tool_count: self.dropped_tool_count,
+            is_streamed: self.is_streamed,
+        }
+    }
+
+    fn describe_thinking(&self) -> String {
+        self.describe_thinking()
+    }
+
+    fn to_worker_request(
+        &self,
+        model_index: usize,
+        note: String,
+    ) -> Result<worker::Request, Error> {
+        self.build_worker_request(model_index, note)
+    }
+}
+
+impl super::ChatFormat for Defaults {
+    type Prepared = PreparedRequest;
+
+    fn role_of_token(token: &str) -> Option<&'static str> {
+        find_role_of_token(token)
+    }
+
+    fn prepare(
+        &self,
+        body: &[u8],
+        tokenizer: engine::Tokenizer,
+        api: Api,
+    ) -> Result<PreparedRequest, Error> {
+        prepare_request(body, self, tokenizer, api)
+    }
+
+    fn stream(
+        request: PreparedRequest,
+        cancel: worker::CancelGuard,
+        events: UnboundedReceiver<Event>,
+        keepalive: Duration,
+    ) -> Response {
+        stream_response(request, cancel, events, keepalive)
+    }
+
+    fn collect(
+        request: PreparedRequest,
+        cancel: worker::CancelGuard,
+        events: UnboundedReceiver<Event>,
+    ) -> impl std::future::Future<Output = Response> + Send {
+        collect_response(request, cancel, events)
+    }
+}
+
 /// Builds deepseek-recipe's special tokens with the V4.1 tokenizer's image
 /// token.
 fn build_special_tokens() -> SpecialTokensMap {

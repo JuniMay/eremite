@@ -188,6 +188,94 @@ pub fn generate_random_id(prefix: &str) -> String {
 
 pub use crate::engine::Architecture as Family;
 
+/// Request counts carried by every prepared chat request for HTTP request logs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestSummary {
+    /// Number of input messages or Responses items parsed from the HTTP body.
+    pub message_count: usize,
+    /// Number of tool declarations kept for the model.
+    pub tool_count: usize,
+    /// Number of unsupported tool declarations omitted (Responses API).
+    pub dropped_tool_count: usize,
+    /// Whether the client requested server-sent event streaming.
+    pub is_streamed: bool,
+}
+
+/// Prepared family-specific chat request ready to submit to the worker.
+pub trait PreparedChatRequest: Sized {
+    /// Returns the parsed counts and streaming flag for request logging.
+    fn summary(&self) -> RequestSummary;
+    /// Formats the resolved thinking mode or effort for the request log.
+    fn describe_thinking(&self) -> String;
+    /// Builds the worker request payload for model slot `model_index`.
+    fn to_worker_request(
+        &self,
+        model_index: usize,
+        note: String,
+    ) -> Result<crate::worker::Request, Error>;
+}
+
+/// Shared contract every text-generating chat model family must implement.
+pub trait ChatFormat {
+    /// Family-specific prepared request returned by [`Self::prepare`].
+    type Prepared: PreparedChatRequest;
+
+    /// Returns the conversation role opened by special token `token`, or `None`.
+    fn role_of_token(token: &str) -> Option<&'static str>;
+
+    /// Validates, renders, and tokenizes an HTTP request body for `api`.
+    fn prepare(
+        &self,
+        body: &[u8],
+        tokenizer: crate::engine::Tokenizer,
+        api: Api,
+    ) -> Result<Self::Prepared, Error>;
+
+    /// Formats a streamed SSE HTTP response from worker events.
+    fn stream(
+        request: Self::Prepared,
+        cancel: crate::worker::CancelGuard,
+        events: tokio::sync::mpsc::UnboundedReceiver<crate::worker::Event>,
+        keepalive: std::time::Duration,
+    ) -> Response;
+
+    /// Collects all worker events into a single JSON HTTP response.
+    fn collect(
+        request: Self::Prepared,
+        cancel: crate::worker::CancelGuard,
+        events: tokio::sync::mpsc::UnboundedReceiver<crate::worker::Event>,
+    ) -> impl std::future::Future<Output = Response> + Send;
+}
+
+/// Formats the standard HTTP arrival log line for any prepared chat request.
+pub fn format_arrival_note(
+    api: Api,
+    arrival: u64,
+    from: &str,
+    prepared: &impl PreparedChatRequest,
+) -> String {
+    let summary = prepared.summary();
+    let kind = match api {
+        Api::ChatCompletions => format!(
+            "{} messages, {} tools",
+            summary.message_count, summary.tool_count
+        ),
+        Api::Responses => format!(
+            "Responses API: {} input items, {} tools ({} not supported and left out)",
+            summary.message_count, summary.tool_count, summary.dropped_tool_count
+        ),
+    };
+    let delivery = if summary.is_streamed {
+        "streamed"
+    } else {
+        "one response"
+    };
+    format!(
+        "http {arrival} from {from}: {kind}, {delivery}; {}",
+        prepared.describe_thinking()
+    )
+}
+
 #[cfg(test)]
 mod request_tests {
     use super::*;
