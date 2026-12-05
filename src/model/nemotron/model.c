@@ -1982,6 +1982,12 @@ static void run_nvfp4_linear(GpuCommandBuffer *c, const Nvfp4Lin *lin,
   }
 }
 
+// Opens a concurrent compute command buffer above the small-batch matrix-vector
+// threshold, keeping small decode batches on a serial encoder.
+static GpuCommandBuffer begin_nemo_cmd(int rows) {
+  return rows > MOE_MV_MAX_M ? gpu_begin_concurrent(gpu) : gpu_begin(gpu);
+}
+
 // Encodes routed NVFP4 MoE up/down projections and combine+shared+residual add.
 static void encode_moe_experts(GpuCommandBuffer *c, const MoeLayer *el,
                                const Buf *expert_table, int rows, int ntiles,
@@ -2010,6 +2016,8 @@ static void encode_moe_experts(GpuCommandBuffer *c, const MoeLayer *el,
       ((uint32_t)NEMO_DIM + MOE_MV_ROWS_PER_TG - 1u) / MOE_MV_ROWS_PER_TG;
   uint32_t gx_dn_mm = ((uint32_t)NEMO_DIM + MOE_MM_TILE - 1u) / MOE_MM_TILE;
 
+  int overlap_tiles = run_mv && run_mm;
+  if (overlap_tiles) gpu_parallel_begin(c);
   if (run_mv) {
     gpu_select_kernel(c, K_moe_up_mv);
     gpu_bind_buffer(c, 0, expert_table, 0);
@@ -2031,6 +2039,8 @@ static void encode_moe_experts(GpuCommandBuffer *c, const MoeLayer *el,
     gpu_copy_bytes(c, 5, &mp_up, sizeof mp_up);
     gpu_run_kernel(c, gx_up_mm, (uint32_t)ntiles, 1, MM_THREADS, 1, 1);
   }
+  if (overlap_tiles) gpu_parallel_end(c);
+  if (overlap_tiles) gpu_parallel_begin(c);
   if (run_mv) {
     gpu_select_kernel(c, K_moe_dn_mv);
     gpu_bind_buffer(c, 0, expert_table, 0);
@@ -2053,6 +2063,7 @@ static void encode_moe_experts(GpuCommandBuffer *c, const MoeLayer *el,
     gpu_copy_bytes(c, 6, &mp_dn, sizeof mp_dn);
     gpu_run_kernel(c, gx_dn_mm, (uint32_t)ntiles, 1, MM_THREADS, 1, 1);
   }
+  if (overlap_tiles) gpu_parallel_end(c);
 
   MoeCombineParam mcp = {(uint32_t)rows, (uint32_t)NEMO_DIM,
                          (uint32_t)NEMO_TOPK};
@@ -2156,6 +2167,7 @@ static void run_mamba_layer(GpuCommandBuffer *cmd, int m_idx, int rows,
     gpu_copy_bytes(cmd, 5, &mp, sizeof mp);
     gpu_run_kernel(cmd, conv_gx, (uint32_t)rows, 1, CONV_THREADS, 1, 1);
 
+    gpu_parallel_begin(cmd);
     gpu_select_kernel(cmd, K_mamba_conv_save);
     gpu_bind_buffer(cmd, 0, zbuf, zoff);
     gpu_bind_buffer(cmd, 1, &s->conv_state, conv_off);
@@ -2173,6 +2185,7 @@ static void run_mamba_layer(GpuCommandBuffer *cmd, int m_idx, int rows,
     gpu_copy_bytes(cmd, 7, &mp, sizeof mp);
     gpu_run_kernel(cmd, ssm_gx, (uint32_t)NEMO_MAMBA_HEADS, 1, SSM_THREADS, 1,
                    1);
+    gpu_parallel_end(cmd);
   }
 
   gpu_select_kernel(cmd, K_mamba_norm_gated);
@@ -2199,12 +2212,14 @@ static void run_attn_layer(GpuCommandBuffer *cmd, int a_idx, int rows, int pos0,
     run_pack_bf16(cmd, &work.normed, rows, NEMO_DIM);
     prepacked = 1;
   }
+  gpu_parallel_begin(cmd);
   run_nvfp4_linear(cmd, &al->q, &work.normed, NULL, &work.q_raw, rows, ACT_NONE,
                    prepacked);
   run_nvfp4_linear(cmd, &al->k, &work.normed, NULL, &work.k_raw, rows, ACT_NONE,
                    prepacked);
   run_nvfp4_linear(cmd, &al->v, &work.normed, NULL, &work.v_raw, rows, ACT_NONE,
                    prepacked);
+  gpu_parallel_end(cmd);
 
   size_t kv_tgt_off = (size_t)a_idx * NEMO_MAX_BATCH_ROWS * sizeof(KvTarget);
   int q_stride = use_tiled ? align_up(rows, PREFILL_Q_PAD) : rows;
@@ -2292,26 +2307,50 @@ static void run_moe_layer(GpuCommandBuffer *cmd, int m_idx, int rows,
   const MoeLayer *el = &moe_layers[m_idx];
   if (is_prefill) expert_store_set_prompt_layer(experts_store, m_idx);
 
-  // Shared expert runs on GPU while router computes top-6 selections.
-  run_nvfp4_linear(cmd, &el->shared_up, &work.normed, NULL, &work.shared_h,
-                   rows, ACT_RELU2, 0);
-  run_nvfp4_linear(cmd, &el->shared_down, &work.shared_h, NULL,
-                   &work.shared_out, rows, ACT_NONE, 0);
-
+  // Shared expert runs alongside router logits and top-6 selection on
+  // concurrent encoders.
   size_t route_ids_off =
       is_prefill ? 0
                  : (size_t)m_idx * (size_t)rows * NEMO_TOPK * sizeof(uint32_t);
-  run_bf16_linear(cmd, &el->router_w, &work.normed, 0, &work.route_logits, rows,
-                  NEMO_EXPERTS, NEMO_DIM, 0);
   RouteParam rp = {(uint32_t)rows, (uint32_t)NEMO_EXPERTS, (uint32_t)NEMO_TOPK,
                    ROUTE_SCALE};
-  gpu_select_kernel(cmd, K_route_topk);
-  gpu_bind_buffer(cmd, 0, &work.route_logits, 0);
-  gpu_bind_buffer(cmd, 1, &el->router_bias, 0);
-  gpu_bind_buffer(cmd, 2, &work.route_ids, route_ids_off);
-  gpu_bind_buffer(cmd, 3, &work.route_w, 0);
-  gpu_copy_bytes(cmd, 4, &rp, sizeof rp);
-  gpu_run_kernel(cmd, (uint32_t)rows, 1, 1, ROUTE_THREADS, 1, 1);
+  if (rows > MOE_MV_MAX_M) {
+    run_pack_bf16(cmd, &work.normed, rows, el->shared_up.k);
+    gpu_parallel_begin(cmd);
+    run_nvfp4_linear(cmd, &el->shared_up, &work.normed, NULL, &work.shared_h,
+                     rows, ACT_RELU2, 1);
+    run_bf16_linear(cmd, &el->router_w, &work.normed, 0, &work.route_logits,
+                    rows, NEMO_EXPERTS, NEMO_DIM, 0);
+    gpu_parallel_end(cmd);
+
+    gpu_parallel_begin(cmd);
+    run_pack_bf16(cmd, &work.shared_h, rows, el->shared_down.k);
+    gpu_select_kernel(cmd, K_route_topk);
+    gpu_bind_buffer(cmd, 0, &work.route_logits, 0);
+    gpu_bind_buffer(cmd, 1, &el->router_bias, 0);
+    gpu_bind_buffer(cmd, 2, &work.route_ids, route_ids_off);
+    gpu_bind_buffer(cmd, 3, &work.route_w, 0);
+    gpu_copy_bytes(cmd, 4, &rp, sizeof rp);
+    gpu_run_kernel(cmd, (uint32_t)rows, 1, 1, ROUTE_THREADS, 1, 1);
+    gpu_parallel_end(cmd);
+
+    run_nvfp4_linear(cmd, &el->shared_down, &work.shared_h, NULL,
+                     &work.shared_out, rows, ACT_NONE, 1);
+  } else {
+    run_nvfp4_linear(cmd, &el->shared_up, &work.normed, NULL, &work.shared_h,
+                     rows, ACT_RELU2, 0);
+    run_nvfp4_linear(cmd, &el->shared_down, &work.shared_h, NULL,
+                     &work.shared_out, rows, ACT_NONE, 0);
+    run_bf16_linear(cmd, &el->router_w, &work.normed, 0, &work.route_logits,
+                    rows, NEMO_EXPERTS, NEMO_DIM, 0);
+    gpu_select_kernel(cmd, K_route_topk);
+    gpu_bind_buffer(cmd, 0, &work.route_logits, 0);
+    gpu_bind_buffer(cmd, 1, &el->router_bias, 0);
+    gpu_bind_buffer(cmd, 2, &work.route_ids, route_ids_off);
+    gpu_bind_buffer(cmd, 3, &work.route_w, 0);
+    gpu_copy_bytes(cmd, 4, &rp, sizeof rp);
+    gpu_run_kernel(cmd, (uint32_t)rows, 1, 1, ROUTE_THREADS, 1, 1);
+  }
 
   if (is_prefill) {
     model_commit(cmd);
@@ -2341,7 +2380,7 @@ static void run_moe_layer(GpuCommandBuffer *cmd, int m_idx, int rows,
     if (rows >= PREFILL_BULK_ROWS && m_idx + 1 < NEMO_MOE_LAYERS)
       prefetch_all_layer_experts(m_idx + 1);
     expert_store_wait_for_reads(experts_store, m_idx, need, nn);
-    *cmd = gpu_begin(gpu);
+    *cmd = begin_nemo_cmd(rows);
     fill_streaming_table(cmd, m_idx, need, nn);
     encode_moe_experts(cmd, el, &work.expert_table, rows, ntiles, has_mv,
                        has_mm);
@@ -2419,7 +2458,7 @@ static void run_moe_layer(GpuCommandBuffer *cmd, int m_idx, int rows,
         else
           has_mm = 1;
       }
-      *cmd = gpu_begin(gpu);
+      *cmd = begin_nemo_cmd(rows);
       fill_streaming_table(cmd, m_idx, need, nn);
       encode_moe_experts(cmd, el, &work.expert_table, rows, ntiles, has_mv,
                          has_mm);
@@ -2454,10 +2493,12 @@ static void encode_mtp_kv_sync(GpuCommandBuffer *cmd, const Buf *emb,
     run_pack_bf16(cmd, &work.normed, rows, NEMO_DIM);
     prepacked = 1;
   }
+  gpu_parallel_begin(cmd);
   run_fp8_linear(cmd, &mtp.k, &work.normed, NULL, &work.k_raw, 0, rows,
                  ACT_NONE, prepacked);
   run_fp8_linear(cmd, &mtp.v, &work.normed, NULL, &work.v_raw, 0, rows,
                  ACT_NONE, prepacked);
+  gpu_parallel_end(cmd);
 
   uint32_t slice_bytes = (uint32_t)s->kv.layout.slice_bytes;
   uint32_t page_shift = s->kv.layout.page_shift;
@@ -2546,8 +2587,10 @@ static int run_forward(NemoState *const *states, const int *tokens,
 
   uint8_t fast_moe[NEMO_MOE_LAYERS] = {0};
   int stopped = 0;
-  GpuCommandBuffer cmd = gpu_begin(gpu);
+  GpuCommandBuffer cmd = begin_nemo_cmd(rows);
 
+  int dup_emb = active_drafts > 0 && !capture_verify;
+  if (dup_emb) gpu_parallel_begin(&cmd);
   NormParam ep = {(uint32_t)NEMO_DIM, 0u, RMS_EPS};
   gpu_select_kernel(&cmd, K_embed);
   gpu_bind_buffer(&cmd, 0, &embed_w, 0);
@@ -2556,13 +2599,14 @@ static int run_forward(NemoState *const *states, const int *tokens,
   gpu_copy_bytes(&cmd, 3, &ep, sizeof ep);
   gpu_run_kernel(&cmd, (uint32_t)rows, 1, 1, ROW_THREADS, 1, 1);
 
-  if (active_drafts > 0 && !capture_verify) {
+  if (dup_emb) {
     gpu_select_kernel(&cmd, K_embed);
     gpu_bind_buffer(&cmd, 0, &embed_w, 0);
     gpu_bind_buffer(&cmd, 1, &work.ids, 0);
     gpu_bind_buffer(&cmd, 2, &work.mtp_emb, 0);
     gpu_copy_bytes(&cmd, 3, &ep, sizeof ep);
     gpu_run_kernel(&cmd, (uint32_t)rows, 1, 1, ROW_THREADS, 1, 1);
+    gpu_parallel_end(&cmd);
   }
 
   for (int l = 0; l < NEMO_LAYERS; l++) {

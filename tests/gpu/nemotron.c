@@ -1222,6 +1222,77 @@ static void test_moe_pipeline(Gpu *g, MemorySlot *work) {
          "MoE NVFP4 relu2 MV+MM (off=8) + combine_add matches CPU (rel=%.2e)",
          diff);
 
+  // Confirm concurrent MV||MM up and down dispatch matches serial output
+  // bit-for-bit.
+  float serial_cur[ROWS * DIM];
+  memcpy(serial_cur, cur.ptr, sizeof serial_cur);
+  memcpy(cur.ptr, orig_cur, sizeof serial_cur);
+  memset(h_bf16.ptr, 0, h_bf16.size);
+  memset(y_pair.ptr, 0, y_pair.size);
+  cmd = gpu_begin_concurrent(g);
+  gpu_select_kernel(&cmd, gpu_find_kernel(g, "nemo_moe_gather_bf16"));
+  gpu_bind_buffer(&cmd, 0, &x, 0);
+  gpu_bind_buffer(&cmd, 1, &ptok, 0);
+  gpu_bind_buffer(&cmd, 2, &x_bf16, 0);
+  gpu_copy_bytes(&cmd, 3, &dim4, sizeof dim4);
+  gpu_run_kernel(&cmd, (dim4 + 31u) / 32u, NPAIRS, 1, 32, 1, 1);
+
+  gpu_parallel_begin(&cmd);
+  gpu_select_kernel(&cmd, gpu_find_kernel(g, "nemo_moe_nvfp4_up_mv"));
+  gpu_bind_buffer(&cmd, 0, &etable, 0);
+  gpu_bind_buffer(&cmd, 1, &f_up, 0);
+  gpu_bind_buffer(&cmd, 2, &x, 0);
+  gpu_bind_buffer(&cmd, 3, &ptok, 0);
+  gpu_bind_buffer(&cmd, 4, &tiles, 0);
+  gpu_bind_buffer(&cmd, 5, &h_bf16, 0);
+  gpu_copy_bytes(&cmd, 6, &mp_up, sizeof mp_up);
+  gpu_run_kernel(&cmd, (INTER + 31u) / 32u, (uint32_t)ntiles, 1, MOE_MV_THREADS,
+                 1, 1);
+  gpu_select_kernel(&cmd, gpu_find_kernel(g, "nemo_moe_nvfp4_up_mm"));
+  gpu_bind_buffer(&cmd, 0, &etable, 0);
+  gpu_bind_buffer(&cmd, 1, &f_up, 0);
+  gpu_bind_buffer(&cmd, 2, &x_bf16, 0);
+  gpu_bind_buffer(&cmd, 3, &tiles, 0);
+  gpu_bind_buffer(&cmd, 4, &h_bf16, 0);
+  gpu_copy_bytes(&cmd, 5, &mp_up, sizeof mp_up);
+  gpu_run_kernel(&cmd, INTER / 64u, (uint32_t)ntiles, 1, MM_THREADS, 1, 1);
+  gpu_parallel_end(&cmd);
+
+  gpu_parallel_begin(&cmd);
+  gpu_select_kernel(&cmd, gpu_find_kernel(g, "nemo_moe_nvfp4_down_mv"));
+  gpu_bind_buffer(&cmd, 0, &etable, 0);
+  gpu_bind_buffer(&cmd, 1, &f_dn, 0);
+  gpu_bind_buffer(&cmd, 2, &h_bf16, 0);
+  gpu_bind_buffer(&cmd, 3, &pw, 0);
+  gpu_bind_buffer(&cmd, 4, &tiles, 0);
+  gpu_bind_buffer(&cmd, 5, &y_pair, 0);
+  gpu_copy_bytes(&cmd, 6, &mp_dn, sizeof mp_dn);
+  gpu_run_kernel(&cmd, (DIM + 31u) / 32u, (uint32_t)ntiles, 1, MOE_MV_THREADS,
+                 1, 1);
+  gpu_select_kernel(&cmd, gpu_find_kernel(g, "nemo_moe_nvfp4_down_mm"));
+  gpu_bind_buffer(&cmd, 0, &etable, 0);
+  gpu_bind_buffer(&cmd, 1, &f_dn, 0);
+  gpu_bind_buffer(&cmd, 2, &h_bf16, 0);
+  gpu_bind_buffer(&cmd, 3, &pw, 0);
+  gpu_bind_buffer(&cmd, 4, &tiles, 0);
+  gpu_bind_buffer(&cmd, 5, &y_pair, 0);
+  gpu_copy_bytes(&cmd, 6, &mp_dn, sizeof mp_dn);
+  gpu_run_kernel(&cmd, DIM / 64u, (uint32_t)ntiles, 1, MM_THREADS, 1, 1);
+  gpu_parallel_end(&cmd);
+
+  gpu_select_kernel(&cmd, gpu_find_kernel(g, "nemo_moe_combine_add"));
+  gpu_bind_buffer(&cmd, 0, &y_pair, 0);
+  gpu_bind_buffer(&cmd, 1, &tp, 0);
+  gpu_bind_buffer(&cmd, 2, &shared, 0);
+  gpu_bind_buffer(&cmd, 3, &cur, 0);
+  gpu_copy_bytes(&cmd, 4, &mcp, sizeof mcp);
+  gpu_run_kernel(&cmd, (DIM + MOE_COMBINE_THREADS - 1u) / MOE_COMBINE_THREADS,
+                 ROWS, 1, MOE_COMBINE_THREADS, 1, 1);
+  gpu_commit(&cmd);
+  gpu_sync(g);
+  check(memcmp(cur.ptr, serial_cur, sizeof serial_cur) == 0,
+        "concurrent MoE NVFP4 MV||MM matches serial output bit-for-bit");
+
   // Also test GPU nemo_moe_group on 3 decode rows.
   uint32_t mt[2] = {3u, TOPK};
   cmd = gpu_begin(g);
