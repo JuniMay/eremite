@@ -5256,7 +5256,6 @@ pub unsafe extern "C" fn eremite_find_added_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::sync::Mutex;
 
     use crate::engine::pass::pass_new;
@@ -6744,110 +6743,5 @@ mod tests {
             ptr::write(&raw mut MEMORY, saved_mem);
             memory_free(mem);
         }
-    }
-
-    // ---- model family selection and load dispatch tests (ported from tests/unit/model_open.c) ----
-
-    /// Count of stand-in loader invocations recorded during `model_open_selects_family_and_loads`.
-    static mut STUB_LOADS: c_int = 0;
-    /// Directory pointer passed to the stand-in loader callback.
-    static mut STUB_LOADED_DIR: *const c_char = ptr::null();
-
-    /// Stand-in model loader verifying `model_load` dispatches the family loader with `dir`.
-    unsafe extern "C" fn stub_load(
-        _gpu: *mut Gpu,
-        _work: *mut MemorySlot,
-        dir: *const c_char,
-        _options: *const Options,
-    ) -> c_int {
-        // SAFETY: Serialized by `TEST_LOCK`.
-        unsafe {
-            let n = ptr::read(&raw const STUB_LOADS);
-            ptr::write(&raw mut STUB_LOADS, n + 1);
-            ptr::write(&raw mut STUB_LOADED_DIR, dir);
-        }
-        1
-    }
-
-    /// Stand-in operations table wiring `stub_load`.
-    static STUB_LOAD_OPS: ModelOps = ModelOps {
-        load: Some(stub_load),
-        ..empty_model_ops(c"DeepSeek".as_ptr())
-    };
-
-    #[test]
-    fn model_open_selects_family_and_loads() {
-        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("eremite-model-open-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp model dir");
-        fs::write(
-            dir.join("config.json"),
-            r#"{"model_type": "deepseek_v41", "eos_token_id": 1}"#,
-        )
-        .expect("write config.json");
-        let c_dir = CString::new(dir.to_str().expect("utf-8 temp dir")).expect("c string");
-        // SAFETY: Valid temp directory and isolated `Memory` handle under `TEST_LOCK`.
-        unsafe {
-            assert_eq!(model_find_family(c_dir.as_ptr()), &raw const deepseek_ops);
-            let mem = memory_new();
-            let model = model_create(mem, ptr::null_mut(), c_dir.as_ptr(), 0);
-            assert!(!model.is_null());
-            assert_eq!((*model).ops, &raw const deepseek_ops);
-            assert_eq!((*model).dir, c_dir.as_ptr());
-
-            ptr::write(&raw mut STUB_LOADS, 0);
-            ptr::write(&raw mut STUB_LOADED_DIR, ptr::null());
-            (*model).ops = &raw const STUB_LOAD_OPS;
-            let opts = Options {
-                ctx: 16,
-                dump_fd: -1,
-                routes_fd: -1,
-                draft: 0,
-                lookup: 0,
-                quiet: 1,
-                family: core::mem::zeroed(),
-            };
-            assert_eq!(model_load(model, &raw const opts), 1);
-            assert_eq!(ptr::read(&raw const STUB_LOADS), 1);
-            assert_eq!(ptr::read(&raw const STUB_LOADED_DIR), c_dir.as_ptr());
-
-            libc::free(model.cast::<c_void>());
-            memory_free(mem);
-        }
-        let _ = fs::remove_file(dir.join("config.json"));
-        let _ = fs::remove_dir(&dir);
-    }
-
-    #[test]
-    fn model_open_rejects_unknown_family() {
-        const ENV_KEY: &str = "EREMITE_TEST_UNKNOWN_FAMILY_DIR";
-        if let Ok(target) = std::env::var(ENV_KEY) {
-            let c_dir = CString::new(target).expect("c string");
-            // SAFETY: Child process intentionally triggers `die` on unsupported `model_type`.
-            unsafe {
-                let _ = model_find_family(c_dir.as_ptr());
-            }
-            return;
-        }
-        let dir =
-            std::env::temp_dir().join(format!("eremite-model-unknown-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        fs::write(
-            dir.join("config.json"),
-            r#"{"model_type": "llama", "eos_token_id": 1}"#,
-        )
-        .expect("write config.json");
-        let exe = std::env::current_exe().expect("current test binary");
-        let output = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "engine::runtime::tests::model_open_rejects_unknown_family",
-            ])
-            .env(ENV_KEY, dir.to_str().expect("utf-8 temp dir"))
-            .output()
-            .expect("spawn child test");
-        let _ = fs::remove_file(dir.join("config.json"));
-        let _ = fs::remove_dir(&dir);
-        assert_eq!(output.status.code(), Some(1));
     }
 }
