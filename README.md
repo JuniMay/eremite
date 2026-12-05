@@ -51,21 +51,29 @@ whole. It is signed ad hoc, for the Mac that builds it, and its server loads
 Homebrew's `jpeg-turbo` and `webp` from where Homebrew keeps them.
 `docs/app.md` describes the app.
 
-The tests:
+The workspace uses Cargo (`core`, `server`, and `app` crates, building into
+`build/cargo`). `Makefile` wraps the common Cargo commands and builds the macOS
+application bundle:
 
 ```sh
-make test         # tests that need neither a GPU nor model files
-make gpu-test     # tests that need a GPU but no model files
-make server-test  # the server's tests
-make app-test     # the desktop app's tests
+make bundle       # builds build/eremite.app with eremite-server inside
+make cli          # builds build/eremite
+make server       # builds build/eremite-server
+make app          # builds build/eremite-app (without GPU/media shims)
+make test         # core unit tests and compile-fail contract doctests
+make gpu-test     # Metal GPU tests (no checkpoint files required)
+make server-test  # server unit and integration tests
+make app-test     # desktop app tests
+make clippy       # workspace Clippy with warnings denied
+make format-check # rustfmt and clang-format (core/objc/ only; never .metal)
 ```
 
-`make THREADS=pthread` builds the threads layer on POSIX threads instead of
-Grand Central Dispatch. `make SANITIZE=1` builds with AddressSanitizer and
-UndefinedBehaviorSanitizer. Each test ends after `TEST_SECONDS` (default 600),
-so that a hang fails the run; `TEST_SECONDS=0` sets no limit. The tests in
-`tests/model` need a checkpoint's files and the GPU, and run by hand; each
-one's usage is at the top of its source.
+`make THREADS=pthread` (or `EREMITE_THREADS=pthread`) selects the POSIX thread
+pool instead of Grand Central Dispatch. Checkpoint-backed integration tests live
+in `core/tests/model/` (and `core/src/model/deepseek/checkpoint_tests.rs` for
+internal DeepSeek checks). Each checkpoint test is `#[ignore]` and skips when
+its `EREMITE_*` environment variable is unset; run one model process at a time
+with `-- --ignored --test-threads=1`.
 
 ## First start
 
