@@ -257,7 +257,9 @@ int gpu_find_kernel(Gpu *gpu, const char *name) {
   id<MTLComputePipelineState> p =
       [gpu->device newComputePipelineStateWithFunction:fn error:&err];
   if (!p) die("pipeline %s: %s", name, describe(err));
-  gpu->names[gpu->npipes] = name;
+  char *owned_name = strdup(name);
+  if (!owned_name) die("out of memory copying kernel name %s", name);
+  gpu->names[gpu->npipes] = owned_name;
   gpu->pipes[gpu->npipes] = p;
   return gpu->npipes++;
 }
