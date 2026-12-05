@@ -21,6 +21,9 @@ pub mod kernels;
 /// Memory accounting, admission control, eviction, and owned host allocations.
 #[cfg(feature = "engine")]
 pub mod memory;
+/// Model family registry, ABI structures, and pure-Rust model implementations.
+#[cfg(feature = "engine")]
+pub mod model;
 /// Platform-specific context switching, image codecs, kernel counters, guard pool, and threads.
 #[cfg(feature = "engine")]
 pub mod platform;
