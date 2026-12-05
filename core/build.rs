@@ -22,8 +22,8 @@ const FRAMEWORKS: &[&str] = &[
     "AudioToolbox",
 ];
 
-/// pkg-config libraries required by the native parser and image codecs.
-const PKG_LIBS: &[&str] = &["yyjson", "libjpeg", "libwebp"];
+/// pkg-config libraries required by the native image codecs.
+const PKG_LIBS: &[&str] = &["libjpeg", "libwebp"];
 
 /// Default fallback worker count when OS parallelism cannot be queried.
 const FALLBACK_JOBS: usize = 4;
@@ -132,7 +132,15 @@ fn main() {
         });
         assert!(!failed.load(Ordering::Relaxed), "native compilation failed");
 
-        if any_rebuilt.load(Ordering::Relaxed) || !archive.exists() {
+        let manifest_path = out_dir.join("sources.list");
+        let manifest_text = sources
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let list_changed =
+            fs::read_to_string(&manifest_path).ok().as_deref() != Some(&manifest_text);
+        if any_rebuilt.load(Ordering::Relaxed) || list_changed || !archive.exists() {
             let _ = fs::remove_file(&archive);
             let status = Command::new("ar")
                 .arg("rcs")
@@ -141,6 +149,7 @@ fn main() {
                 .status()
                 .expect("invoke ar");
             assert!(status.success(), "ar rcs failed");
+            fs::write(&manifest_path, manifest_text).expect("write sources.list");
         }
 
         println!("cargo:rustc-link-search=native={}", out_dir.display());
@@ -172,6 +181,7 @@ fn collect_files(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    println!("cargo:rerun-if-changed={}", dir.display());
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
