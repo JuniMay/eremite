@@ -22,6 +22,8 @@ pub mod media;
 pub mod pass;
 /// Lanczos, bilinear, and TorchVision RGB image resampling.
 pub mod resample;
+/// Public inference runtime, cooperative stream turn scheduler, and statistics.
+pub mod runtime;
 /// Safetensors header indexing, metadata lookup, and tensor reads.
 pub mod safetensors;
 /// Greedy NEON, top-k/top-p sampling, and speculative draft verification.
