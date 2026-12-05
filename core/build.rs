@@ -29,6 +29,7 @@ const PKG_LIBS: &[&str] = &["libjpeg", "libwebp"];
 const FALLBACK_JOBS: usize = 4;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(threads_pthread)");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_ENGINE");
     println!("cargo:rerun-if-env-changed=EREMITE_THREADS");
     println!("cargo:rerun-if-env-changed=CC");
@@ -39,18 +40,24 @@ fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let root = manifest.parent().expect("core/ sits in workspace root");
     let src_dir = root.join("src");
+    let objc_dir = manifest.join("objc");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let obj_root = out_dir.join("obj");
 
     println!("cargo:rerun-if-changed={}", src_dir.display());
+    println!("cargo:rerun-if-changed={}", objc_dir.display());
     let mut sources = Vec::new();
     let mut newest_header = mtime(&manifest.join("build.rs"));
-    collect_files(&src_dir, &src_dir, &mut sources, &mut newest_header);
+    collect_files(root, &objc_dir, &mut sources, &mut newest_header);
+    collect_files(root, &src_dir, &mut sources, &mut newest_header);
     sources.sort();
 
     let cc = env::var("CC").unwrap_or_else(|_| "clang".to_string());
     let threads_flag = match env::var("EREMITE_THREADS").as_deref() {
-        Ok("pthread") => "-DEREMITE_THREADS_PTHREAD",
+        Ok("pthread") => {
+            println!("cargo:rustc-cfg=threads_pthread");
+            "-DEREMITE_THREADS_PTHREAD"
+        }
         Ok("gcd") | Err(_) => "-DEREMITE_THREADS_GCD",
         Ok(other) => panic!("unsupported EREMITE_THREADS value: {other}"),
     };
@@ -71,7 +78,7 @@ fn main() {
         let objects: Vec<PathBuf> = sources
             .iter()
             .map(|src| {
-                let rel = src.strip_prefix(&src_dir).expect("under src/");
+                let rel = src.strip_prefix(root).expect("under workspace root");
                 let mut name = rel.as_os_str().to_os_string();
                 name.push(".o");
                 obj_root.join(name)
@@ -185,7 +192,7 @@ fn collect_files(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if path.strip_prefix(src_root).ok() == Some(Path::new("cli")) {
+            if path.strip_prefix(src_root).ok() == Some(Path::new("src/cli")) {
                 continue;
             }
             collect_files(src_root, &path, sources, newest_header);

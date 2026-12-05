@@ -27,7 +27,7 @@
 CC := clang
 BUILD := build
 OBJ := $(BUILD)/obj
-CFLAGS := -std=c23 -O2 -Wall -Wextra -Isrc
+CFLAGS := -std=c23 -O2 -Wall -Wextra -Isrc -Icore
 
 # Libraries found through pkg-config: libjpeg from jpeg-turbo, which
 # decodes JPEG images as Pillow decodes them; and libwebp, which encodes WebP
@@ -75,7 +75,10 @@ $(shell rm -rf $(OBJ) $(BUILD)/tests $(BUILD)/eremite $(BUILD)/liberemite.a; mkd
 endif
 
 CARGO ?= cargo
-CORE_INPUTS := Cargo.toml Cargo.lock core/Cargo.toml core/build.rs $(shell find core/src -name '*.rs')
+CORE_INPUTS := Cargo.toml Cargo.lock core/Cargo.toml core/build.rs \
+  $(shell find core/src -name '*.rs') \
+  $(shell find core/objc -name '*.c' -o -name '*.m' -o -name '*.h' 2>/dev/null) \
+  $(wildcard core/kernels/*.metal)
 SOURCES := $(shell find src -name '*.c' -o -name '*.m' -o -name '*.S' 2>/dev/null)
 LIB_SRC := $(filter-out src/cli/%,$(SOURCES))
 LIB := $(BUILD)/cargo/release/liberemite_core.a
@@ -98,7 +101,7 @@ TIME_LIMIT := $(BUILD)/tests/time-limit
 TEST_LIBS = $(LIB)
 TEST_CFLAGS =
 
-FORMAT_SRC = $(shell find src tests -name '*.c' -o -name '*.m' -o -name '*.h' 2>/dev/null)
+FORMAT_SRC = $(shell find src core/objc tests -name '*.c' -o -name '*.m' -o -name '*.h' 2>/dev/null)
 
 .PHONY: all test gpu-test server server-test app app-test bundle format format-check clean
 all: $(LIB) $(CLI) $(TESTS) $(TIME_LIMIT) compile_commands.json

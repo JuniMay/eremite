@@ -139,6 +139,7 @@ impl PageAlignedBytes {
 
 /// Immediately free physical memory reported by the OS (excludes file cache
 /// and guard pool).
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct FreeBytes(u64);
 
@@ -232,6 +233,7 @@ impl ReclaimableFileBytes {
 }
 
 /// Incompressible anonymous memory currently held by the releasable guard pool.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct GuardPoolBytes(u64);
 

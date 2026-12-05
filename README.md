@@ -171,7 +171,7 @@ local inference engine for DeepSeek 4 Flash and Pro. It also builds on:
   Nemotron-3.5-Transcribe.
 - The ggml library of [llama.cpp](https://github.com/ggml-org/llama.cpp): the
   GGUF format and the codebooks of its i-quants. Their MIT license is in
-  `src/kernels/gguf_grids.metal`.
+  `core/kernels/gguf_grids.metal`.
 - [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)'s
   GGUF expert files.
 - [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe), which
