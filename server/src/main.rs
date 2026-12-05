@@ -1851,7 +1851,7 @@ fn main() {
         let extra = match &format {
             Format::MinimaxH3Video(limits) => format!(
                 ", {}, {} steps",
-                limits.task_variant().name(),
+                engine::VideoVariant::from_raw(limits.variant).name(),
                 limits.default_steps
             ),
             _ => String::new(),
