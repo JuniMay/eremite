@@ -17,6 +17,7 @@ static size_t fixture_live_bytes;
 static uint64_t fixture_cmd_seq, fixture_sig_seq;
 static int fixture_commits, fixture_age_calls, fixture_commits_at_age;
 static int fixture_commits_at_cancel, fixture_is_ready_val = 1;
+static int fixture_concurrent_begins, fixture_parallel_begins;
 static int fixture_slot_count, fixture_mapped_count, fixture_layers_reachable;
 static int fixture_reachable_calls;
 static int fixture_kernel_hits[16];
@@ -55,6 +56,27 @@ static void fixture_mark_to_free(Buf *b) { fixture_free(b); }
 static GpuCommandBuffer fixture_begin(Gpu *gpu) {
   return (GpuCommandBuffer){
       .gpu = gpu, .buffer = (void *)1, .number = ++fixture_cmd_seq};
+}
+
+// Stands in for gpu_begin_concurrent and gpu_begin_detached_concurrent.
+static GpuCommandBuffer fixture_begin_concurrent(Gpu *gpu) {
+  fixture_concurrent_begins++;
+  return (GpuCommandBuffer){.gpu = gpu,
+                            .buffer = (void *)1,
+                            .number = ++fixture_cmd_seq,
+                            .concurrent = 1};
+}
+
+// Stands in for gpu_parallel_begin.
+static void fixture_parallel_begin(GpuCommandBuffer *c) {
+  c->parallel_depth++;
+  fixture_parallel_begins++;
+}
+
+// Stands in for gpu_parallel_end.
+static void fixture_parallel_end(GpuCommandBuffer *c) {
+  check(c->parallel_depth > 0, "gpu_parallel_end matches an open group");
+  c->parallel_depth--;
 }
 
 // Stands in for gpu_commit and counts submitted command buffers.
@@ -277,6 +299,10 @@ static void fixture_set_prompt_layer(ExpertStore *st, int layer) {
 #define gpu_mark_to_free fixture_mark_to_free
 #define gpu_begin fixture_begin
 #define gpu_begin_detached fixture_begin
+#define gpu_begin_concurrent fixture_begin_concurrent
+#define gpu_begin_detached_concurrent fixture_begin_concurrent
+#define gpu_parallel_begin fixture_parallel_begin
+#define gpu_parallel_end fixture_parallel_end
 #define gpu_commit fixture_commit
 #define gpu_select_kernel fixture_select_kernel
 #define gpu_bind_buffer fixture_bind_buffer
@@ -324,6 +350,10 @@ static void fixture_set_prompt_layer(ExpertStore *st, int layer) {
 #undef gpu_mark_to_free
 #undef gpu_begin
 #undef gpu_begin_detached
+#undef gpu_begin_concurrent
+#undef gpu_begin_detached_concurrent
+#undef gpu_parallel_begin
+#undef gpu_parallel_end
 #undef gpu_commit
 #undef gpu_select_kernel
 #undef gpu_bind_buffer
@@ -714,6 +744,38 @@ int main(void) {
   model_commit(&cmd);
   held_release();
   fixture_is_ready_val = 1;
+
+  // Encoder mode stays serial for small batches up to KERNEL_ROWS and switches
+  // to concurrent for multi-chunk verify batches and prefill passes.
+  fixture_concurrent_begins = 0;
+  prompt_pass = 0;
+  verifying = 0;
+  cmd = begin_ds_cmd(1);
+  check(!cmd.concurrent && fixture_concurrent_begins == 0,
+        "m=1 decode keeps serial compute encoder");
+  cmd = begin_ds_cmd(KERNEL_ROWS);
+  check(!cmd.concurrent && fixture_concurrent_begins == 0,
+        "m=KERNEL_ROWS decode keeps serial compute encoder");
+  verifying = 1;
+  cmd = begin_ds_cmd(KERNEL_ROWS + 1);
+  check(cmd.concurrent && fixture_concurrent_begins == 1,
+        "multi-chunk verify uses concurrent compute encoder");
+  verifying = 0;
+  prompt_pass = 1;
+  cmd = begin_ds_cmd(4);
+  check(cmd.concurrent && fixture_concurrent_begins == 2,
+        "prefill pass uses concurrent compute encoder");
+  fixture_parallel_begins = 0;
+  L[0].sh1.s = fixture_dummy_buf;
+  L[0].sh3.s = fixture_dummy_buf;
+  work_capacity(4);
+  products(&cmd, 2,
+           (Prod[]){{&L[0].sh1, &SHG, 0, INTER}, {&L[0].sh3, &SHU, 0, INTER}},
+           4, &XQ, 0, DIM, 1);
+  check(fixture_parallel_begins == 1 && cmd.parallel_depth == 0,
+        "prefill shared-input FP8 products wrap GEMMs in a balanced parallel "
+        "group");
+  prompt_pass = 0;
 
   cleanup_fixture();
   check(fixture_live_bytes == 0, "all fixture allocations are released");
