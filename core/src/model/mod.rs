@@ -19,6 +19,8 @@ pub mod abi;
 pub mod inkling2;
 /// LFM3 (`d1`) decision model family and image preprocessing.
 pub mod lfm3;
+/// MiniMax-H3 image and video diffusion model family.
+pub mod minimax_h3;
 /// Nemotron-H hybrid Mamba/attention/MoE family, audio encoder, and CTC aligner.
 pub mod nemotron;
 
