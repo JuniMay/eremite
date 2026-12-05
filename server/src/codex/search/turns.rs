@@ -20,6 +20,32 @@ const COMPACT_AFTER_ENTRIES: usize = 1024;
 /// Only the owner may list or change the search folder.
 const FOLDER_MODE: u32 = 0o700;
 
+/// Exclusive advisory lock on the search folder that unlocks on drop so a
+/// duplicated descriptor from a concurrent subprocess spawn cannot pin it.
+struct FolderLock(
+    /// Locked open directory handle.
+    File,
+);
+
+impl FolderLock {
+    /// Flushes directory entry updates to storage.
+    fn sync_all(&self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+
+    /// Duplicates the underlying descriptor sharing the same open file description.
+    #[cfg(test)]
+    fn try_clone(&self) -> io::Result<File> {
+        self.0.try_clone()
+    }
+}
+
+impl Drop for FolderLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Clears the single-flight compaction flag when dropped.
 struct CompactionGuard(Arc<AtomicBool>);
 
@@ -35,7 +61,7 @@ pub(super) struct CompactionJob {
     folder: PathBuf,
     /// Shared folder lock held while writing `turns.json` and removing the
     /// rotated journal.
-    lock: Arc<File>,
+    lock: Arc<FolderLock>,
     /// Counter snapshot captured at rotation time.
     snapshot: BTreeMap<String, u64>,
     /// Releases the single-flight compaction gate once this job ends.
@@ -66,7 +92,7 @@ pub(super) struct TurnCounters {
     /// The folder for counters that must survive a restart.
     folder: Option<PathBuf>,
     /// The open folder. Its lock keeps other writers out.
-    lock: Option<Arc<File>>,
+    lock: Option<Arc<FolderLock>>,
     /// Open append-only journal file positioned at its durable end.
     journal: Option<File>,
     /// Number of updates appended to `journal` since the last rotation.
@@ -78,7 +104,11 @@ pub(super) struct TurnCounters {
 }
 
 /// Atomically writes `next` to `turns.json` inside `folder` and syncs `lock`.
-fn write_checkpoint(folder: &Path, lock: &File, next: &BTreeMap<String, u64>) -> io::Result<()> {
+fn write_checkpoint(
+    folder: &Path,
+    lock: &FolderLock,
+    next: &BTreeMap<String, u64>,
+) -> io::Result<()> {
     let bytes = serde_json::to_vec(next)?;
     let temporary = Store::create_temporary_file(folder, COUNTER_FILE).map_err(io::Error::other)?;
     Store::replace_file(temporary, &bytes).map_err(io::Error::other)?;
@@ -130,7 +160,7 @@ impl TurnCounters {
             ),
             fs::TryLockError::Error(error) => error,
         })?;
-        let lock = Arc::new(lock);
+        let lock = Arc::new(FolderLock(lock));
         let mut next: BTreeMap<String, u64> = match fs::read(folder.join(COUNTER_FILE)) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == ErrorKind::NotFound => BTreeMap::new(),
@@ -521,6 +551,61 @@ mod tests {
         let mut r2 = TurnCounters::in_folder(dir2.0.clone());
         assert_eq!(r2.reserve("steady", None)?.0, 21);
         assert!(!dir2.0.join(COMPACTING_JOURNAL_FILE).exists());
+        Ok(())
+    }
+
+    /// Dropping `TurnCounters` releases the advisory folder lock explicitly so
+    /// a duplicated descriptor sharing the same open file description (such as
+    /// one briefly held across a concurrent `fork` or `posix_spawn`) does not
+    /// cause an immediate reopen to fail with `WouldBlock`.
+    #[test]
+    fn drop_unlocks_folder_when_open_file_description_is_duplicated() -> io::Result<()> {
+        let dir = TestDir::new("turns-drop-unlock");
+        let mut turns = TurnCounters::in_folder(dir.0.clone());
+        assert_eq!(turns.reserve("active", None)?.0, 0);
+        let duplicated = turns
+            .lock
+            .as_ref()
+            .expect("folder lock acquired after reserve")
+            .try_clone()?;
+        drop(turns);
+
+        let mut reopened = TurnCounters::in_folder(dir.0.clone());
+        assert_eq!(reopened.reserve("active", None)?.0, 1);
+        drop(duplicated);
+        Ok(())
+    }
+
+    /// Holding a pending `CompactionJob` keeps the folder locked until the job
+    /// finishes even if `TurnCounters` itself is dropped first.
+    #[test]
+    fn compaction_job_retains_folder_lock_until_finished() -> io::Result<()> {
+        let dir = TestDir::new("turns-job-holds-lock");
+        let mut turns = TurnCounters::in_folder(dir.0.clone());
+        let mut job = None;
+        for _ in 0..COMPACT_AFTER_ENTRIES {
+            let (_, maybe_job) = turns.reserve("steady", None)?;
+            if maybe_job.is_some() {
+                job = maybe_job;
+            }
+        }
+        let job = job.expect("compaction job scheduled");
+        let duplicated = turns.lock.as_ref().expect("lock held").try_clone()?;
+        drop(turns);
+
+        let blocked = TurnCounters::in_folder(dir.0.clone())
+            .reserve("other", None)
+            .err()
+            .expect("lock must stay held while CompactionJob is alive");
+        assert_eq!(blocked.kind(), ErrorKind::WouldBlock);
+
+        job.run()?;
+        let mut reopened = TurnCounters::in_folder(dir.0.clone());
+        assert_eq!(
+            reopened.reserve("steady", None)?.0,
+            COMPACT_AFTER_ENTRIES as u64
+        );
+        drop(duplicated);
         Ok(())
     }
 }
