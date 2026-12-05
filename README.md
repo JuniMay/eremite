@@ -34,7 +34,7 @@ Inkling-2-Mini on the same Apple M5 Max with 128 GiB, all weights resident
 ## Build
 
 Requirements: macOS 27 with Xcode 27; Rust's stable toolchain from rustup, for
-the server and the desktop app; and `pkgconf`, `yyjson`, `jpeg-turbo` and
+the core, server, and desktop app; and `pkgconf`, `jpeg-turbo` and
 `webp` from Homebrew. The GPU code compiles its kernels at run time as
 Metal 4.1, which needs macOS 27. JPEG images are decoded with jpeg-turbo, and
 images in other formats with ImageIO. WebP images are encoded with libwebp,
@@ -48,7 +48,7 @@ open build/eremite.app
 `make bundle` builds `build/eremite.app`, eremite's desktop app, with the
 server inside it. Finder and the Dock open it, and it moves to Applications
 whole. It is signed ad hoc, for the Mac that builds it, and its server loads
-Homebrew's `yyjson`, `jpeg-turbo` and `webp` from where Homebrew keeps them.
+Homebrew's `jpeg-turbo` and `webp` from where Homebrew keeps them.
 `docs/app.md` describes the app.
 
 The tests:

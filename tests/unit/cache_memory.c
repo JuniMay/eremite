@@ -61,25 +61,62 @@ static void fixture_spawn(ThreadsPriority priority, void *(*fn)(void *),
   (void)priority, (void)fn, (void)context;
 }
 
+static SystemMemoryCounters stub_read_counters(void) {
+  uint64_t ext = vm_fixture.external_page_count;
+  uint64_t spec = vm_fixture.speculative_count;
+  uint64_t file = ext > spec ? (ext - spec) * vm_page_size : 0;
+  return (SystemMemoryCounters){
+      .free = (uint64_t)vm_fixture.free_count * vm_page_size,
+      .file = file,
+      .compressor = (uint64_t)vm_fixture.compressor_page_count * vm_page_size,
+      .swapouts = vm_fixture.swapouts,
+      .compressions = vm_fixture.compressions,
+      .total = 0};
+}
+
+static SystemMemoryPressure stub_pressure(void) {
+  return pressure_fixture == 4   ? SYSTEM_MEMORY_CRITICAL
+         : pressure_fixture == 2 ? SYSTEM_MEMORY_WARNING
+                                 : SYSTEM_MEMORY_NORMAL;
+}
+
+static uint64_t stub_footprint(void) { return footprint_fixture; }
+
+static uint64_t stub_compressed(int peak) {
+  (void)peak;
+  return compressed_fixture;
+}
+
+static uint64_t stub_gpu_driver(void) { return 0; }
+
 #define host_statistics64 fixture_host
 #define task_info fixture_task
 #define sysctlbyname fixture_sysctl
+#define system_memory_read_counters stub_read_counters
+#define system_memory_pressure stub_pressure
+#define system_memory_footprint stub_footprint
+#define system_memory_compressed stub_compressed
+#define system_memory_gpu_driver stub_gpu_driver
 #define gpu_recommended_working_set fixture_working_set
 #define gpu_commit_residency fixture_residency
 #define threads_spawn fixture_spawn
 #include "engine/expert_store.c"
-#include "platform/system_memory.c"
 #include "store_layout.h"
 #undef host_statistics64
 #undef task_info
 #undef sysctlbyname
+#undef system_memory_read_counters
+#undef system_memory_pressure
+#undef system_memory_footprint
+#undef system_memory_compressed
+#undef system_memory_gpu_driver
 #undef gpu_recommended_working_set
 #undef gpu_commit_residency
 #undef threads_spawn
 
 static PlatformMemoryState guard_read(void *ctx) {
   uint64_t occ = *(const uint64_t *)ctx;
-  SystemMemoryCounters c = system_memory_read_counters();
+  SystemMemoryCounters c = stub_read_counters();
   return (PlatformMemoryState){.total = c.total,
                                .free = c.free,
                                .file_cache = c.file,
@@ -301,7 +338,7 @@ int main(void) {
   // The memory reads the file cache that the kernel keeps: 10 GiB, the
   // smallest file cache read.
   cache_memory = memory_new();
-  memory_set_reserve(cache_memory, 0, system_memory_read_counters, NULL);
+  memory_set_reserve(cache_memory, 0, stub_read_counters, NULL);
   vm_fixture.external_page_count = (10ull << 30) / vm_page_size;
   uint64_t available;
   memory_read_system(cache_memory, &available);

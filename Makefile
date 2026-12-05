@@ -29,10 +29,10 @@ BUILD := build
 OBJ := $(BUILD)/obj
 CFLAGS := -std=c23 -O2 -Wall -Wextra -Isrc
 
-# Libraries found through pkg-config: yyjson; libjpeg from jpeg-turbo, which
+# Libraries found through pkg-config: libjpeg from jpeg-turbo, which
 # decodes JPEG images as Pillow decodes them; and libwebp, which encodes WebP
 # images, a format that ImageIO does not write.
-PKGS := yyjson libjpeg libwebp
+PKGS := libjpeg libwebp
 CFLAGS += $(shell pkg-config --cflags $(PKGS))
 LDLIBS := $(shell pkg-config --libs $(PKGS))
 
@@ -74,10 +74,11 @@ $(shell rm -rf $(OBJ) $(BUILD)/tests $(BUILD)/eremite $(BUILD)/liberemite.a; mkd
   echo 'BUILT_CONFIG := $(CONFIG)' > $(BUILD)/config.mk)
 endif
 
+CARGO ?= cargo
+CORE_INPUTS := Cargo.toml Cargo.lock core/Cargo.toml core/build.rs $(shell find core/src -name '*.rs')
 SOURCES := $(shell find src -name '*.c' -o -name '*.m' -o -name '*.S' 2>/dev/null)
 LIB_SRC := $(filter-out src/cli/%,$(SOURCES))
-LIB_OBJ := $(LIB_SRC:%=$(OBJ)/%.o)
-LIB := $(if $(LIB_SRC),$(BUILD)/liberemite.a)
+LIB := $(BUILD)/cargo/release/liberemite_core.a
 CLI := $(if $(wildcard src/cli/main.c),$(BUILD)/eremite)
 
 TEST_SRC := $(wildcard tests/*/*.c)
@@ -111,9 +112,11 @@ $(OBJ)/%.o: %
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 	@$(call database_entry,$<,$(CC) $(CFLAGS) -c $< -o $@,$(@:.o=.json))
 
-$(BUILD)/liberemite.a: $(LIB_OBJ)
-	rm -f $@
-	ar rcs $@ $^
+$(BUILD)/cargo/release/liberemite_core.a: $(CORE_INPUTS) $(LIB_SRC)
+	EREMITE_THREADS=$(THREADS) $(CARGO) build --release --locked -p eremite-core --features engine
+
+$(BUILD)/liberemite.a: $(BUILD)/cargo/release/liberemite_core.a
+	cp $< $@.new && mv -f $@.new $@
 
 $(BUILD)/eremite: src/cli/main.c $(LIB)
 	@mkdir -p $(OBJ)/src/cli
@@ -129,9 +132,9 @@ endef
 $(foreach g,$(TEST_GROUPS),$(eval $(call test_rule,$(g))))
 
 # clangd's compilation database, from the entries beside each object and program.
-compile_commands.json: $(LIB_OBJ) $(CLI) $(TESTS)
+compile_commands.json: $(CLI) $(TESTS)
 	@mkdir -p $(BUILD)
-	@{ echo '['; find $(OBJ) $(BUILD)/tests -name '*.json' -exec cat {} + | sed '$$ s/,$$//'; echo ']'; } > $@
+	@{ echo '['; find $(OBJ) $(BUILD)/tests -name '*.json' -exec cat {} + 2>/dev/null | sed '$$ s/,$$//'; echo ']'; } > $@
 
 $(TIME_LIMIT): tests/time_limit.c
 	@mkdir -p $(@D)
@@ -146,8 +149,6 @@ gpu-test: $(TIME_LIMIT) $(call group_tests,gpu)
 # The server, in Rust (workspace crate `eremite-server` linking `eremite-core`
 # with `engine` enabled). A new program replaces the old one by a rename, so
 # that a running server keeps its own file.
-CARGO ?= cargo
-CORE_INPUTS := Cargo.toml Cargo.lock core/Cargo.toml core/build.rs $(shell find core/src -name '*.rs')
 SERVER_INPUTS := $(CORE_INPUTS) server/Cargo.toml $(shell find server/src -name '*.rs') $(LIB_SRC)
 
 $(BUILD)/eremite-server: $(SERVER_INPUTS)
@@ -223,4 +224,4 @@ format-check:
 clean:
 	rm -rf $(BUILD) compile_commands.json
 
--include $(LIB_OBJ:.o=.d) $(OBJ)/src/cli/main.d $(TESTS:=.d)
+-include $(OBJ)/src/cli/main.d $(TESTS:=.d)

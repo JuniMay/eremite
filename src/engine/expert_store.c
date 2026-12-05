@@ -729,14 +729,18 @@ void expert_store_start(ExpertStore *st, uint64_t budget, int layers) {
   for (int i = st->max_slots; i < st->max_slots + st->npinned; i++)
     finish(st, i);
   int64_t gpu_left = gpu_room(st);
+  guard = cache_memory ? memory_occupied(cache_memory) : 0;
+  uint64_t ext_avail = avail > guard ? avail - guard : 0;
+  uint64_t reclaimable = ext_avail > free ? ext_avail - free : 0;
   fprintf(stderr,
           "expert cache: slot ceiling %d (%.1f GiB) within the shared model "
           "budget, up to %d mapped for the GPU, %.1f "
-          "GiB free and %.1f GiB of reclaimable file cache, %.1f GiB kept for "
+          "GiB free, %.1f GiB of reclaimable file cache, and %.1f GiB in the "
+          "guard pool, %.1f GiB kept for "
           "other programs, GPU resident memory "
           "%.1f GiB",
           st->cap, st->cap * (double)st->SLOT_SIZE / GiB, st->mcap, free / GiB,
-          (avail > free ? avail - free : 0) / GiB, reserve / GiB,
+          reclaimable / GiB, guard / GiB, reserve / GiB,
           system_memory_gpu_driver() / GiB);
   if (gpu_left < INT64_MAX)
     fprintf(stderr, " (%.1f GiB below the residency target)", gpu_left / GiB);
