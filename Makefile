@@ -82,7 +82,7 @@ CORE_INPUTS := Cargo.toml Cargo.lock core/Cargo.toml core/build.rs \
 SOURCES := $(shell find src -name '*.c' -o -name '*.m' -o -name '*.S' 2>/dev/null)
 LIB_SRC := $(filter-out src/cli/%,$(SOURCES))
 LIB := $(BUILD)/cargo/release/liberemite_core.a
-CLI := $(if $(wildcard src/cli/main.c),$(BUILD)/eremite)
+CLI := $(BUILD)/eremite
 
 TEST_SRC := $(wildcard tests/*/*.c)
 TEST_GROUPS := $(sort $(patsubst tests/%/,%,$(dir $(TEST_SRC))))
@@ -121,10 +121,10 @@ $(BUILD)/cargo/release/liberemite_core.a: $(CORE_INPUTS) $(LIB_SRC)
 $(BUILD)/liberemite.a: $(BUILD)/cargo/release/liberemite_core.a
 	cp $< $@.new && mv -f $@.new $@
 
-$(BUILD)/eremite: src/cli/main.c $(LIB)
-	@mkdir -p $(OBJ)/src/cli
-	$(CC) $(CFLAGS) -MMD -MP -MF $(OBJ)/src/cli/main.d -o $@ $< $(LIB) $(LDLIBS)
-	@$(call database_entry,$<,$(CC) $(CFLAGS) -c $<,$(OBJ)/src/cli/main.json)
+$(BUILD)/eremite: $(CORE_INPUTS) $(LIB_SRC)
+	@mkdir -p $(BUILD)
+	EREMITE_THREADS=$(THREADS) $(CARGO) build --release --locked -p eremite-core --features engine --bin eremite
+	cp $(BUILD)/cargo/release/eremite $@.new && mv -f $@.new $@
 
 define test_rule
 $(BUILD)/tests/$(1)-%: tests/$(1)/%.c $$(LIB)
