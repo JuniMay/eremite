@@ -38,8 +38,8 @@ use crate::engine::sampling::{
     Sampler, sample_token, sample_verify_sampled_drafts, sampler_is_valid, sampler_set_seed,
 };
 use crate::engine::state_file::{
-    ModelOps as StateFileModelOps, StateIdentity, snapshot_file_read, snapshot_file_write,
-    state_file_read, state_file_read_from, state_file_write, state_identity_write,
+    StateIdentity, snapshot_file_read, snapshot_file_write, state_file_read, state_file_read_from,
+    state_file_write, state_identity_write,
 };
 use crate::engine::tokenizer::{
     TokenizeMode, Tokenizer, tokenizer_encode_bytes, tokenizer_find_added, tokenizer_open,
@@ -2971,10 +2971,10 @@ pub unsafe extern "C" fn eremite_state_write(
     to: c_int,
     fd: c_int,
 ) -> i64 {
-    // SAFETY: `ModelOps` and `StateFileModelOps` share identical verified C layout.
+    // SAFETY: Caller passes a live stateful model, valid state `s`, and writable `fd`.
     unsafe {
         require_states(m);
-        state_file_write((*m).ops.cast::<StateFileModelOps>(), s, from, to, fd)
+        state_file_write((*m).ops, s, from, to, fd)
     }
 }
 
@@ -2990,16 +2990,10 @@ pub unsafe extern "C" fn eremite_state_read(
     fds: *const c_int,
     count: c_int,
 ) -> c_int {
-    // SAFETY: `ModelOps` and `StateFileModelOps` share identical verified C layout.
+    // SAFETY: Caller passes a live stateful model, valid state `s`, and readable `fds[..count]`.
     unsafe {
         require_states(m);
-        state_file_read(
-            (*m).ops.cast::<StateFileModelOps>(),
-            s,
-            positions,
-            fds,
-            count,
-        )
+        state_file_read((*m).ops, s, positions, fds, count)
     }
 }
 
@@ -3017,17 +3011,10 @@ pub unsafe extern "C" fn eremite_state_read_from(
     fds: *const c_int,
     count: c_int,
 ) -> c_int {
-    // SAFETY: `ModelOps` and `StateFileModelOps` share identical verified C layout.
+    // SAFETY: Caller passes a live stateful model, valid state `s`, and readable `fds[..count]`.
     unsafe {
         require_states(m);
-        state_file_read_from(
-            (*m).ops.cast::<StateFileModelOps>(),
-            s,
-            keep,
-            positions,
-            fds,
-            count,
-        )
+        state_file_read_from((*m).ops, s, keep, positions, fds, count)
     }
 }
 
@@ -3043,16 +3030,10 @@ pub unsafe extern "C" fn eremite_snapshot_write(
     pos: c_int,
     fd: c_int,
 ) -> i64 {
-    // SAFETY: `ModelOps` and `StateFileModelOps` share identical verified C layout.
+    // SAFETY: Caller passes a live stateful model and valid `x` or `s`.
     unsafe {
         require_states(m);
-        snapshot_file_write(
-            (*m).ops.cast::<StateFileModelOps>(),
-            x.cast_mut(),
-            s,
-            pos,
-            fd,
-        )
+        snapshot_file_write((*m).ops, x.cast_mut(), s, pos, fd)
     }
 }
 
@@ -3065,10 +3046,10 @@ pub unsafe extern "C" fn eremite_snapshot_read(
     m: *mut EremiteModel,
     fd: c_int,
 ) -> *mut EremiteSnapshot {
-    // SAFETY: `ModelOps` and `StateFileModelOps` share identical verified C layout.
+    // SAFETY: Caller passes a live stateful model and open readable `fd`.
     unsafe {
         require_states(m);
-        snapshot_file_read((*m).ops.cast::<StateFileModelOps>(), fd)
+        snapshot_file_read((*m).ops, fd)
     }
 }
 

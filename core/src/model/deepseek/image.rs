@@ -45,10 +45,7 @@ const WIDE_ROW_OVERHEAD: c_int = 3;
 /// Tokens per row of a single-column tall grid (one patch token plus one newline).
 const TALL_COL_STRIDE: c_int = 2;
 
-unsafe extern "C" {
-    /// Allocates zeroed C-heap memory or terminates the process on failure.
-    fn xmalloc(n: usize) -> *mut c_void;
-}
+use crate::base::xmalloc;
 
 /// Owned C-heap RGB image buffer with `w` by `h` packed 3-byte pixels.
 struct Rgb {

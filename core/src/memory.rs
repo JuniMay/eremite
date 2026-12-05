@@ -3668,9 +3668,7 @@ mod tests {
         });
         static LOG_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-        unsafe extern "C" {
-            static mut log_hook: Option<unsafe extern "C" fn(*const c_char)>;
-        }
+        use crate::base::log_hook;
         unsafe extern "C" fn capture_log(line: *const c_char) {
             if !line.is_null() {
                 // SAFETY: `log_hook` passes a valid NUL-terminated line.

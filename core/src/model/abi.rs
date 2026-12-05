@@ -755,6 +755,81 @@ pub struct ModelOps {
     pub pass_release: Option<unsafe extern "C" fn()>,
 }
 
+impl ModelOps {
+    /// Returns a zero-initialized [`ModelOps`] table with all callbacks unset.
+    pub const fn empty() -> Self {
+        Self {
+            family: core::ptr::null(),
+            model_types: core::ptr::null(),
+            media_token: core::ptr::null(),
+            max_drafts: 0,
+            load: None,
+            dense_weight_slot: None,
+            is_loaded: None,
+            set_request_running: None,
+            read_counters: None,
+            expert_store_bytes: None,
+            read_last_plan: None,
+            vocab_size: None,
+            max_rows: None,
+            max_verify: None,
+            drafts_per_pass: None,
+            rewind_margin: None,
+            is_stop_token: None,
+            state_new: None,
+            state_free: None,
+            state_bytes: None,
+            state_copy_bytes: None,
+            state_copy: None,
+            snapshot_take: None,
+            snapshot_restore: None,
+            snapshot_free: None,
+            snapshot_bytes: None,
+            snapshot_logits: None,
+            state_version: 0,
+            write_state_regions: None,
+            write_snapshot_parts: None,
+            snapshot_new_empty: None,
+            prefill: None,
+            replay_rows: None,
+            replay_start: None,
+            decode_rows: None,
+            decide: None,
+            generate_image: None,
+            read_image_limits: None,
+            fit_image_size: None,
+            generate_video: None,
+            read_video_limits: None,
+            propose_drafts: None,
+            verify: None,
+            accept: None,
+            set_history: None,
+            run_idle_work: None,
+            print_report: None,
+            prepare_media: None,
+            encode_media: None,
+            set_prefill_media: None,
+            can_align_audio: None,
+            align_audio: None,
+            read_routes: None,
+            render_chat_turn: None,
+            run_bench: None,
+            pass_new: None,
+            pass_begin: None,
+            pass_end: None,
+            set_other_passes: None,
+            set_turn_budget: None,
+            pass_release: None,
+        }
+    }
+}
+
+impl Default for ModelOps {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 // SAFETY: `ModelOps` holds only immutable static C strings and function pointers.
 unsafe impl Sync for ModelOps {}
 
@@ -861,7 +936,6 @@ const _: () = {
     assert!(size_of::<VideoResult>() == 312);
     assert!(size_of::<VideoLimits>() == 120);
     assert!(size_of::<ModelOps>() == 488);
-    assert!(size_of::<ModelOps>() == size_of::<crate::engine::state_file::ModelOps>());
     assert!(size_of::<Model>() == 240);
     assert!(offset_of!(Model, memory) == 24);
     assert!(offset_of!(Model, work) == 120);
