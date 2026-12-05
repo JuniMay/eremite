@@ -355,6 +355,18 @@ int main(void) {
     check(WIFEXITED(status) && WEXITSTATUS(status) == 0, names[kind]);
   }
   unwritten_checks();
+  fflush(stdout);
+  pid_t dup = fork();
+  if (!dup) {
+    // Expected die() writes to stderr; keep unit test output quiet.
+    (void)freopen("/dev/null", "w", stderr);
+    expert_store_start(st, 56ull << 30, LAYERS);
+    _exit(0);
+  }
+  int dup_status;
+  if (dup < 0 || waitpid(dup, &dup_status, 0) != dup) return 1;
+  check(WIFEXITED(dup_status) && WEXITSTATUS(dup_status) != 0,
+        "calling expert_store_start twice on one store dies cleanly");
   free(st->slots), free(st->score), free(st->free_list);
   return failures != 0;
 }
