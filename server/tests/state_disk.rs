@@ -41,9 +41,7 @@ fn setup() -> Option<Setup> {
     Some(Setup {
         checkpoint,
         experts: std::env::var("EREMITE_EXPERTS").ok(),
-        server: std::env::var("EREMITE_SERVER")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| root().join("build/eremite-server")),
+        server: common::server_binary(),
     })
 }
 
@@ -195,12 +193,12 @@ fn an_evicted_state_continues_from_the_ssd_as_from_memory() {
     };
     let _one = one_model();
     let first_conversation = conversation(
-        "src/eremite.h",
+        "core/src/engine/runtime.rs",
         6000,
         "Which calls run on the engine thread?",
     );
     let second_conversation = conversation(
-        "src/model/model.h",
+        "core/src/model/abi.rs",
         6000,
         "What does a model family fill in?",
     );
@@ -282,7 +280,7 @@ fn an_unloaded_state_continues_from_the_ssd_as_from_memory() {
     };
     let _one = one_model();
     let first_conversation = conversation(
-        "src/eremite.h",
+        "core/src/engine/runtime.rs",
         6000,
         "Which calls run on the engine thread?",
     );
@@ -369,7 +367,7 @@ fn a_state_saved_at_quit_answers_its_prompt_again_after_a_restart() {
     let _one = one_model();
     let folder = Folder::new("quit");
     let messages = conversation(
-        "src/engine/expert_store.h",
+        "core/src/engine/expert_store.rs",
         6000,
         "When does the store read ahead?",
     );
@@ -424,7 +422,7 @@ fn a_saved_state_damaged_after_the_start_is_refused_when_read() {
     };
     let _one = one_model();
     let folder = Folder::new("damage");
-    let messages = conversation("src/eremite.h", 5000, "What does a stream do?");
+    let messages = conversation("core/src/engine/runtime.rs", 5000, "What does a stream do?");
     let first = {
         let server = start_server(&setup, Some(&folder));
         let first = chat(&server, &messages, 24);
@@ -465,10 +463,18 @@ fn saved_states_stay_within_their_budget_most_recent_first() {
     let _one = one_model();
     let folder = Folder::new("budget");
     let prompts = [
-        conversation("src/eremite.h", 4000, "Summarize the first section."),
-        conversation("src/model/model.h", 4000, "Summarize the first section."),
         conversation(
-            "src/engine/expert_store.h",
+            "core/src/engine/runtime.rs",
+            4000,
+            "Summarize the first section.",
+        ),
+        conversation(
+            "core/src/model/abi.rs",
+            4000,
+            "Summarize the first section.",
+        ),
+        conversation(
+            "core/src/engine/expert_store.rs",
             4000,
             "Summarize the first section.",
         ),

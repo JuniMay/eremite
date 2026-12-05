@@ -15,13 +15,12 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::{Value, json};
 
 mod common;
-use common::{Server, build_config, http, one_model, root};
+use common::{Server, build_config, http, one_model};
 
 /// Sample rate in Hz of synthesized test WAV files.
 const TEST_WAV_SAMPLE_RATE: u32 = 16_000;
@@ -143,9 +142,7 @@ fn ask(server: &Server, method: &str, path: &str, body: Option<&Value>) -> (u16,
 
 /// Starts a server with the Nemotron-3.5-Transcribe checkpoint and `model_opts`.
 fn start_audio_server(model_dir: &str, model_opts: Value) -> Server {
-    let program = std::env::var("EREMITE_SERVER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| root().join("build/eremite-server"));
+    let program = common::server_binary();
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port")

@@ -10,18 +10,15 @@
 //!       --manifest-path server/Cargo.toml --test responses -- --nocapture
 
 use std::net::TcpListener;
-use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 mod common;
-use common::{Server, build_config, http, root};
+use common::{Server, build_config, http};
 
 /// Starts a server of the checkpoint `checkpoint`. It writes no saved states.
 fn start_server(checkpoint: &str) -> Server {
-    let program = std::env::var("EREMITE_SERVER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| root().join("build/eremite-server"));
+    let program = common::server_binary();
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port")

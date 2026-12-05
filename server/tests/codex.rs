@@ -13,21 +13,18 @@
 //!       --manifest-path server/Cargo.toml --test codex -- --nocapture
 
 use std::net::TcpListener;
-use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 mod common;
-use common::{Server, build_config, http, one_model, root};
+use common::{Server, build_config, http, one_model};
 
 /// The context that the tests' server serves, in tokens.
 const CTX: u64 = 32768;
 
 /// Starts a server of the checkpoint `checkpoint`. It writes no saved states.
 fn start_server(checkpoint: &str) -> Server {
-    let program = std::env::var("EREMITE_SERVER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| root().join("build/eremite-server"));
+    let program = common::server_binary();
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port")

@@ -20,6 +20,38 @@ pub fn root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Resolves the `eremite-server` binary from `EREMITE_SERVER`, Cargo's compiled
+/// test binary path, `build/cargo/release/eremite-server`, or `build/eremite-server`.
+pub fn server_binary() -> PathBuf {
+    if let Ok(path) = std::env::var("EREMITE_SERVER") {
+        return PathBuf::from(path);
+    }
+    if let Some(path) = option_env!("CARGO_BIN_EXE_eremite-server") {
+        let candidate = PathBuf::from(path);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    let cargo_bin = root().join("build/cargo/release/eremite-server");
+    if cargo_bin.is_file() {
+        return cargo_bin;
+    }
+    root().join("build/eremite-server")
+}
+
+/// Resolves the `eremite` CLI binary from `EREMITE_CLI`,
+/// `build/cargo/release/eremite`, or `build/eremite`.
+pub fn cli_binary() -> PathBuf {
+    if let Ok(path) = std::env::var("EREMITE_CLI") {
+        return PathBuf::from(path);
+    }
+    let cargo_bin = root().join("build/cargo/release/eremite");
+    if cargo_bin.is_file() {
+        return cargo_bin;
+    }
+    root().join("build/eremite")
+}
+
 /// Held while a test runs servers: one model process at a time.
 static MODEL: Mutex<()> = Mutex::new(());
 

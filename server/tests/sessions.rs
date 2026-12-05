@@ -9,12 +9,11 @@
 //!       --manifest-path server/Cargo.toml --test sessions -- --nocapture
 
 use std::net::TcpListener;
-use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 mod common;
-use common::{Server, build_config, http, one_model, root};
+use common::{Server, build_config, http, one_model};
 
 /// The prompt of the test's chat request.
 const PROMPT: &str = "Name one color.";
@@ -28,9 +27,7 @@ fn a_sessions_text_holds_its_messages_and_its_state_can_go() {
         return;
     };
     let _model = one_model();
-    let program = std::env::var("EREMITE_SERVER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| root().join("build/eremite-server"));
+    let program = common::server_binary();
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port")
