@@ -79,11 +79,13 @@ end.
 
 The views show rather than explain: they have no keys and no notes about
 themselves. When the pointer stops on a tile, a part of a bar, a run or a
-mark, a tooltip by the pointer tells what it is; it fades in, and fades out
-when the pointer moves again. The pointer has stopped once it stays still
-for longer than the longest gap between its moves since it last stopped, or,
-until two moves tell a gap, for a tooltip's fade: a slow hand's moves come
-further apart than the frames, so a frame without a move does not end a move.
+mark, a tooltip by the pointer tells what it is; it fades in, fades out when
+the pointer moves again, and clears immediately on click, scroll, or leaving
+the window. The pointer has stopped once it stays still for at least macOS's
+`NSInitialToolTipDelay` default (or 700 ms when unset) and longer than the
+longest gap between recent moves (or a tooltip's fade until two moves tell a
+gap): a slow hand's moves come further apart than the frames, so a frame
+without a move does not end a move. Empty tooltip text claims no hover.
 A tooltip shows in the window that the pointer stopped in, the Settings
 window too, and in no other. Each view's first row sits a gap below the tabs.
 
