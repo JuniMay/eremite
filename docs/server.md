@@ -136,7 +136,9 @@ fresh status, as the terminal UI does once a sample. It holds:
   `GET /v1/models` lists it; its `kind`, which is `chat`, `decision`, `image`,
   `video` or `transcription`; its `folder`, the checkpoint's folder as its
   entry's `model` gives it; its `settings`, the keys that its entry takes
-  (Settings); and its live `status`, as `GET /v1/models/{id}` answers it.
+  (Settings); its `max_drafts`, the most draft-head proposals per pass that its
+  family supports (`0` when it has no draft head); and its live `status`, as
+  `GET /v1/models/{id}` answers it.
 
 `GET /v1/log` answers with the server's newest log lines, which it keeps in
 memory with the terminal UI or without it: `logged`, the lines logged since

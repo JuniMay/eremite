@@ -165,6 +165,9 @@ enum SettingKind {
         /// What the choice of none says.
         none: &'static str,
     },
+    /// Maximum draft-head proposals per pass, chosen from a dropdown capped at
+    /// the model family's supported limit; choosing 0 removes the key.
+    DraftLimit,
 }
 
 impl SettingKind {
@@ -183,11 +186,15 @@ impl SettingKind {
         const SIZE_WIDTH: f32 = 112.0;
         /// The width of a toggle switch control slot.
         const SWITCH_WIDTH: f32 = 40.0;
+        /// The width of the draft-limit dropdown, fitting labels such as
+        /// "8 (max)" or an out-of-range value note beside the chevron.
+        const DRAFT_WIDTH: f32 = 148.0;
         match self {
             SettingKind::Text | SettingKind::Host => TEXT_WIDTH,
             SettingKind::Path(_)
             | SettingKind::Choice { .. }
             | SettingKind::DecisionModel { .. } => PATH_WIDTH,
+            SettingKind::DraftLimit => DRAFT_WIDTH,
             SettingKind::Port => PORT_WIDTH,
             SettingKind::Number { .. }
             | SettingKind::CountOrOff { .. }
@@ -203,7 +210,9 @@ impl SettingKind {
     fn takes_chips(self) -> bool {
         matches!(
             self,
-            SettingKind::Choice { .. } | SettingKind::DecisionModel { .. }
+            SettingKind::Choice { .. }
+                | SettingKind::DecisionModel { .. }
+                | SettingKind::DraftLimit
         )
     }
 }
@@ -514,7 +523,8 @@ fn read_setting_text(kind: SettingKind, text: &str) -> Result<Option<Value>, Str
         | SettingKind::Path(_)
         | SettingKind::Switch { .. }
         | SettingKind::Choice { .. }
-        | SettingKind::DecisionModel { .. } => Ok(Some(Value::String(text.to_string()))),
+        | SettingKind::DecisionModel { .. }
+        | SettingKind::DraftLimit => Ok(Some(Value::String(text.to_string()))),
         SettingKind::Host => {
             if text != "localhost" && text.parse::<Ipv4Addr>().is_err() {
                 return Err("an IPv4 address, or localhost".into());
@@ -564,6 +574,36 @@ fn read_setting_text(kind: SettingKind, text: &str) -> Result<Option<Value>, Str
             }
         }
     }
+}
+
+/// Builds the dropdown choices for `draft` from `0 (off)` through `max`.
+/// Picking `0 (off)` removes the key. An existing file value outside `0..=max`
+/// stays appended so the user can see and replace it.
+fn list_draft_choices(max: usize, chosen: &Option<Value>) -> Vec<(SharedString, Option<Value>)> {
+    let mut choices = Vec::with_capacity(max + 2);
+    choices.push((SharedString::from("0 (off)"), None));
+    for count in 1..=max {
+        let label = if count == max {
+            format!("{count} (max)")
+        } else {
+            count.to_string()
+        };
+        choices.push((SharedString::from(label), Some(Value::from(count))));
+    }
+    if let Some(value) = chosen {
+        match value.as_u64() {
+            Some(count) if count <= max as u64 => {}
+            Some(count) => choices.push((
+                SharedString::from(format!("{count} (over max)")),
+                Some(value.clone()),
+            )),
+            None => choices.push((
+                SharedString::from(format!("{} (invalid)", write_setting_text(value))),
+                Some(value.clone()),
+            )),
+        }
+    }
+    choices
 }
 
 /// Returns the choices of a setting that names a served decision model: none
@@ -1188,7 +1228,8 @@ impl SettingsWindow {
                 | SettingKind::Host
                 | SettingKind::Switch { .. }
                 | SettingKind::Choice { .. }
-                | SettingKind::DecisionModel { .. } => field,
+                | SettingKind::DecisionModel { .. }
+                | SettingKind::DraftLimit => field,
             }
         });
         let index = self.rows.len();
@@ -1437,6 +1478,18 @@ impl SettingsWindow {
                     None => (SharedString::from(none), None),
                 })
                 .collect();
+            let width = kind.find_control_width();
+            return self.render_model_dropdown(index, (choices, chosen), width, cx);
+        }
+        if let SettingKind::DraftLimit = kind {
+            let max = match self.rows.get(index).map(|row| &row.place) {
+                Some(SettingPlace::Model { folder, .. }) => models_page::resolve_model_max_drafts(
+                    folder,
+                    self.find_served(folder, cx).as_ref(),
+                ),
+                _ => MOST_PROPOSALS as usize,
+            };
+            let choices = list_draft_choices(max, chosen);
             let width = kind.find_control_width();
             return self.render_model_dropdown(index, (choices, chosen), width, cx);
         }
@@ -2489,5 +2542,32 @@ mod tests {
             list.right(),
             column.left()
         );
+    }
+
+    /// Draft choices run from 0 (off) to the model's max and keep an existing
+    /// out-of-range or invalid file value visible until changed.
+    #[test]
+    fn draft_choices_cap_at_model_max_and_preserve_unknown_values() {
+        let normal = list_draft_choices(5, &None);
+        assert_eq!(normal.len(), 6);
+        assert_eq!(normal[0], (SharedString::from("0 (off)"), None));
+        assert_eq!(normal[1], (SharedString::from("1"), Some(Value::from(1))));
+        assert_eq!(
+            normal[5],
+            (SharedString::from("5 (max)"), Some(Value::from(5)))
+        );
+
+        let zero = list_draft_choices(5, &Some(Value::from(0)));
+        assert_eq!(zero.len(), 6);
+
+        let high = Some(Value::from(12));
+        let with_high = list_draft_choices(5, &high);
+        assert_eq!(with_high.len(), 7);
+        assert_eq!(with_high[6], (SharedString::from("12 (over max)"), high));
+
+        let bad = Some(Value::String("fast".into()));
+        let with_bad = list_draft_choices(5, &bad);
+        assert_eq!(with_bad.len(), 7);
+        assert_eq!(with_bad[6], (SharedString::from("fast (invalid)"), bad));
     }
 }
