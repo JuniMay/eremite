@@ -254,6 +254,21 @@ static constexpr int BULK_ROWS = 4096;
 // The most rows the one-row kernels' multi-row forms (products, the head)
 // take at once.
 static constexpr int KERNEL_ROWS = 8;
+
+// Opens a concurrent compute command buffer for prefill and multi-chunk small
+// batches, keeping short serial decode chains on a serial encoder.
+static GpuCommandBuffer begin_ds_cmd(int m) {
+  return (!small_rows(m) || m > KERNEL_ROWS) ? gpu_begin_concurrent(gpu)
+                                             : gpu_begin(gpu);
+}
+
+// Opens a detached command buffer matching the encoder mode of begin_ds_cmd.
+static GpuCommandBuffer begin_ds_detached(int m) {
+  return (!small_rows(m) || m > KERNEL_ROWS)
+             ? gpu_begin_detached_concurrent(gpu)
+             : gpu_begin_detached(gpu);
+}
+
 // The first of the layers whose attention input the draft reads.
 static constexpr int TARGET = 37;
 // A layer's window keys are a ring of RING rows (row p % RING), and a KV
@@ -1258,6 +1273,7 @@ static void products(GpuCommandBuffer *c, int count, const Prod *p, int m,
       gpu_copy_bytes(c, 2, klm, sizeof klm);
       gpu_run_kernel(c, (uint32_t)(k / 256), (uint32_t)m, 1, 64, 1, 1);
       uint32_t tiles_m = ((uint32_t)m + 127u) / 128u;
+      gpu_parallel_begin(c);
       for (int j = 0; j < count; j++) {
         const Lin *w = p[j].w;
         MM mp = {(uint32_t)m,     (uint32_t)w->n, (uint32_t)w->k,
@@ -1271,16 +1287,22 @@ static void products(GpuCommandBuffer *c, int count, const Prod *p, int m,
         uint32_t tiles_n = ((uint32_t)w->n + 63u) / 64u;
         gpu_run_kernel(c, tiles_n * tiles_m, 1, 1, 128, 1, 1);
       }
+      gpu_parallel_end(c);
       return;
     }
+    int all_bf16 = count > 1;
+    for (int j = 0; all_bf16 && j < count; j++) all_bf16 &= p[j].w->s.obj == 0;
+    if (all_bf16) gpu_parallel_begin(c);
     for (int j = 0; j < count; j++)
       linear(c, p[j].w, m, in, in_off, lda, p[j].out, p[j].off, p[j].ldy,
              round);
+    if (all_bf16) gpu_parallel_end(c);
     return;
   }
   // Keep the scalar-equivalent kernels' register bound (KERNEL_ROWS). Each
   // segment retains the same per-row product and accumulation order.
   if (m > KERNEL_ROWS) {
+    gpu_parallel_begin(c);
     for (int first = 0; first < m; first += KERNEL_ROWS) {
       int rows = m - first < KERNEL_ROWS ? m - first : KERNEL_ROWS;
       Prod part[3];
@@ -1291,6 +1313,7 @@ static void products(GpuCommandBuffer *c, int count, const Prod *p, int m,
       products(c, count, part, rows, in,
                in_off + (size_t)first * lda * sizeof(float), lda, round);
     }
+    gpu_parallel_end(c);
     return;
   }
   MVM q = {mv_params(p[0].w, round), (uint32_t)m, lda, p[0].ldy};
@@ -1386,6 +1409,7 @@ static void head_out(GpuCommandBuffer *c, int m, const Buf *y) {
     linear(c, &head, m, &X, 0, DIM, y, 0, VOCAB, 0);
     return;
   }
+  if (m > KERNEL_ROWS) gpu_parallel_begin(c);
   for (int first = 0; first < m; first += KERNEL_ROWS) {
     uint32_t n = m - first < KERNEL_ROWS ? m - first : KERNEL_ROWS;
     gpu_select_kernel(c, n == 1   ? K_gg_head1
@@ -1397,6 +1421,7 @@ static void head_out(GpuCommandBuffer *c, int m, const Buf *y) {
         gpu_copy_bytes(c, 3, &n, 4);
     gpu_run_kernel(c, VOCAB / 32, 1, 1, 256, 1, 1);
   }
+  if (m > KERNEL_ROWS) gpu_parallel_end(c);
 }
 
 static void quant(GpuCommandBuffer *c, const Buf *in, const Buf *out,
@@ -1742,6 +1767,7 @@ static void attend_rows(GpuCommandBuffer *c, int l, int m, int pos, int r0,
   uint32_t base = m == 1 ? 0 : (pos >= WINDOW - 1 ? pos - (WINDOW - 1) : 0),
            mod = m == 1 ? RING : 1u << 30;
   size_t x = (size_t)r0 * DIM * 4, q = (size_t)r0 * HEADS * HEAD_DIM * 4;
+  if (m > 1) gpu_parallel_begin(c);
   if (m > 1)
     copy_rows(c, &y->ring, 0, &WIN, 0,
               (Copy){base, pos - base, 0, RING, base, mod}, K_copy_keys);
@@ -1752,6 +1778,7 @@ static void attend_rows(GpuCommandBuffer *c, int l, int m, int pos, int r0,
       gpu_bind_buffer(c, 3, win, 0);
   gpu_copy_bytes(c, 4, &wp, sizeof wp);
   gpu_run_kernel(c, m, 1, 1, 512, 1, 1);
+  if (m > 1) gpu_parallel_end(c);
   int visible =
       y->ratio ? (pos + m) / y->ratio : 0;  // compressed rows the last row sees
   if (y->kv_source) {
@@ -1773,13 +1800,17 @@ static void attend_rows(GpuCommandBuffer *c, int l, int m, int pos, int r0,
                    PENDING,
                    pos - 2,
                    1u << 30};
+        gpu_parallel_begin(c);
         copy_rows(c, &y->cstate, 0, &CK, 0, in, K_copy_rows);
         copy_rows(c, &y->cstate, half, &CS, 0, in, K_copy_rows);
+        gpu_parallel_end(c);
       }
       uint32_t w = m < PENDING ? m : PENDING;
       Copy out = {pos + m - w, w, pos - 2, 1u << 30, 0, PENDING};
+      gpu_parallel_begin(c);
       copy_rows(c, &CK, 0, &y->cstate, 0, out, K_copy_rows);
       copy_rows(c, &CS, 0, &y->cstate, half, out, K_copy_rows);
+      gpu_parallel_end(c);
     } else {
       linear(c, &y->c_wkv, m, &X, x, DIM, &CK, row2, HEAD_DIM, y->ratio == 1);
     }
@@ -1844,6 +1875,7 @@ static void attend_rows(GpuCommandBuffer *c, int l, int m, int pos, int r0,
           gpu_bind_buffer(c, 4, &SC, 0), gpu_copy_bytes(c, 5, &ix, sizeof ix);
       gpu_bind_buffer(c, 6, &CAND, cand_off);
       gpu_run_kernel(c, (seen + 255) / 256, rows, 1, 256, 1, 1);
+      if (cand && l == CAND_LAYER) gpu_parallel_begin(c);
       if (cand && l == CAND_LAYER) {
         Index cx = ix;
         cx.cand = cand_words;
@@ -1859,6 +1891,7 @@ static void attend_rows(GpuCommandBuffer *c, int l, int m, int pos, int r0,
           gpu_copy_bytes(c, 2, &ix, sizeof ix);
       gpu_bind_buffer(c, 3, &CAND, cand_off);
       gpu_run_kernel(c, rows, 1, 1, 1024, 1, 1);
+      if (cand && l == CAND_LAYER) gpu_parallel_end(c);
     }
   }
   uint64_t comp_off = y->ratio ? src->comp_off : 0;
@@ -1916,6 +1949,7 @@ static void attend_rows(GpuCommandBuffer *c, int l, int m, int pos, int r0,
       r += rows;
     }
   }
+  if (m > 1) gpu_parallel_begin(c);
   if (m > 1) {  // the batch's last positions become the ring
     // Saved server states can rewind BLOCK positions before continuing.
     uint32_t keep = m < RING ? m : RING;
@@ -1926,6 +1960,7 @@ static void attend_rows(GpuCommandBuffer *c, int l, int m, int pos, int r0,
   gpu_bind_buffer(c, 0, &O, q), gpu_bind_buffer(c, 1, cs, 0),
       gpu_bind_buffer(c, 2, &O, q), gpu_copy_bytes(c, 3, &p32, 4);
   gpu_run_kernel(c, m * HEADS * HEAD_DIM / 256, 1, 1, 256, 1, 1);
+  if (m > 1) gpu_parallel_end(c);
 }
 
 // Batched attention across m distinct sequences (deepseek_decode_rows): hoists
@@ -2163,16 +2198,22 @@ static void attention(GpuCommandBuffer *c, const Batch *b, int l) {
            (Prod[]){{&y->wq_a, &QA, 0, QRANK}, {&y->wkv, &KV, 0, HEAD_DIM}}, m,
            &XQ, 0, DIM, 1);
   uint32_t n = QRANK;
+  int overlap_i_wproj = y->index_source && y->i_wproj.s.obj == 0;
+  if (overlap_i_wproj) gpu_parallel_begin(c);
   gpu_select_kernel(c, K_rmsnorm);
   gpu_bind_buffer(c, 0, &QA, 0), gpu_bind_buffer(c, 1, &y->q_norm, 0),
       gpu_bind_buffer(c, 2, &QR, 0), gpu_bind_buffer(c, 3, &QRQ, 0),
       gpu_copy_bytes(c, 4, &n, 4);
   gpu_run_kernel(c, m, 1, 1, 1024, 1, 1);
+  if (overlap_i_wproj) {
+    linear(c, &y->i_wproj, m, &X, 0, DIM, &IW, 0, IDX_HEADS, 1);
+    gpu_parallel_end(c);
+  }
   products(c, y->index_source ? 2 : 1,
            (Prod[]){{&y->wq_b, &Q, 0, HEADS * HEAD_DIM},
                     {&y->i_wq_b, &QI, 0, IDX_HEADS * IDX_DIM}},
            m, &QRQ, 0, QRANK, 1);
-  if (y->index_source)
+  if (y->index_source && !overlap_i_wproj)
     linear(c, &y->i_wproj, m, &X, 0, DIM, &IW, 0, IDX_HEADS, 1);
   if (nrows > 1) {  // each row with its own sequence's state
     attend_multi_states(c, l, m, b->row);
@@ -3159,7 +3200,7 @@ static uint64_t front_encode(GpuCommandBuffer *c, const Batch *b, int l) {
 }
 
 static uint64_t layer_front(GpuCommandBuffer *c, const Batch *b, int l) {
-  *c = gpu_begin(gpu);
+  *c = begin_ds_cmd(b->m);
   uint64_t v = front_encode(c, b, l);
   model_commit(c);
   return v;
@@ -3168,7 +3209,7 @@ static uint64_t layer_front(GpuCommandBuffer *c, const Batch *b, int l) {
 // Layer l's front, encoded now into a detached command buffer, which joins the
 // queue when it is committed; *signal: as front_encode returns.
 static GpuCommandBuffer front_ahead(const Batch *b, int l, uint64_t *signal) {
-  GpuCommandBuffer front = gpu_begin_detached(gpu);
+  GpuCommandBuffer front = begin_ds_detached(b->m);
   *signal = front_encode(&front, b, l);
   return front;
 }
@@ -3301,19 +3342,19 @@ static void step_rows(GpuCommandBuffer *c, const int *tokens, int m, int pos) {
         refresh_layer_addrs(l, fast_gen[l]);
         hold_layer_if_needed(l);
       }
-      *c = gpu_begin(gpu);
+      *c = begin_ds_cmd(m);
       encode_fast_layer(c, &b, 0);
       model_commit(c);
       double tw = now();
       pass_wait_group(rr.read[0]);
       phase_s[0] += now() - tw;
-      *c = gpu_begin(gpu);
+      *c = begin_ds_cmd(m);
       for (int l = 1; l < 14; l++) encode_fast_layer(c, &b, l);
       model_commit(c);
       tw = now();
       pass_wait_group(rr.read[1]);
       phase_s[0] += now() - tw;
-      *c = gpu_begin(gpu);
+      *c = begin_ds_cmd(m);
       for (int l = 14; l < LAYERS; l++) encode_fast_layer(c, &b, l);
       hc_pre_norm(c, m, &HS, 0, &MF, 0, &final_norm);
       head_out(c, m, &logits);
@@ -3718,7 +3759,7 @@ static int prefill(GpuCommandBuffer *c, const int *tokens, int n, int pos0,
       Batch b = {batch_rows, pos0 + s, s};
       if (l > 20) forward_info.decoder_row_layers += b.m;
       prefix_before(&b, l);
-      *c = gpu_begin(gpu);
+      *c = begin_ds_cmd(b.m);
       if (l == 1 || l == 14) engram(c, &b, l);
       capture(c, &b, l, n, retained < WINDOW ? retained : WINDOW);
       prefix_inputs(c, &b, l);
