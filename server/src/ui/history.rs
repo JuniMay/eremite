@@ -14,8 +14,9 @@ use super::draw::{
 };
 use super::frame::Screen;
 use super::samples::{
-    CHART_COLUMNS, ModelSample, Sample, find_chart_top, find_decoding_since_start,
-    find_prefill_since_start, list_requests,
+    CHART_COLUMNS, ModelSample, Sample, find_acceptance_share, find_chart_top,
+    find_decoding_since_start, find_draft_counts_since_start, find_kept_per_pass,
+    find_lookup_counts_since_start, find_prefill_since_start, list_requests,
 };
 use super::status::{Activity, ModelStatus};
 use super::theme::Rgb;
@@ -138,6 +139,64 @@ fn build_table_lines(screen: &Screen) -> Vec<Line<'static>> {
                 .and_then(|status| (speed.since_start)(&[status]));
             line.push(figure(since, speed.show));
             lines.push(Line::from(line));
+        }
+    }
+    for (name, active, sample_counts, model_counts, since_start) in [
+        (
+            "draft accepted",
+            all.iter()
+                .any(|status| status.drafts > 0 || status.speculation.draft_offered > 0),
+            Sample::draft_counts as fn(&Sample) -> (u64, u64, u64),
+            ModelSample::draft_counts as fn(&ModelSample) -> (u64, u64, u64),
+            find_draft_counts_since_start as fn(&[&ModelStatus]) -> (u64, u64, u64),
+        ),
+        (
+            "lookup accepted",
+            all.iter()
+                .any(|status| status.lookup_depth > 0 || status.speculation.lookup_offered > 0),
+            Sample::lookup_counts as fn(&Sample) -> (u64, u64, u64),
+            ModelSample::lookup_counts as fn(&ModelSample) -> (u64, u64, u64),
+            find_lookup_counts_since_start as fn(&[&ModelStatus]) -> (u64, u64, u64),
+        ),
+    ] {
+        if !active {
+            continue;
+        }
+        let format_counts = |(passes, offered, accepted): (u64, u64, u64)| {
+            let Some(share) = find_acceptance_share(offered, accepted) else {
+                return label(theme, format!("{:<FIGURE_COLUMNS$}", "—"));
+            };
+            let text = match find_kept_per_pass(passes, accepted) {
+                Some(kept) => format!("{:.0}% ({kept:.1}/pass)", share * 100.0),
+                None => format!("{:.0}%", share * 100.0),
+            };
+            plain(format!("{text:<FIGURE_COLUMNS$}"))
+        };
+        lines.push(Line::from(vec![
+            plain(" "),
+            strong(format!("{name:<NAME_COLUMNS$}")),
+            format_counts(samples.sum_counts(windows.now, sample_counts)),
+            format_counts(samples.sum_counts(windows.recent, sample_counts)),
+            format_counts(since_start(&all)),
+        ]));
+        if !several {
+            continue;
+        }
+        for (i, model) in screen.models.iter().enumerate() {
+            let of_model = |sample: &Sample| sample.models.get(i).map_or((0, 0, 0), model_counts);
+            let name_columns = NAME_COLUMNS - 4;
+            let since = screen
+                .statuses
+                .get(i)
+                .map_or((0, 0, 0), |status| since_start(&[status]));
+            lines.push(Line::from(vec![
+                plain("   "),
+                colored(theme, theme.model_color(i), "■ "),
+                plain(format!("{:<name_columns$}", model.name)),
+                format_counts(samples.sum_counts(windows.now, of_model)),
+                format_counts(samples.sum_counts(windows.recent, of_model)),
+                format_counts(since),
+            ]));
         }
     }
     let totals = screen.statuses.iter().map(|status| &status.totals);
@@ -553,5 +612,53 @@ mod tests {
         let buf = draw(100, 14);
         assert!(read_row(&buf, 11).starts_with(" the charts need more rows and columns"));
         draw(1, 1);
+    }
+
+    #[test]
+    fn active_draft_and_lookup_acceptance_rows_render_weighted_rates() {
+        use super::super::status::Speculation;
+
+        let mut samples = Samples::new(WINDOWS);
+        let initial = ModelStatus {
+            drafts: 5,
+            lookup_depth: 15,
+            ..ModelStatus::default()
+        };
+        samples.add_sample(0.0, std::slice::from_ref(&initial));
+        let current = ModelStatus {
+            drafts: 5,
+            lookup_depth: 15,
+            speculation: Speculation {
+                draft_passes: 10,
+                draft_offered: 50,
+                draft_accepted: 30,
+                lookup_passes: 2,
+                lookup_offered: 8,
+                lookup_accepted: 6,
+            },
+            ..ModelStatus::default()
+        };
+        samples.add_sample(0.5, std::slice::from_ref(&current));
+        let models = [ModelInfo {
+            name: "deepseek".into(),
+            kind: Kind::Llm,
+        }];
+        let statuses = [current];
+        let screen = Screen {
+            theme: &DARK,
+            address: "127.0.0.1:52878",
+            uptime_seconds: 1.0,
+            models: &models,
+            statuses: &statuses,
+            samples: &samples,
+            home: "",
+            session_text: None,
+        };
+        let buf = draw_on_terminal(120, 20, |buf, area| draw_history(buf, area, &screen));
+        let text = read_screen(&buf);
+        assert!(text.contains("draft accepted"), "{text}");
+        assert!(text.contains("60% (3.0/pass)"), "{text}");
+        assert!(text.contains("lookup accepted"), "{text}");
+        assert!(text.contains("75% (3.0/pass)"), "{text}");
     }
 }

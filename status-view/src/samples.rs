@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::status::{Activity, ModelStatus};
+use crate::status::{Activity, ModelStatus, Speculation};
 
 /// The columns of the history charts. Each column shows one sample. 120
 /// columns fit beside the charts' scale and labels on a terminal of 160
@@ -63,6 +63,46 @@ pub struct ModelSample {
     /// The denoising steps per second that it ran, of images and videos.
     /// None while it ran none.
     pub steps: Option<f64>,
+    /// Draft-head verify passes finished since the sample before.
+    pub draft_passes: u64,
+    /// Draft-head tokens offered since the sample before.
+    pub draft_offered: u64,
+    /// Draft-head tokens accepted since the sample before.
+    pub draft_accepted: u64,
+    /// Context-lookup verify passes finished since the sample before.
+    pub lookup_passes: u64,
+    /// Context-lookup tokens offered since the sample before.
+    pub lookup_offered: u64,
+    /// Context-lookup tokens accepted since the sample before.
+    pub lookup_accepted: u64,
+}
+
+impl ModelSample {
+    /// Returns the draft-head acceptance share in this sample, or None when no
+    /// draft tokens were offered.
+    pub fn draft_acceptance(&self) -> Option<f64> {
+        find_acceptance_share(self.draft_offered, self.draft_accepted)
+    }
+
+    /// Returns the context-lookup acceptance share in this sample, or None
+    /// when no lookup tokens were offered.
+    pub fn lookup_acceptance(&self) -> Option<f64> {
+        find_acceptance_share(self.lookup_offered, self.lookup_accepted)
+    }
+
+    /// Returns `(passes, offered, accepted)` for draft-head verification.
+    pub fn draft_counts(&self) -> (u64, u64, u64) {
+        (self.draft_passes, self.draft_offered, self.draft_accepted)
+    }
+
+    /// Returns `(passes, offered, accepted)` for context-lookup verification.
+    pub fn lookup_counts(&self) -> (u64, u64, u64) {
+        (
+            self.lookup_passes,
+            self.lookup_offered,
+            self.lookup_accepted,
+        )
+    }
 }
 
 /// One sample of every model.
@@ -85,6 +125,32 @@ impl Sample {
     pub fn sum_models(&self, figure: impl Fn(&ModelSample) -> Option<f64>) -> Option<f64> {
         let known: Vec<f64> = self.models.iter().filter_map(figure).collect();
         (!known.is_empty()).then(|| known.iter().sum())
+    }
+
+    /// Returns the sum of `(passes, offered, accepted)` draft-head counts
+    /// across every model in this sample.
+    pub fn draft_counts(&self) -> (u64, u64, u64) {
+        sum_triples(self.models.iter().map(ModelSample::draft_counts))
+    }
+
+    /// Returns the sum of `(passes, offered, accepted)` context-lookup counts
+    /// across every model in this sample.
+    pub fn lookup_counts(&self) -> (u64, u64, u64) {
+        sum_triples(self.models.iter().map(ModelSample::lookup_counts))
+    }
+
+    /// Returns the token-weighted draft-head acceptance share across all
+    /// models in this sample, or None when none offered draft tokens.
+    pub fn draft_acceptance(&self) -> Option<f64> {
+        let (_, offered, accepted) = self.draft_counts();
+        find_acceptance_share(offered, accepted)
+    }
+
+    /// Returns the token-weighted context-lookup acceptance share across all
+    /// models in this sample, or None when none offered lookup tokens.
+    pub fn lookup_acceptance(&self) -> Option<f64> {
+        let (_, offered, accepted) = self.lookup_counts();
+        find_acceptance_share(offered, accepted)
     }
 
     /// Returns what request `id` of the model at `model` did in the sample, or
@@ -153,6 +219,8 @@ struct Counters {
     made: u64,
     /// The denoising steps that it ran, of images and videos.
     denoise_steps: u64,
+    /// Cumulative speculative verification counters.
+    speculation: Speculation,
 }
 
 impl Counters {
@@ -173,6 +241,7 @@ impl Counters {
                 .any(|request| request.status != Activity::Waiting),
             made: status.engine_counters.generated_images + status.engine_counters.generated_videos,
             denoise_steps: status.engine_counters.image_steps + status.engine_counters.video_steps,
+            speculation: status.speculation,
         }
     }
 }
@@ -257,6 +326,30 @@ impl Samples {
                 let steps = now.denoise_steps.saturating_sub(then.denoise_steps);
                 sample.steps = (steps > 0 || has_activity(status, Activity::Generating))
                     .then(|| steps as f64 / seconds);
+                sample.draft_passes = now
+                    .speculation
+                    .draft_passes
+                    .saturating_sub(then.speculation.draft_passes);
+                sample.draft_offered = now
+                    .speculation
+                    .draft_offered
+                    .saturating_sub(then.speculation.draft_offered);
+                sample.draft_accepted = now
+                    .speculation
+                    .draft_accepted
+                    .saturating_sub(then.speculation.draft_accepted);
+                sample.lookup_passes = now
+                    .speculation
+                    .lookup_passes
+                    .saturating_sub(then.speculation.lookup_passes);
+                sample.lookup_offered = now
+                    .speculation
+                    .lookup_offered
+                    .saturating_sub(then.speculation.lookup_offered);
+                sample.lookup_accepted = now
+                    .speculation
+                    .lookup_accepted
+                    .saturating_sub(then.speculation.lookup_accepted);
             }
             models.push(sample);
         }
@@ -340,6 +433,86 @@ impl Samples {
             .collect();
         (!known.is_empty()).then(|| known.iter().sum::<f64>() / known.len() as f64)
     }
+
+    /// Sums `(passes, offered, accepted)` triples returned by `counts` across
+    /// the samples of the latest `seconds`.
+    pub fn sum_counts(
+        &self,
+        seconds: f64,
+        counts: impl Fn(&Sample) -> (u64, u64, u64),
+    ) -> (u64, u64, u64) {
+        sum_triples(
+            self.samples
+                .iter()
+                .rev()
+                .take(self.windows.count_samples(seconds))
+                .map(counts),
+        )
+    }
+
+    /// Returns the token-weighted acceptance share over the latest `seconds`
+    /// from `(passes, offered, accepted)` triples, or None when no tokens were
+    /// offered.
+    pub fn find_acceptance(
+        &self,
+        seconds: f64,
+        counts: impl Fn(&Sample) -> (u64, u64, u64),
+    ) -> Option<f64> {
+        let (_, offered, accepted) = self.sum_counts(seconds, counts);
+        find_acceptance_share(offered, accepted)
+    }
+}
+
+/// Sums `(passes, offered, accepted)` triples component-wise.
+fn sum_triples(triples: impl IntoIterator<Item = (u64, u64, u64)>) -> (u64, u64, u64) {
+    triples
+        .into_iter()
+        .fold((0, 0, 0), |(ap, ao, aa), (p, o, a)| {
+            (ap + p, ao + o, aa + a)
+        })
+}
+
+/// Returns `accepted / offered` clamped to `0.0..=1.0`, or None when `offered`
+/// is zero.
+pub fn find_acceptance_share(offered: u64, accepted: u64) -> Option<f64> {
+    (offered > 0).then(|| (accepted as f64 / offered as f64).clamp(0.0, 1.0))
+}
+
+/// Returns mean accepted tokens per verify pass, or None when `passes` is zero.
+pub fn find_kept_per_pass(passes: u64, accepted: u64) -> Option<f64> {
+    (passes > 0).then(|| accepted as f64 / passes as f64)
+}
+
+/// Returns cumulative `(passes, offered, accepted)` draft-head counts across
+/// `statuses`.
+pub fn find_draft_counts_since_start(statuses: &[&ModelStatus]) -> (u64, u64, u64) {
+    sum_triples(statuses.iter().map(|status| {
+        let s = status.speculation;
+        (s.draft_passes, s.draft_offered, s.draft_accepted)
+    }))
+}
+
+/// Returns cumulative `(passes, offered, accepted)` context-lookup counts
+/// across `statuses`.
+pub fn find_lookup_counts_since_start(statuses: &[&ModelStatus]) -> (u64, u64, u64) {
+    sum_triples(statuses.iter().map(|status| {
+        let s = status.speculation;
+        (s.lookup_passes, s.lookup_offered, s.lookup_accepted)
+    }))
+}
+
+/// Returns the token-weighted draft-head acceptance share since the start
+/// across `statuses`, or None when no draft tokens were offered.
+pub fn find_draft_acceptance_since_start(statuses: &[&ModelStatus]) -> Option<f64> {
+    let (_, offered, accepted) = find_draft_counts_since_start(statuses);
+    find_acceptance_share(offered, accepted)
+}
+
+/// Returns the token-weighted context-lookup acceptance share since the start
+/// across `statuses`, or None when no lookup tokens were offered.
+pub fn find_lookup_acceptance_since_start(statuses: &[&ModelStatus]) -> Option<f64> {
+    let (_, offered, accepted) = find_lookup_counts_since_start(statuses);
+    find_acceptance_share(offered, accepted)
 }
 
 /// Returns whether a request of `status` does `activity`.
@@ -654,5 +827,81 @@ mod tests {
             samples.add_sample(0.5 * k as f64, &[status(Vec::new(), 0, k)]);
         }
         assert_eq!(samples.samples.len(), 240, "the recent window's 120 s");
+    }
+
+    /// Windowed acceptance weights by offered tokens rather than averaging
+    /// per-sample percentages, keeps draft and lookup separate, and ignores
+    /// counter resets cleanly.
+    #[test]
+    fn acceptance_is_weighted_by_offered_tokens_and_separates_lookup() {
+        let with_spec = |speculation: Speculation| ModelStatus {
+            speculation,
+            ..ModelStatus::default()
+        };
+        let mut samples = Samples::new(WINDOWS);
+        samples.add_sample(0.0, &[with_spec(Speculation::default())]);
+        // Sample 1: 1 draft pass, 2/2 accepted (100%); 1 lookup pass, 1/4 accepted (25%).
+        samples.add_sample(
+            0.5,
+            &[with_spec(Speculation {
+                draft_passes: 1,
+                draft_offered: 2,
+                draft_accepted: 2,
+                lookup_passes: 1,
+                lookup_offered: 4,
+                lookup_accepted: 1,
+            })],
+        );
+        // Sample 2: 20 draft passes, +50/+100 accepted (50%); lookup unchanged.
+        samples.add_sample(
+            1.0,
+            &[with_spec(Speculation {
+                draft_passes: 21,
+                draft_offered: 102,
+                draft_accepted: 52,
+                lookup_passes: 1,
+                lookup_offered: 4,
+                lookup_accepted: 1,
+            })],
+        );
+        let now_draft = samples
+            .find_acceptance(WINDOWS.now, Sample::draft_counts)
+            .unwrap();
+        assert!((now_draft - (52.0 / 102.0)).abs() < 1e-9, "{now_draft}");
+        let now_lookup = samples
+            .find_acceptance(WINDOWS.now, Sample::lookup_counts)
+            .unwrap();
+        assert!((now_lookup - 0.25).abs() < 1e-9, "{now_lookup}");
+
+        // Sample 3: after a counter reset, deltas saturate at zero.
+        samples.add_sample(1.5, &[with_spec(Speculation::default())]);
+        assert_eq!(samples.samples.back().unwrap().draft_counts(), (0, 0, 0));
+        assert_eq!(samples.samples.back().unwrap().draft_acceptance(), None);
+
+        let a = with_spec(Speculation {
+            draft_passes: 2,
+            draft_offered: 10,
+            draft_accepted: 7,
+            lookup_passes: 1,
+            lookup_offered: 5,
+            lookup_accepted: 4,
+        });
+        let b = with_spec(Speculation {
+            draft_passes: 4,
+            draft_offered: 20,
+            draft_accepted: 8,
+            ..Speculation::default()
+        });
+        assert_eq!(
+            find_draft_acceptance_since_start(&[&a, &b]),
+            Some(15.0 / 30.0)
+        );
+        assert_eq!(
+            find_lookup_acceptance_since_start(&[&a, &b]),
+            Some(4.0 / 5.0)
+        );
+        assert_eq!(find_kept_per_pass(6, 15), Some(2.5));
+        assert_eq!(find_acceptance_share(0, 0), None);
+        assert_eq!(find_acceptance_share(4, 9), Some(1.0));
     }
 }

@@ -156,6 +156,12 @@ on, and ends. Its address answers until the states are saved, so a new server
 started once nothing answers there finds the states folder free. The desktop
 app's Stop server sends it.
 
+A model's status includes `speculation`, holding live cumulative verification
+counts updated after each finished verify pass, with model draft-head counts
+(`draft_passes`, `draft_offered`, `draft_accepted`) kept separate from
+context-copy lookup counts (`lookup_passes`, `lookup_offered`,
+`lookup_accepted`).
+
 A model's status lists its `sessions` in the order of their tokens, each with
 its `session` number, its `place`, its `tokens`, its `idle_seconds`, its
 `bytes`, its `snapshots`, and the tokens that it shares `shared_with_next`

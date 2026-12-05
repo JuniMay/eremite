@@ -3,7 +3,9 @@
 //! terminal UI's Overview's, from the same samples.
 
 use eremite_status_view::samples::{
-    CHART_COLUMNS, Sample, Samples, find_gpu_busy_since_start, find_ssd_read_since_start,
+    CHART_COLUMNS, Sample, Samples, find_draft_acceptance_since_start,
+    find_draft_counts_since_start, find_gpu_busy_since_start, find_kept_per_pass,
+    find_ssd_read_since_start,
 };
 use eremite_status_view::status::{Activity, ModelStatus, Request, SystemMemory};
 use gpui::{
@@ -19,6 +21,7 @@ use crate::scroll_bar::{keep_scroll_handle, render_scroll_bar};
 use crate::smooth::{SmoothLook, render_smooth_ground};
 use crate::text::{format_count, format_gib, format_percent, section_label};
 use crate::theme;
+use crate::tooltip::show_on_hover;
 
 /// Returns the Overview of `status`, with the figures of `samples` and the
 /// window's log, which a click changes through `log_of` in the window's view
@@ -30,6 +33,10 @@ pub fn render_overview<V: 'static>(
     cx: &mut Context<V>,
 ) -> AnyElement {
     let statuses: Vec<ModelStatus> = status.models.iter().map(|m| m.status.clone()).collect();
+    let status_refs: Vec<&ModelStatus> = statuses.iter().collect();
+    let show_draft = statuses
+        .iter()
+        .any(|model| model.drafts > 0 || model.speculation.draft_offered > 0);
     div()
         .flex_1()
         .min_h_0()
@@ -59,6 +66,7 @@ pub fn render_overview<V: 'static>(
                     (|rate| format!("{rate:.1}"), " GB/s"),
                     theme::SSD,
                 ))
+                .children(show_draft.then(|| render_draft_tile(samples, &status_refs)))
                 .child(render_memory_tile(status))
                 .child(render_states_tile(status)),
         )
@@ -391,16 +399,94 @@ fn render_rate_tile(
     )
 }
 
+/// Returns a tile summarizing token-weighted draft-head acceptance: the "now"
+/// share as the figure, recent and since-start averages in the note, a 0–100%
+/// history column chart, and a hover tooltip with exact counts.
+fn render_draft_tile(samples: &Samples, statuses: &[&ModelStatus]) -> AnyElement {
+    let windows = samples.windows;
+    let shown = |value: Option<f64>| value.map_or("—".to_string(), format_percent);
+    let now_share = samples.find_acceptance(windows.now, Sample::draft_counts);
+    let recent_share = samples.find_acceptance(windows.recent, Sample::draft_counts);
+    let start_share = find_draft_acceptance_since_start(statuses);
+    let note = format!(
+        "recent {} · start {}",
+        shown(recent_share),
+        shown(start_share)
+    );
+    let figure = shown(now_share);
+    let newest = samples.samples.len().saturating_sub(CHART_COLUMNS);
+    let values: Vec<Option<f64>> = samples
+        .samples
+        .iter()
+        .skip(newest)
+        .map(Sample::draft_acceptance)
+        .collect();
+    let now_counts = samples.sum_counts(windows.now, Sample::draft_counts);
+    let start_counts = find_draft_counts_since_start(statuses);
+    let tip = describe_draft_acceptance(now_counts, start_counts);
+    div()
+        .id("overview-draft-acceptance")
+        .debug_selector(|| "overview-draft-acceptance".to_string())
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .on_hover(show_on_hover(tip))
+        .child(tile(
+            "Draft accepted",
+            note,
+            figure,
+            render_columns_with_top(values, Some(1.0), theme::PREFILL).into_any_element(),
+        ))
+        .into_any_element()
+}
+
+/// Formats a plain-English hover tooltip describing draft-head counts for the
+/// "now" window and since the server started.
+fn describe_draft_acceptance(
+    (now_passes, now_offered, now_accepted): (u64, u64, u64),
+    (start_passes, start_offered, start_accepted): (u64, u64, u64),
+) -> String {
+    let part = |label: &str, passes: u64, offered: u64, accepted: u64| {
+        if offered == 0 {
+            format!("no drafts offered {label}")
+        } else {
+            let kept = find_kept_per_pass(passes, accepted)
+                .map_or(String::new(), |avg| format!(" ({avg:.1} per pass)"));
+            format!(
+                "{} of {} drafts kept {label}{kept}",
+                format_count(accepted as f64),
+                format_count(offered as f64)
+            )
+        }
+    };
+    format!(
+        "{}; {}",
+        part("now", now_passes, now_offered, now_accepted),
+        part("since start", start_passes, start_offered, start_accepted)
+    )
+}
+
 /// Returns a chart of `values`, the newest at the right, as columns in
 /// `color` from the bottom, each as high as its value against the largest.
 /// Columns not sampled yet stay blank.
 fn render_columns(values: Vec<Option<f64>>, color: u32) -> impl IntoElement {
+    render_columns_with_top(values, None, color)
+}
+
+/// Returns a chart of `values`, scaled against `fixed_top` when given or else
+/// against the largest present value.
+fn render_columns_with_top(
+    values: Vec<Option<f64>>,
+    fixed_top: Option<f64>,
+    color: u32,
+) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window, _| {
             window.paint_quad(fill(bounds, rgba(theme::TRACK)));
-            let largest = values.iter().flatten().fold(0.0f64, |a, &b| a.max(b));
-            if largest <= 0.0 {
+            let top =
+                fixed_top.unwrap_or_else(|| values.iter().flatten().fold(0.0f64, |a, &b| a.max(b)));
+            if top <= 0.0 {
                 return;
             }
             let blank = CHART_COLUMNS - values.len();
@@ -409,8 +495,9 @@ fn render_columns(values: Vec<Option<f64>>, color: u32) -> impl IntoElement {
                 let Some(value) = value else { continue };
                 let left = find_column_edge(bounds, blank + i);
                 let right = find_column_edge(bounds, blank + i + 1);
-                let top = (base - bounds.size.height * (value / largest) as f32).round();
-                let column = Bounds::new(point(left, top), size(right - left, base - top));
+                let share = (value / top).clamp(0.0, 1.0);
+                let top_y = (base - bounds.size.height * share as f32).round();
+                let column = Bounds::new(point(left, top_y), size(right - left, base - top_y));
                 window.paint_quad(fill(column, rgb(color)));
             }
         },
@@ -658,5 +745,60 @@ mod tests {
                 before + whole
             );
         }
+    }
+
+    /// Draft acceptance tooltip reports realtime and cumulative counts cleanly.
+    #[test]
+    fn draft_acceptance_tooltip_formats_idle_and_active_counts() {
+        assert_eq!(
+            describe_draft_acceptance((0, 0, 0), (0, 0, 0)),
+            "no drafts offered now; no drafts offered since start"
+        );
+        assert_eq!(
+            describe_draft_acceptance((4, 20, 12), (40, 200, 100)),
+            "12 of 20 drafts kept now (3.0 per pass); 100 of 200 drafts kept since start (2.5 per pass)"
+        );
+    }
+
+    /// A minimal view rendering the Overview tab for layout checks.
+    struct OverviewView(ServerStatus, Samples, LogView);
+
+    impl gpui::Render for OverviewView {
+        fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().child(render_overview(
+                &self.0,
+                &self.1,
+                (&self.2, |view: &mut Self| &mut view.2),
+                cx,
+            ))
+        }
+    }
+
+    /// The Overview tab shows the Draft accepted tile only when a model has
+    /// drafting enabled or has offered draft tokens.
+    #[gpui::test]
+    fn overview_shows_draft_acceptance_tile_when_active(cx: &mut gpui::TestAppContext) {
+        let inactive: ServerStatus = serde_json::from_str(
+            r#"{"models": [{"id": "deepseek", "kind": "chat", "status": {"drafts": 0}}]}"#,
+        )
+        .unwrap();
+        let (_, view_cx) = cx.add_window_view(|window, cx| {
+            let search = cx.new(|cx| crate::text_field::TextField::new("", "", window, cx));
+            OverviewView(inactive, Samples::new(WINDOWS), LogView::new(search))
+        });
+        assert!(view_cx.debug_bounds("overview-draft-acceptance").is_none());
+
+        let active: ServerStatus = serde_json::from_str(
+            r#"{"models": [{"id": "deepseek", "kind": "chat", "status": {
+                "drafts": 5,
+                "speculation": {"draft_passes": 10, "draft_offered": 50, "draft_accepted": 32}
+            }}]}"#,
+        )
+        .unwrap();
+        let (_, view_cx) = cx.add_window_view(|window, cx| {
+            let search = cx.new(|cx| crate::text_field::TextField::new("", "", window, cx));
+            OverviewView(active, Samples::new(WINDOWS), LogView::new(search))
+        });
+        assert!(view_cx.debug_bounds("overview-draft-acceptance").is_some());
     }
 }
