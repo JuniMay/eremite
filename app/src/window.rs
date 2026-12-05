@@ -8,8 +8,8 @@ use std::process::Child;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use eremite_status_view::samples::{Samples, Windows as SampleWindows};
-use eremite_status_view::status::Activity;
+use eremite_core::view::samples::{Samples, Windows as SampleWindows};
+use eremite_core::view::status::Activity;
 use futures::StreamExt;
 use gpui::{
     AnyElement, ClickEvent, Context, DispatchPhase, Div, FocusHandle, FontWeight, IntoElement,
@@ -41,7 +41,7 @@ use crate::text::{render_message, section_label};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme;
 use crate::tooltip::{hide_tooltip, render_pointer_watch, render_tooltips};
-use eremite_status_view::session::SessionText;
+use eremite_core::view::session::SessionText;
 
 /// What the log's search field shows while it is empty.
 const LOG_SEARCH_PLACEHOLDER: &str = "Search";

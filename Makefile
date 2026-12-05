@@ -143,47 +143,39 @@ test: $(TIME_LIMIT) $(CLI) $(call group_tests,unit)
 gpu-test: $(TIME_LIMIT) $(call group_tests,gpu)
 	@set -e; for t in $(call group_tests,gpu); do echo "== $$t"; $(TIME_LIMIT) $(TEST_SECONDS) $$t; done
 
-# The server, in Rust. cargo builds it in build/cargo, which
-# server/.cargo/config.toml also sets for cargo commands inside server/, and
-# links build/liberemite.a. A new program replaces the old one by a rename, so
+# The server, in Rust (workspace crate `eremite-server` linking `eremite-core`
+# with `engine` enabled). A new program replaces the old one by a rename, so
 # that a running server keeps its own file.
 CARGO ?= cargo
-SERVER := $(wildcard server/Cargo.toml)
-# What the terminal UI reads of the server's status, in status-view/, which the
-# server and the desktop app share.
-STATUS_VIEW := $(wildcard status-view/Cargo.toml)
-STATUS_VIEW_INPUTS := $(if $(STATUS_VIEW),status-view/Cargo.toml $(shell find status-view/src -name '*.rs'))
-SERVER_INPUTS := $(if $(SERVER),server/Cargo.toml server/Cargo.lock server/build.rs $(shell find server/src -name '*.rs')) $(STATUS_VIEW_INPUTS)
+CORE_INPUTS := Cargo.toml Cargo.lock core/Cargo.toml core/build.rs $(shell find core/src -name '*.rs')
+SERVER_INPUTS := $(CORE_INPUTS) server/Cargo.toml $(shell find server/src -name '*.rs') $(LIB_SRC)
 
-$(BUILD)/eremite-server: $(LIB) $(SERVER_INPUTS)
-	$(CARGO) build --release --locked --manifest-path server/Cargo.toml --target-dir $(BUILD)/cargo
+$(BUILD)/eremite-server: $(SERVER_INPUTS)
+	$(CARGO) build --release --locked -p eremite-server
 	cp $(BUILD)/cargo/release/eremite-server $@.new && mv -f $@.new $@
 
 server: $(BUILD)/eremite-server
 
 # The tests that start a server run build/eremite-server, so it is built
 # first.
-server-test: $(LIB) $(TIME_LIMIT) $(BUILD)/eremite-server
-	$(TIME_LIMIT) $(TEST_SECONDS) $(CARGO) test --release --locked --manifest-path status-view/Cargo.toml --target-dir $(BUILD)/cargo
-	$(TIME_LIMIT) $(TEST_SECONDS) $(CARGO) test --release --locked --manifest-path server/Cargo.toml --target-dir $(BUILD)/cargo
+server-test: $(TIME_LIMIT) $(BUILD)/eremite-server
+	$(TIME_LIMIT) $(TEST_SECONDS) $(CARGO) test --release --locked -p eremite-core --features engine
+	$(TIME_LIMIT) $(TEST_SECONDS) $(CARGO) test --release --locked -p eremite-server
 
-# The desktop app, in Rust with GPUI. It reads the server over HTTP and links
-# no engine code, so it needs neither build/liberemite.a nor the server. It
-# shares build/cargo with the server. It holds the models' catalog and the
-# icons in app/icons and app/icon from its build, so a change to them
-# rebuilds it.
-APP := $(wildcard app/Cargo.toml)
-APP_INPUTS := $(if $(APP),app/Cargo.toml app/Cargo.lock $(shell find app/src -name '*.rs') \
-  scripts/models.json $(wildcard app/icons/*.svg app/icon/*.svg)) $(STATUS_VIEW_INPUTS)
+# The desktop app, in Rust with GPUI. It reads the server over HTTP and depends
+# on `eremite-core` without the `engine` feature, so it links no GPU or media
+# libraries.
+APP_INPUTS := $(CORE_INPUTS) app/Cargo.toml $(shell find app/src -name '*.rs') \
+  scripts/models.json $(wildcard app/icons/*.svg app/icon/*.svg)
 
 $(BUILD)/eremite-app: $(APP_INPUTS)
-	$(CARGO) build --release --locked --manifest-path app/Cargo.toml --target-dir $(BUILD)/cargo
+	$(CARGO) build --release --locked -p eremite-app
 	cp $(BUILD)/cargo/release/eremite-app $@.new && mv -f $@.new $@
 
 app: $(BUILD)/eremite-app
 
 app-test:
-	$(CARGO) test --release --locked --manifest-path app/Cargo.toml --target-dir $(BUILD)/cargo
+	$(CARGO) test --release --locked -p eremite-app
 
 # eremite.app: the desktop app as a Mac app, with the server inside it, next
 # to the app's program, where the app looks for it. Finder, the Dock and
@@ -222,15 +214,11 @@ bundle: $(BUILD)/eremite.app
 
 format:
 	$(if $(FORMAT_SRC),clang-format -i $(FORMAT_SRC))
-	$(if $(SERVER),$(CARGO) fmt --manifest-path server/Cargo.toml)
-	$(if $(STATUS_VIEW),$(CARGO) fmt --manifest-path status-view/Cargo.toml)
-	$(if $(APP),$(CARGO) fmt --manifest-path app/Cargo.toml)
+	$(CARGO) fmt --all
 
 format-check:
 	$(if $(FORMAT_SRC),clang-format --dry-run --Werror $(FORMAT_SRC))
-	$(if $(SERVER),$(CARGO) fmt --check --manifest-path server/Cargo.toml)
-	$(if $(STATUS_VIEW),$(CARGO) fmt --check --manifest-path status-view/Cargo.toml)
-	$(if $(APP),$(CARGO) fmt --check --manifest-path app/Cargo.toml)
+	$(CARGO) fmt --all -- --check
 
 clean:
 	rm -rf $(BUILD) compile_commands.json

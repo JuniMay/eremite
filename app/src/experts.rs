@@ -9,8 +9,8 @@
 
 use std::rc::Rc;
 
-use eremite_status_view::samples::Samples;
-use eremite_status_view::status::{Activity, Counters, ModelStatus, Request, Route};
+use eremite_core::view::samples::Samples;
+use eremite_core::view::status::{Activity, Counters, ModelStatus, Request, Route};
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
     Window, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
@@ -563,7 +563,7 @@ mod tests {
     /// request decodes, and no map without one.
     #[gpui::test]
     fn the_view_draws_a_row_for_each_routed_layer(cx: &mut gpui::TestAppContext) {
-        let windows = eremite_status_view::samples::Windows {
+        let windows = eremite_core::view::samples::Windows {
             now: 5.0,
             recent: 60.0,
             history: 60.0,

@@ -1,0 +1,21 @@
+[package]
+name = "eremite-core"
+version = "0.1.0"
+edition = "2024"
+description = "Core inference engine contracts, runtime, model families, and shared status views for eremite"
+publish = false
+
+[features]
+# Default feature set keeps the crate lightweight (serde only) so the desktop
+# app can read status JSON without linking Metal or media libraries.
+default = []
+# Enables the native engine runtime, GPU/video SDK shims, and model backends.
+engine = ["dep:libc", "dep:serde_json"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true, features = ["float_roundtrip", "preserve_order"] }
+
+[dev-dependencies]
+serde_json = "1"

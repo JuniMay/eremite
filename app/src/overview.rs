@@ -2,12 +2,12 @@
 //! requests that run or wait, and the server's log. Its figures are the
 //! terminal UI's Overview's, from the same samples.
 
-use eremite_status_view::samples::{
+use eremite_core::view::samples::{
     CHART_COLUMNS, Sample, Samples, find_draft_acceptance_since_start,
     find_draft_counts_since_start, find_gpu_busy_since_start, find_kept_per_pass,
     find_ssd_read_since_start,
 };
-use eremite_status_view::status::{Activity, ModelStatus, Request, SystemMemory};
+use eremite_core::view::status::{Activity, ModelStatus, Request, SystemMemory};
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, IntoElement, ParentElement, Pixels, ScrollHandle,
     SharedString, Styled, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
@@ -642,7 +642,7 @@ fn render_states_tile(status: &ServerStatus) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eremite_status_view::samples::Windows;
+    use eremite_core::view::samples::Windows;
 
     /// The width of the tests' Overview: the narrowest window's.
     const VIEW_WIDTH: f32 = 860.0;

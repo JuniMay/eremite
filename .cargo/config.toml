@@ -1,0 +1,4 @@
+# Keep all Cargo build outputs in one directory under build/ to avoid duplicate
+# target trees across workspace crates.
+[build]
+target-dir = "build/cargo"

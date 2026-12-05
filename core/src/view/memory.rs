@@ -5,7 +5,7 @@
 //! leaves to the system, the reclaimable file cache above it, which counts as
 //! available, the reserve and the free memory.
 
-use crate::status::ModelStatus;
+use crate::view::status::ModelStatus;
 
 /// The bytes of one GiB.
 const GIB: f64 = (1u64 << 30) as f64;

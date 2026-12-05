@@ -1,6 +1,6 @@
 //! The terminal UI's keys and mouse: what each one chooses or scrolls.
 
-use eremite_status_view::tree::build_session_tree;
+use eremite_core::view::tree::build_session_tree;
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };

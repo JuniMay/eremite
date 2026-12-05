@@ -1072,7 +1072,7 @@ impl ImageStream {
 mod tests {
     use super::*;
 
-    /// Returns a representative image-model limits fixture for parser tests.
+    /// Returns representative image-model limits for parser tests.
     fn test_limits() -> engine::ImageLimits {
         engine::ImageLimits {
             max_prompt_tokens: 4096,

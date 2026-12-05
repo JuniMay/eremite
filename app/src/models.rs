@@ -18,10 +18,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use eremite_status_view::samples::Samples;
-use eremite_status_view::session::SessionText;
-use eremite_status_view::status::{Activity, ModelStatus, Phase, Place, Session, SnapshotKind};
-use eremite_status_view::tree::build_session_tree;
+use eremite_core::view::samples::Samples;
+use eremite_core::view::session::SessionText;
+use eremite_core::view::status::{Activity, ModelStatus, Phase, Place, Session, SnapshotKind};
+use eremite_core::view::tree::build_session_tree;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, DragMoveEvent, EmptyView,
     FontWeight, IntoElement, ParentElement, PathBuilder, Pixels, Point, ScrollHandle,

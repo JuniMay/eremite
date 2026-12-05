@@ -5,7 +5,7 @@
 //! the server started, which it leaves to the system, the reclaimable file
 //! cache above it, which counts as available, the reserve and the free memory.
 
-use eremite_status_view::memory::{MemoryTile, TileKind, list_memory_tiles};
+use eremite_core::view::memory::{MemoryTile, TileKind, list_memory_tiles};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
