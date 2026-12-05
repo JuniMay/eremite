@@ -634,6 +634,7 @@ uint64_t expert_store_pass_minimum_bytes(ExpertStore *st, int rows,
 }
 
 void expert_store_start(ExpertStore *st, uint64_t budget, int layers) {
+  if (st->slots) die("expert_store_start called twice on an active store");
   expert_store_minimum_bytes(st, layers);
   memset(st->where, 0xff, WHERE_BYTES);
   uint64_t pin_size = st->pinned_slot_size;
