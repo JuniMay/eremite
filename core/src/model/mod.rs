@@ -15,6 +15,8 @@ use crate::memory::{
 
 /// Canonical `#[repr(C)]` model options, counters, media requests, and `ModelOps`.
 pub mod abi;
+/// DeepSeek V4.1 Flash sparse-attention MoE family, vision encoder, and Engram tables.
+pub mod deepseek;
 /// Inkling-2-Mini looped MoE model family, MTP draft head, and vision encoder.
 pub mod inkling2;
 /// LFM3 (`d1`) decision model family and image preprocessing.
@@ -28,7 +30,6 @@ pub use abi::{Model, ModelOps, Options};
 
 unsafe extern "C" {
     fn xmalloc(n: usize) -> *mut c_void;
-    static deepseek_ops: ModelOps;
     static minimax_h3_image_ops: ModelOps;
     static minimax_h3_video_ops: ModelOps;
 }
@@ -38,7 +39,7 @@ fn registered_families() -> [&'static ModelOps; 6] {
     // SAFETY: Each symbol is an immutable static `ModelOps` table exported by its family.
     unsafe {
         [
-            &deepseek_ops,
+            &deepseek::deepseek_ops,
             &inkling2::inkling2_ops,
             &lfm3::lfm3_ops,
             &minimax_h3_image_ops,
@@ -191,5 +192,97 @@ pub unsafe extern "C" fn model_open(
         }
         model_set_request_running(m, 1);
         m
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::memory_new;
+    use core::sync::atomic::{AtomicI32, Ordering};
+    use std::ffi::CString;
+    use std::process::Command;
+
+    static STUB_LOADS: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "C" fn load_stub(
+        _gpu: *mut Gpu,
+        _work: *mut MemorySlot,
+        _dir: *const c_char,
+        _options: *const Options,
+    ) -> c_int {
+        STUB_LOADS.fetch_add(1, Ordering::Relaxed);
+        1
+    }
+
+    #[test]
+    fn model_find_family_selects_deepseek_and_runs_loader() {
+        let dir = std::env::temp_dir().join(format!("eremite-model-open-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type": "deepseek_v41", "eos_token_id": 1}"#,
+        )
+        .expect("write config");
+        let c_dir = CString::new(dir.to_string_lossy().as_bytes()).expect("cstr dir");
+        // SAFETY: `c_dir` points to a valid NUL-terminated temp directory path.
+        let found = unsafe { model_find_family(c_dir.as_ptr()) };
+        assert_eq!(found, ptr::from_ref(&deepseek::deepseek_ops));
+
+        let stub_types: [*const c_char; 2] = [c"deepseek_v41".as_ptr(), ptr::null()];
+        let stub_ops = ModelOps {
+            family: c"DeepSeek".as_ptr(),
+            model_types: stub_types.as_ptr(),
+            load: Some(load_stub),
+            ..// SAFETY: All-zero `ModelOps` initializes every optional callback to `None`.
+            unsafe { core::mem::zeroed() }
+        };
+        STUB_LOADS.store(0, Ordering::Relaxed);
+        // SAFETY: Allocates a fresh `Memory` and `Model` record pointing to `stub_ops`.
+        unsafe {
+            let mem = memory_new();
+            let model = model_create(mem, ptr::null_mut(), c_dir.as_ptr(), 0);
+            (*model).ops = &raw const stub_ops;
+            let opts: Options = core::mem::zeroed();
+            assert_eq!(model_load(model, &raw const opts), 1);
+            assert_eq!(STUB_LOADS.load(Ordering::Relaxed), 1);
+            model_set_request_running(model, 1);
+            model_set_request_running(model, 0);
+            libc::free(model.cast::<c_void>());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_find_family_exits_on_unknown_model_type() {
+        const CHILD_ENV: &str = "EREMITE_MODEL_OPEN_UNKNOWN_CHILD";
+        if let Ok(path) = std::env::var(CHILD_ENV) {
+            let c_dir = CString::new(path).expect("cstr dir");
+            // SAFETY: Child test process deliberately triggers `die_msg` exit.
+            unsafe {
+                let _ = model_find_family(c_dir.as_ptr());
+            }
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("eremite-model-unknown-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type": "llama", "eos_token_id": 1}"#,
+        )
+        .expect("write config");
+        let exe = std::env::current_exe().expect("current_exe");
+        let status = Command::new(exe)
+            .args([
+                "--exact",
+                "model::tests::model_find_family_exits_on_unknown_model_type",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, dir.as_os_str())
+            .output()
+            .expect("spawn child");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(status.status.code(), Some(1));
     }
 }
