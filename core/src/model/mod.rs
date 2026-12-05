@@ -15,6 +15,8 @@ use crate::memory::{
 
 /// Canonical `#[repr(C)]` model options, counters, media requests, and `ModelOps`.
 pub mod abi;
+/// Inkling-2-Mini looped MoE model family, MTP draft head, and vision encoder.
+pub mod inkling2;
 /// LFM3 (`d1`) decision model family and image preprocessing.
 pub mod lfm3;
 
@@ -23,7 +25,6 @@ pub use abi::{Model, ModelOps, Options};
 unsafe extern "C" {
     fn xmalloc(n: usize) -> *mut c_void;
     static deepseek_ops: ModelOps;
-    static inkling2_ops: ModelOps;
     static minimax_h3_image_ops: ModelOps;
     static minimax_h3_video_ops: ModelOps;
     static nemotron_ops: ModelOps;
@@ -35,7 +36,7 @@ fn registered_families() -> [&'static ModelOps; 6] {
     unsafe {
         [
             &deepseek_ops,
-            &inkling2_ops,
+            &inkling2::inkling2_ops,
             &lfm3::lfm3_ops,
             &minimax_h3_image_ops,
             &minimax_h3_video_ops,
