@@ -724,4 +724,89 @@ mod tests {
         assert!(g.is_done());
         g.wait();
     }
+
+    #[cfg(threads_pthread)]
+    #[test]
+    fn async_groups_meet_concurrently_and_notify_events() {
+        use super::pthread_pool::{
+            threads_async, threads_backend, threads_group_done, threads_group_enter,
+            threads_group_free, threads_group_leave, threads_group_new, threads_group_notify,
+            threads_group_wait,
+        };
+        use core::sync::atomic::AtomicUsize;
+
+        static ASYNC_COUNT: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn bump(_ctx: *mut c_void) {
+            ASYNC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        extern "C" fn meet(group: *mut c_void) {
+            let g = group.cast::<ThreadsGroup>();
+            // SAFETY: Caller entered `meeting` once per task and frees it after `group` drains.
+            unsafe {
+                threads_group_leave(g);
+                threads_group_wait(g);
+            }
+        }
+        extern "C" fn leave(group: *mut c_void) {
+            // SAFETY: Caller entered `notified` before queueing `leave`.
+            unsafe { threads_group_leave(group.cast::<ThreadsGroup>()) };
+        }
+
+        // SAFETY: Valid group and event handles created and released within this test.
+        unsafe {
+            assert!(!threads_backend().is_null());
+            let group = threads_group_new();
+            assert_ne!(threads_group_done(group), 0);
+            threads_group_enter(group);
+            assert_eq!(threads_group_done(group), 0);
+            threads_group_leave(group);
+            assert_ne!(threads_group_done(group), 0);
+
+            ASYNC_COUNT.store(0, Ordering::Relaxed);
+            for i in 0..1000usize {
+                let prio = if i % 2 == 1 {
+                    ThreadsPriority::Interactive
+                } else {
+                    ThreadsPriority::Initiated
+                };
+                threads_async(group, prio, core::ptr::null_mut(), bump);
+            }
+            threads_group_wait(group);
+            assert_eq!(ASYNC_COUNT.load(Ordering::Acquire), 1000);
+
+            let meeting = threads_group_new();
+            for _ in 0..32 {
+                threads_group_enter(meeting);
+            }
+            for _ in 0..32 {
+                threads_async(
+                    group,
+                    ThreadsPriority::Initiated,
+                    meeting.cast::<c_void>(),
+                    meet,
+                );
+            }
+            threads_group_wait(group);
+            assert_ne!(threads_group_done(meeting), 0);
+            threads_group_free(meeting);
+
+            let event = threads_event_new();
+            let notified = threads_group_new();
+            threads_group_notify(notified, event);
+            threads_event_wait(event);
+            threads_group_enter(notified);
+            threads_group_notify(notified, event);
+            threads_async(
+                core::ptr::null_mut(),
+                ThreadsPriority::Initiated,
+                notified.cast::<c_void>(),
+                leave,
+            );
+            threads_event_wait(event);
+            assert_ne!(threads_group_done(notified), 0);
+            threads_group_free(notified);
+            threads_event_free(event);
+            threads_group_free(group);
+        }
+    }
 }

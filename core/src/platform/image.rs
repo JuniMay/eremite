@@ -1019,3 +1019,317 @@ pub unsafe extern "C" fn image_encode_webp_rgba(
     // SAFETY: Delegates to `encode_webp_raw`.
     unsafe { encode_webp_raw(pixels, width, height, true, quality, length, error) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_W: usize = 5;
+    const TEST_H: usize = 3;
+    const JPEG_SIDE: usize = 16;
+    const JPEG_TOLERANCE: i32 = 3;
+    const JPEG_DEFAULT_QUALITY: c_int = 75;
+    const DAMAGED_SIDE: usize = 64;
+
+    unsafe extern "C" {
+        fn CGColorSpaceCreateDeviceGray() -> *const c_void;
+    }
+
+    unsafe fn make_png(
+        pixels: &[u8],
+        components: usize,
+        space: *const c_void,
+        alpha: u32,
+    ) -> Vec<u8> {
+        let row = TEST_W * components;
+        // SAFETY: Valid CoreGraphics / ImageIO calls releasing every CF/CG handle before return.
+        unsafe {
+            let provider = CGDataProviderCreateWithData(
+                ptr::null_mut(),
+                pixels.as_ptr().cast::<c_void>(),
+                pixels.len(),
+                ptr::null(),
+            );
+            let image = CGImageCreate(
+                TEST_W,
+                TEST_H,
+                CHANNEL_BITS,
+                CHANNEL_BITS * components,
+                row,
+                space,
+                alpha,
+                provider,
+                ptr::null(),
+                false,
+                CG_RENDERING_INTENT_DEFAULT,
+            );
+            let file = CFDataCreateMutable(ptr::null(), 0);
+            let uti = CFStringCreateWithCString(
+                ptr::null(),
+                c"public.png".as_ptr(),
+                CF_STRING_ENCODING_UTF8,
+            );
+            let dest = CGImageDestinationCreateWithData(file, uti, 1, ptr::null());
+            assert!(!image.is_null() && !dest.is_null());
+            CGImageDestinationAddImage(dest, image, ptr::null());
+            assert!(CGImageDestinationFinalize(dest));
+            let len = CFDataGetLength(file.cast_const()) as usize;
+            let bytes =
+                core::slice::from_raw_parts(CFDataGetBytePtr(file.cast_const()), len).to_vec();
+            CFRelease(dest.cast_const());
+            CFRelease(uti);
+            CFRelease(file.cast_const());
+            CGImageRelease(image);
+            CGDataProviderRelease(provider);
+            bytes
+        }
+    }
+
+    #[test]
+    fn png_jpeg_webp_roundtrip_and_damage_rejection() {
+        let mut rgb = [0u8; TEST_W * TEST_H * 3];
+        let mut rgba = [0u8; TEST_W * TEST_H * 4];
+        let mut gray = [0u8; TEST_W * TEST_H];
+        for y in 0..TEST_H {
+            for x in 0..TEST_W {
+                let p = y * TEST_W + x;
+                let r = (40 * x + y) as u8;
+                let g = (200 - 30 * y) as u8;
+                let b = (7 * x * y + 3) as u8;
+                rgb[p * 3..p * 3 + 3].copy_from_slice(&[r, g, b]);
+                rgba[p * 4..p * 4 + 4].copy_from_slice(&[r, g, b, (60 + 40 * x) as u8]);
+                gray[p] = (50 * x + 10 * y) as u8;
+            }
+        }
+
+        // SAFETY: Valid CoreGraphics handles and C-ABI image codec buffers.
+        unsafe {
+            let srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            let gray_space = CGColorSpaceCreateDeviceGray();
+
+            let png = make_png(&rgb, 3, srgb, CG_ALPHA_NONE);
+            let dec = decode_rgb(&png).expect("decode rgb png");
+            assert_eq!((dec.width, dec.height), (TEST_W, TEST_H));
+            assert_eq!(dec.pixels, rgb);
+
+            let png_a = make_png(&rgba, 4, srgb, CG_ALPHA_LAST);
+            let dec_a = decode_rgb(&png_a).expect("decode rgba png");
+            assert_eq!(dec_a.pixels, rgb);
+            let mut aw = 0;
+            let mut ah = 0;
+            let mut aerr: *const c_char = ptr::null();
+            let alpha = image_decode_alpha(
+                png_a.as_ptr().cast::<c_void>(),
+                png_a.len(),
+                &raw mut aw,
+                &raw mut ah,
+                &raw mut aerr,
+            );
+            assert!(
+                !alpha.is_null()
+                    && aerr.is_null()
+                    && aw == TEST_W as c_int
+                    && ah == TEST_H as c_int
+            );
+            for i in 0..TEST_W * TEST_H {
+                assert_eq!(*alpha.add(i), rgba[i * 4 + 3]);
+            }
+            libc::free(alpha.cast::<c_void>());
+
+            let no_alpha = image_decode_alpha(
+                png.as_ptr().cast::<c_void>(),
+                png.len(),
+                &raw mut aw,
+                &raw mut ah,
+                &raw mut aerr,
+            );
+            assert!(no_alpha.is_null() && !aerr.is_null() && aw == 0 && ah == 0);
+
+            let mut out_len = 0usize;
+            let mut err: *const c_char = ptr::null();
+            let enc_rgba = image_encode_png_rgba(
+                rgba.as_ptr(),
+                TEST_W as c_int,
+                TEST_H as c_int,
+                &raw mut out_len,
+                &raw mut err,
+            );
+            assert!(!enc_rgba.is_null() && err.is_null());
+            let enc_rgba_slice = core::slice::from_raw_parts(enc_rgba, out_len);
+            assert_eq!(decode_rgb(enc_rgba_slice).unwrap().pixels, rgb);
+            libc::free(enc_rgba.cast::<c_void>());
+
+            let png_g = make_png(&gray, 1, gray_space, CG_ALPHA_NONE);
+            let dec_g = decode_rgb(&png_g).expect("decode gray png");
+            for (i, &gv) in gray.iter().enumerate() {
+                assert_eq!(&dec_g.pixels[i * 3..i * 3 + 3], &[gv, gv, gv]);
+            }
+
+            let mut smooth = [0u8; JPEG_SIDE * JPEG_SIDE * 3];
+            for y in 0..JPEG_SIDE {
+                for x in 0..JPEG_SIDE {
+                    let p = (y * JPEG_SIDE + x) * 3;
+                    smooth[p] = (2 * x + 100) as u8;
+                    smooth[p + 1] = (2 * y + 100) as u8;
+                    smooth[p + 2] = (128 + (x as i32 - y as i32)) as u8;
+                }
+            }
+            let enc_jpg = image_encode_jpeg(
+                smooth.as_ptr(),
+                JPEG_SIDE as c_int,
+                JPEG_SIDE as c_int,
+                IMAGE_QUALITY_MAX,
+                &raw mut out_len,
+                &raw mut err,
+            );
+            assert!(!enc_jpg.is_null() && err.is_null());
+            let jpg_slice = core::slice::from_raw_parts(enc_jpg, out_len);
+            let dec_jpg = decode_rgb(jpg_slice).expect("decode smooth jpeg");
+            assert_eq!(read_size(jpg_slice).unwrap(), (JPEG_SIDE, JPEG_SIDE));
+            for (&got, &want) in dec_jpg.pixels.iter().zip(smooth.iter()) {
+                assert!(
+                    (i32::from(got) - i32::from(want)).abs() <= JPEG_TOLERANCE,
+                    "jpeg diff too large: got={got} want={want}"
+                );
+            }
+            libc::free(enc_jpg.cast::<c_void>());
+
+            assert!(decode_rgb(b"this is not an image").is_err());
+            assert!(decode_rgb(&[0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0]).is_err());
+            assert!(read_size(b"this is not an image").is_err());
+
+            let enc_png = image_encode_png(
+                rgb.as_ptr(),
+                TEST_W as c_int,
+                TEST_H as c_int,
+                &raw mut out_len,
+                &raw mut err,
+            );
+            assert!(!enc_png.is_null() && err.is_null() && out_len > 8);
+            let png_slice = core::slice::from_raw_parts(enc_png, out_len);
+            assert_eq!(&png_slice[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(read_size(png_slice).unwrap(), (TEST_W, TEST_H));
+            assert_eq!(decode_rgb(png_slice).unwrap().pixels, rgb);
+            libc::free(enc_png.cast::<c_void>());
+
+            assert!(
+                image_encode_png(
+                    rgb.as_ptr(),
+                    0,
+                    TEST_H as c_int,
+                    &raw mut out_len,
+                    &raw mut err
+                )
+                .is_null()
+            );
+            assert!(
+                image_encode_jpeg(
+                    smooth.as_ptr(),
+                    JPEG_SIDE as c_int,
+                    JPEG_SIDE as c_int,
+                    IMAGE_QUALITY_MAX + 1,
+                    &raw mut out_len,
+                    &raw mut err
+                )
+                .is_null()
+            );
+            let min_jpg = image_encode_jpeg(
+                smooth.as_ptr(),
+                JPEG_SIDE as c_int,
+                JPEG_SIDE as c_int,
+                IMAGE_QUALITY_MIN,
+                &raw mut out_len,
+                &raw mut err,
+            );
+            assert!(!min_jpg.is_null() && out_len > 0 && err.is_null());
+            libc::free(min_jpg.cast::<c_void>());
+
+            let enc_webp = image_encode_webp(
+                smooth.as_ptr(),
+                JPEG_SIDE as c_int,
+                JPEG_SIDE as c_int,
+                JPEG_DEFAULT_QUALITY,
+                &raw mut out_len,
+                &raw mut err,
+            );
+            assert!(!enc_webp.is_null() && err.is_null() && out_len > 12);
+            let webp_slice = core::slice::from_raw_parts(enc_webp, out_len);
+            assert_eq!(&webp_slice[..4], b"RIFF");
+            assert_eq!(&webp_slice[8..12], b"WEBP");
+            assert_eq!(decode_rgb(webp_slice).unwrap().width, JPEG_SIDE);
+            libc::free(enc_webp.cast::<c_void>());
+            assert!(
+                image_encode_webp(
+                    smooth.as_ptr(),
+                    JPEG_SIDE as c_int,
+                    JPEG_SIDE as c_int,
+                    IMAGE_QUALITY_MAX + 1,
+                    &raw mut out_len,
+                    &raw mut err
+                )
+                .is_null()
+            );
+
+            let enc_webp_a = image_encode_webp_rgba(
+                rgba.as_ptr(),
+                TEST_W as c_int,
+                TEST_H as c_int,
+                IMAGE_QUALITY_MAX,
+                &raw mut out_len,
+                &raw mut err,
+            );
+            assert!(!enc_webp_a.is_null() && err.is_null());
+            let wa = image_decode_alpha(
+                enc_webp_a.cast::<c_void>(),
+                out_len,
+                &raw mut aw,
+                &raw mut ah,
+                &raw mut aerr,
+            );
+            assert!(!wa.is_null() && aw == TEST_W as c_int && ah == TEST_H as c_int);
+            libc::free(wa.cast::<c_void>());
+            libc::free(enc_webp_a.cast::<c_void>());
+
+            let mut pattern = vec![0u8; DAMAGED_SIDE * DAMAGED_SIDE * 4];
+            for (i, b) in pattern.iter_mut().enumerate() {
+                *b = ((i * 7) % 251) as u8;
+            }
+            let whole = image_encode_png(
+                pattern.as_ptr(),
+                DAMAGED_SIDE as c_int,
+                DAMAGED_SIDE as c_int,
+                &raw mut out_len,
+                &raw mut err,
+            );
+            let whole_bytes = core::slice::from_raw_parts(whole, out_len).to_vec();
+            libc::free(whole.cast::<c_void>());
+            let kept = whole_bytes.len() - whole_bytes.len() / 4;
+            let mut zeroed = whole_bytes.clone();
+            zeroed[kept..].fill(0);
+            assert!(decode_rgb(&zeroed).is_err());
+            assert!(decode_rgb(&whole_bytes[..kept]).is_err());
+            assert!(read_size(&whole_bytes[..kept]).is_err());
+
+            let whole_j = image_encode_jpeg(
+                pattern.as_ptr(),
+                DAMAGED_SIDE as c_int,
+                DAMAGED_SIDE as c_int,
+                IMAGE_QUALITY_MAX,
+                &raw mut out_len,
+                &raw mut err,
+            );
+            let j_bytes = core::slice::from_raw_parts(whole_j, out_len).to_vec();
+            libc::free(whole_j.cast::<c_void>());
+            let j_kept = j_bytes.len() - j_bytes.len() / 4;
+            let mut j_zeroed = j_bytes.clone();
+            j_zeroed[j_kept..].fill(0);
+            assert!(decode_rgb(&j_zeroed).is_err());
+            assert!(decode_rgb(&j_bytes[..j_kept]).is_err());
+            let ok_j = decode_rgb(&j_bytes).expect("whole jpeg decodes");
+            assert_eq!((ok_j.width, ok_j.height), (DAMAGED_SIDE, DAMAGED_SIDE));
+
+            CGColorSpaceRelease(gray_space);
+            CGColorSpaceRelease(srgb);
+        }
+    }
+}
