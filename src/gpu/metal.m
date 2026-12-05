@@ -434,10 +434,18 @@ GpuResidency gpu_residency(Gpu *gpu) {
   return r;
 }
 
+// Opens a serial or concurrent compute encoder on buffer.
+static id<MTLComputeCommandEncoder> open_encoder(id<MTLCommandBuffer> buffer,
+                                                 int concurrent) {
+  MTLDispatchType type =
+      concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+  return [[buffer computeCommandEncoderWithDispatchType:type] retain];
+}
+
 // Begins a command buffer, in the queue or not, and starts encoding into it. An
 // open command buffer keeps its Metal command buffer and encoder retained, so
 // that a sync, which drains the autorelease pool, does not free them.
-static GpuCommandBuffer begin(Gpu *gpu, int in_queue) {
+static GpuCommandBuffer begin(Gpu *gpu, int in_queue, int concurrent) {
   id<MTLCommandBuffer> buffer =
       [[gpu->queue commandBufferWithUnretainedReferences] retain];
   // A command buffer that is not in the queue joins it when it is committed.
@@ -446,19 +454,35 @@ static GpuCommandBuffer begin(Gpu *gpu, int in_queue) {
                                 sizeof *gpu->open);
   gpu->open[gpu->nopen++] = ++gpu->begun;
   gpu->open_in_queue += in_queue;
-  return (GpuCommandBuffer){gpu, buffer,
-                            [[buffer computeCommandEncoder] retain], gpu->begun,
-                            in_queue};
+  return (GpuCommandBuffer){
+      gpu,        buffer,   open_encoder(buffer, concurrent),
+      gpu->begun, in_queue, concurrent,
+      0,          0};
 }
 
-GpuCommandBuffer gpu_begin(Gpu *gpu) { return begin(gpu, 1); }
+GpuCommandBuffer gpu_begin(Gpu *gpu) { return begin(gpu, 1, 0); }
 
-GpuCommandBuffer gpu_begin_detached(Gpu *gpu) { return begin(gpu, 0); }
+GpuCommandBuffer gpu_begin_detached(Gpu *gpu) { return begin(gpu, 0, 0); }
+
+GpuCommandBuffer gpu_begin_concurrent(Gpu *gpu) { return begin(gpu, 1, 1); }
+
+GpuCommandBuffer gpu_begin_detached_concurrent(Gpu *gpu) {
+  return begin(gpu, 0, 1);
+}
 
 // The encoder of a command buffer that is still being encoded.
 static id<MTLComputeCommandEncoder> encoder(const GpuCommandBuffer *c) {
   if (!c->encoder) die("encoding into a command buffer after it was committed");
   return c->encoder;
+}
+
+// Emits a device-buffer barrier when a concurrent encoder has pending writes
+// outside an active parallel group.
+static void maybe_barrier(GpuCommandBuffer *c) {
+  if (c->concurrent && c->parallel_depth == 0 && c->needs_barrier) {
+    [encoder(c) memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    c->needs_barrier = 0;
+  }
 }
 
 // Moves a committed command buffer from the open ones to done.
@@ -477,6 +501,8 @@ static void move_to_done(Gpu *gpu, id<MTLCommandBuffer> c, uint64_t number) {
 
 void gpu_commit(GpuCommandBuffer *c) {
   if (!c->buffer) die("committing a command buffer twice");
+  if (c->parallel_depth != 0)
+    die("committing a command buffer with an open parallel group");
   id<MTLComputeCommandEncoder> ending = encoder(c);
   [ending endEncoding];
   [ending release];
@@ -487,6 +513,32 @@ void gpu_commit(GpuCommandBuffer *c) {
   [buffer release];
   c->buffer = NULL;
   c->encoder = NULL;
+  c->concurrent = 0;
+  c->parallel_depth = 0;
+  c->needs_barrier = 0;
+}
+
+void gpu_barrier(GpuCommandBuffer *c) {
+  id<MTLComputeCommandEncoder> enc = encoder(c);
+  if (c->concurrent && c->needs_barrier) {
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    c->needs_barrier = 0;
+  }
+}
+
+void gpu_parallel_begin(GpuCommandBuffer *c) {
+  id<MTLComputeCommandEncoder> enc = encoder(c);
+  if (c->concurrent && c->parallel_depth == 0 && c->needs_barrier) {
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    c->needs_barrier = 0;
+  }
+  c->parallel_depth++;
+}
+
+void gpu_parallel_end(GpuCommandBuffer *c) {
+  (void)encoder(c);
+  if (c->parallel_depth <= 0) die("ending a parallel group that was not begun");
+  c->parallel_depth--;
 }
 
 void gpu_select_kernel(GpuCommandBuffer *c, int k) {
@@ -509,19 +561,23 @@ void gpu_declare_read(GpuCommandBuffer *c, const Buf *b) {
 void gpu_run_kernel(GpuCommandBuffer *c, uint32_t groups_x, uint32_t groups_y,
                     uint32_t groups_z, uint32_t threads_x, uint32_t threads_y,
                     uint32_t threads_z) {
+  maybe_barrier(c);
   [encoder(c)
        dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, groups_z)
       threadsPerThreadgroup:MTLSizeMake(threads_x, threads_y, threads_z)];
+  if (c->concurrent) c->needs_barrier = 1;
 }
 
 void gpu_run_kernel_indirect(GpuCommandBuffer *c, const Buf *indirect,
                              size_t off, uint32_t threads_x, uint32_t threads_y,
                              uint32_t threads_z) {
+  maybe_barrier(c);
   [encoder(c)
       dispatchThreadgroupsWithIndirectBuffer:indirect->obj
                         indirectBufferOffset:indirect->off + off
                        threadsPerThreadgroup:MTLSizeMake(threads_x, threads_y,
                                                          threads_z)];
+  if (c->concurrent) c->needs_barrier = 1;
 }
 
 GpuEvent *gpu_event_new(Gpu *gpu) {
@@ -537,12 +593,15 @@ void gpu_event_free(GpuEvent *event) {
 
 uint64_t gpu_signal(GpuCommandBuffer *c, GpuEvent *event) {
   if (event->gpu != c->gpu) die("GPU: a signal on an event of another GPU");
+  if (c->parallel_depth != 0)
+    die("GPU: signaling inside an open parallel group");
   id<MTLComputeCommandEncoder> ending = encoder(c);
   [ending endEncoding];
   [ending release];
   id<MTLCommandBuffer> buffer = c->buffer;
   [buffer encodeSignalEvent:event->event value:++event->signaled];
-  c->encoder = [[buffer computeCommandEncoder] retain];
+  c->encoder = open_encoder(buffer, c->concurrent);
+  c->needs_barrier = 0;
   return event->signaled;
 }
 
