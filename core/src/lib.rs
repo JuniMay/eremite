@@ -9,6 +9,9 @@
 pub mod base;
 /// Strongly typed byte counts, row counts, draft ceilings, and token indices.
 pub mod bytes;
+/// Pure-Rust core engine runtime subsystems.
+#[cfg(feature = "engine")]
+pub mod engine;
 /// Safe Rust wrappers over the Metal 4.1 Objective-C shim.
 #[cfg(feature = "engine")]
 pub mod gpu;
