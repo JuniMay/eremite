@@ -40,7 +40,7 @@ use crate::switch::{SwitchLook, render_switch};
 use crate::text::render_message;
 use crate::text_field::{PathPick, TextField, TextFieldEvent};
 use crate::theme;
-use crate::tooltip::{render_pointer_watch, render_tooltips, show_on_hover};
+use crate::tooltip::{hide_tooltip, render_pointer_watch, render_tooltips, show_on_hover};
 use crate::window::MainWindow;
 use clients_page::CodexChoice;
 use models_page::ModelEntry;
@@ -992,6 +992,7 @@ impl SettingsWindow {
     /// serve, or removes the chosen entry. An entry that holds settings of its
     /// own goes only at a second click; the first arms the switch.
     fn switch_serve(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
+        hide_tooltip(cx);
         let changed = match self.models.get(self.chosen_model) {
             Some(entry) => {
                 let folder = expand_home(&entry.folder);
@@ -1233,6 +1234,7 @@ impl SettingsWindow {
         if page == self.page {
             return;
         }
+        hide_tooltip(cx);
         self.page = page;
         self.serve_armed = None;
         self.open_dropdown = None;
@@ -1251,6 +1253,7 @@ impl SettingsWindow {
         if index == self.chosen_model {
             return;
         }
+        hide_tooltip(cx);
         self.chosen_model = index;
         self.serve_armed = None;
         self.build_rows(window, cx);
@@ -1340,6 +1343,7 @@ impl SettingsWindow {
     /// Resets the single setting at `index` back to its default by removing
     /// its key from the JSON file.
     fn reset_row(&mut self, index: usize, cx: &mut Context<SettingsWindow>) {
+        hide_tooltip(cx);
         self.save_choice(index, None, cx);
     }
 
@@ -1372,6 +1376,7 @@ impl SettingsWindow {
         if keys.is_empty() {
             return;
         }
+        hide_tooltip(cx);
         match reset_settings(&self.path, &place, &keys) {
             Ok(()) => {
                 self.trouble = None;
@@ -1964,8 +1969,10 @@ impl Render for SettingsWindow {
                         SettingsPage::Clients => "",
                     }
                 };
-                let button = render_card_button("reset-defaults", "Reset to defaults", false)
-                    .on_hover(show_on_hover(tip));
+                let mut button = render_card_button("reset-defaults", "Reset to defaults", false);
+                if !tip.is_empty() {
+                    button = button.on_hover(show_on_hover(tip));
+                }
                 if active {
                     button.cursor_pointer().on_click(cx.listener(
                         |view, _: &ClickEvent, window, cx| {

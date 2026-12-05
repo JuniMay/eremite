@@ -174,6 +174,9 @@ pub const WELL_HOVER: u32 = 0x0000001A;
 /// The time that a tooltip takes to fade out once the pointer moves: short,
 /// so that the next one can show soon.
 pub const TOOLTIP_FADE: Duration = Duration::from_millis(150);
+/// The fallback time that the pointer rests before a tooltip shows when macOS
+/// sets no initial tooltip delay of its own.
+pub const TOOLTIP_DELAY: Duration = Duration::from_millis(700);
 /// The time that a view, a session's text, a tooltip or a chosen item's look
 /// takes to fade in: short, so that a change shows at once, without a jump.
 pub const FADE_IN: Duration = Duration::from_millis(150);

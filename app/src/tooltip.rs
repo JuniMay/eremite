@@ -1,17 +1,18 @@
 //! The tooltip of what the pointer rests on: a short line, or a few, on a dark
-//! ground, by the pointer. It fades in where the pointer stops on an element
-//! that has a tooltip, and fades out when the pointer moves again. The pointer
-//! has stopped once it stays still for longer than the gaps between its moves,
-//! as its own pace measures them. An element with a tooltip blocks the
-//! pointer from the elements behind it, so that only the frontmost one tells
-//! what it is.
+//! ground, by the pointer. It fades in after the pointer stays still on an
+//! element with a tooltip for macOS's initial tooltip delay (or the theme's
+//! fallback) and longer than recent gaps between moves. It fades out when the
+//! pointer moves again, and clears immediately on click, scroll, or window
+//! exit. An element with a tooltip blocks the pointer from the elements behind
+//! it, so that only the frontmost one tells what it is.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyWindowHandle, App, DispatchPhase, Global, IntoElement,
-    MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, Point, SharedString, Styled, Window,
-    anchored, canvas, deferred, div, point, px, rgb,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, Point, ScrollWheelEvent,
+    SharedString, Styled, Window, anchored, canvas, deferred, div, point, px, rgb,
 };
 
 use crate::motion::fade_in;
@@ -35,22 +36,59 @@ struct Shown {
     number: usize,
 }
 
+/// The element under the pointer, if it has a tooltip.
+#[derive(Clone, PartialEq, Eq)]
+struct Hovered {
+    /// The window that holds the element.
+    window: AnyWindowHandle,
+    /// What its tooltip says.
+    text: SharedString,
+    /// The pointer-move number in which the pointer entered the element.
+    entered_at_move: u64,
+}
+
+/// Returns the initial tooltip delay from macOS defaults, or the fallback when
+/// unset.
+fn default_tooltip_delay() -> Duration {
+    /// Cached initial tooltip delay read once from macOS defaults.
+    static DELAY: OnceLock<Duration> = OnceLock::new();
+    *DELAY.get_or_init(|| crate::appkit::read_tooltip_delay().unwrap_or(theme::TOOLTIP_DELAY))
+}
+
 /// The tooltips' state: what the pointer rests on, and what shows.
-#[derive(Default)]
 pub struct Tooltips {
-    /// The element under the pointer, if it has a tooltip: its window, and
-    /// its text.
-    hovered: Option<(AnyWindowHandle, SharedString)>,
+    /// The element under the pointer, if it has a tooltip.
+    hovered: Option<Hovered>,
     /// The tooltip that shows, while the pointer stays still.
     shown: Option<Shown>,
     /// The tooltip that fades out, after the pointer moved.
     fading: Option<Shown>,
     /// What the pointer did lately, which tells when it stops.
     pace: PointerPace,
-    /// Whether a frame's check of the pointer waits to run.
-    waiting: bool,
+    /// The window waiting for a frame's check of the pointer, if any.
+    waiting: Option<AnyWindowHandle>,
+    /// How many pointer moves have been seen, separating exits from newer
+    /// enters during the same move.
+    move_seq: u64,
     /// How many tooltips have shown, which numbers the next one.
     count: usize,
+    /// How long the pointer must stay still before a tooltip shows.
+    delay: Duration,
+}
+
+impl Default for Tooltips {
+    fn default() -> Self {
+        Self {
+            hovered: None,
+            shown: None,
+            fading: None,
+            pace: PointerPace::default(),
+            waiting: None,
+            move_seq: 0,
+            count: 0,
+            delay: default_tooltip_delay(),
+        }
+    }
 }
 
 impl Global for Tooltips {}
@@ -78,21 +116,22 @@ impl PointerPace {
         self.last_move = Some(at);
     }
 
-    /// Returns whether the pointer has stopped at `at`, a frame's check: it has
-    /// once it stays still for longer than the longest gap between its moves
-    /// since it last stopped, or, until two moves tell a gap, for as long as a
-    /// tooltip takes to fade. A slow hand's moves come further apart than the
-    /// frames, so a frame without a move does not end a move. Once the pointer
-    /// has stopped, its next moves start the count afresh.
-    fn has_stopped(&mut self, at: Instant) -> bool {
+    /// Starts the rest timer at `at` when the pointer enters a target.
+    fn note_enter(&mut self, at: Instant) {
+        self.last_move = Some(at);
+    }
+
+    /// Returns whether the pointer has stayed still at `at` for at least
+    /// `delay` and longer than the longest gap between recent moves (or a
+    /// tooltip's fade until two moves tell a gap). Once the pointer has
+    /// stopped, its next moves start the count afresh.
+    fn has_stopped(&mut self, at: Instant, delay: Duration) -> bool {
         let Some(last) = self.last_move else {
             return true;
         };
         let still = at.saturating_duration_since(last);
-        let wait = self
-            .longest_gap
-            .map_or(theme::TOOLTIP_FADE, |gap| gap.min(theme::TOOLTIP_FADE));
-        if still <= wait {
+        let pace_wait = self.longest_gap.unwrap_or(theme::TOOLTIP_FADE);
+        if still < delay || still <= pace_wait {
             return false;
         }
         *self = PointerPace::default();
@@ -101,33 +140,68 @@ impl PointerPace {
 }
 
 /// Returns the listener that sets `text` as the tooltip of an element while
-/// the pointer rests on it, and clears it when the pointer leaves.
+/// the pointer rests on it, and clears it when the pointer leaves. Empty text
+/// claims no hover.
 pub fn show_on_hover(
     text: impl Into<SharedString>,
 ) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     let text = text.into();
     move |hovered, window, cx| {
-        let element = (window.window_handle(), text.clone());
+        let handle = window.window_handle();
         let tooltips = cx.default_global::<Tooltips>();
         if *hovered {
-            tooltips.hovered = Some(element);
-        } else if tooltips.hovered.as_ref() == Some(&element) {
-            tooltips.hovered = None;
+            if text.is_empty() {
+                return;
+            }
+            let same = tooltips
+                .hovered
+                .as_ref()
+                .is_some_and(|current| current.window == handle && current.text == text);
+            tooltips.hovered = Some(Hovered {
+                window: handle,
+                text: text.clone(),
+                entered_at_move: tooltips.move_seq,
+            });
+            if !same || tooltips.pace.last_move.is_none() {
+                tooltips.pace.note_enter(Instant::now());
+            }
+            watch_pointer(window, cx);
+        } else {
+            let should_clear = tooltips.hovered.as_ref().is_some_and(|current| {
+                current.window == handle
+                    && (current.entered_at_move != tooltips.move_seq
+                        || (tooltips.move_seq == 0 && current.text == text))
+            });
+            if should_clear {
+                tooltips.hovered = None;
+                if let Some(shown) = tooltips.shown.take_if(|tip| tip.window == handle) {
+                    tooltips.fading = Some(shown);
+                    window.refresh();
+                }
+            }
         }
-        watch_pointer(window, cx);
     }
 }
 
-/// Notes that the pointer moved: the tooltip on screen fades out, and the
-/// next frame without a move shows the tooltip under the pointer.
+/// Notes that the pointer moved: advances the move counter, fades out any
+/// shown tooltip, and schedules a stop check only while a target in `window`
+/// is hovered.
 pub fn note_pointer_move(window: &mut Window, cx: &mut App) {
+    let handle = window.window_handle();
     let tooltips = cx.default_global::<Tooltips>();
+    tooltips.move_seq = tooltips.move_seq.wrapping_add(1);
     tooltips.pace.note_move(Instant::now());
     if let Some(shown) = tooltips.shown.take() {
         tooltips.fading = Some(shown);
         window.refresh();
     }
-    watch_pointer(window, cx);
+    if tooltips
+        .hovered
+        .as_ref()
+        .is_some_and(|hovered| hovered.window == handle)
+    {
+        watch_pointer(window, cx);
+    }
 }
 
 /// Hides every tooltip at once, as when the pointer leaves the window or the
@@ -139,33 +213,69 @@ pub fn hide_tooltip(cx: &mut App) {
     tooltips.fading = None;
 }
 
-/// Has the next frame check the pointer, unless a check waits already.
+/// Clears every tooltip and refreshes `window` only when it was drawing one.
+fn dismiss_tooltip(window: &mut Window, cx: &mut App) {
+    let handle = window.window_handle();
+    let needs_refresh = cx.try_global::<Tooltips>().is_some_and(|tooltips| {
+        tooltips
+            .shown
+            .as_ref()
+            .is_some_and(|tip| tip.window == handle)
+            || tooltips
+                .fading
+                .as_ref()
+                .is_some_and(|tip| tip.window == handle)
+    });
+    hide_tooltip(cx);
+    if needs_refresh {
+        window.refresh();
+    }
+}
+
+/// Has the next frame check the pointer in `window`, unless it waits already.
 fn watch_pointer(window: &mut Window, cx: &mut App) {
+    let handle = window.window_handle();
     let tooltips = cx.default_global::<Tooltips>();
-    if !tooltips.waiting {
-        tooltips.waiting = true;
+    if tooltips.waiting != Some(handle) {
+        tooltips.waiting = Some(handle);
         window.on_next_frame(check_pointer);
     }
 }
 
-/// Checks the pointer at a frame: while it moved since the frame before, the
-/// next frame checks again; once it stopped, the tooltip under it shows where
-/// it stopped.
+/// Checks the pointer at a frame: stops checking when nothing is hovered in
+/// `window`, rechecks while the pointer has not rested long enough, and shows
+/// the hovered tooltip once it stops.
 fn check_pointer(window: &mut Window, cx: &mut App) {
+    let handle = window.window_handle();
     let tooltips = cx.default_global::<Tooltips>();
-    if !tooltips.pace.has_stopped(Instant::now()) {
-        window.on_next_frame(check_pointer);
+    let hovered_here = tooltips
+        .hovered
+        .as_ref()
+        .is_some_and(|hovered| hovered.window == handle);
+    if !hovered_here {
+        if tooltips.waiting == Some(handle) {
+            tooltips.waiting = None;
+        }
         return;
     }
-    tooltips.waiting = false;
+    let delay = tooltips.delay;
+    if !tooltips.pace.has_stopped(Instant::now(), delay) {
+        if tooltips.waiting == Some(handle) {
+            window.on_next_frame(check_pointer);
+        }
+        return;
+    }
+    if tooltips.waiting == Some(handle) {
+        tooltips.waiting = None;
+    }
     if tooltips.shown.is_none()
-        && let Some((hovered_in, text)) = tooltips.hovered.clone()
-        && hovered_in == window.window_handle()
+        && let Some(hovered) = tooltips.hovered.clone()
+        && hovered.window == handle
     {
         tooltips.count += 1;
         tooltips.shown = Some(Shown {
-            window: hovered_in,
-            text,
+            window: hovered.window,
+            text: hovered.text,
             at: window.mouse_position(),
             number: tooltips.count,
         });
@@ -219,22 +329,31 @@ fn place_tip(at: Point<Pixels>, tip: AnyElement) -> AnyElement {
     deferred(placed).into_any_element()
 }
 
-/// Returns an element that hears every move of the pointer in its window,
-/// and the pointer leaving it, for the tooltips. It listens to the window
-/// itself, so the elements that block the pointer cannot hide a move from it.
+/// Returns an element that hears every pointer move, press, scroll, and exit
+/// in its window, for the tooltips. It listens during the capture phase so
+/// controls that stop propagation cannot hide events from it.
 pub fn render_pointer_watch() -> impl IntoElement {
     canvas(
         |_, _, _| {},
         |_, _, window, _| {
             window.on_mouse_event(|_: &MouseMoveEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble {
+                if phase == DispatchPhase::Capture {
                     note_pointer_move(window, cx);
                 }
             });
+            window.on_mouse_event(|_: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    dismiss_tooltip(window, cx);
+                }
+            });
+            window.on_mouse_event(|_: &ScrollWheelEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    dismiss_tooltip(window, cx);
+                }
+            });
             window.on_mouse_event(|_: &MouseExitEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble {
-                    hide_tooltip(cx);
-                    window.refresh();
+                if phase == DispatchPhase::Capture {
+                    dismiss_tooltip(window, cx);
                 }
             });
         },
@@ -246,7 +365,7 @@ pub fn render_pointer_watch() -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::AppContext as _;
+    use gpui::prelude::*;
 
     /// A view with nothing in it, for the tests' windows.
     struct Blank;
@@ -299,15 +418,245 @@ mod tests {
             pace.note_move(at(moved));
             for frame in [moved + FRAME_MS, moved + 2 * FRAME_MS] {
                 assert!(
-                    !pace.has_stopped(at(frame)),
+                    !pace.has_stopped(at(frame), Duration::ZERO),
                     "stopped at {frame} ms, between moves"
                 );
             }
         }
         let last = MOVE_GAP_MS * (moves - 1);
         assert!(
-            pace.has_stopped(at(last + 2 * MOVE_GAP_MS)),
+            pace.has_stopped(at(last + 2 * MOVE_GAP_MS), Duration::ZERO),
             "never stopped"
         );
+    }
+
+    /// A view holding one hover target that can change its tooltip text or
+    /// disappear when clicked, beside the window's pointer watch.
+    struct HoverTarget {
+        /// The target's tooltip text.
+        text: SharedString,
+        /// Whether the target stays in the view.
+        visible: bool,
+        /// Whether clicking the target hides it.
+        hide_on_click: bool,
+    }
+
+    impl gpui::Render for HoverTarget {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let hide_on_click = self.hide_on_click;
+            let target = self.visible.then(|| {
+                div()
+                    .id("hover-target")
+                    .w(px(80.0))
+                    .h(px(40.0))
+                    .on_hover(show_on_hover(self.text.clone()))
+                    .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _, cx| {
+                        if hide_on_click {
+                            view.visible = false;
+                            cx.notify();
+                        }
+                    }))
+            });
+            div()
+                .relative()
+                .size_full()
+                .children(target)
+                .child(render_pointer_watch())
+        }
+    }
+
+    /// Leaving a hovered element after its tooltip text changed clears hover
+    /// instead of leaving the old tooltip stuck across blank space.
+    #[gpui::test]
+    fn hovered_text_change_clears_on_exit(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| HoverTarget {
+            text: "Serve it: its entry joins the models file".into(),
+            visible: true,
+            hide_on_click: false,
+        });
+        cx.simulate_mouse_move(point(px(20.0), px(20.0)), None, gpui::Modifiers::none());
+        cx.read(|cx| {
+            assert!(
+                cx.global::<Tooltips>().hovered.is_some(),
+                "pointer entered target"
+            );
+        });
+        view.update(cx, |view, cx| {
+            view.text = "Stop serving it: its entry leaves the models file".into();
+            cx.notify();
+        });
+        cx.refresh().ok();
+        cx.simulate_mouse_move(point(px(200.0), px(200.0)), None, gpui::Modifiers::none());
+        cx.read(|cx| {
+            assert!(
+                cx.global::<Tooltips>().hovered.is_none(),
+                "stale tooltip stayed hovered after leaving target"
+            );
+        });
+    }
+
+    /// Clicking a hovered element that unmounts clears hover immediately.
+    #[gpui::test]
+    fn click_clears_hovered_tooltip_before_unmount(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| HoverTarget {
+            text: "Reset this setting".into(),
+            visible: true,
+            hide_on_click: true,
+        });
+        let inside = point(px(20.0), px(20.0));
+        cx.simulate_mouse_move(inside, None, gpui::Modifiers::none());
+        cx.read(|cx| {
+            assert!(
+                cx.global::<Tooltips>().hovered.is_some(),
+                "pointer entered target"
+            );
+        });
+        cx.simulate_click(inside, gpui::Modifiers::none());
+        cx.refresh().ok();
+        cx.simulate_mouse_move(point(px(200.0), px(200.0)), None, gpui::Modifiers::none());
+        cx.read(|cx| {
+            assert!(
+                cx.global::<Tooltips>().hovered.is_none(),
+                "unmounted target left its tooltip hovered"
+            );
+        });
+    }
+
+    /// Scrolling clears both hovered and shown tooltips immediately.
+    #[gpui::test]
+    fn scroll_clears_hovered_and_shown_tooltip(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| HoverTarget {
+            text: "tip".into(),
+            visible: true,
+            hide_on_click: false,
+        });
+        let handle = cx.window_handle();
+        let inside = point(px(20.0), px(20.0));
+        cx.simulate_mouse_move(inside, None, gpui::Modifiers::none());
+        cx.update(|_, cx| {
+            cx.default_global::<Tooltips>().shown = Some(Shown {
+                window: handle,
+                text: "tip".into(),
+                at: inside,
+                number: 1,
+            });
+        });
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: inside,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-12.0))),
+            ..Default::default()
+        });
+        cx.read(|cx| {
+            let tooltips = cx.global::<Tooltips>();
+            assert!(tooltips.hovered.is_none(), "scroll left tooltip hovered");
+            assert!(tooltips.shown.is_none(), "scroll left tooltip shown");
+        });
+    }
+
+    /// An element with empty tooltip text does not claim hover.
+    #[gpui::test]
+    fn empty_tooltip_text_does_not_hover(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| HoverTarget {
+            text: "".into(),
+            visible: true,
+            hide_on_click: false,
+        });
+        cx.simulate_mouse_move(point(px(20.0), px(20.0)), None, gpui::Modifiers::none());
+        cx.read(|cx| {
+            assert!(
+                cx.try_global::<Tooltips>()
+                    .is_none_or(|tooltips| tooltips.hovered.is_none()),
+                "empty tooltip claimed hover"
+            );
+        });
+    }
+
+    /// Two adjacent hover targets beside the window's pointer watch.
+    struct TwoTargets {
+        /// The first target's tooltip text.
+        first: SharedString,
+        /// The second target's tooltip text.
+        second: SharedString,
+    }
+
+    impl gpui::Render for TwoTargets {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .child(
+                    div()
+                        .id("first-target")
+                        .w(px(80.0))
+                        .h(px(40.0))
+                        .on_hover(show_on_hover(self.first.clone())),
+                )
+                .child(
+                    div()
+                        .id("second-target")
+                        .w(px(80.0))
+                        .h(px(40.0))
+                        .on_hover(show_on_hover(self.second.clone())),
+                )
+                .child(render_pointer_watch())
+        }
+    }
+
+    /// Moving directly from one target to an adjacent target keeps the new
+    /// target hovered, even when both share the same tooltip text.
+    #[gpui::test]
+    fn moving_between_targets_keeps_new_hover(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| TwoTargets {
+            first: "Reset".into(),
+            second: "Reset".into(),
+        });
+        cx.simulate_mouse_move(point(px(20.0), px(20.0)), None, gpui::Modifiers::none());
+        cx.simulate_mouse_move(point(px(100.0), px(20.0)), None, gpui::Modifiers::none());
+        cx.read(|cx| {
+            assert!(
+                cx.global::<Tooltips>().hovered.is_some(),
+                "moving onto the second target cleared its hover"
+            );
+        });
+    }
+
+    /// Brief pauses after fast pointer moves do not count as stopped before
+    /// the fallback tooltip delay has elapsed.
+    #[test]
+    fn short_pause_after_fast_moves_does_not_stop_pointer() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut pace = PointerPace::default();
+        for step in 0..5 {
+            pace.note_move(at(step * FRAME_MS));
+        }
+        let last = 4 * FRAME_MS;
+        for pause in [2 * FRAME_MS, 150, 600] {
+            assert!(
+                !pace.has_stopped(at(last + pause), theme::TOOLTIP_DELAY),
+                "stopped too soon after {pause} ms"
+            );
+        }
+        assert!(
+            pace.has_stopped(at(last + 700), theme::TOOLTIP_DELAY),
+            "did not stop after 700 ms"
+        );
+    }
+
+    /// Moving the pointer across blank space does not schedule a frame check.
+    #[gpui::test]
+    fn moving_over_blank_space_does_not_schedule_check(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| HoverTarget {
+            text: "tip".into(),
+            visible: true,
+            hide_on_click: false,
+        });
+        cx.simulate_mouse_move(point(px(200.0), px(200.0)), None, gpui::Modifiers::none());
+        cx.read(|cx| {
+            let tooltips = cx.global::<Tooltips>();
+            assert!(tooltips.hovered.is_none());
+            assert!(tooltips.waiting.is_none());
+        });
     }
 }
