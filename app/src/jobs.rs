@@ -2,7 +2,7 @@
 //! transcripts: the job that runs, with its stages and its steps; the jobs
 //! that wait; and the model's figures since the start.
 
-use eremite_status_view::status::{Activity, Counters, ModelStatus, Request};
+use eremite_core::view::status::{Activity, Counters, ModelStatus, Request};
 use gpui::{
     AnyElement, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px,
     rgb, rgba,

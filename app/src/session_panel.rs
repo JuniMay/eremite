@@ -12,8 +12,8 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use eremite_status_view::session::{Message, Part, SessionText};
-use eremite_status_view::status::{ModelStatus, Place, Session, Snapshot};
+use eremite_core::view::session::{Message, Part, SessionText};
+use eremite_core::view::status::{ModelStatus, Place, Session, Snapshot};
 use gpui::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, FontWeight, HighlightStyle,
     IntoElement, ParentElement, Pixels, ScrollHandle, SharedString, Styled, StyledText, Window,
@@ -562,7 +562,7 @@ fn write_plain_text(text: &SessionText) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eremite_status_view::status::StateDisk;
+    use eremite_core::view::status::StateDisk;
     use gpui::{Modifiers, Pixels, Render, TestAppContext};
 
     /// The width of the tests' cards: room for a message on one line.

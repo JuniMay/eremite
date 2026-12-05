@@ -1,7 +1,7 @@
 //! What the views' column charts share: where a column's edges fall. Edges lie
 //! on whole points, so that neighbouring columns touch without a seam.
 
-use eremite_status_view::samples::CHART_COLUMNS;
+use eremite_core::view::samples::CHART_COLUMNS;
 use gpui::{Bounds, Pixels};
 
 /// Returns the left edge of `column` of a chart of CHART_COLUMNS columns in

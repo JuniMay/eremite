@@ -10,9 +10,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use eremite_status_view::memory::{MemoryTile, TileKind, format_tile_gib, list_memory_tiles};
-use eremite_status_view::status::ModelStatus;
-use eremite_status_view::treemap::{Rectangle, lay_out_squarified};
+use eremite_core::view::memory::{MemoryTile, TileKind, format_tile_gib, list_memory_tiles};
+use eremite_core::view::status::ModelStatus;
+use eremite_core::view::treemap::{Rectangle, lay_out_squarified};
 use gpui::{
     AnyElement, EntityId, Font, FontWeight, IntoElement, ParentElement, Pixels, SharedString, Size,
     Stateful, Styled, TextRun, Window, canvas, div, prelude::*, px, rgb, transparent_black,

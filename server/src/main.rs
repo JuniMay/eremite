@@ -39,9 +39,9 @@ use clap::Parser;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use eremite_core::view::session::{SessionText, split_session_text};
 use eremite_server::chat::{Api, Family, deepseek, inkling2};
 use eremite_server::decision::d1;
-use eremite_status_view::session::{SessionText, split_session_text};
 
 /// The fewest characters that the API key has.
 /// The reason for this value is unknown.

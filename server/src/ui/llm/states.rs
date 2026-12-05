@@ -1,7 +1,7 @@
 //! An LLM's sub-view States: its sessions as a tree of their shared prefixes
 //! along the token positions.
 
-use eremite_status_view::tree::build_session_tree;
+use eremite_core::view::tree::build_session_tree;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};

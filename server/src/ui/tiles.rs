@@ -2,8 +2,8 @@
 //! each rectangle's edges rounded to the cells' edges. The module also draws
 //! the tiles. A model's tile holds its parts under its title.
 
-use eremite_status_view::memory::format_tile_gib;
-use eremite_status_view::treemap::lay_out_squarified;
+use eremite_core::view::memory::format_tile_gib;
+use eremite_core::view::treemap::lay_out_squarified;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};

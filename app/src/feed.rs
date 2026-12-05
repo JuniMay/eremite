@@ -6,9 +6,9 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eremite_status_view::samples::CHART_COLUMNS;
-use eremite_status_view::session::SessionText;
-use eremite_status_view::status::{Activity, ModelStatus};
+use eremite_core::view::samples::CHART_COLUMNS;
+use eremite_core::view::session::SessionText;
+use eremite_core::view::status::{Activity, ModelStatus};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde::Deserialize;
 

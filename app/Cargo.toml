@@ -6,9 +6,8 @@ description = "eremite's desktop app: a window with the server's status, and a m
 publish = false
 
 [dependencies]
-# What the window reads of each model's status, and the samples of its history
-# charts, shared with the server's terminal UI.
-eremite-status-view = { path = "../status-view" }
+# Shared status JSON types and history sampling (without native engine libs).
+eremite-core = { path = "../core" }
 # The channel that carries the feed's readings to the window.
 futures = "0.3"
 # The server's settings file and its status. preserve_order: the settings

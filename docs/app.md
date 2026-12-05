@@ -33,7 +33,7 @@ settings file the app takes:
 Once a sample of the history charts, as the terminal UI does, the app asks
 `GET /v1/status` (`docs/server.md`, Status) for every model's status, and adds
 the answer to the samples that the views draw. It reads a model's status, and
-computes its figures, with the terminal UI's own code (`status-view/`). Until
+computes its figures, with the terminal UI's own code (`core/src/view/`). Until
 the server answers, a sample is `tui_history_window` over the charts' 120
 columns; after, the app takes the server's `sample_seconds`. After each status,
 it asks `GET /v1/log` for the log lines that it has not read, and keeps as many
@@ -63,8 +63,7 @@ and a wide arch, with a flame in the dark cave inside it. It sits on macOS's
 icon grid: the tile spans 824 of the canvas's 1024 points. The Dock shows it
 while the app runs. The menu bar glyph, `app/icon/menu-bar.svg`, is the arch's
 outline and the flame alone, 18 points wide, a template that macOS draws in the
-menu bar's color. The brand mark, `app/icon/eremite-mark.svg`, is the icon in
-flat shapes, without blurs, for places that draw SVG without filters.
+menu bar's color.
 
 The app's menu in the menu bar holds Settings (⌘,), which opens the Settings
 window or brings it forward, Services, and Quit eremite (⌘Q). Its Edit menu
@@ -177,7 +176,7 @@ Memory shows the Mac's installed memory. A bar at the top holds each model's
 memory, in its color, then the room left under the models' limit, on a track
 of the memory installed. Under it is a map of tiles, each as large as its
 bytes. The tiles, their bytes and their layout are the terminal UI's
-(`status-view/`).
+(`core/src/view/`).
 
 - Each model is a group outlined in its color, with its name above its parts:
   its weights, experts, workspace and states, in light tints of its color. The
@@ -276,7 +275,7 @@ show the memory of its states on the row; resting the pointer on it adds the
 model's state room.
 
 Under the chips is the tree of the model's sessions along the token positions,
-the terminal UI's tree (`status-view/`):
+the terminal UI's tree (`core/src/view/`):
 
 - A run that several sessions share is dark, and thicker for more sessions,
   up to a ceiling. A session's own run is in the accent while a request runs

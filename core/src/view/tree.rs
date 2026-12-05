@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use crate::status::Session;
+use crate::view::status::Session;
 
 /// A node of the sessions' tree: a run of positions that its sessions share.
 #[derive(Clone, Debug, Default, PartialEq)]

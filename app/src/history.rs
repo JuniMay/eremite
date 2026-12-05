@@ -7,13 +7,13 @@
 //! tells what it is. Its figures are the terminal UI's History's, from the
 //! same samples.
 
-use eremite_status_view::samples::{
+use eremite_core::view::samples::{
     CHART_COLUMNS, ModelSample, Sample, Samples, find_acceptance_share, find_chart_top,
     find_decoding_since_start, find_draft_counts_since_start, find_kept_per_pass,
     find_lookup_counts_since_start, find_prefill_since_start, find_steps_since_start,
     list_requests,
 };
-use eremite_status_view::status::{Activity, ModelStatus};
+use eremite_core::view::status::{Activity, ModelStatus};
 use gpui::{
     AnyElement, App, Bounds, FontWeight, IntoElement, ParentElement, PathBuilder, Pixels,
     ScrollHandle, SharedString, Styled, Window, canvas, div, fill, point, prelude::*, px, relative,
@@ -1126,7 +1126,7 @@ fn render_table_row<const FIGURES: usize>(row: TableRow<FIGURES>) -> AnyElement 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eremite_status_view::samples::Windows;
+    use eremite_core::view::samples::Windows;
 
     /// The windows of the tests' samples: one sample a second.
     const WINDOWS: Windows = Windows {
@@ -1404,7 +1404,7 @@ mod tests {
         let mk = |drafts, dp, doff, dacc, ldepth, lp, loff, lacc| ModelStatus {
             drafts,
             lookup_depth: ldepth,
-            speculation: eremite_status_view::status::Speculation {
+            speculation: eremite_core::view::status::Speculation {
                 draft_passes: dp,
                 draft_offered: doff,
                 draft_accepted: dacc,

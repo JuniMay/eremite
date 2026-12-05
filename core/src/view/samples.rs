@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::status::{Activity, ModelStatus, Speculation};
+use crate::view::status::{Activity, ModelStatus, Speculation};
 
 /// The columns of the history charts. Each column shows one sample. 120
 /// columns fit beside the charts' scale and labels on a terminal of 160
@@ -611,7 +611,7 @@ pub fn find_read_wait_since_start(status: &ModelStatus) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status::Request;
+    use crate::view::status::Request;
 
     /// The default windows: 5 s now, and 60 s recent and history.
     const WINDOWS: Windows = Windows {
