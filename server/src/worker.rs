@@ -541,6 +541,8 @@ struct ModelStatus {
     /// The seconds that the ended requests spent denoising, VAE decoding and
     /// muxing videos.
     total_video_seconds: f64,
+    /// Live cumulative speculative verification counters since the start.
+    speculation: SpeculationTotals,
     /// The number of requests that started with each kind of plan, by the
     /// plan's word in the log.
     plan_counts: HashMap<&'static str, u64>,
@@ -1458,6 +1460,43 @@ fn build_model_memory_json(shared: &Shared) -> Vec<Value> {
         .collect()
 }
 
+/// Cumulative speculative verification counts for one model, updated on each
+/// finished verify pass with model draft-head and context-lookup kept separate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SpeculationTotals {
+    /// Verify passes proposed by the model's draft head.
+    draft_passes: u64,
+    /// Tokens proposed by the model's draft head.
+    draft_offered: u64,
+    /// Tokens accepted from the model's draft head.
+    draft_accepted: u64,
+    /// Verify passes proposed by context-copy lookup.
+    lookup_passes: u64,
+    /// Tokens proposed by context-copy lookup.
+    lookup_offered: u64,
+    /// Tokens accepted from context-copy lookup.
+    lookup_accepted: u64,
+}
+
+impl SpeculationTotals {
+    /// Records one completed verify pass that offered `offered` candidate
+    /// tokens and kept `accepted` of them.
+    fn record_verify(&mut self, offered: usize, accepted: usize, is_lookup: bool) {
+        if offered == 0 {
+            return;
+        }
+        if is_lookup {
+            self.lookup_passes += 1;
+            self.lookup_offered += offered as u64;
+            self.lookup_accepted += accepted as u64;
+        } else {
+            self.draft_passes += 1;
+            self.draft_offered += offered as u64;
+            self.draft_accepted += accepted as u64;
+        }
+    }
+}
+
 /// Builds the status of the model at `model_index` as JSON. It shows what the
 /// model is doing, its requests, its state cache, its counters, its expert
 /// cache and the process's memory. Returns null for an unknown index.
@@ -1587,6 +1626,14 @@ pub fn build_model_status_json(model_index: usize) -> Value {
         "prefill_prune": options.deepseek().is_some_and(|deepseek| deepseek.prunes_prefill()),
         "split_decoding_calls": status.split_calls,
         "drafts": status.drafts_per_pass,
+        "speculation": {
+            "draft_passes": status.speculation.draft_passes,
+            "draft_offered": status.speculation.draft_offered,
+            "draft_accepted": status.speculation.draft_accepted,
+            "lookup_passes": status.speculation.lookup_passes,
+            "lookup_offered": status.speculation.lookup_offered,
+            "lookup_accepted": status.speculation.lookup_accepted,
+        },
         "model_decode": {
             "computed_rows": stats.decode_rows,
             "seconds": stats.decode_seconds,
@@ -5616,6 +5663,7 @@ impl WorkerModel {
         self.idle_decode_streams.push(stream);
         let model = self.model.clone();
         let think_end = self.think_end_token;
+        let offered = rows.len().saturating_sub(1);
         let (state_id, prev_pos, new_pos) = {
             let generation = &mut self.generations[index];
             let prev_pos = generation.pos;
@@ -5630,7 +5678,7 @@ impl WorkerModel {
                 && let Some(lookup) = generation.lookup.as_mut()
             {
                 // The drafts offered: every row but the token's.
-                lookup.record_verification(rows.len() - 1, accepted);
+                lookup.record_verification(offered, accepted);
                 generation.lookup_accepted += accepted;
             }
             let mut kept = 0;
@@ -5649,6 +5697,11 @@ impl WorkerModel {
             generation.next_token = next;
             (generation.state_id, prev_pos, generation.pos)
         };
+        if offered > 0 {
+            lock(&shared.models[self.model_index].status)
+                .speculation
+                .record_verify(offered, accepted, proposed_count > 0);
+        }
         self.maybe_take_interval_snapshot(shared, states, state_id, prev_pos, new_pos);
         // Row 0 is the request's own token.
         self.keep_routes(index, 0);
@@ -7348,6 +7401,29 @@ mod tests {
                 Ok(None),
                 Err(SessionTokensError::Unavailable)
             )
+        );
+    }
+
+    /// Draft-head and context-lookup verify passes accumulate into separate
+    /// counters, and zero-offer calls are ignored.
+    #[test]
+    fn speculation_totals_track_draft_and_lookup_separately() {
+        let mut totals = SpeculationTotals::default();
+        totals.record_verify(0, 0, false);
+        totals.record_verify(0, 0, true);
+        totals.record_verify(5, 3, false);
+        totals.record_verify(4, 2, false);
+        totals.record_verify(8, 6, true);
+        assert_eq!(
+            totals,
+            SpeculationTotals {
+                draft_passes: 2,
+                draft_offered: 9,
+                draft_accepted: 5,
+                lookup_passes: 1,
+                lookup_offered: 8,
+                lookup_accepted: 6,
+            }
         );
     }
 }

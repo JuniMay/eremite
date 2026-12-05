@@ -8,8 +8,10 @@
 //! same samples.
 
 use eremite_status_view::samples::{
-    CHART_COLUMNS, ModelSample, Sample, Samples, find_chart_top, find_decoding_since_start,
-    find_prefill_since_start, find_steps_since_start, list_requests,
+    CHART_COLUMNS, ModelSample, Sample, Samples, find_acceptance_share, find_chart_top,
+    find_decoding_since_start, find_draft_counts_since_start, find_kept_per_pass,
+    find_lookup_counts_since_start, find_prefill_since_start, find_steps_since_start,
+    list_requests,
 };
 use eremite_status_view::status::{Activity, ModelStatus};
 use gpui::{
@@ -119,6 +121,46 @@ const SPEEDS: [Speed; 2] = [
     },
 ];
 
+/// One speculative verification source shown as an acceptance table and chart.
+struct AcceptanceKind {
+    /// The table's name, with its unit.
+    table_name: &'static str,
+    /// The chart's name.
+    chart_name: &'static str,
+    /// The chart's column color.
+    color: u32,
+    /// Whether `status` should show the acceptance table.
+    table_active: fn(&ModelStatus) -> bool,
+    /// One model's `(passes, offered, accepted)` sample counts.
+    model_counts: fn(&ModelSample) -> (u64, u64, u64),
+    /// All models' `(passes, offered, accepted)` sample counts.
+    sample_counts: fn(&Sample) -> (u64, u64, u64),
+    /// All models' cumulative `(passes, offered, accepted)` counts since start.
+    since_start: fn(&[&ModelStatus]) -> (u64, u64, u64),
+}
+
+/// Draft-head acceptance specification for History tables and charts.
+const DRAFT_ACCEPTANCE: AcceptanceKind = AcceptanceKind {
+    table_name: "Draft accepted, %",
+    chart_name: "Draft acceptance",
+    color: theme::PREFILL,
+    table_active: |status| status.drafts > 0 || status.speculation.draft_offered > 0,
+    model_counts: ModelSample::draft_counts,
+    sample_counts: Sample::draft_counts,
+    since_start: find_draft_counts_since_start,
+};
+
+/// Context-copy lookup acceptance specification for History tables and charts.
+const LOOKUP_ACCEPTANCE: AcceptanceKind = AcceptanceKind {
+    table_name: "Lookup accepted, %",
+    chart_name: "Lookup acceptance",
+    color: theme::SSD,
+    table_active: |status| status.lookup_depth > 0 || status.speculation.lookup_offered > 0,
+    model_counts: ModelSample::lookup_counts,
+    sample_counts: Sample::lookup_counts,
+    since_start: find_lookup_counts_since_start,
+};
+
 /// Returns the History tab of `status`, with the figures of `samples`.
 pub fn render_history(status: &ServerStatus, samples: &Samples, cx: &mut App) -> AnyElement {
     let statuses: Vec<&ModelStatus> = status.models.iter().map(|model| &model.status).collect();
@@ -132,6 +174,19 @@ pub fn render_history(status: &ServerStatus, samples: &Samples, cx: &mut App) ->
         .iter()
         .map(|model| model.kind.makes_jobs())
         .collect();
+    let show_draft_table = statuses
+        .iter()
+        .any(|model| (DRAFT_ACCEPTANCE.table_active)(model));
+    let show_lookup_table = statuses
+        .iter()
+        .any(|model| (LOOKUP_ACCEPTANCE.table_active)(model));
+    let show_lookup_chart = statuses
+        .iter()
+        .any(|model| model.speculation.lookup_offered > 0);
+    let draft_table = show_draft_table
+        .then(|| render_acceptance_table(&DRAFT_ACCEPTANCE, &names, &statuses, samples));
+    let lookup_table = show_lookup_table
+        .then(|| render_acceptance_table(&LOOKUP_ACCEPTANCE, &names, &statuses, samples));
     let counted = list_counted_models(status);
     let jobs = counted
         .contains(&true)
@@ -155,6 +210,8 @@ pub fn render_history(status: &ServerStatus, samples: &Samples, cx: &mut App) ->
                 .children(SPEEDS.iter().map(|speed| {
                     render_speed_table(speed, (&names, &makes_jobs), &statuses, samples)
                 }))
+                .children(draft_table)
+                .children(lookup_table)
                 .children(jobs),
         )
         .child(render_chart(make_gpu_chart(samples)))
@@ -162,6 +219,14 @@ pub fn render_history(status: &ServerStatus, samples: &Samples, cx: &mut App) ->
             SPEEDS
                 .iter()
                 .map(|speed| render_chart(make_speed_chart(speed, samples))),
+        )
+        .children(
+            show_draft_table
+                .then(|| render_chart(make_acceptance_chart(&DRAFT_ACCEPTANCE, samples))),
+        )
+        .children(
+            show_lookup_chart
+                .then(|| render_chart(make_acceptance_chart(&LOOKUP_ACCEPTANCE, samples))),
         )
         .child(render_requests(
             list_request_rows(samples, &names),
@@ -229,6 +294,26 @@ fn make_gpu_chart(samples: &Samples) -> Chart {
         scale: SCALE_SHARES.map(format_percent),
         figure: now.map_or(NO_VALUE.to_string(), |share| {
             format!("{} busy", format_percent(share))
+        }),
+    }
+}
+
+/// Makes the 0%–100% chart of `kind`'s token-weighted acceptance share across
+/// the history window, with the "now" window share on its right.
+fn make_acceptance_chart(kind: &AcceptanceKind, samples: &Samples) -> Chart {
+    let now = samples.find_acceptance(samples.windows.now, kind.sample_counts);
+    Chart {
+        name: kind.chart_name,
+        columns: list_columns(samples, |sample| {
+            let (_, offered, accepted) = (kind.sample_counts)(sample);
+            find_acceptance_share(offered, accepted)
+                .map(|share| vec![(share, kind.color)])
+                .unwrap_or_default()
+        }),
+        top: 1.0,
+        scale: SCALE_SHARES.map(format_percent),
+        figure: now.map_or(NO_VALUE.to_string(), |share| {
+            format!("{} kept", format_percent(share))
         }),
     }
 }
@@ -806,6 +891,79 @@ fn render_speed_table(
         .into_any_element()
 }
 
+/// Lists the rows of `kind`'s acceptance table: weighted acceptance share now,
+/// recently, and since the start, followed by mean kept tokens per pass, plus
+/// per-model rows when more than one model participates.
+fn list_acceptance_rows(
+    kind: &AcceptanceKind,
+    names: &[&str],
+    statuses: &[&ModelStatus],
+    samples: &Samples,
+) -> Vec<TableRow<3>> {
+    let windows = samples.windows;
+    let now_counts = samples.sum_counts(windows.now, kind.sample_counts);
+    let recent_counts = samples.sum_counts(windows.recent, kind.sample_counts);
+    let start_counts = (kind.since_start)(statuses);
+    let share_of =
+        |(_, offered, accepted)| find_acceptance_share(offered, accepted).map(format_percent);
+    let kept_of =
+        |(passes, _, accepted)| find_kept_per_pass(passes, accepted).map(|avg| format!("{avg:.1}"));
+    let mut rows = vec![
+        TableRow {
+            look: RowLook::Total,
+            name: "all models".into(),
+            figures: [now_counts, recent_counts, start_counts].map(share_of),
+        },
+        TableRow {
+            look: RowLook::Plain,
+            name: "kept per pass".into(),
+            figures: [now_counts, recent_counts, start_counts].map(kept_of),
+        },
+    ];
+    let active: Vec<usize> = statuses
+        .iter()
+        .enumerate()
+        .filter_map(|(i, status)| (kind.table_active)(status).then_some(i))
+        .collect();
+    if active.len() > 1 {
+        for i in active {
+            let of_model =
+                |sample: &Sample| sample.models.get(i).map_or((0, 0, 0), kind.model_counts);
+            let counts = [
+                samples.sum_counts(windows.now, of_model),
+                samples.sum_counts(windows.recent, of_model),
+                (kind.since_start)(&[statuses[i]]),
+            ];
+            rows.push(TableRow {
+                look: RowLook::Model(theme::model_color(i)),
+                name: names.get(i).copied().unwrap_or_default().to_string(),
+                figures: counts.map(share_of),
+            });
+        }
+    }
+    rows
+}
+
+/// Returns the acceptance table of `kind`.
+fn render_acceptance_table(
+    kind: &AcceptanceKind,
+    names: &[&str],
+    statuses: &[&ModelStatus],
+    samples: &Samples,
+) -> AnyElement {
+    let rows = list_acceptance_rows(kind, names, statuses, samples);
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .child(render_table_head(
+            kind.table_name,
+            &["now", "recent", "start"],
+        ))
+        .children(rows.into_iter().map(render_table_row))
+        .into_any_element()
+}
+
 /// Returns, for each model of `status`, whether the Jobs table counts what it
 /// made: whether it makes images or videos, which the engine counts.
 fn list_counted_models(status: &ServerStatus) -> Vec<bool> {
@@ -1236,5 +1394,58 @@ mod tests {
                 whole
             );
         }
+    }
+
+    /// Acceptance tables and charts show token-weighted shares and mean kept
+    /// tokens per pass for active models, across all models and per model.
+    #[test]
+    fn acceptance_tables_and_charts_report_weighted_figures() {
+        let mut samples = Samples::new(WINDOWS);
+        let mk = |drafts, dp, doff, dacc, ldepth, lp, loff, lacc| ModelStatus {
+            drafts,
+            lookup_depth: ldepth,
+            speculation: eremite_status_view::status::Speculation {
+                draft_passes: dp,
+                draft_offered: doff,
+                draft_accepted: dacc,
+                lookup_passes: lp,
+                lookup_offered: loff,
+                lookup_accepted: lacc,
+            },
+            ..ModelStatus::default()
+        };
+        samples.add_sample(
+            0.0,
+            &[mk(5, 0, 0, 0, 15, 0, 0, 0), mk(5, 0, 0, 0, 0, 0, 0, 0)],
+        );
+        let first = mk(5, 2, 10, 8, 15, 1, 4, 2);
+        let second = mk(5, 8, 40, 12, 0, 0, 0, 0);
+        samples.add_sample(0.5, &[first.clone(), second.clone()]);
+        let statuses = [&first, &second];
+        let rows = list_acceptance_rows(&DRAFT_ACCEPTANCE, &["a", "b"], &statuses, &samples);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows[0].figures,
+            [Some("40%".into()), Some("40%".into()), Some("40%".into())]
+        );
+        assert_eq!(
+            rows[1].figures,
+            [Some("2.0".into()), Some("2.0".into()), Some("2.0".into())]
+        );
+        assert_eq!(rows[2].name, "a");
+        assert_eq!(rows[2].figures[0].as_deref(), Some("80%"));
+        assert_eq!(rows[3].name, "b");
+        assert_eq!(rows[3].figures[0].as_deref(), Some("30%"));
+
+        let chart = make_acceptance_chart(&DRAFT_ACCEPTANCE, &samples);
+        assert_eq!(chart.figure, "40% kept");
+        assert_eq!(chart.top, 1.0);
+        assert_eq!(chart.columns.last().unwrap(), &vec![(0.4, theme::PREFILL)]);
+
+        let lookup_rows =
+            list_acceptance_rows(&LOOKUP_ACCEPTANCE, &["a", "b"], &statuses, &samples);
+        assert_eq!(lookup_rows.len(), 2);
+        assert_eq!(lookup_rows[0].figures[0].as_deref(), Some("50%"));
+        assert_eq!(lookup_rows[1].figures[0].as_deref(), Some("2.0"));
     }
 }

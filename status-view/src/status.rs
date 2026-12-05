@@ -79,6 +79,12 @@ pub struct ModelStatus {
     pub plans: BTreeMap<String, u64>,
     /// The model's decoding counters since the start.
     pub model_decode: Decode,
+    /// The maximum draft-head proposals per pass active on the model, or 0.
+    pub drafts: u64,
+    /// The configured context-copy lookup depth, or 0 when off.
+    pub lookup_depth: u64,
+    /// Live cumulative speculative verification counters since the start.
+    pub speculation: Speculation,
     /// The engine's other counters and the system's memory.
     pub engine_counters: Counters,
 }
@@ -269,6 +275,24 @@ pub struct Decode {
     pub requested_expert_gb: f64,
     /// The seconds that the decoded rows waited for expert reads.
     pub read_wait_seconds: f64,
+}
+
+/// A model's live cumulative speculative verification counters since the start.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Speculation {
+    /// Verify passes proposed by the model's draft head.
+    pub draft_passes: u64,
+    /// Tokens proposed by the model's draft head.
+    pub draft_offered: u64,
+    /// Tokens accepted from the model's draft head.
+    pub draft_accepted: u64,
+    /// Verify passes proposed by context-copy lookup.
+    pub lookup_passes: u64,
+    /// Tokens proposed by context-copy lookup.
+    pub lookup_offered: u64,
+    /// Tokens accepted from context-copy lookup.
+    pub lookup_accepted: u64,
 }
 
 /// The engine's counters of a model, and the system's memory.

@@ -130,6 +130,11 @@ run or wait, and the server's log, with the terminal UI's figures:
   and SSD read: the GB per second that the server read from the SSD. Each tile
   shows the mean over the "now" window, the recent mean and the mean since the
   start, and the history window as columns.
+- Draft accepted (shown while a model has drafting enabled or has offered draft
+  tokens): the token-weighted share of draft-head proposals kept over the "now"
+  window, the recent and since-start averages, a 0% to 100% history column
+  chart, and a tooltip with exact accepted-of-offered counts and mean kept
+  tokens per pass.
 - GPU memory: what all programs use against the GPU's limit, and the
   server's own memory, over a bar of all models' experts, their weights and
   the rest, against the GPU's limit, or the memory installed when the GPU has
@@ -201,6 +206,11 @@ History shows the speeds of the terminal UI's History, from the same samples:
 - Decoding and Prefill, in tokens per second: the mean over the "now" window,
   the recent mean and the mean since the start, of all models and, with
   several models that do not make jobs, of each one, by its dot in its color.
+- Draft accepted, % (shown when a model has drafting enabled or has offered
+  draft tokens) and Lookup accepted, % (shown when context-copy lookup is on or
+  has offered proposals): token-weighted acceptance share and mean kept tokens
+  per pass over the "now" window, the recent window and since the start, plus
+  per-model rows when multiple models participate.
 - Jobs, beside them when a model makes images or videos: for each such model,
   the images and videos that it finished in the "now" window, in the recent
   one and since the start, and its seconds per denoising step, as a mean over
@@ -221,6 +231,9 @@ sample, the newest at the right:
   top is the terminal UI's: the lowest of 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8 and 10
   times a power of ten that holds the highest column, and at least 1 token per
   second.
+- Draft acceptance (shown alongside its table) and Lookup acceptance (shown
+  once lookup proposals have been offered): the token-weighted share kept in
+  each sample, from 0% to 100%, with the "now" share at its right.
 
 Each chart names its top, middle and base at its left, and its mean over the
 "now" window at its right.
