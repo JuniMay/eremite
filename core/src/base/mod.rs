@@ -1,14 +1,23 @@
 //! Core base utilities: monotonic clock, file reading, JSON parsing (via
 //! `serde_json`), signal-safe shutdown flags, and log/fatal adapters.
 
-use core::ffi::{CStr, c_char, c_double, c_int, c_void};
+use core::ffi::{CStr, VaList, c_char, c_double, c_int, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicI32, Ordering};
-use std::ffi::CString;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+/// Maximum line buffer capacity passed to [`log_hook`], matching `log.c`.
+const LOG_LINE_CAP: usize = 1024;
+
+/// Microseconds per millisecond for log timestamp formatting.
+const USECS_PER_MSEC: i32 = 1000;
+
+/// Growth factor applied when resizing a [`Str`] buffer.
+const STR_GROWTH_FACTOR: usize = 2;
 
 /// Maximum accumulated shutdown requests recorded by [`shutdown_request`].
 const MAX_SHUTDOWN_REQUESTS: i32 = 1000;
@@ -25,27 +34,235 @@ static REQUEST_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 /// Registered callback invoked on the background hook thread for each request.
 static SHUTDOWN_HOOK: OnceLock<extern "C" fn()> = OnceLock::new();
 
+/// Optional hook executed before [`die`] prints its error line and exits.
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut die_hook: Option<unsafe extern "C" fn()> = None;
+
+/// Optional hook receiving each formatted log line instead of `stderr`.
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut log_hook: Option<unsafe extern "C" fn(*const c_char)> = None;
+
+/// Serializes timestamped log lines across threads.
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
 unsafe extern "C" {
-    /// Terminates the process with a formatted `eremite: ...` error message.
-    fn die(fmt: *const c_char, ...) -> !;
-    /// Writes a timestamped log line through `log_hook` or `stderr`.
-    fn say(fmt: *const c_char, ...);
-    /// Allocates zeroed heap memory or exits via `die`.
-    fn xmalloc(n: usize) -> *mut c_void;
+    /// Formats a NUL-terminated string into `s` up to `n` bytes using a C variable argument list.
+    fn vsnprintf(s: *mut c_char, n: usize, fmt: *const c_char, ap: VaList<'_>) -> c_int;
+}
+
+/// Formats a C printf string and variadic argument list into a byte vector without trailing NUL.
+///
+/// # Safety
+/// `fmt` must be a valid NUL-terminated printf format string matching `ap`.
+unsafe fn format_va(fmt: *const c_char, ap: VaList<'_>) -> Vec<u8> {
+    // SAFETY: Clones `ap` to measure length first, then formats into an exact buffer.
+    unsafe {
+        let measure = ap.clone();
+        let needed = vsnprintf(ptr::null_mut(), 0, fmt, measure);
+        if needed <= 0 {
+            return Vec::new();
+        }
+        let len = needed as usize;
+        let mut buf = vec![0u8; len + 1];
+        let _ = vsnprintf(buf.as_mut_ptr().cast::<c_char>(), buf.len(), fmt, ap);
+        buf.truncate(len);
+        buf
+    }
+}
+
+/// Runs [`die_hook`] if installed, writes `eremite: <bytes>\n` to `stderr`, and exits with code 1.
+fn emit_die_bytes(bytes: &[u8]) -> ! {
+    // SAFETY: Reads the global fatal hook pointer; caller expects process termination.
+    unsafe {
+        if let Some(hook) = ptr::read(&raw const die_hook) {
+            hook();
+        }
+    }
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(b"eremite: ");
+    let _ = err.write_all(bytes);
+    let _ = err.write_all(b"\n");
+    let _ = err.flush();
+    // SAFETY: Matches C `exit(1)` semantics, flushing stdio buffers if any C code wrote to `stderr`.
+    unsafe { libc::exit(1) }
+}
+
+/// Formats the current local wall-clock time prefix `HH:MM:SS.mmm ` into `out`.
+fn format_log_timestamp() -> [u8; 13] {
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut tm: libc::tm = // SAFETY: Zeroed POD struct overwritten by `localtime_r`.
+        unsafe { core::mem::zeroed() };
+    // SAFETY: `gettimeofday` and `localtime_r` receive valid out pointers.
+    unsafe {
+        libc::gettimeofday(&mut tv, ptr::null_mut());
+        libc::localtime_r(&tv.tv_sec, &mut tm);
+    }
+    let ms = (tv.tv_usec / USECS_PER_MSEC).clamp(0, 999);
+    let text = format!(
+        "{:02}:{:02}:{:02}.{:03} ",
+        tm.tm_hour.clamp(0, 99),
+        tm.tm_min.clamp(0, 99),
+        tm.tm_sec.clamp(0, 99),
+        ms,
+    );
+    let mut out = [b' '; 13];
+    let src = text.as_bytes();
+    let n = src.len().min(out.len());
+    out[..n].copy_from_slice(&src[..n]);
+    out
+}
+
+/// Writes one timestamped log line to [`log_hook`] or `stderr` under [`LOG_LOCK`].
+fn emit_say_bytes(bytes: &[u8]) {
+    let prefix = format_log_timestamp();
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: Synchronized under `LOG_LOCK`; forwards a valid NUL-terminated buffer to `log_hook`.
+    let hook = unsafe { ptr::read(&raw const log_hook) };
+    if let Some(cb) = hook {
+        let mut line = [0u8; LOG_LINE_CAP];
+        let p_len = prefix.len().min(LOG_LINE_CAP - 1);
+        line[..p_len].copy_from_slice(&prefix[..p_len]);
+        let body_max = (LOG_LINE_CAP - 1).saturating_sub(p_len);
+        let b_len = bytes.len().min(body_max);
+        line[p_len..p_len + b_len].copy_from_slice(&bytes[..b_len]);
+        line[p_len + b_len] = 0;
+        // SAFETY: `line` is NUL-terminated and lives across the synchronous callback.
+        unsafe { cb(line.as_ptr().cast::<c_char>()) };
+    } else {
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(&prefix);
+        let _ = err.write_all(bytes);
+        let _ = err.write_all(b"\n");
+    }
+}
+
+/// Terminates the process with a formatted `eremite: ...` error message.
+///
+/// # Safety
+/// `fmt` must be a valid NUL-terminated printf format string matching the trailing arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn die(fmt: *const c_char, ap: ...) -> ! {
+    // SAFETY: Caller supplies a valid printf format string and matching variadic arguments.
+    let bytes = unsafe { format_va(fmt, ap) };
+    emit_die_bytes(&bytes)
+}
+
+/// Allocates `n` zeroed bytes on the C heap (or 1 byte when `n == 0`), calling [`die_msg`] on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn xmalloc(n: usize) -> *mut c_void {
+    let count = if n == 0 { 1 } else { n };
+    // SAFETY: Standard C heap allocation returning null only on exhaustion.
+    let p = unsafe { libc::calloc(1, count) };
+    if p.is_null() {
+        die_msg(&format!("out of memory ({n} bytes)"));
+    }
+    p
+}
+
+/// Writes a formatted timestamped log line through [`log_hook`] or `stderr`.
+///
+/// # Safety
+/// `fmt` must be a valid NUL-terminated printf format string matching the trailing arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn say(fmt: *const c_char, ap: ...) {
+    // SAFETY: Caller supplies a valid printf format string and matching variadic arguments.
+    let bytes = unsafe { format_va(fmt, ap) };
+    emit_say_bytes(&bytes);
+}
+
+/// Growable NUL-terminated C string matching `Str` in `base/str.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Str {
+    /// Heap-allocated NUL-terminated byte buffer, or null when empty.
+    pub p: *mut c_char,
+    /// Current string length in bytes excluding the trailing NUL.
+    pub n: usize,
+    /// Allocated buffer capacity in bytes including room for NUL.
+    pub cap: usize,
+}
+
+impl Default for Str {
+    fn default() -> Self {
+        Self {
+            p: ptr::null_mut(),
+            n: 0,
+            cap: 0,
+        }
+    }
+}
+
+/// Appends `n` bytes from `t` to `s`, keeping `s.p` NUL-terminated.
+///
+/// # Safety
+/// `s` must be writable and `t` must point to at least `n` readable bytes when `n > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn str_put(s: *mut Str, t: *const c_char, n: usize) {
+    // SAFETY: Caller guarantees `s` is valid and `t` has `n` readable bytes.
+    unsafe {
+        let need = (*s)
+            .n
+            .checked_add(n)
+            .and_then(|v| v.checked_add(1))
+            .unwrap_or_else(|| die_msg("out of memory"));
+        if need > (*s).cap {
+            let new_cap = need
+                .checked_mul(STR_GROWTH_FACTOR)
+                .unwrap_or_else(|| die_msg("out of memory"));
+            let grown = libc::realloc((*s).p.cast::<c_void>(), new_cap).cast::<c_char>();
+            if grown.is_null() {
+                die_msg(&format!("out of memory ({new_cap} bytes)"));
+            }
+            (*s).p = grown;
+            (*s).cap = new_cap;
+        }
+        if n > 0 {
+            ptr::copy_nonoverlapping(t, (*s).p.add((*s).n), n);
+            (*s).n += n;
+        }
+        *(*s).p.add((*s).n) = 0;
+    }
+}
+
+/// Appends the NUL-terminated string `t` to `s`.
+///
+/// # Safety
+/// `s` must be writable and `t` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn str_cat(s: *mut Str, t: *const c_char) {
+    // SAFETY: Caller supplies valid `s` and NUL-terminated `t`.
+    unsafe {
+        let len = libc::strlen(t);
+        str_put(s, t, len);
+    }
+}
+
+/// Appends printf-formatted text to `s`, keeping `s.p` NUL-terminated.
+///
+/// # Safety
+/// `s` must be writable and `fmt` must be a valid NUL-terminated printf string matching trailing arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn str_printf(s: *mut Str, fmt: *const c_char, ap: ...) {
+    // SAFETY: Formats `fmt`/`ap` then appends exact bytes into `s`.
+    unsafe {
+        let bytes = format_va(fmt, ap);
+        str_put(s, bytes.as_ptr().cast::<c_char>(), bytes.len());
+    }
 }
 
 /// Terminates the process with `message` via the engine's fatal hook.
 pub fn die_msg(message: &str) -> ! {
-    let clean = CString::new(message.replace('\0', " ")).unwrap_or_default();
-    // SAFETY: `%s` prints one valid NUL-terminated string and never returns.
-    unsafe { die(c"%s".as_ptr(), clean.as_ptr()) }
+    emit_die_bytes(message.as_bytes())
 }
 
 /// Emits one timestamped engine log line.
 pub fn say_msg(message: &str) {
-    let clean = CString::new(message.replace('\0', " ")).unwrap_or_default();
-    // SAFETY: `%s` prints one valid NUL-terminated string.
-    unsafe { say(c"%s".as_ptr(), clean.as_ptr()) }
+    emit_say_bytes(message.as_bytes());
 }
 
 /// Returns monotonic seconds suitable for elapsed-time intervals and eviction ages.
@@ -346,8 +563,7 @@ pub unsafe extern "C" fn read_file(path: *const c_char, len: *mut usize) -> *mut
     let path_str = unsafe { CStr::from_ptr(path) }.to_string_lossy();
     let data =
         fs::read(path_str.as_ref()).unwrap_or_else(|_| die_msg(&format!("cannot open {path_str}")));
-    // SAFETY: `xmalloc` returns zeroed heap memory of `data.len() + 1` bytes.
-    let out = unsafe { xmalloc(data.len() + 1).cast::<u8>() };
+    let out = xmalloc(data.len() + 1).cast::<u8>();
     if !data.is_empty() {
         // SAFETY: `out` has capacity `data.len() + 1` and does not overlap `data`.
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), out, data.len()) };
@@ -446,6 +662,7 @@ pub extern "C" fn shutdown_requests() -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
 
     #[test]
     fn monotonic_clock_advances_across_short_sleep() {
@@ -591,6 +808,111 @@ mod tests {
                 .output()
                 .expect("spawn signal child test");
             assert!(output.status.success(), "{sig_name} failed: {output:?}");
+        }
+    }
+
+    #[test]
+    fn die_runs_hook_prints_message_and_xmalloc_zeroes() {
+        const ENV_KEY: &str = "EREMITE_TEST_DIE_HOOK";
+        if std::env::var_os(ENV_KEY).is_some() {
+            unsafe extern "C" fn hook() {
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(b"hook\n");
+                let _ = err.flush();
+            }
+            // SAFETY: Isolated child process testing fatal hook ordering.
+            unsafe {
+                ptr::write(&raw mut die_hook, Some(hook));
+                die(c"bad layer %d".as_ptr(), 7 as c_int);
+            }
+        }
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "base::tests::die_runs_hook_prints_message_and_xmalloc_zeroes",
+            ])
+            .env(ENV_KEY, "1")
+            .output()
+            .expect("spawn die child");
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, b"hook\neremite: bad layer 7\n");
+
+        let p = xmalloc(64).cast::<u8>();
+        // SAFETY: `xmalloc(64)` returns 64 zeroed heap bytes.
+        unsafe {
+            assert!(core::slice::from_raw_parts(p, 64).iter().all(|&b| b == 0));
+            libc::free(p.cast::<c_void>());
+        }
+        let empty = xmalloc(0);
+        assert!(!empty.is_null());
+        // SAFETY: `xmalloc(0)` returns a non-null freeable allocation.
+        unsafe { libc::free(empty) };
+    }
+
+    #[test]
+    fn say_formats_timestamp_prefix_and_invokes_log_hook() {
+        const ENV_KEY: &str = "EREMITE_TEST_LOG_HOOK";
+        if std::env::var_os(ENV_KEY).is_some() {
+            static LAST: Mutex<String> = Mutex::new(String::new());
+            unsafe extern "C" fn keep(line: *const c_char) {
+                // SAFETY: `emit_say_bytes` passes a valid NUL-terminated buffer.
+                let s = unsafe { CStr::from_ptr(line) }
+                    .to_string_lossy()
+                    .into_owned();
+                *LAST.lock().unwrap() = s;
+            }
+            // SAFETY: Isolated child process verifies `log_hook` format.
+            unsafe {
+                ptr::write(&raw mut log_hook, Some(keep));
+                say(c"loaded %d layers".as_ptr(), 40 as c_int);
+                ptr::write(&raw mut log_hook, None);
+            }
+            let got = LAST.lock().unwrap().clone();
+            let b = got.as_bytes();
+            assert_eq!(b.len(), 13 + "loaded 40 layers".len());
+            assert_eq!(b[2], b':');
+            assert_eq!(b[5], b':');
+            assert_eq!(b[8], b'.');
+            assert_eq!(b[12], b' ');
+            assert_eq!(&got[13..], "loaded 40 layers");
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "base::tests::say_formats_timestamp_prefix_and_invokes_log_hook",
+                "--test-threads=1",
+            ])
+            .env(ENV_KEY, "1")
+            .output()
+            .expect("spawn log child");
+        assert!(output.status.success(), "log hook child failed: {output:?}");
+    }
+
+    #[test]
+    fn str_appends_and_grows_with_nul_termination() {
+        let mut s = Str::default();
+        // SAFETY: Valid `Str` pointer and valid printf/C-string inputs.
+        unsafe {
+            str_cat(&raw mut s, c"layer".as_ptr());
+            str_put(&raw mut s, c" 12 of 40".as_ptr(), 3);
+            str_printf(&raw mut s, c": %d experts".as_ptr(), 6 as c_int);
+            let head = CStr::from_ptr(s.p).to_str().unwrap();
+            assert_eq!(head, "layer 12: 6 experts");
+            assert_eq!(s.n, head.len());
+            for i in 0..1000 as c_int {
+                str_printf(&raw mut s, c"%d,".as_ptr(), i % 10);
+            }
+            assert_eq!(s.n, "layer 12: 6 experts".len() + 2000);
+            assert_eq!(*s.p.add(s.n), 0);
+            let bytes = core::slice::from_raw_parts(s.p.cast::<u8>(), s.n);
+            for i in 0..1000usize {
+                assert_eq!(bytes[19 + 2 * i], b'0' + (i % 10) as u8);
+                assert_eq!(bytes[20 + 2 * i], b',');
+            }
+            libc::free(s.p.cast::<c_void>());
         }
     }
 }
