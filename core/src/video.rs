@@ -269,3 +269,266 @@ pub fn decode_audio_mono(
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_encode_and_decode_arguments_before_avfoundation() {
+        let mut err: *const c_char = ptr::null();
+        let mut len: usize = 0;
+        let pixel = [0u8; 12];
+        let sample = [0.0f32; 2];
+        let cancelled = AtomicI32::new(1);
+        let mut dec = VideoDecoded::default();
+        let mut samples: c_int = 0;
+
+        // SAFETY: All pointers are valid stack storage; shim rejects invalid inputs without AVFoundation.
+        unsafe {
+            assert!(
+                video_encode_mp4_with_timeout(
+                    ptr::null(),
+                    1,
+                    16,
+                    16,
+                    24,
+                    ptr::null(),
+                    0,
+                    0,
+                    VIDEO_ENCODE_DEFAULT_TIMEOUT_S,
+                    ptr::null(),
+                    &raw mut len,
+                    &raw mut err
+                )
+                .is_null()
+                    && !err.is_null()
+            );
+            err = ptr::null();
+            assert!(
+                video_encode_mp4_with_timeout(
+                    pixel.as_ptr(),
+                    0,
+                    16,
+                    16,
+                    24,
+                    ptr::null(),
+                    0,
+                    0,
+                    VIDEO_ENCODE_DEFAULT_TIMEOUT_S,
+                    ptr::null(),
+                    &raw mut len,
+                    &raw mut err
+                )
+                .is_null()
+                    && !err.is_null()
+            );
+            err = ptr::null();
+            assert!(
+                video_encode_mp4_with_timeout(
+                    pixel.as_ptr(),
+                    1,
+                    3,
+                    4,
+                    24,
+                    ptr::null(),
+                    0,
+                    0,
+                    VIDEO_ENCODE_DEFAULT_TIMEOUT_S,
+                    ptr::null(),
+                    &raw mut len,
+                    &raw mut err
+                )
+                .is_null()
+                    && !err.is_null()
+            );
+            err = ptr::null();
+            assert!(
+                video_encode_mp4_with_timeout(
+                    pixel.as_ptr(),
+                    1,
+                    16,
+                    16,
+                    0,
+                    ptr::null(),
+                    0,
+                    0,
+                    VIDEO_ENCODE_DEFAULT_TIMEOUT_S,
+                    ptr::null(),
+                    &raw mut len,
+                    &raw mut err
+                )
+                .is_null()
+                    && !err.is_null()
+            );
+            err = ptr::null();
+            assert!(
+                video_encode_mp4_with_timeout(
+                    pixel.as_ptr(),
+                    1,
+                    16,
+                    16,
+                    24,
+                    sample.as_ptr(),
+                    1,
+                    100,
+                    VIDEO_ENCODE_DEFAULT_TIMEOUT_S,
+                    ptr::null(),
+                    &raw mut len,
+                    &raw mut err
+                )
+                .is_null()
+                    && !err.is_null()
+            );
+            err = ptr::null();
+            assert!(
+                video_encode_mp4_with_timeout(
+                    pixel.as_ptr(),
+                    1,
+                    16,
+                    16,
+                    24,
+                    ptr::null(),
+                    0,
+                    0,
+                    0.0,
+                    ptr::null(),
+                    &raw mut len,
+                    &raw mut err
+                )
+                .is_null()
+                    && !err.is_null()
+            );
+            err = ptr::null();
+            assert!(
+                video_encode_mp4_with_timeout(
+                    pixel.as_ptr(),
+                    1,
+                    16,
+                    16,
+                    24,
+                    ptr::null(),
+                    0,
+                    0,
+                    5.0,
+                    &raw const cancelled,
+                    &raw mut len,
+                    &raw mut err
+                )
+                .is_null()
+                    && !err.is_null()
+            );
+
+            err = ptr::null();
+            assert_eq!(
+                video_decode_mp4_bounded(
+                    ptr::null(),
+                    0,
+                    24,
+                    32_000,
+                    ptr::null(),
+                    &raw mut dec,
+                    &raw mut err
+                ),
+                0
+            );
+            assert!(!err.is_null());
+            err = ptr::null();
+            assert_eq!(
+                video_decode_mp4_bounded(
+                    pixel.as_ptr().cast::<c_void>(),
+                    pixel.len(),
+                    0,
+                    32_000,
+                    ptr::null(),
+                    &raw mut dec,
+                    &raw mut err
+                ),
+                0
+            );
+            assert!(!err.is_null());
+
+            let e = decode_mp4(&pixel, 24, 32_000, -1, 0.0, None)
+                .err()
+                .expect("negative max_frames");
+            assert!(e.contains("frame count"), "unexpected: {e}");
+            let e = decode_mp4(&pixel, 24, 32_000, VIDEO_MAX_DECODE_FRAMES + 1, 0.0, None)
+                .err()
+                .expect("excessive max_frames");
+            assert!(e.contains("frame count"), "unexpected: {e}");
+            let e = decode_mp4(&pixel, 24, 32_000, 0, -1.0, None)
+                .err()
+                .expect("negative timeout");
+            assert!(e.contains("timeout"), "unexpected: {e}");
+            let e = decode_mp4(&pixel, 24, 32_000, 0, f64::NAN, None)
+                .err()
+                .expect("nan timeout");
+            assert!(e.contains("timeout"), "unexpected: {e}");
+            let e = decode_mp4(&pixel, 24, 32_000, 0, 0.0, Some(&cancelled))
+                .err()
+                .expect("cancelled decode");
+            assert!(e.contains("cancelled"), "unexpected: {e}");
+
+            err = ptr::null();
+            assert!(
+                audio_decode_pcm_with_timeout(
+                    ptr::null(),
+                    0,
+                    32_000,
+                    0.0,
+                    ptr::null(),
+                    &raw mut samples,
+                    &raw mut err
+                )
+                .is_null()
+                    && !err.is_null()
+            );
+            err = ptr::null();
+            assert!(
+                audio_decode_pcm_with_timeout(
+                    pixel.as_ptr().cast::<c_void>(),
+                    pixel.len(),
+                    100,
+                    0.0,
+                    ptr::null(),
+                    &raw mut samples,
+                    &raw mut err
+                )
+                .is_null()
+                    && !err.is_null()
+            );
+            err = ptr::null();
+            assert!(
+                audio_decode_pcm_with_timeout(
+                    pixel.as_ptr().cast::<c_void>(),
+                    pixel.len(),
+                    32_000,
+                    -1.0,
+                    ptr::null(),
+                    &raw mut samples,
+                    &raw mut err
+                )
+                .is_null()
+                    && error_string(err, "").contains("timeout")
+            );
+            err = ptr::null();
+            assert!(
+                audio_decode_pcm_with_timeout(
+                    pixel.as_ptr().cast::<c_void>(),
+                    pixel.len(),
+                    32_000,
+                    5.0,
+                    &raw const cancelled,
+                    &raw mut samples,
+                    &raw mut err
+                )
+                .is_null()
+                    && error_string(err, "").contains("cancelled")
+            );
+            assert!(decode_audio_mono(&[], 16_000, 60).is_err());
+            assert!(decode_audio_mono(&pixel, 16_000, 0).is_err());
+            assert!(decode_audio_mono(&pixel, 16_000, AUDIO_MAX_DECODE_SECONDS + 1).is_err());
+            video_decoded_free(&raw mut dec);
+        }
+    }
+}
