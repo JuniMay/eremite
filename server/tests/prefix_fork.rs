@@ -89,16 +89,11 @@ struct Setup {
 fn setup() -> Option<Setup> {
     let checkpoint = std::env::var("EREMITE_CHECKPOINT").ok()?;
     let experts = std::env::var("EREMITE_EXPERTS").ok();
-    let pick = |var: &str, default: &str| {
-        std::env::var(var)
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| root().join(default))
-    };
     Some(Setup {
         checkpoint,
         experts,
-        server: pick("EREMITE_SERVER", "build/eremite-server"),
-        cli: pick("EREMITE_CLI", "build/eremite"),
+        server: common::server_binary(),
+        cli: common::cli_binary(),
     })
 }
 
@@ -293,9 +288,10 @@ fn last_prefill(server: &Server) -> i64 {
 /// Returns the conversation's text, from the repository's own documents: a long
 /// system prompt and a long user turn.
 fn texts() -> (String, String) {
-    let design = std::fs::read_to_string(root().join("src/eremite.h")).expect("src/eremite.h");
-    let usage =
-        std::fs::read_to_string(root().join("src/model/model.h")).expect("src/model/model.h");
+    let design = std::fs::read_to_string(root().join("core/src/engine/runtime.rs"))
+        .expect("core/src/engine/runtime.rs");
+    let usage = std::fs::read_to_string(root().join("core/src/model/abi.rs"))
+        .expect("core/src/model/abi.rs");
     let cut = |text: &str, chars: usize| text.chars().take(chars).collect::<String>();
     (
         format!(
@@ -848,8 +844,11 @@ fn a_prompt_runs_in_place_of_the_state_whose_reuse_does_not_fit() {
         json!([{"role": "system", "content": format!("Answer from this reference.\n\n{reference}")},
                {"role": "user", "content": question}])
     };
-    let first = cut("src/eremite.h", "Which calls run on the engine thread?");
-    let second = cut("src/model/model.h", "What does a model family fill in?");
+    let first = cut(
+        "core/src/engine/runtime.rs",
+        "Which calls run on the engine thread?",
+    );
+    let second = cut("core/src/model/abi.rs", "What does a model family fill in?");
     // What the first conversation takes alone: its state and its prompt-end
     // snapshot.
     let (one, required) = {
@@ -888,7 +887,8 @@ fn a_prompt_runs_in_place_of_the_state_whose_reuse_does_not_fit() {
 /// count. Its system prompt is a cut of src/eremite.h, repeated as often as
 /// that size needs. Its question has a long answer.
 fn sized_prompt(setup: &Setup, low: usize, high: usize) -> (Value, usize) {
-    let text = std::fs::read_to_string(root().join("src/eremite.h")).expect("src/eremite.h");
+    let text = std::fs::read_to_string(root().join("core/src/engine/runtime.rs"))
+        .expect("core/src/engine/runtime.rs");
     let conversation = |reference: &str| {
         json!([{"role": "system", "content": format!("You review this project's design. Reference:\n\n{reference}")},
                {"role": "user", "content": "List every heading of the reference, one per line, each with a one-sentence summary."}])

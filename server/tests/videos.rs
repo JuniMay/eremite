@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 mod common;
-use common::{Server, build_config, http, root};
+use common::{Server, build_config, http};
 
 /// Starts a server configured with the MiniMax-H3 Video checkpoints from the
 /// environment, or returns None when the env vars are unset.
@@ -44,9 +44,7 @@ fn start_video_server() -> Option<(Server, PathBuf)> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(4);
-    let program = std::env::var("EREMITE_SERVER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| root().join("build/eremite-server"));
+    let program = common::server_binary();
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port")

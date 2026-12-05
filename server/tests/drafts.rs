@@ -10,12 +10,11 @@
 //!       --manifest-path server/Cargo.toml --test drafts -- --nocapture
 
 use std::net::TcpListener;
-use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 mod common;
-use common::{Server, add_keys, build_config, http, one_model, root};
+use common::{Server, add_keys, build_config, http, one_model};
 
 /// The tokens that each reply has at most.
 const MAX_TOKENS: u32 = 96;
@@ -23,9 +22,7 @@ const MAX_TOKENS: u32 = 96;
 /// Starts a server of the checkpoint `checkpoint` with the model settings
 /// `model`, besides a context of 32768 tokens. It writes no saved states.
 fn start_server(checkpoint: &str, model: Value) -> Server {
-    let program = std::env::var("EREMITE_SERVER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| root().join("build/eremite-server"));
+    let program = common::server_binary();
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port")

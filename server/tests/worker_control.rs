@@ -11,13 +11,12 @@
 //!       --manifest-path server/Cargo.toml --test worker_control -- --nocapture
 
 use std::net::TcpListener;
-use std::path::PathBuf;
 
 use eremite_server::{config, control, worker};
 use serde_json::{Value, json};
 
 mod common;
-use common::{Server, build_config, http, root};
+use common::{Server, build_config, http};
 
 /// Returns the yield request of `operation_id` for the least memory.
 fn ask_for_least(operation_id: &str) -> control::YieldRequest {
@@ -127,9 +126,7 @@ fn the_control_routes_answer_over_http() {
         eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
         return;
     };
-    let program = std::env::var("EREMITE_SERVER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| root().join("build/eremite-server"));
+    let program = common::server_binary();
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port")

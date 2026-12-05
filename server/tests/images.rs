@@ -20,12 +20,11 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 mod common;
-use common::{Server, build_config, http, one_model, root};
+use common::{Server, build_config, http, one_model};
 
 /// Starts a server configured with the MiniMax-H3-Image checkpoints from the
 /// environment, or returns None when the env vars are unset.
@@ -34,9 +33,7 @@ fn start_image_server() -> Option<Server> {
     let text_encoder = std::env::var("EREMITE_MINIMAX_H3_TEXT_ENCODER").ok()?;
     let dit = std::env::var("EREMITE_MINIMAX_H3_DIT").ok()?;
     let vae = std::env::var("EREMITE_MINIMAX_H3_VAE").ok()?;
-    let program = std::env::var("EREMITE_SERVER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| root().join("build/eremite-server"));
+    let program = common::server_binary();
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port")

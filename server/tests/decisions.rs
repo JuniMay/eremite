@@ -16,12 +16,12 @@
 //!       --manifest-path server/Cargo.toml --test decisions -- --nocapture
 
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
 mod common;
-use common::{Server, build_config, encode_base64, http, make_test_bmp, one_model, root};
+use common::{Server, build_config, encode_base64, http, make_test_bmp, one_model};
 
 /// The tokens that one pass of d1-2B holds.
 const CONTEXT: u64 = 128000;
@@ -34,9 +34,7 @@ const IMAGE_PROBABILITY_BOUND: f64 = 0.0112;
 /// Starts a server of the d1 checkpoint `checkpoint`. It writes no saved
 /// states.
 fn start_server(checkpoint: &str) -> Server {
-    let program = std::env::var("EREMITE_SERVER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| root().join("build/eremite-server"));
+    let program = common::server_binary();
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port")
@@ -297,9 +295,7 @@ fn requests_without_a_known_name_go_to_the_model_of_their_endpoint() {
         return;
     };
     let _one = one_model();
-    let program = std::env::var("EREMITE_SERVER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| root().join("build/eremite-server"));
+    let program = common::server_binary();
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port")
