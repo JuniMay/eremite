@@ -1,5 +1,5 @@
-//! Core base utilities: monotonic clock, file reading, JSON parsing (via
-//! `serde_json`), signal-safe shutdown flags, and log/fatal adapters.
+//! Core base utilities: monotonic clock, file reading, signal-safe shutdown
+//! flags, and log/fatal adapters.
 
 use core::ffi::{CStr, VaList, c_char, c_double, c_int, c_void};
 use core::ptr;
@@ -15,9 +15,6 @@ const LOG_LINE_CAP: usize = 1024;
 
 /// Microseconds per millisecond for log timestamp formatting.
 const USECS_PER_MSEC: i32 = 1000;
-
-/// Growth factor applied when resizing a [`Str`] buffer.
-const STR_GROWTH_FACTOR: usize = 2;
 
 /// Maximum accumulated shutdown requests recorded by [`shutdown_request`].
 const MAX_SHUTDOWN_REQUESTS: i32 = 1000;
@@ -175,86 +172,6 @@ pub unsafe extern "C" fn say(fmt: *const c_char, ap: ...) {
     emit_say_bytes(&bytes);
 }
 
-/// Growable NUL-terminated C string matching `Str` in `base/str.h`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct Str {
-    /// Heap-allocated NUL-terminated byte buffer, or null when empty.
-    pub p: *mut c_char,
-    /// Current string length in bytes excluding the trailing NUL.
-    pub n: usize,
-    /// Allocated buffer capacity in bytes including room for NUL.
-    pub cap: usize,
-}
-
-impl Default for Str {
-    fn default() -> Self {
-        Self {
-            p: ptr::null_mut(),
-            n: 0,
-            cap: 0,
-        }
-    }
-}
-
-/// Appends `n` bytes from `t` to `s`, keeping `s.p` NUL-terminated.
-///
-/// # Safety
-/// `s` must be writable and `t` must point to at least `n` readable bytes when `n > 0`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn str_put(s: *mut Str, t: *const c_char, n: usize) {
-    // SAFETY: Caller guarantees `s` is valid and `t` has `n` readable bytes.
-    unsafe {
-        let need = (*s)
-            .n
-            .checked_add(n)
-            .and_then(|v| v.checked_add(1))
-            .unwrap_or_else(|| die_msg("out of memory"));
-        if need > (*s).cap {
-            let new_cap = need
-                .checked_mul(STR_GROWTH_FACTOR)
-                .unwrap_or_else(|| die_msg("out of memory"));
-            let grown = libc::realloc((*s).p.cast::<c_void>(), new_cap).cast::<c_char>();
-            if grown.is_null() {
-                die_msg(&format!("out of memory ({new_cap} bytes)"));
-            }
-            (*s).p = grown;
-            (*s).cap = new_cap;
-        }
-        if n > 0 {
-            ptr::copy_nonoverlapping(t, (*s).p.add((*s).n), n);
-            (*s).n += n;
-        }
-        *(*s).p.add((*s).n) = 0;
-    }
-}
-
-/// Appends the NUL-terminated string `t` to `s`.
-///
-/// # Safety
-/// `s` must be writable and `t` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn str_cat(s: *mut Str, t: *const c_char) {
-    // SAFETY: Caller supplies valid `s` and NUL-terminated `t`.
-    unsafe {
-        let len = libc::strlen(t);
-        str_put(s, t, len);
-    }
-}
-
-/// Appends printf-formatted text to `s`, keeping `s.p` NUL-terminated.
-///
-/// # Safety
-/// `s` must be writable and `fmt` must be a valid NUL-terminated printf string matching trailing arguments.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn str_printf(s: *mut Str, fmt: *const c_char, ap: ...) {
-    // SAFETY: Formats `fmt`/`ap` then appends exact bytes into `s`.
-    unsafe {
-        let bytes = format_va(fmt, ap);
-        str_put(s, bytes.as_ptr().cast::<c_char>(), bytes.len());
-    }
-}
-
 /// Terminates the process with `message` via the engine's fatal hook.
 pub fn die_msg(message: &str) -> ! {
     emit_die_bytes(message.as_bytes())
@@ -399,149 +316,7 @@ pub fn watch_shutdown(hook: Option<extern "C" fn()>) {
     }
 }
 
-/// Tag values matching `struct Json::type` in `src/base/json.h`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CJsonType {
-    /// JSON `null`.
-    Null = 0,
-    /// JSON boolean (`num` is `0.0` or `1.0`).
-    Bool = 1,
-    /// JSON number (`num` holds the IEEE-754 value).
-    Num = 2,
-    /// JSON string (`s` is NUL-terminated, `n` is byte length).
-    Str = 3,
-    /// JSON array (`kid` has `n` children).
-    Arr = 4,
-    /// JSON object (`kid` has `n` named children).
-    Obj = 5,
-}
-
-/// ABI-compatible JSON tree node matching `struct Json` in `src/base/json.h`.
-#[repr(C)]
-pub struct CJson {
-    /// Node kind tag.
-    pub kind: CJsonType,
-    /// Element count for arrays/objects, or byte length for strings.
-    pub n: c_int,
-    /// NUL-terminated object member name, or null.
-    pub key: *const c_char,
-    /// NUL-terminated string bytes, or null.
-    pub s: *const c_char,
-    /// Numeric or boolean value (`0.0`/`1.0`).
-    pub num: c_double,
-    /// Contiguous child node array, or null.
-    pub kid: *mut CJson,
-}
-
-/// Owning JSON document whose `root` sits at offset 0 for C-pointer casting.
-#[repr(C)]
-struct CJsonDocument {
-    /// Root node returned to C callers.
-    root: CJson,
-    /// Owned NUL-terminated byte buffers referenced by `key` and `s` pointers.
-    strings: Vec<Box<[u8]>>,
-    /// Owned contiguous child arrays referenced by `kid` pointers.
-    arrays: Vec<Box<[CJson]>>,
-}
-
-impl CJsonDocument {
-    /// Allocates an owned NUL-terminated byte slice (preserving embedded NULs).
-    fn intern(&mut self, text: &str) -> (*const c_char, c_int) {
-        let len =
-            c_int::try_from(text.len()).unwrap_or_else(|_| die_msg("JSON string is too large"));
-        let mut buf = Vec::with_capacity(text.len() + 1);
-        buf.extend_from_slice(text.as_bytes());
-        buf.push(0);
-        let boxed = buf.into_boxed_slice();
-        let ptr = boxed.as_ptr().cast::<c_char>();
-        self.strings.push(boxed);
-        (ptr, len)
-    }
-
-    /// Recursively materializes a `serde_json::Value` into `CJson`.
-    fn build(&mut self, value: &serde_json::Value) -> CJson {
-        match value {
-            serde_json::Value::Null => empty_cjson(CJsonType::Null),
-            serde_json::Value::Bool(b) => CJson {
-                num: if *b { 1.0 } else { 0.0 },
-                ..empty_cjson(CJsonType::Bool)
-            },
-            serde_json::Value::Number(num) => CJson {
-                num: num.as_f64().unwrap_or(0.0),
-                ..empty_cjson(CJsonType::Num)
-            },
-            serde_json::Value::String(s) => {
-                let (ptr, len) = self.intern(s);
-                CJson {
-                    n: len,
-                    s: ptr,
-                    ..empty_cjson(CJsonType::Str)
-                }
-            }
-            serde_json::Value::Array(items) => {
-                let count = c_int::try_from(items.len())
-                    .unwrap_or_else(|_| die_msg("JSON container is too large"));
-                let mut kids: Vec<CJson> = items.iter().map(|item| self.build(item)).collect();
-                let ptr = if kids.is_empty() {
-                    ptr::null_mut()
-                } else {
-                    let mut boxed = kids.split_off(0).into_boxed_slice();
-                    let p = boxed.as_mut_ptr();
-                    self.arrays.push(boxed);
-                    p
-                };
-                CJson {
-                    n: count,
-                    kid: ptr,
-                    ..empty_cjson(CJsonType::Arr)
-                }
-            }
-            serde_json::Value::Object(map) => {
-                let count = c_int::try_from(map.len())
-                    .unwrap_or_else(|_| die_msg("JSON container is too large"));
-                let mut kids: Vec<CJson> = map
-                    .iter()
-                    .map(|(k, v)| {
-                        let mut node = self.build(v);
-                        let (kptr, _) = self.intern(k);
-                        node.key = kptr;
-                        node
-                    })
-                    .collect();
-                let ptr = if kids.is_empty() {
-                    ptr::null_mut()
-                } else {
-                    let mut boxed = kids.split_off(0).into_boxed_slice();
-                    let p = boxed.as_mut_ptr();
-                    self.arrays.push(boxed);
-                    p
-                };
-                CJson {
-                    n: count,
-                    kid: ptr,
-                    ..empty_cjson(CJsonType::Obj)
-                }
-            }
-        }
-    }
-}
-
-/// Returns a zeroed `CJson` node of kind `kind`.
-const fn empty_cjson(kind: CJsonType) -> CJson {
-    CJson {
-        kind,
-        n: 0,
-        key: ptr::null(),
-        s: ptr::null(),
-        num: 0.0,
-        kid: ptr::null_mut(),
-    }
-}
-
-// ---- Temporary C-ABI compatibility exports (removed once C callers are ported) ----
-
-/// C-ABI `now()`.
+/// Returns monotonic clock seconds from an arbitrary origin.
 #[unsafe(no_mangle)]
 pub extern "C" fn now() -> c_double {
     monotonic_seconds()
@@ -573,66 +348,6 @@ pub unsafe extern "C" fn read_file(path: *const c_char, len: *mut usize) -> *mut
         unsafe { *len = data.len() };
     }
     out.cast::<c_char>()
-}
-
-/// C-ABI `json_parse()` backed by `serde_json`.
-///
-/// # Safety
-/// `text` must point to a valid NUL-terminated UTF-8 JSON document.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn json_parse(text: *mut c_char) -> *mut CJson {
-    // SAFETY: Caller passes a valid NUL-terminated JSON string.
-    let bytes = unsafe { CStr::from_ptr(text) }.to_bytes();
-    let value: serde_json::Value = serde_json::from_slice(bytes)
-        .unwrap_or_else(|err| die_msg(&format!("invalid JSON: {err}")));
-    let mut doc = Box::new(CJsonDocument {
-        root: empty_cjson(CJsonType::Null),
-        strings: Vec::new(),
-        arrays: Vec::new(),
-    });
-    doc.root = doc.build(&value);
-    Box::into_raw(doc).cast::<CJson>()
-}
-
-/// C-ABI `json_get()`.
-///
-/// # Safety
-/// `object` and `key` must each be null or valid pointers to live C data.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn json_get(object: *const CJson, key: *const c_char) -> *mut CJson {
-    if object.is_null() || key.is_null() {
-        return ptr::null_mut();
-    }
-    // SAFETY: `object` points to a live `CJson` node; `key` is NUL-terminated.
-    unsafe {
-        if (*object).kind != CJsonType::Obj || (*object).n <= 0 || (*object).kid.is_null() {
-            return ptr::null_mut();
-        }
-        let wanted = CStr::from_ptr(key).to_bytes();
-        let count = (*object).n as usize;
-        for i in 0..count {
-            let child = (*object).kid.add(i);
-            if !(*child).key.is_null() && CStr::from_ptr((*child).key).to_bytes() == wanted {
-                return child;
-            }
-        }
-    }
-    ptr::null_mut()
-}
-
-/// C-ABI `json_free()`.
-///
-/// # Safety
-/// `root` must be null or a root pointer previously returned by [`json_parse`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn json_free(root: *mut CJson) {
-    if root.is_null() {
-        return;
-    }
-    // SAFETY: `root` was returned by `json_parse` where `root` is field 0 of `CJsonDocument`.
-    unsafe {
-        drop(Box::from_raw(root.cast::<CJsonDocument>()));
-    }
 }
 
 /// C-ABI `shutdown_request()`.
@@ -684,34 +399,6 @@ mod tests {
     }
 
     #[test]
-    fn json_parse_get_and_free_handle_nested_objects_and_embedded_nul() {
-        let mut raw = CString::new(r#"{"a":1,"b":true,"c":"hi\u0000x","d":[null,2.5]}"#)
-            .unwrap()
-            .into_bytes_with_nul();
-        // SAFETY: Valid NUL-terminated JSON owned for the duration of `json_parse`.
-        unsafe {
-            let root = json_parse(raw.as_mut_ptr().cast::<c_char>());
-            assert_eq!((*root).kind, CJsonType::Obj);
-            assert_eq!((*json_get(root, c"a".as_ptr())).num, 1.0);
-            assert_eq!((*json_get(root, c"b".as_ptr())).kind, CJsonType::Bool);
-            assert_eq!((*json_get(root, c"b".as_ptr())).num, 1.0);
-            let s = json_get(root, c"c".as_ptr());
-            assert_eq!((*s).kind, CJsonType::Str);
-            assert_eq!((*s).n, 4);
-            let slice = core::slice::from_raw_parts((*s).s.cast::<u8>(), (*s).n as usize);
-            assert_eq!(slice, b"hi\0x");
-            let arr = json_get(root, c"d".as_ptr());
-            assert_eq!((*arr).kind, CJsonType::Arr);
-            assert_eq!((*arr).n, 2);
-            assert_eq!((*(*arr).kid).kind, CJsonType::Null);
-            assert_eq!((*(*arr).kid.add(1)).num, 2.5);
-            assert!(json_get(root, c"missing".as_ptr()).is_null());
-            assert!(json_get(arr, c"a".as_ptr()).is_null());
-            json_free(root);
-        }
-    }
-
-    #[test]
     fn read_file_returns_embedded_nul_and_trailing_nul() {
         let path =
             std::env::temp_dir().join(format!("eremite-file-test-{}.bin", std::process::id()));
@@ -731,26 +418,6 @@ mod tests {
             libc::free(ptr_buf.cast::<c_void>());
         }
         let _ = fs::remove_file(&path);
-    }
-
-    #[test]
-    fn invalid_json_terminates_process() {
-        const ENV_KEY: &str = "EREMITE_TEST_INVALID_JSON";
-        if std::env::var_os(ENV_KEY).is_some() {
-            let mut bad = CString::new("{\"layers\": ").unwrap().into_bytes_with_nul();
-            // SAFETY: Valid NUL-terminated malformed JSON expected to call `die`.
-            unsafe {
-                let _ = json_parse(bad.as_mut_ptr().cast::<c_char>());
-            }
-            return;
-        }
-        let exe = std::env::current_exe().expect("current test binary");
-        let output = std::process::Command::new(exe)
-            .args(["--exact", "base::tests::invalid_json_terminates_process"])
-            .env(ENV_KEY, "1")
-            .output()
-            .expect("spawn child test");
-        assert_eq!(output.status.code(), Some(1));
     }
 
     #[test]
@@ -889,30 +556,5 @@ mod tests {
             .output()
             .expect("spawn log child");
         assert!(output.status.success(), "log hook child failed: {output:?}");
-    }
-
-    #[test]
-    fn str_appends_and_grows_with_nul_termination() {
-        let mut s = Str::default();
-        // SAFETY: Valid `Str` pointer and valid printf/C-string inputs.
-        unsafe {
-            str_cat(&raw mut s, c"layer".as_ptr());
-            str_put(&raw mut s, c" 12 of 40".as_ptr(), 3);
-            str_printf(&raw mut s, c": %d experts".as_ptr(), 6 as c_int);
-            let head = CStr::from_ptr(s.p).to_str().unwrap();
-            assert_eq!(head, "layer 12: 6 experts");
-            assert_eq!(s.n, head.len());
-            for i in 0..1000 as c_int {
-                str_printf(&raw mut s, c"%d,".as_ptr(), i % 10);
-            }
-            assert_eq!(s.n, "layer 12: 6 experts".len() + 2000);
-            assert_eq!(*s.p.add(s.n), 0);
-            let bytes = core::slice::from_raw_parts(s.p.cast::<u8>(), s.n);
-            for i in 0..1000usize {
-                assert_eq!(bytes[19 + 2 * i], b'0' + (i % 10) as u8);
-                assert_eq!(bytes[20 + 2 * i], b',');
-            }
-            libc::free(s.p.cast::<c_void>());
-        }
     }
 }

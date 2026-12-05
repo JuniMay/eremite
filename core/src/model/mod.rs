@@ -189,21 +189,26 @@ pub unsafe extern "C" fn model_open(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::memory_new;
+    use crate::memory::{memory_free, memory_new};
     use core::ffi::c_void;
-    use core::sync::atomic::{AtomicI32, Ordering};
+    use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
     use std::ffi::CString;
     use std::process::Command;
 
+    /// Count of stand-in loader invocations recorded during test execution.
     static STUB_LOADS: AtomicI32 = AtomicI32::new(0);
+    /// Raw directory pointer address passed to `load_stub`.
+    static STUB_LOADED_DIR: AtomicUsize = AtomicUsize::new(0);
 
+    /// Stand-in model loader verifying dispatch and directory forwarding.
     unsafe extern "C" fn load_stub(
         _gpu: *mut Gpu,
         _work: *mut MemorySlot,
-        _dir: *const c_char,
+        dir: *const c_char,
         _options: *const Options,
     ) -> c_int {
         STUB_LOADS.fetch_add(1, Ordering::Relaxed);
+        STUB_LOADED_DIR.store(dir as usize, Ordering::Relaxed);
         1
     }
 
@@ -230,17 +235,25 @@ mod tests {
             unsafe { core::mem::zeroed() }
         };
         STUB_LOADS.store(0, Ordering::Relaxed);
+        STUB_LOADED_DIR.store(0, Ordering::Relaxed);
         // SAFETY: Allocates a fresh `Memory` and `Model` record pointing to `stub_ops`.
         unsafe {
             let mem = memory_new();
             let model = model_create(mem, ptr::null_mut(), c_dir.as_ptr(), 0);
+            assert_eq!((*model).ops, ptr::from_ref(&deepseek::deepseek_ops));
+            assert_eq!((*model).dir, c_dir.as_ptr());
             (*model).ops = &raw const stub_ops;
             let opts: Options = core::mem::zeroed();
             assert_eq!(model_load(model, &raw const opts), 1);
             assert_eq!(STUB_LOADS.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                STUB_LOADED_DIR.load(Ordering::Relaxed),
+                c_dir.as_ptr() as usize
+            );
             model_set_request_running(model, 1);
             model_set_request_running(model, 0);
             libc::free(model.cast::<c_void>());
+            memory_free(mem);
         }
         let _ = fs::remove_dir_all(&dir);
     }
