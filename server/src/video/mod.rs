@@ -187,7 +187,7 @@ impl RawVideoSubmission {
             }
         };
 
-        let variant = limits.task_variant();
+        let variant = engine::VideoVariant::from_raw(limits.variant);
         if let Some(input_ref) = self.input_reference.take() {
             match variant {
                 engine::VideoVariant::Fl2va => {

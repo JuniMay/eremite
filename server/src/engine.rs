@@ -1,4 +1,4 @@
-//! The engine's C interface (src/eremite.h) and thin safe wrappers over it:
+//! Thin safe wrappers over `eremite_core::engine::runtime`:
 //! the process's settings, its log and its stop; a model's settings; a model
 //! with its tokenizer; the model's states, snapshots, saved states, calls,
 //! drafts, media and sampling; and the statistics and memory. A
@@ -10,199 +10,54 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr::{self, NonNull};
 
 use deepseek_recipe::stream::StreamTokenizer;
-
-/// The version of src/eremite.h's interface that these declarations follow
-/// (EREMITE_ABI).
-const ABI: c_int = 19;
-
-/// The process's settings and hooks (eremite_process).
-#[repr(C)]
-struct RawProcess {
-    abi: c_int,
-    memory_gb: f64,
-    reserve_gb: f64,
-    gpu_timeout_seconds: f64,
-    video_encode_timeout_seconds: f64,
-    media_track_timeout_seconds: f64,
-    freed_memory_delay_seconds: f64,
-    available_memory_reading_interval_seconds: f64,
-    available_memory_reading_max_age_seconds: f64,
-    keep_recently_used_weights_seconds: f64,
-    free_pages_only_after_swapout_seconds: f64,
-    expert_cache_growth_margin_gb: f64,
-    gpu_memory_limit_margin_gb: f64,
-    occupy_free_memory: c_int,
-    on_log: Option<extern "C" fn(*const c_char)>,
-    on_die: Option<extern "C" fn()>,
-    on_stop: Option<extern "C" fn()>,
-}
-
-/// DeepSeek's settings (eremite_deepseek_config).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RawDeepSeekConfig {
-    experts: *const c_char,
-    substitute: f32,
-    draft: c_int,
-    ced: c_int,
-    no_prefill_prune: c_int,
-    unpacked_state_rows: c_int,
-}
-
-/// Inkling-2-Mini's settings (eremite_inkling2_config).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RawInkling2Config {
-    /// Nonzero stores global, sliding-window and draft-head KV caches as
-    /// approximate FP8 E4M3 with per-head scales instead of BF16.
-    fp8_kv: c_int,
-}
-
-/// MiniMax-H3-Image's checkpoint paths (eremite_minimax_h3_config).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RawMinimaxH3Config {
-    text_encoder: *const c_char,
-    dit: *const c_char,
-    vae: *const c_char,
-}
-
-/// MiniMax-H3 Video's checkpoint paths and sampling defaults
-/// (eremite_minimax_h3_video_config).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RawMinimaxH3VideoConfig {
-    text_encoder: *const c_char,
-    dit: *const c_char,
-    vae: *const c_char,
-    audio_vae: *const c_char,
-    lora: *const c_char,
-    lora_strength: f32,
-    default_steps: c_int,
-    shift_video: f64,
-    shift_audio: f64,
-    variant: c_int,
-}
-
-/// A model's settings (eremite_config).
-#[repr(C)]
-struct RawConfig {
-    abi: c_int,
-    model: *const c_char,
-    ctx: c_int,
-    lookup: c_int,
-    memory_gb: f64,
-    state_tag: *const c_char,
-    deepseek: RawDeepSeekConfig,
-    inkling2: RawInkling2Config,
-    minimax_h3: RawMinimaxH3Config,
-    minimax_h3_video: RawMinimaxH3VideoConfig,
-}
-
-/// A registered model (eremite_model).
-#[repr(C)]
-struct RawModel {
-    _opaque: [u8; 0],
-}
-
-/// A checkpoint's tokenizer (eremite_tokenizer).
-#[repr(C)]
-struct RawTokenizer {
-    _opaque: [u8; 0],
-}
-
-/// A state of one model (eremite_state).
-#[repr(C)]
-struct RawState {
-    _opaque: [u8; 0],
-}
-
-/// A snapshot of a state's rolling rows (eremite_snapshot).
-#[repr(C)]
-struct RawSnapshot {
-    _opaque: [u8; 0],
-}
-
-/// A stream of one model's calls (eremite_stream).
-#[repr(C)]
-struct RawStream {
-    _opaque: [u8; 0],
-}
-
-/// A sampler (eremite_sampler).
-#[repr(C)]
-struct RawSampler {
-    _opaque: [u8; 0],
-}
-
-/// Context-copy proposals (eremite_lookup).
-#[repr(C)]
-struct RawLookup {
-    _opaque: [u8; 0],
-}
-
-/// The choice of how many drafts a pass runs (eremite_draft_choice).
-#[repr(C)]
-struct RawDraftChoice {
-    _opaque: [u8; 0],
-}
-
-/// A prompt's decoded media (eremite_media).
-#[repr(C)]
-struct RawMedia {
-    _opaque: [u8; 0],
-}
-
-/// Size of the fixed error message buffer in eremite_image_result.
-const IMAGE_ERROR_BYTES: usize = 256;
-
-/// One encoded input image passed to an image model (eremite_image_input).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RawImageInput {
-    /// Pointer to the encoded image bytes.
-    data: *const u8,
-    /// Byte length of the encoded image.
-    len: usize,
-}
-
-/// Parameters of one image generation or editing call (eremite_image_request).
-#[repr(C)]
-struct RawImageRequest {
-    /// NUL-terminated UTF-8 prompt string.
-    prompt: *const c_char,
-    /// Requested output width in pixels.
-    width: c_int,
-    /// Requested output height in pixels.
-    height: c_int,
-    /// Minimum generation canvas area in pixels.
-    min_generation_area: c_int,
-    /// Encoded output format code.
-    format: c_int,
-    /// JPEG or WebP quality in 0..=100.
-    quality: c_int,
-    /// Output background code (EREMITE_IMAGE_BACKGROUND_*).
-    background: c_int,
-    /// Deterministic RNG seed.
-    seed: u64,
-    /// Array of encoded reference image descriptors, or null for text-to-image.
-    refs: *const RawImageInput,
-    /// Number of entries in `refs`.
-    ref_count: c_int,
-    /// An edit's optional mask, whose alpha marks what changes; null data
-    /// for none.
-    mask: RawImageInput,
-    /// Partial images to send while the image generates; 0 sends none.
-    partial_images: c_int,
-    /// Receives each partial image; None for none.
-    on_partial_image: Option<PartialImageFn>,
-    /// The context passed to `on_partial_image`.
-    partial_image_context: *mut c_void,
-}
-
-/// Receives one partial image from C: the context, the encoded bytes and
-/// their length, and the 0-based index (eremite_partial_image_fn).
-type PartialImageFn = unsafe extern "C" fn(*mut c_void, *const u8, usize, c_int);
+#[cfg(test)]
+use eremite_core::engine::runtime::eremite_tokenizer_open;
+use eremite_core::engine::runtime::{
+    EREMITE_ABI as ABI, EREMITE_IMAGE_ERROR_BYTES as IMAGE_ERROR_BYTES,
+    EREMITE_VIDEO_ERROR_BYTES as VIDEO_ERROR_BYTES, EremiteAudioWord as RawAudioWord,
+    EremiteConfig as RawConfig, EremiteDeepSeekConfig as RawDeepSeekConfig,
+    EremiteDraftChoice as RawDraftChoice, EremiteImageInput as RawImageInput,
+    EremiteImageRequest as RawImageRequest, EremiteImageResult as RawImageResult,
+    EremiteInkling2Config as RawInkling2Config, EremiteLookup as RawLookup,
+    EremiteMedia as RawMedia, EremiteMinimaxH3Config as RawMinimaxH3Config,
+    EremiteMinimaxH3VideoConfig as RawMinimaxH3VideoConfig, EremiteModel as RawModel,
+    EremitePartialImageFn as PartialImageFn, EremiteProcess as RawProcess,
+    EremiteSampler as RawSampler, EremiteSnapshot as RawSnapshot, EremiteState as RawState,
+    EremiteStream as RawStream, EremiteTokenizer as RawTokenizer,
+    EremiteVideoMediaInput as RawVideoMediaInput, EremiteVideoRequest as RawVideoRequest,
+    EremiteVideoResult as RawVideoResult, eremite_align_audio, eremite_audio_words_free,
+    eremite_can_align_audio, eremite_count_stop_requests, eremite_draft_choice_free,
+    eremite_draft_choice_new, eremite_draft_choice_next_count, eremite_draft_choice_record_pass,
+    eremite_drafts_per_pass, eremite_drain, eremite_find_added_token,
+    eremite_idle_work_interval_seconds, eremite_image_fit_size, eremite_image_model_limits,
+    eremite_image_read_size, eremite_image_result_free, eremite_init, eremite_is_decision_model,
+    eremite_is_image_model, eremite_is_loaded, eremite_is_stop_token, eremite_is_stopping,
+    eremite_is_video_model, eremite_load, eremite_log, eremite_lookup_append, eremite_lookup_free,
+    eremite_lookup_new, eremite_lookup_propose, eremite_lookup_record_verification,
+    eremite_maintain_memory, eremite_max_rows, eremite_max_verify, eremite_media_close,
+    eremite_media_encode, eremite_media_expand, eremite_media_open, eremite_model_tokenizer,
+    eremite_open, eremite_read_memory, eremite_read_routes, eremite_read_stats, eremite_reclaim,
+    eremite_refresh_stats, eremite_replay_rows, eremite_replay_start, eremite_request_stop,
+    eremite_rewind_margin, eremite_run_idle_work, eremite_run_streams, eremite_sample,
+    eremite_sampler_free, eremite_sampler_new, eremite_set_history, eremite_set_memory_limit,
+    eremite_set_request_running, eremite_snapshot_bytes, eremite_snapshot_free,
+    eremite_snapshot_logits, eremite_snapshot_read, eremite_snapshot_restore,
+    eremite_snapshot_take, eremite_snapshot_write, eremite_state_bytes, eremite_state_copy,
+    eremite_state_copy_bytes, eremite_state_free, eremite_state_identity, eremite_state_new,
+    eremite_state_read, eremite_state_read_from, eremite_state_write, eremite_stream_cancel,
+    eremite_stream_captured_snapshot, eremite_stream_decide, eremite_stream_decode_rows,
+    eremite_stream_free, eremite_stream_generate_image, eremite_stream_generate_video,
+    eremite_stream_image_result, eremite_stream_logits, eremite_stream_new,
+    eremite_stream_next_token, eremite_stream_prefill, eremite_stream_prefill_info,
+    eremite_stream_verify, eremite_stream_video_result, eremite_token_bytes, eremite_token_kind,
+    eremite_tokenize, eremite_unload, eremite_video_model_limits, eremite_video_result_free,
+    eremite_vocab_size, eremite_wake,
+};
+pub use eremite_core::engine::runtime::{
+    EremiteCacheCounts as CacheCounts, EremiteImageLimits as ImageLimits,
+    EremiteMemoryInfo as MemoryInfo, EremitePrefillInfo as PrefillInfo, EremiteStats as Stats,
+    EremiteVideoLimits as VideoLimits,
+};
 
 /// Receives each partial image of an image call: its encoded bytes and its
 /// 0-based index. It runs inside the call, on the thread that runs the
@@ -222,329 +77,6 @@ unsafe extern "C" fn receive_partial_image(
     receiver(image, index as usize);
 }
 
-/// Output of one image generation or editing call (eremite_image_result).
-#[repr(C)]
-struct RawImageResult {
-    /// Heap-allocated encoded output image bytes, or null on failure.
-    data: *mut u8,
-    /// Byte length of `data`.
-    len: usize,
-    /// NUL-terminated error message on failure.
-    error: [c_char; IMAGE_ERROR_BYTES],
-    /// Nonzero when the failure came from invalid caller input.
-    invalid_input: c_int,
-    /// Encoded prompt tokens processed by the text encoder, including
-    /// reference image tokens.
-    prompt_tokens: c_int,
-    /// Seconds spent in the prompt encoder stage.
-    prefill_seconds: f64,
-    /// Seconds spent denoising, decoding and encoding the output image.
-    image_seconds: f64,
-}
-
-/// Size of the fixed error message buffer in eremite_video_result.
-const VIDEO_ERROR_BYTES: usize = 256;
-
-/// One encoded conditioning media buffer passed to a video model
-/// (eremite_video_media_input).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RawVideoMediaInput {
-    /// Pointer to the encoded media bytes.
-    data: *const u8,
-    /// Byte length of the encoded media.
-    len: usize,
-}
-
-/// Parameters of one audio-video generation call (eremite_video_request).
-#[repr(C)]
-struct RawVideoRequest {
-    /// NUL-terminated UTF-8 prompt string.
-    prompt: *const c_char,
-    /// Requested output width in pixels; 0 adapts or uses the default.
-    width: c_int,
-    /// Requested output height in pixels; 0 adapts or uses the default.
-    height: c_int,
-    /// Requested duration in whole seconds; 0 uses frames or the default.
-    seconds: c_int,
-    /// Requested frame count; 0 uses seconds or the default.
-    frames: c_int,
-    /// Requested denoising step count; 0 uses the model's default.
-    steps: c_int,
-    /// Video flow-matching shift override; <= 0 uses the model's default.
-    shift_video: f64,
-    /// Audio flow-matching shift override; <= 0 uses the model's default.
-    shift_audio: f64,
-    /// Deterministic RNG seed.
-    seed: u64,
-    /// Optional FL2VA first keyframe image; null data when omitted.
-    first_frame: RawVideoMediaInput,
-    /// Optional FL2VA last keyframe image; null data when omitted.
-    last_frame: RawVideoMediaInput,
-    /// Array of REF2VA reference image descriptors, or null when empty.
-    ref_images: *const RawVideoMediaInput,
-    /// Number of entries in `ref_images`.
-    ref_image_count: c_int,
-    /// Array of REF2VA reference video descriptors, or null when empty.
-    ref_videos: *const RawVideoMediaInput,
-    /// Optional soundtracks index-paired with `ref_videos`, or null.
-    ref_video_audios: *const RawVideoMediaInput,
-    /// Number of entries in `ref_videos`.
-    ref_video_count: c_int,
-    /// Array of REF2VA standalone reference audio descriptors, or null.
-    ref_audios: *const RawVideoMediaInput,
-    /// Number of entries in `ref_audios`.
-    ref_audio_count: c_int,
-    /// Nonzero in REF2VA to size reference images to a 2048 short edge.
-    ref_image_max: c_int,
-}
-
-/// Output of one audio-video generation call (eremite_video_result).
-#[repr(C)]
-struct RawVideoResult {
-    /// Heap-allocated MP4 bytes, or null on failure.
-    data: *mut u8,
-    /// Byte length of `data`.
-    len: usize,
-    /// Actual generated video width in pixels.
-    width: c_int,
-    /// Actual generated video height in pixels.
-    height: c_int,
-    /// Actual generated video frame count.
-    frames: c_int,
-    /// Actual generated video frame rate in frames per second.
-    fps: c_int,
-    /// NUL-terminated error message on failure.
-    error: [c_char; VIDEO_ERROR_BYTES],
-    /// Nonzero when the failure came from invalid caller input.
-    invalid_input: c_int,
-    /// Encoded prompt tokens processed by the text encoder, including
-    /// reference media tokens.
-    prompt_tokens: c_int,
-    /// Seconds spent in the prompt encoder stage.
-    prefill_seconds: f64,
-    /// Seconds spent denoising, VAE decoding and MP4 muxing.
-    video_seconds: f64,
-}
-
-/// What a prefill ran (eremite_prefill_info).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PrefillInfo {
-    /// The chunks that the prefill ran its rows in.
-    pub chunks: c_int,
-    /// The rows that the prefill ran from its first row, the replayed ones
-    /// included.
-    pub tokens: c_int,
-    /// The rows that the later layers ran: fewer than tokens when the
-    /// approximate prefill or the pruning skipped some.
-    pub decoder_tokens: c_int,
-    /// Whether the approximate prefill applied.
-    pub ced_applied: c_int,
-    /// Whether the pruning applied.
-    pub prune_applied: c_int,
-    /// The position at which the prefill captured a snapshot; 0 when it
-    /// captured none.
-    pub prefix_tokens: c_int,
-}
-
-/// An expert cache's counts (eremite_cache_counts).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CacheCounts {
-    /// Experts that a row found in memory.
-    pub hits: u64,
-    /// Experts that a row had to read.
-    pub misses: u64,
-    /// Experts that a read ahead brought in time.
-    pub prefetch_hits: u64,
-    /// Experts read ahead.
-    pub prefetches: u64,
-    /// Bytes read.
-    pub bytes: u64,
-    /// Experts evicted from the cache.
-    pub evictions: u64,
-    /// Reads ahead that came too late.
-    pub late: u64,
-    /// Reads ahead that were cancelled.
-    pub cancelled: u64,
-    /// Experts replaced by a substitute.
-    pub substituted: u64,
-    /// Slots mapped to another expert.
-    pub remaps: u64,
-    /// Slots given back to the system.
-    pub given_back: u64,
-    /// Decoded rows' experts that were in memory.
-    pub row_own: u64,
-    /// Decoded rows' experts that a read ahead brought.
-    pub row_ahead: u64,
-    /// Decoded rows' experts that came late.
-    pub row_late: u64,
-    /// Decoded rows' experts that were substituted.
-    pub row_sub: u64,
-    /// Decoded rows' experts read from the SSD.
-    pub row_ssd: u64,
-    /// Seconds spent waiting for reads.
-    pub read_s: f64,
-}
-
-/// A model's counters and the process's memory (eremite_stats).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Stats {
-    /// All of the expert cache's counts.
-    pub cache: CacheCounts,
-    /// The counts of decoded rows.
-    pub decode: CacheCounts,
-    /// The counts of prompt rows.
-    pub prefill: CacheCounts,
-    /// Rows decoded.
-    pub decode_rows: u64,
-    /// Prompt rows computed.
-    pub prefill_rows: u64,
-    /// Seconds of decoding calls.
-    pub decode_seconds: f64,
-    /// GPU seconds of decoding calls.
-    pub decode_gpu_seconds: f64,
-    /// The running prefill's layer; 0: none.
-    pub prefill_layer: c_int,
-    /// The running prefill's rows.
-    pub prefill_rows_now: c_int,
-    /// Images generated since the model opened.
-    pub generated_images: u64,
-    /// Denoising steps finished since the model opened.
-    pub image_steps: u64,
-    /// Seconds spent denoising, decoding and encoding images.
-    pub image_seconds: f64,
-    /// Active image generation stage (EREMITE_IMAGE_STAGE_*).
-    pub image_stage: c_int,
-    /// Active 1-based denoising step, or 0 outside denoising.
-    pub image_step: c_int,
-    /// Total denoising steps in the active image call, or 0 outside denoising.
-    pub image_steps_total: c_int,
-    /// Videos generated since the model opened.
-    pub generated_videos: u64,
-    /// Video denoising steps finished since the model opened.
-    pub video_steps: u64,
-    /// Seconds spent denoising, VAE decoding and muxing videos.
-    pub video_seconds: f64,
-    /// Active video generation stage (EREMITE_VIDEO_STAGE_*).
-    pub video_stage: c_int,
-    /// Active 1-based video denoising step, or 0 outside denoising.
-    pub video_step: c_int,
-    /// Total denoising steps in the active video call, or 0 outside denoising.
-    pub video_steps_total: c_int,
-    /// The expert cache's slots.
-    pub slots: c_int,
-    /// The slots that hold an expert.
-    pub mapped: c_int,
-    /// The slots that the cache may have now.
-    pub cap: c_int,
-    /// The slots that the cache may have at most.
-    pub max_slots: c_int,
-    /// The experts in all.
-    pub experts: c_int,
-    /// The experts on the SSD only.
-    pub uncached: c_int,
-    /// Bytes of one slot.
-    pub slot_bytes: u64,
-    /// Bytes of the experts on the SSD only.
-    pub uncached_bytes: u64,
-    /// Bytes of the expert cache.
-    pub cache_bytes: u64,
-    /// Bytes of the dense weights.
-    pub dense_bytes: u64,
-    /// The process's memory footprint.
-    pub footprint: u64,
-    /// Bytes that the GPU has in use.
-    pub gpu_in_use: u64,
-    /// Bytes available to the process: the free memory, and the file cache
-    /// above the part that the system keeps.
-    pub available: u64,
-    /// Metal's working-set recommendation; i64::MAX before the GPU starts.
-    pub gpu_limit: i64,
-    /// The system's memory in all.
-    pub total: u64,
-    /// Free memory.
-    pub free: u64,
-    /// File-backed memory.
-    pub file: u64,
-    /// The part of the file cache that the system keeps rather than give up
-    /// for other memory: the smallest file cache read.
-    pub file_kept: u64,
-    /// Bytes currently held in the platform policy's releasable guard pool.
-    pub memory_occupied: u64,
-    /// Wired memory.
-    pub wired: u64,
-    /// The compressor's memory.
-    pub compressor: u64,
-    /// The memory that the compressor holds compressed.
-    pub compressed: u64,
-    /// Swap in use.
-    pub swap_used: u64,
-    /// Pages swapped out since the system started.
-    pub swapouts: u64,
-    /// The system's memory pressure: 1 normal, 2 warn, 4 critical.
-    pub pressure: c_int,
-    /// The model's layers.
-    pub layers: c_int,
-    /// The experts that a row chooses; 0 without routed experts.
-    pub experts_per_row: c_int,
-    /// The layers with routed experts.
-    pub routed_layers: c_int,
-    /// Each such layer's experts.
-    pub experts_per_layer: c_int,
-    /// The most model memory now.
-    pub model_memory_limit: u64,
-    /// What the models hold, state memory included.
-    pub model_memory_used: u64,
-    /// What is counted for the models.
-    pub model_memory_committed: u64,
-    /// The most ever counted.
-    pub model_memory_peak: u64,
-    /// Bytes allocated for states.
-    pub state_allocated: u64,
-    /// Bytes of the model's working buffers.
-    pub model_workspace: u64,
-    /// The model's own memory limit; 0: none.
-    pub own_memory_limit: u64,
-    /// What is counted for the model, its states included.
-    pub own_memory_counted: u64,
-    /// Bytes of the model's states.
-    pub own_state_bytes: u64,
-    /// The least memory that the model needs to run a full prompt pass: its
-    /// weights, the pass's workspace and its smallest expert cache; 0 before
-    /// it loads.
-    pub required_bytes: u64,
-    /// Seconds since the start: the engine thread outside run_streams,
-    /// running a pass, and with no pass ready while one waits for the GPU,
-    /// for reads, or for something else.
-    pub thread_s: [f64; 5],
-    /// Seconds that the GPU's main queue was busy.
-    pub gpu_busy_s: f64,
-    /// Seconds that the GPU's main queue was idle between command buffers, in
-    /// each of thread_s's five states of the engine thread.
-    pub gpu_idle_s: [f64; 5],
-    /// Seconds with an expert read in flight.
-    pub ssd_busy_s: f64,
-    /// The summed seconds of demand reads.
-    pub demand_read_s: f64,
-    /// The summed seconds of background reads.
-    pub background_read_s: f64,
-}
-
-/// The process's memory (eremite_memory_info).
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct MemoryInfo {
-    /// The memory limit in bytes.
-    pub limit: u64,
-    /// The bytes counted for the models, their state memory included.
-    pub model_bytes: u64,
-    /// The bytes of the models' state memory.
-    pub state_bytes: u64,
-}
-
 /// eremite_tokenize's mode for ordinary text without added-token recognition.
 const TOKENIZE_TEXT: c_int = 0;
 /// eremite_tokenize's mode that also takes the added tokens' spellings as
@@ -556,242 +88,6 @@ const TOKENIZE_PROMPT: c_int = 2;
 /// eremite_token_kind's answer for an added token that tokenizer.json marks
 /// special.
 const TOKEN_SPECIAL: c_int = 2;
-
-unsafe extern "C" {
-    fn eremite_init(p: *const RawProcess) -> c_int;
-    fn eremite_idle_work_interval_seconds() -> f64;
-    fn eremite_is_stopping() -> c_int;
-    fn eremite_request_stop();
-    fn eremite_count_stop_requests() -> c_int;
-    fn eremite_log(line: *const c_char);
-    fn eremite_open(c: *const RawConfig) -> *mut RawModel;
-    fn eremite_load(m: *mut RawModel) -> c_int;
-    fn eremite_is_loaded(m: *const RawModel) -> c_int;
-    fn eremite_unload(m: *mut RawModel) -> u64;
-    fn eremite_drain();
-    fn eremite_set_request_running(m: *mut RawModel, active: c_int);
-    fn eremite_run_idle_work(m: *mut RawModel) -> c_int;
-    fn eremite_reclaim(bytes: u64) -> u64;
-    fn eremite_maintain_memory(max_grow_bytes: u64) -> u64;
-    fn eremite_read_memory() -> MemoryInfo;
-    fn eremite_set_memory_limit(bytes: u64);
-    fn eremite_refresh_stats();
-    fn eremite_read_stats(m: *const RawModel, s: *mut Stats);
-    fn eremite_read_routes(
-        m: *const RawModel,
-        row: c_int,
-        experts: *mut u16,
-        sources: *mut u8,
-    ) -> c_int;
-    fn eremite_wake();
-    fn eremite_max_rows(m: *const RawModel) -> c_int;
-    fn eremite_drafts_per_pass(m: *const RawModel) -> c_int;
-    fn eremite_max_verify(m: *const RawModel) -> c_int;
-    fn eremite_vocab_size(m: *const RawModel) -> c_int;
-    fn eremite_is_stop_token(m: *const RawModel, token: i32) -> c_int;
-    fn eremite_is_decision_model(m: *const RawModel) -> c_int;
-    fn eremite_is_image_model(m: *const RawModel) -> c_int;
-    fn eremite_image_model_limits(m: *const RawModel, out: *mut ImageLimits) -> c_int;
-    fn eremite_image_read_size(
-        data: *const u8,
-        len: usize,
-        width: *mut c_int,
-        height: *mut c_int,
-        error: *mut c_char,
-        error_cap: usize,
-    ) -> c_int;
-    fn eremite_image_fit_size(
-        m: *const RawModel,
-        width: c_int,
-        height: c_int,
-        out_width: *mut c_int,
-        out_height: *mut c_int,
-        error: *mut c_char,
-        error_cap: usize,
-    ) -> c_int;
-    fn eremite_image_result_free(result: *mut RawImageResult);
-    fn eremite_is_video_model(m: *const RawModel) -> c_int;
-    fn eremite_video_model_limits(m: *const RawModel, out: *mut VideoLimits) -> c_int;
-    fn eremite_video_result_free(result: *mut RawVideoResult);
-    fn eremite_state_new(m: *mut RawModel) -> *mut RawState;
-    fn eremite_state_free(m: *mut RawModel, s: *mut RawState);
-    fn eremite_state_bytes(m: *const RawModel, s: *const RawState, positions: c_int) -> usize;
-    fn eremite_state_copy_bytes(
-        m: *const RawModel,
-        src: *const RawState,
-        positions: c_int,
-        target_positions: c_int,
-    ) -> usize;
-    fn eremite_state_copy(
-        m: *mut RawModel,
-        dst: *mut RawState,
-        src: *const RawState,
-        positions: c_int,
-    );
-    fn eremite_rewind_margin(m: *const RawModel) -> c_int;
-    fn eremite_snapshot_take(
-        m: *mut RawModel,
-        s: *mut RawState,
-        pos: c_int,
-        logits: *const f32,
-    ) -> *mut RawSnapshot;
-    fn eremite_snapshot_restore(m: *mut RawModel, s: *mut RawState, x: *const RawSnapshot);
-    fn eremite_snapshot_free(m: *mut RawModel, x: *mut RawSnapshot);
-    fn eremite_snapshot_bytes(m: *const RawModel, with_logits: c_int) -> usize;
-    fn eremite_snapshot_logits(m: *const RawModel, x: *const RawSnapshot) -> *const f32;
-    fn eremite_replay_rows(m: *const RawModel, k: c_int) -> c_int;
-    fn eremite_replay_start(m: *const RawModel, k: c_int) -> c_int;
-    fn eremite_set_history(m: *mut RawModel, s: *mut RawState, tokens: *const i32, pos: c_int);
-    fn eremite_state_write(
-        m: *mut RawModel,
-        s: *mut RawState,
-        from: c_int,
-        to: c_int,
-        fd: c_int,
-    ) -> i64;
-    fn eremite_state_read(
-        m: *mut RawModel,
-        s: *mut RawState,
-        positions: c_int,
-        fds: *const c_int,
-        count: c_int,
-    ) -> c_int;
-    fn eremite_state_read_from(
-        m: *mut RawModel,
-        s: *mut RawState,
-        keep: c_int,
-        positions: c_int,
-        fds: *const c_int,
-        count: c_int,
-    ) -> c_int;
-    fn eremite_snapshot_write(
-        m: *mut RawModel,
-        x: *const RawSnapshot,
-        s: *mut RawState,
-        pos: c_int,
-        fd: c_int,
-    ) -> i64;
-    fn eremite_snapshot_read(m: *mut RawModel, fd: c_int) -> *mut RawSnapshot;
-    fn eremite_state_identity(m: *mut RawModel, out: *mut u8);
-    fn eremite_stream_new(m: *mut RawModel) -> *mut RawStream;
-    fn eremite_stream_free(x: *mut RawStream);
-    fn eremite_stream_prefill(
-        x: *mut RawStream,
-        s: *mut RawState,
-        tokens: *const i32,
-        n: c_int,
-        from: c_int,
-        replay: c_int,
-        capture: c_int,
-        images: *const RawMedia,
-    );
-    fn eremite_stream_decode_rows(
-        x: *mut RawStream,
-        states: *mut *mut RawState,
-        tokens: *const i32,
-        pos: *const i32,
-        count: c_int,
-    );
-    fn eremite_stream_verify(
-        x: *mut RawStream,
-        s: *mut RawState,
-        rows: *mut i32,
-        drafts: c_int,
-        proposed: c_int,
-        pos: c_int,
-        sampler: *mut RawSampler,
-    );
-    fn eremite_stream_decide(
-        x: *mut RawStream,
-        tokens: *const i32,
-        n: c_int,
-        state_tokens: c_int,
-        question_ends: *const i32,
-        questions: c_int,
-        rows: *const i32,
-        ids: *const i32,
-        count: c_int,
-        images: *const RawMedia,
-    );
-    fn eremite_stream_generate_image(x: *mut RawStream, request: *const RawImageRequest);
-    fn eremite_stream_generate_video(x: *mut RawStream, request: *const RawVideoRequest);
-    fn eremite_stream_cancel(x: *mut RawStream);
-    fn eremite_stream_image_result(x: *mut RawStream, out: *mut RawImageResult) -> c_int;
-    fn eremite_stream_video_result(x: *mut RawStream, out: *mut RawVideoResult) -> c_int;
-    fn eremite_stream_next_token(x: *const RawStream, accepted: *mut c_int) -> i32;
-    fn eremite_run_streams(streams: *const *mut RawStream, n: c_int) -> c_int;
-    fn eremite_stream_logits(x: *const RawStream) -> *const f32;
-    fn eremite_stream_captured_snapshot(x: *const RawStream) -> *mut RawSnapshot;
-    fn eremite_stream_prefill_info(x: *const RawStream, info: *mut PrefillInfo);
-    fn eremite_sampler_new(
-        temperature: f64,
-        top_p: f64,
-        top_k: c_int,
-        seed: u64,
-        seed_set: c_int,
-    ) -> *mut RawSampler;
-    fn eremite_sampler_free(s: *mut RawSampler);
-    fn eremite_sample(m: *const RawModel, logits: *const f32, s: *mut RawSampler) -> i32;
-    fn eremite_lookup_new(capacity: c_int) -> *mut RawLookup;
-    fn eremite_lookup_free(x: *mut RawLookup);
-    fn eremite_lookup_append(x: *mut RawLookup, tokens: *const i32, n: c_int) -> c_int;
-    fn eremite_lookup_propose(x: *const RawLookup, max: c_int, drafts: *mut i32) -> c_int;
-    fn eremite_lookup_record_verification(x: *mut RawLookup, offered: c_int, accepted: c_int);
-    fn eremite_draft_choice_new() -> *mut RawDraftChoice;
-    fn eremite_draft_choice_free(x: *mut RawDraftChoice);
-    fn eremite_draft_choice_next_count(x: *mut RawDraftChoice, most: c_int) -> c_int;
-    fn eremite_draft_choice_record_pass(
-        x: *mut RawDraftChoice,
-        count: c_int,
-        kept: c_int,
-        seconds: f64,
-    );
-    fn eremite_media_open(
-        m: *mut RawModel,
-        data: *const *const u8,
-        len: *const usize,
-        n: c_int,
-        message: *mut c_char,
-        cap: usize,
-    ) -> *mut RawMedia;
-    fn eremite_media_expand(
-        x: *mut RawMedia,
-        input: *const i32,
-        n: c_int,
-        out: *mut i32,
-        max: c_int,
-    ) -> c_int;
-    fn eremite_media_encode(x: *mut RawMedia, from: c_int) -> c_int;
-    fn eremite_media_close(x: *mut RawMedia);
-    fn eremite_can_align_audio(m: *const RawModel) -> c_int;
-    fn eremite_align_audio(
-        m: *mut RawModel,
-        audio_data: *const u8,
-        audio_len: usize,
-        transcript: *const c_char,
-        transcript_len: usize,
-        out_words: *mut *mut RawAudioWord,
-        out_count: *mut c_int,
-        out_duration: *mut f64,
-        error: *mut c_char,
-        error_cap: usize,
-    ) -> c_int;
-    fn eremite_audio_words_free(words: *mut RawAudioWord);
-    fn eremite_model_tokenizer(m: *const RawModel) -> *mut RawTokenizer;
-    #[cfg(test)]
-    fn eremite_tokenizer_open(dir: *const c_char, image: *const c_char) -> *mut RawTokenizer;
-    fn eremite_tokenize(
-        t: *mut RawTokenizer,
-        text: *const c_char,
-        len: usize,
-        mode: c_int,
-        out: *mut i32,
-        max: c_int,
-    ) -> c_int;
-    fn eremite_token_bytes(t: *const RawTokenizer, id: i32, len: *mut usize) -> *const c_char;
-    fn eremite_token_kind(t: *const RawTokenizer, id: i32) -> c_int;
-    fn eremite_find_added_token(t: *const RawTokenizer, text: *const c_char, len: usize) -> i32;
-}
 
 /// Returns the text of the NUL-terminated message in `error`.
 fn error_text(error: &[c_char]) -> String {
@@ -873,8 +169,8 @@ pub fn init(
         expert_cache_growth_margin_gb: 0.0,
         gpu_memory_limit_margin_gb: 0.0,
         occupy_free_memory: 1,
-        on_log,
-        on_die,
+        on_log: on_log.map(|f| f as unsafe extern "C" fn(*const c_char)),
+        on_die: on_die.map(|f| f as unsafe extern "C" fn()),
         on_stop,
     };
     unsafe { eremite_init(&p) == 0 }
@@ -883,32 +179,32 @@ pub fn init(
 /// Returns the seconds between two runs of a model's idle work: the engine's
 /// available-memory reading interval after [`init`], or 0 before it.
 pub fn idle_work_interval_seconds() -> f64 {
-    unsafe { eremite_idle_work_interval_seconds() }
+    eremite_idle_work_interval_seconds()
 }
 
 /// Whether a stop was requested: SIGINT, SIGTERM or [`request_stop`].
 pub fn is_stopping() -> bool {
-    unsafe { eremite_is_stopping() != 0 }
+    eremite_is_stopping() != 0
 }
 
 /// Requests the stop as SIGINT does: init's on_stop runs after it.
 pub fn request_stop() {
-    unsafe { eremite_request_stop() }
+    eremite_request_stop()
 }
 
 /// Returns how many stops were requested.
 pub fn count_stop_requests() -> u32 {
-    unsafe { eremite_count_stop_requests().max(0) as u32 }
+    eremite_count_stop_requests().max(0) as u32
 }
 
 /// Waits for the GPU's work and the expert reads to finish.
 pub fn drain() {
-    unsafe { eremite_drain() };
+    eremite_drain();
 }
 
 /// Reads the process's memory once, for every model's statistics.
 pub fn refresh_stats() {
-    unsafe { eremite_refresh_stats() };
+    eremite_refresh_stats();
 }
 
 /// Maintains the platform policy's releasable guard pool: yields under
@@ -916,29 +212,29 @@ pub fn refresh_stats() {
 /// hysteresis within the limit, growing by at most `max_grow_bytes` (0:
 /// unbounded). Returns occupied bytes afterward.
 pub fn maintain_memory(max_grow_bytes: u64) -> u64 {
-    unsafe { eremite_maintain_memory(max_grow_bytes) }
+    eremite_maintain_memory(max_grow_bytes)
 }
 
 /// Evicts idle memory until `bytes` are freed or none is left. Returns the
 /// bytes freed.
 pub fn reclaim(bytes: u64) -> u64 {
-    unsafe { eremite_reclaim(bytes) }
+    eremite_reclaim(bytes)
 }
 
 /// Returns the memory limit, the bytes counted for the models and their state
 /// memory's bytes.
 pub fn read_memory() -> MemoryInfo {
-    unsafe { eremite_read_memory() }
+    eremite_read_memory()
 }
 
 /// Sets the memory limit in bytes.
 pub fn set_memory_limit(bytes: u64) {
-    unsafe { eremite_set_memory_limit(bytes) };
+    eremite_set_memory_limit(bytes);
 }
 
 /// Makes run_streams return None soon. Any thread may call it.
 pub fn wake() {
-    unsafe { eremite_wake() }
+    eremite_wake()
 }
 
 /// Writes a line to the log, with the time: on stderr, or to init's on_log.
@@ -2333,15 +1629,13 @@ impl Sampler {
     /// temperature of 0 is greedy, top_k 0 takes every token, and no seed
     /// gives a random one.
     pub fn new(temperature: f64, top_p: f64, top_k: u32, seed: Option<u64>) -> Option<Sampler> {
-        let s = unsafe {
-            eremite_sampler_new(
-                temperature,
-                top_p,
-                top_k as c_int,
-                seed.unwrap_or(0),
-                seed.is_some().into(),
-            )
-        };
+        let s = eremite_sampler_new(
+            temperature,
+            top_p,
+            top_k as c_int,
+            seed.unwrap_or(0),
+            seed.is_some().into(),
+        );
         (!s.is_null()).then_some(Sampler(s))
     }
 }
@@ -2385,7 +1679,7 @@ impl Lookup {
     /// Returns a lookup for `capacity` tokens, or None if it cannot hold that
     /// many.
     pub fn new(capacity: usize) -> Option<Lookup> {
-        let x = unsafe { eremite_lookup_new(capacity as c_int) };
+        let x = eremite_lookup_new(capacity as c_int);
         (!x.is_null()).then_some(Lookup(x))
     }
 
@@ -2422,7 +1716,7 @@ pub struct DraftChoice(*mut RawDraftChoice);
 impl DraftChoice {
     /// Returns a choice with no passes recorded.
     pub fn new() -> DraftChoice {
-        DraftChoice(unsafe { eremite_draft_choice_new() })
+        DraftChoice(eremite_draft_choice_new())
     }
 
     /// Returns how many drafts the next pass runs, 0 to `most`.
@@ -2510,19 +1804,6 @@ impl Drop for Media {
     }
 }
 
-/// C ABI layout of one CTC-aligned audio word (eremite_audio_word).
-#[repr(C)]
-struct RawAudioWord {
-    /// Start byte offset (inclusive) in the input UTF-8 transcript.
-    byte_start: c_int,
-    /// End byte offset (exclusive) in the input UTF-8 transcript.
-    byte_end: c_int,
-    /// Aligned word start time in seconds.
-    start: f64,
-    /// Aligned word end time in seconds.
-    end: f64,
-}
-
 /// One transcript word aligned to an audio clip by the CTC timestamp head.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AudioWord {
@@ -2543,44 +1824,6 @@ pub struct AudioAlignment {
     pub words: Vec<AudioWord>,
     /// Decoded audio duration in seconds.
     pub duration: f64,
-}
-
-/// Input and output limits of an image generation model (eremite_image_limits).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ImageLimits {
-    /// Maximum prompt tokens retained before encoding.
-    pub max_prompt_tokens: c_int,
-    /// Maximum single-axis output or canvas dimension in pixels.
-    pub max_dim: c_int,
-    /// Output width in pixels of a text-to-image call whose size is auto.
-    pub default_width: c_int,
-    /// Output height in pixels of a text-to-image call whose size is auto.
-    pub default_height: c_int,
-    /// Minimum accepted min_generation_area in pixels.
-    pub min_generation_area: c_int,
-    /// Maximum accepted min_generation_area in pixels.
-    pub max_generation_area: c_int,
-    /// Default min_generation_area in pixels when omitted.
-    pub default_generation_area: c_int,
-    /// Maximum generation canvas area in pixels.
-    pub max_canvas_area: i64,
-    /// Maximum total output pixels across all images of one request.
-    pub max_request_pixels: i64,
-    /// Maximum images returned by one request.
-    pub max_images_per_request: c_int,
-    /// Maximum reference images accepted by one edit request.
-    pub max_references: c_int,
-    /// Smallest JPEG and WebP quality value accepted.
-    pub min_quality: c_int,
-    /// Largest JPEG and WebP quality value accepted.
-    pub max_quality: c_int,
-    /// Default JPEG and WebP quality when omitted.
-    pub default_quality: c_int,
-    /// Required inference step count for distilled checkpoints.
-    pub inference_steps: c_int,
-    /// Required guidance scale for CFG-free checkpoints.
-    pub guidance_scale: f64,
 }
 
 /// Running stage of an image generation call (EREMITE_IMAGE_STAGE_*).
@@ -2742,67 +1985,6 @@ impl ImageInputs {
             raw_mask,
             partial_receiver: partial_receiver.map(Box::new),
         }
-    }
-}
-
-/// Input and output limits of a video generation model (eremite_video_limits).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct VideoLimits {
-    /// Maximum prompt tokens retained before encoding.
-    pub max_prompt_tokens: c_int,
-    /// Spatial multiple in pixels required for width and height.
-    pub patch_px: c_int,
-    /// Maximum single-axis output dimension in pixels.
-    pub max_dim: c_int,
-    /// Default output width in pixels.
-    pub default_width: c_int,
-    /// Default output height in pixels.
-    pub default_height: c_int,
-    /// Maximum generation canvas area in pixels.
-    pub max_canvas_area: i64,
-    /// Output frame rate in frames per second.
-    pub fps: c_int,
-    /// Minimum video frame count.
-    pub min_frames: c_int,
-    /// Maximum video frame count.
-    pub max_frames: c_int,
-    /// Default video frame count.
-    pub default_frames: c_int,
-    /// Minimum duration in whole seconds.
-    pub min_seconds: c_int,
-    /// Maximum duration in whole seconds.
-    pub max_seconds: c_int,
-    /// Default duration in whole seconds.
-    pub default_seconds: c_int,
-    /// Minimum denoising step count.
-    pub min_steps: c_int,
-    /// Maximum denoising step count.
-    pub max_steps: c_int,
-    /// Default denoising step count configured on the model.
-    pub default_steps: c_int,
-    /// Maximum reference images accepted by one REF2VA request.
-    pub max_ref_images: c_int,
-    /// Maximum reference videos accepted by one REF2VA request.
-    pub max_ref_videos: c_int,
-    /// Maximum standalone reference audios accepted by one REF2VA request.
-    pub max_ref_audios: c_int,
-    /// Maximum total reference files accepted by one REF2VA request.
-    pub max_total_refs: c_int,
-    /// Active checkpoint task variant (EREMITE_VIDEO_VARIANT_*).
-    pub variant: c_int,
-    /// Required guidance scale for CFG-free checkpoints.
-    pub guidance_scale: f64,
-    /// Default video flow-matching shift factor configured on the model.
-    pub default_shift_video: f64,
-    /// Default audio flow-matching shift factor configured on the model.
-    pub default_shift_audio: f64,
-}
-
-impl VideoLimits {
-    /// Returns the active checkpoint task variant.
-    pub fn task_variant(&self) -> VideoVariant {
-        VideoVariant::from_raw(self.variant)
     }
 }
 
