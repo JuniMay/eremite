@@ -14,6 +14,8 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 
 use crate::base::{die_msg, is_shutdown_requested};
 use crate::bytes::ModelBytes;
+use crate::engine::io::io_read;
+pub use crate::engine::safetensors::{TENSOR_MAX_DIMS, Tensor};
 use crate::gpu::{
     Buf, Gpu, gpu_alloc, gpu_commit_residency, gpu_free, gpu_round_up_to_pages, gpu_set_resident,
 };
@@ -23,9 +25,6 @@ use crate::memory::{
     memory_shrink, memory_slot_init, memory_slot_remove, memory_slot_set_role, memory_touch,
 };
 use crate::traits::{PinTarget, WeightGroupBackend, WeightGroupHandle};
-
-/// Maximum number of dimensions stored inside a `Tensor` shape array.
-pub const TENSOR_MAX_DIMS: usize = 5;
 
 /// Vector conversion flag adding a scalar constant before optional exponentiation.
 pub const WEIGHT_ADD: c_int = 1;
@@ -110,30 +109,6 @@ const NVFP4_GROUP_COLS: usize = 16;
 const E8M0_GROUP_COLS: usize = 32;
 /// Positive magnitudes encoded by the low 3 bits of an NVFP4 nibble.
 const NVFP4_MAGNITUDES: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
-
-/// Checkpoint tensor descriptor matching `Tensor` in `src/engine/safetensors.h`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Tensor {
-    /// Open file descriptor containing the tensor bytes.
-    pub fd: c_int,
-    /// Byte offset where the tensor begins inside `fd`.
-    pub off: u64,
-    /// Byte length of the tensor payload.
-    pub size: u64,
-    /// Type tag (`'b'`, `'h'`, `'f'`, `'8'`, `'e'`, `'i'`, `'u'`, `'U'`, `'l'`, or `'?'`).
-    pub dtype: c_int,
-    /// Dimensions ordered from slowest to fastest axis.
-    pub shape: [i64; TENSOR_MAX_DIMS],
-    /// Number of valid dimensions in `shape`.
-    pub ndim: c_int,
-}
-
-#[allow(improper_ctypes)]
-unsafe extern "C" {
-    /// Reads `len` bytes at `off` from `fd` into sector-padded GPU buffer `dst`.
-    fn io_read(fd: c_int, off: u64, len: u64, dst: *mut Buf);
-}
 
 /// Non-zero when a process stop request aborts in-progress weight loads.
 static STOP_ON_QUIT: AtomicI32 = AtomicI32::new(0);

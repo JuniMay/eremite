@@ -266,73 +266,9 @@ pub enum ExpertPlace {
     BeingReadAhead = 3,
 }
 
-/// Opaque cooperative pass handle owned by the pass scheduler.
-#[repr(C)]
-pub struct Pass {
-    /// Prevents external construction of the opaque handle.
-    _private: [u8; 0],
-}
-
-/// Descriptor for one store field swapped on cooperative pass context switches.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct PassVariable {
-    /// Address of the swapped variable inside the store.
-    pub address: *mut c_void,
-    /// Byte length of the variable at `address`.
-    pub bytes: usize,
-}
-
-/// Wait descriptor handed to the cooperative pass scheduler.
-#[repr(C)]
-#[allow(dead_code)]
-struct PassWait {
-    /// Non-blocking predicate returning non-zero when the wait is over.
-    ready: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
-    /// Blocking wait called outside the pass until the condition holds.
-    block: Option<unsafe extern "C" fn(*mut c_void)>,
-    /// Opaque context pointer passed to the wait callbacks.
-    context: *mut c_void,
-    /// Wait category constant for timing attribution.
-    kind: c_int,
-    /// Optional callback attaching an event notification for background completion.
-    notify: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
-}
-
-/// Sector-aligned direct-I/O piece descriptor matching `src/engine/io.h`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
-struct IoPiece {
-    /// Open file descriptor to read from.
-    fd: c_int,
-    /// Sector-aligned byte offset within `fd`.
-    off: u64,
-    /// Sector-aligned byte length to read.
-    len: u64,
-    /// Required payload bytes within `len` that must arrive before EOF.
-    min_len: u64,
-    /// Destination buffer pointer receiving this piece's bytes.
-    dst: *mut u8,
-}
-
-unsafe extern "C" {
-    /// Splits one byte span into sector-aligned direct-I/O pieces.
-    fn io_split(
-        out: *mut IoPiece,
-        fd: c_int,
-        off: u64,
-        len: u64,
-        dst: *mut u8,
-        at: *mut u32,
-    ) -> c_int;
-    /// Reads one piece from `pieces` at index `i`.
-    fn io_read_piece(pieces: *mut c_void, i: usize);
-    /// Returns the currently executing cooperative pass, or null outside a pass.
-    fn pass_current() -> *mut Pass;
-    /// Yields the active cooperative pass until `wait` is satisfied.
-    fn pass_wait(wait: *const PassWait);
-}
+use crate::engine::io::{IoPiece, io_read_piece, io_split};
+pub use crate::engine::pass::PassVariable;
+use crate::engine::pass::{Pass, PassWait, pass_current, pass_wait};
 
 /// Returns the padded direct-I/O region size holding `len` logical bytes.
 #[inline]
@@ -418,11 +354,11 @@ mod dispatch_ops {
     }
 
     /// Arranges for `event` to be signaled once `group` reaches zero.
-    pub(super) unsafe fn group_notify(group: *mut c_void, event: *mut c_void) {
+    pub(super) unsafe fn group_notify(group: *mut c_void, event: *mut ThreadsEvent) {
         // SAFETY: `group` and `event` remain live until notification fires.
         unsafe {
             let queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
-            dispatch_group_notify_f(group, queue, event, signal_event);
+            dispatch_group_notify_f(group, queue, event.cast::<c_void>(), signal_event);
         }
     }
 
@@ -439,29 +375,14 @@ mod dispatch_ops {
 #[cfg(threads_pthread)]
 mod dispatch_ops {
     use super::*;
-    use crate::platform::threads::ThreadsGroup;
-
-    #[allow(improper_ctypes)]
-    unsafe extern "C" {
-        fn threads_group_new() -> *mut ThreadsGroup;
-        fn threads_group_free(group: *mut ThreadsGroup);
-        fn threads_group_enter(group: *mut ThreadsGroup);
-        fn threads_group_leave(group: *mut ThreadsGroup);
-        fn threads_group_done(group: *mut ThreadsGroup) -> c_int;
-        fn threads_group_wait(group: *mut ThreadsGroup);
-        fn threads_group_notify(group: *mut ThreadsGroup, event: *mut ThreadsEvent);
-        fn threads_async(
-            group: *mut ThreadsGroup,
-            priority: ThreadsPriority,
-            context: *mut c_void,
-            func: extern "C" fn(*mut c_void),
-        );
-    }
+    use crate::platform::threads::{
+        ThreadsGroup, threads_async, threads_group_done, threads_group_enter, threads_group_free,
+        threads_group_leave, threads_group_new, threads_group_notify, threads_group_wait,
+    };
 
     /// Creates a new empty task group.
     pub(super) unsafe fn group_new() -> *mut c_void {
-        // SAFETY: Allocates a pthread task group.
-        unsafe { threads_group_new().cast::<c_void>() }
+        threads_group_new().cast::<c_void>()
     }
 
     /// Releases a finished task group.
@@ -495,9 +416,9 @@ mod dispatch_ops {
     }
 
     /// Arranges for `event` to be signaled once `group` reaches zero.
-    pub(super) unsafe fn group_notify(group: *mut c_void, event: *mut c_void) {
+    pub(super) unsafe fn group_notify(group: *mut c_void, event: *mut ThreadsEvent) {
         // SAFETY: `group` and `event` remain live until notification fires.
-        unsafe { threads_group_notify(group.cast::<ThreadsGroup>(), event.cast::<ThreadsEvent>()) };
+        unsafe { threads_group_notify(group.cast::<ThreadsGroup>(), event) };
     }
 
     /// Dispatches `work(context)` asynchronously on the interactive thread pool.
@@ -2544,7 +2465,7 @@ unsafe extern "C" fn reads_block(context: *mut c_void) {
 }
 
 /// Registers notification on one still-reading expert, or signals `event` if all finished.
-unsafe extern "C" fn reads_notify(context: *mut c_void, event: *mut c_void) {
+unsafe extern "C" fn reads_notify(context: *mut c_void, event: *mut ThreadsEvent) {
     // SAFETY: `context` points to a live `ReadsWait` and `event` to a live `ThreadsEvent`.
     unsafe {
         let w = context.cast::<ReadsWait>();
@@ -2557,7 +2478,7 @@ unsafe extern "C" fn reads_notify(context: *mut c_void, event: *mut c_void) {
                 return;
             }
         }
-        threads_event_signal(event.cast::<ThreadsEvent>());
+        threads_event_signal(event);
     }
 }
 
@@ -5371,7 +5292,7 @@ mod tests {
                 experts: pair.as_ptr(),
                 n: 2,
             };
-            reads_notify((&raw mut rw).cast::<c_void>(), ev.cast::<c_void>());
+            reads_notify((&raw mut rw).cast::<c_void>(), ev);
             assert_eq!(reads_ready((&raw mut rw).cast::<c_void>()), 0);
             assert_eq!(threads_event_take(ev), 0);
             (*(*st).slots.add(s1 as usize)).taken[0].store(1, Ordering::SeqCst);

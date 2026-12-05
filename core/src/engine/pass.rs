@@ -14,16 +14,7 @@ use crate::platform::context::{context_new, context_switch};
 use crate::platform::threads::threads_event_signal;
 use crate::platform::threads::{ThreadsEvent, threads_event_take, threads_event_wait};
 
-/// Opaque background task group passed to wait helpers under the GCD backend.
-#[cfg(not(threads_pthread))]
-#[repr(C)]
-pub struct ThreadsGroup {
-    /// Prevents construction outside C and dispatch APIs.
-    _private: [u8; 0],
-}
-
-/// Background task group re-exported from the pthread pool backend.
-#[cfg(threads_pthread)]
+/// Background task group handle shared across threading backends.
 pub use crate::platform::threads::ThreadsGroup;
 
 /// Wait kind for non-GPU, non-read waits and for passes not currently waiting.
@@ -155,15 +146,7 @@ unsafe extern "C" {
 }
 
 #[cfg(threads_pthread)]
-#[allow(improper_ctypes)]
-unsafe extern "C" {
-    /// Returns non-zero when `group`'s active count is zero.
-    fn threads_group_done(group: *mut ThreadsGroup) -> c_int;
-    /// Blocks until `group`'s active count reaches zero.
-    fn threads_group_wait(group: *mut ThreadsGroup);
-    /// Signals `event` once `group`'s active count reaches zero.
-    fn threads_group_notify(group: *mut ThreadsGroup, event: *mut ThreadsEvent);
-}
+use crate::platform::threads::{threads_group_done, threads_group_notify, threads_group_wait};
 
 /// Emits a processor yield hint while polling an unnotified GPU wait.
 #[inline]
@@ -727,19 +710,10 @@ mod tests {
     }
 
     #[cfg(threads_pthread)]
-    #[allow(improper_ctypes)]
-    unsafe extern "C" {
-        fn threads_group_new() -> *mut ThreadsGroup;
-        fn threads_group_free(group: *mut ThreadsGroup);
-        fn threads_group_enter(group: *mut ThreadsGroup);
-        fn threads_group_leave(group: *mut ThreadsGroup);
-        fn threads_async(
-            group: *mut ThreadsGroup,
-            priority: crate::platform::threads::ThreadsPriority,
-            context: *mut c_void,
-            func: extern "C" fn(*mut c_void),
-        );
-    }
+    use crate::platform::threads::{
+        threads_async, threads_group_enter, threads_group_free, threads_group_leave,
+        threads_group_new,
+    };
 
     /// Creates a task group using the active threading backend.
     unsafe fn test_group_new() -> *mut ThreadsGroup {
@@ -749,8 +723,7 @@ mod tests {
             dispatch_group_create().cast::<ThreadsGroup>()
         }
         #[cfg(threads_pthread)]
-        // SAFETY: Allocates a pthread pool group.
-        unsafe {
+        {
             threads_group_new()
         }
     }

@@ -60,11 +60,7 @@ const QOS_CLASS_USER_INITIATED: isize = 25;
 #[cfg(not(threads_pthread))]
 const DISPATCH_TIME_FOREVER: u64 = u64::MAX;
 
-unsafe extern "C" {
-    /// Allocates zeroed C-heap memory or terminates the process on failure.
-    #[link_name = "xmalloc"]
-    fn real_xmalloc(n: usize) -> *mut c_void;
-}
+use crate::base::xmalloc as real_xmalloc;
 
 #[cfg(not(threads_pthread))]
 unsafe extern "C" {
@@ -96,32 +92,11 @@ unsafe extern "C" {
 }
 
 #[cfg(threads_pthread)]
-#[allow(improper_ctypes)]
-unsafe extern "C" {
-    /// Allocates an empty POSIX thread-pool task group.
-    #[link_name = "threads_group_new"]
-    fn real_threads_group_new() -> *mut ThreadsGroup;
-    /// Frees a POSIX thread-pool task group.
-    #[link_name = "threads_group_free"]
-    fn real_threads_group_free(group: *mut ThreadsGroup);
-    /// Increments `group`'s outstanding task count.
-    #[link_name = "threads_group_enter"]
-    fn real_threads_group_enter(group: *mut ThreadsGroup);
-    /// Decrements `group`'s outstanding task count.
-    #[link_name = "threads_group_leave"]
-    fn real_threads_group_leave(group: *mut ThreadsGroup);
-    /// Blocks until `group`'s count drops to zero.
-    #[link_name = "threads_group_wait"]
-    fn real_threads_group_wait(group: *mut ThreadsGroup);
-    /// Enqueues `func(context)` on the priority thread pool.
-    #[link_name = "threads_async"]
-    fn real_threads_async(
-        group: *mut ThreadsGroup,
-        priority: ThreadsPriority,
-        context: *mut c_void,
-        func: extern "C" fn(*mut c_void),
-    );
-}
+use crate::platform::threads::{
+    threads_async as real_threads_async, threads_group_enter as real_threads_group_enter,
+    threads_group_free as real_threads_group_free, threads_group_leave as real_threads_group_leave,
+    threads_group_new as real_threads_group_new, threads_group_wait as real_threads_group_wait,
+};
 
 /// Raw mutable pointer wrapper shared across parallel workers touching disjoint elements.
 struct SyncPtr(*mut c_void);
@@ -405,16 +380,14 @@ pub(super) unsafe fn xmalloc(n: usize) -> *mut c_void {
         // SAFETY: Caller satisfies `xmalloc` preconditions.
         return unsafe { f(n) };
     }
-    // SAFETY: Caller satisfies `xmalloc` preconditions.
-    unsafe { real_xmalloc(n) }
+    real_xmalloc(n)
 }
 
 /// Allocates zeroed C-heap memory directly via the real `xmalloc` without triggering hooks.
 #[cfg(test)]
 #[inline(always)]
 pub(super) unsafe fn raw_xmalloc(n: usize) -> *mut c_void {
-    // SAFETY: Calls process C allocator directly.
-    unsafe { real_xmalloc(n) }
+    real_xmalloc(n)
 }
 
 /// Allocates a required GPU buffer counted in `slot`.
@@ -918,9 +891,8 @@ pub(super) unsafe fn threads_group_new() -> *mut ThreadsGroup {
         unsafe { dispatch_group_create().cast::<ThreadsGroup>() }
     }
     #[cfg(threads_pthread)]
-    // SAFETY: Allocates a pthread pool group.
     {
-        unsafe { real_threads_group_new() }
+        real_threads_group_new()
     }
 }
 

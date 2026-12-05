@@ -16,9 +16,9 @@ use std::ffi::CString;
 
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds, say_msg};
 use crate::engine::matte::{matte_keep_masked, matte_keep_masked_rgba, matte_remove_key};
-use crate::engine::pass::{
-    Pass, PassWait, ThreadsGroup, pass_current, pass_new, pass_wait_background,
-};
+#[cfg(not(threads_pthread))]
+use crate::engine::pass::ThreadsGroup;
+use crate::engine::pass::{Pass, PassWait, pass_current, pass_new, pass_wait_background};
 use crate::engine::resample::image_resize_rgb_lanczos;
 use crate::engine::weights::{WeightGroup, weight_group_slot};
 use crate::gpu::{Buf, Gpu, gpu_free};
@@ -407,20 +407,7 @@ pub(super) unsafe fn run_background_job(context: *mut c_void, func: extern "C" f
     }
     #[cfg(threads_pthread)]
     {
-        #[allow(improper_ctypes)]
-        unsafe extern "C" {
-            /// Creates an empty POSIX thread-pool group.
-            fn threads_group_new() -> *mut ThreadsGroup;
-            /// Submits `func(context)` tracked by `group`.
-            fn threads_async(
-                group: *mut ThreadsGroup,
-                priority: ThreadsPriority,
-                context: *mut c_void,
-                func: extern "C" fn(*mut c_void),
-            );
-            /// Frees `group`.
-            fn threads_group_free(group: *mut ThreadsGroup);
-        }
+        use crate::platform::threads::{threads_async, threads_group_free, threads_group_new};
         // SAFETY: Waits cooperatively until `group` finishes before freeing it or returning.
         unsafe {
             let group = threads_group_new();

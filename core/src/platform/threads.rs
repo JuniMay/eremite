@@ -182,6 +182,14 @@ pub unsafe extern "C" fn threads_event_take(event: *mut ThreadsEvent) -> c_int {
 
 // ---- Optional POSIX thread-pool backend (`EREMITE_THREADS=pthread`) ----
 
+/// Opaque task-group handle used under the Grand Central Dispatch backend.
+#[cfg(not(threads_pthread))]
+#[repr(C)]
+pub struct ThreadsGroup {
+    /// Prevents external construction outside dispatch APIs.
+    _private: [u8; 0],
+}
+
 /// Opaque task-group type exported when the `pthread` backend is active.
 #[cfg(threads_pthread)]
 pub struct ThreadsGroup {
@@ -505,6 +513,13 @@ mod pthread_pool {
         }
     }
 }
+
+#[cfg(threads_pthread)]
+pub use pthread_pool::{
+    threads_apply, threads_async, threads_backend, threads_group_done, threads_group_enter,
+    threads_group_free, threads_group_leave, threads_group_new, threads_group_notify,
+    threads_group_wait,
+};
 
 /// Safe Rust parallel-for helper using GCD on macOS by default.
 pub fn parallel_for<F>(count: usize, priority: ThreadsPriority, body: F)

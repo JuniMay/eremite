@@ -5,7 +5,7 @@
 //! with adaptive 16-bit weight precision.
 
 use core::f64::consts::PI;
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::ptr;
 
 /// Channels in an 8-bit RGB pixel.
@@ -27,10 +27,7 @@ const BILINEAR_SUPPORT: f64 = 1.0;
 /// Height-to-width ratio above which shrinking images resample vertically first.
 const TALL_ASPECT_RATIO: usize = 100;
 
-unsafe extern "C" {
-    /// Allocates zeroed heap memory using the C allocator or terminates the process on failure.
-    fn xmalloc(n: usize) -> *mut c_void;
-}
+use crate::base::xmalloc;
 
 /// Resampling filter kernel selectable for RGB resizing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -343,8 +340,7 @@ pub fn resize_rgb_pillow(
 
 /// Copies `data` into a C-heap buffer allocated with `xmalloc` so C callers can call `free`.
 fn into_c_buffer(data: &[u8]) -> *mut u8 {
-    // SAFETY: `xmalloc` returns a valid zeroed C-heap allocation of at least 1 byte or aborts.
-    let raw = unsafe { xmalloc(data.len()).cast::<u8>() };
+    let raw = xmalloc(data.len()).cast::<u8>();
     if !data.is_empty() {
         // SAFETY: `raw` is freshly allocated for `data.len()` bytes and disjoint from `data`.
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), raw, data.len()) };
@@ -496,6 +492,7 @@ pub unsafe extern "C" fn image_resize_rgb_torchvision(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::ffi::c_void;
 
     /// Width of the mixed-color reference input image.
     const MIXED_W: usize = 7;

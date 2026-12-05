@@ -18,11 +18,7 @@ use crate::gpu::{
 use crate::memory::MemorySlot;
 
 use super::state_growth::StateGrowthPolicy;
-
-unsafe extern "C" {
-    /// Allocates zeroed heap memory using the C allocator or terminates the process on failure.
-    fn xmalloc(n: usize) -> *mut c_void;
-}
+use crate::base::xmalloc;
 
 /// Backend hook allocating a buffer of `bytes`, returning an empty `Buf` on refusal.
 pub type KvPageAllocFn = unsafe extern "C" fn(*mut c_void, *mut MemorySlot, usize) -> Buf;

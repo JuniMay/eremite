@@ -410,23 +410,9 @@ unsafe fn run_lanes(lanes: &mut [Lane]) {
 /// Every `Lane` in `lanes` must reference valid rows and spans that remain alive until return.
 #[cfg(threads_pthread)]
 unsafe fn run_lanes(lanes: &mut [Lane]) {
-    use crate::platform::threads::ThreadsGroup;
-    #[allow(improper_ctypes)]
-    unsafe extern "C" {
-        /// Creates an empty POSIX thread-pool group.
-        fn threads_group_new() -> *mut ThreadsGroup;
-        /// Submits `func(context)` tracked by `group`.
-        fn threads_async(
-            group: *mut ThreadsGroup,
-            priority: ThreadsPriority,
-            context: *mut c_void,
-            func: extern "C" fn(*mut c_void),
-        );
-        /// Waits until all tasks in `group` finish.
-        fn threads_group_wait(group: *mut ThreadsGroup);
-        /// Frees `group`.
-        fn threads_group_free(group: *mut ThreadsGroup);
-    }
+    use crate::platform::threads::{
+        threads_async, threads_group_free, threads_group_new, threads_group_wait,
+    };
     // SAFETY: Submits all lanes to `group` and blocks until completion before freeing or returning.
     unsafe {
         let group = threads_group_new();

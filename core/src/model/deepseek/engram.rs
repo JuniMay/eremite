@@ -62,9 +62,9 @@ struct UNormalizer2 {
     _private: [u8; 0],
 }
 
+use crate::base::xmalloc;
+
 unsafe extern "C" {
-    /// Allocates zeroed C-heap memory or terminates the process on failure.
-    fn xmalloc(n: usize) -> *mut c_void;
     /// Returns the singleton ICU NFKC normalizer instance.
     fn unorm2_getNFKCInstance(status: *mut i32) -> *const UNormalizer2;
     /// Returns the singleton ICU NFD normalizer instance.

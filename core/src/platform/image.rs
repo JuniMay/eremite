@@ -73,12 +73,12 @@ struct CgRect {
     height: f64,
 }
 
+use crate::base::xmalloc;
+
 unsafe extern "C" {
     static kCGColorSpaceSRGB: *const c_void;
     static kCGImagePropertyPixelWidth: *const c_void;
     static kCGImagePropertyPixelHeight: *const c_void;
-
-    fn xmalloc(n: usize) -> *mut c_void;
 
     fn eremite_jpeg_decode_rgb(
         bytes: *const c_void,
