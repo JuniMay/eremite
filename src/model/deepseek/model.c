@@ -2756,6 +2756,36 @@ static void routed_rows(GpuCommandBuffer *c, const Batch *b, int l, int ahead,
   double t0 = now();
   int reading = hold_experts(
       l, need, nn);  // this layer's reads first, then the predicted ones
+  int early_done = 0;
+  double te = 0;
+  if (may_split && !reading && l < LAYERS - 1) {
+    int ready_all = 1;
+    for (int i = 0; i < nn; i++)
+      if (!expert_store_is_ready(experts_store, l, need[i])) {
+        ready_all = 0;
+        break;
+      }
+    if (ready_all) {
+      // All experts for layer l are already resident and ready: submit them
+      // before read-ahead bookkeeping so the GPU stays busy while the CPU
+      // handles stale prefetches, near misses, and upcoming reads. The next
+      // layer's front commits only after routed_rows returns, so GL and PR
+      // stay valid throughout.
+      double ts_enc = now();
+      *c = gpu_begin(gpu);
+      if (m == 1) {
+        encode_experts(c, l, 0, rt, rw + 8, mf_off(b), hs_off(b));
+      } else {
+        size_t eo = (size_t)l * ETAB_STRIDE;
+        int ng = build_expert_groups(c, l, eo, m, TOPK, rt, rw, NULL, 0);
+        experts_go_grouped(c, l, eo, ng, TOPK);
+        experts_sum_m(c, m, mf_off(b), hs_off(b), TOPK, &MF, &HS);
+      }
+      model_commit(c);
+      te = now() - ts_enc;
+      early_done = 1;
+    }
+  }
   // The routing is known: this layer's read-aheads that it did not select and
   // that no reader has started give the SSD back to the next layers'.
   expert_store_cancel_read_aheads(experts_store, l, need, nn);
@@ -2770,6 +2800,11 @@ static void routed_rows(GpuCommandBuffer *c, const Batch *b, int l, int ahead,
     read_ahead(l, m, (const int *)PR.ptr);
   else
     read_ahead_rows(m, l, (const int *)PR.ptr, ahead, inflight);
+  if (early_done) {
+    double t1 = now();
+    phase_s[3] += (t1 - t0) - te, phase_s[4] -= (t1 - t0) - te;
+    return;
+  }
   for (int i = 0; i < nn; i++)
     nready += ready[need[i]] = expert_store_is_ready(experts_store, l, need[i]);
   int split = may_split && nready > 0 && nready < nn;
@@ -3346,7 +3381,7 @@ static void step_rows(GpuCommandBuffer *c, const int *tokens, int m, int pos) {
       head_out(c, m, &logits);
       if (opt.draft && !verifying) draft_encode_step(c, m, pos);
     }
-    model_commit(c);
+    if (c->buffer) model_commit(c);
     if (l == 0 || l == 13) {  // the next front reads the table's rows
       double tw = now();
       pass_wait_group(rr.read[l == 13]);

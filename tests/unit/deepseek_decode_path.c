@@ -16,6 +16,7 @@
 static size_t fixture_live_bytes;
 static uint64_t fixture_cmd_seq, fixture_sig_seq;
 static int fixture_commits, fixture_age_calls, fixture_commits_at_age;
+static int fixture_commits_at_cancel, fixture_is_ready_val = 1;
 static int fixture_slot_count, fixture_mapped_count, fixture_layers_reachable;
 static int fixture_reachable_calls;
 static int fixture_kernel_hits[16];
@@ -223,6 +224,7 @@ static void fixture_release_layer(ExpertStore *st, int layer) {
 static void fixture_cancel_read_aheads(ExpertStore *st, int layer,
                                        const int *keep, int n) {
   (void)st, (void)layer, (void)keep, (void)n;
+  fixture_commits_at_cancel = fixture_commits;
 }
 
 static void fixture_unprotect_read_aheads(ExpertStore *st, int layer) {
@@ -241,7 +243,7 @@ static void fixture_read_ahead(ExpertStore *st, int layer, const int *e, int n,
 
 static int fixture_is_ready(ExpertStore *st, int layer, int e) {
   (void)st, (void)layer, (void)e;
-  return 1;
+  return fixture_is_ready_val;
 }
 
 static void fixture_wait_for_reads(ExpertStore *st, int layer, const int *e,
@@ -675,6 +677,43 @@ int main(void) {
   check(fixture_kernel_hits[K_mvm_fp8] == 1 &&
             fixture_kernel_hits[K_hc_post] == 1,
         "m=3 FP8 wo_b falls back to separate mvm_fp8 and hc_post");
+
+  // When every selected expert of a non-final layer is ready, routed_rows
+  // commits its GPU work before read-ahead cancellation and prefetching.
+  memset(RT.ptr, 0, FEW * 16 * sizeof(int));
+  for (int k = 0; k < TOPK; k++) ((int *)RT.ptr)[k] = k;
+  fixture_commits = 0;
+  fixture_commits_at_cancel = -1;
+  fixture_is_ready_val = 1;
+  cmd = (GpuCommandBuffer){0};
+  routed_rows(&cmd, &(Batch){1, 0, 0}, 0, AHEAD, INFLIGHT, 0, 1);
+  check(fixture_commits == 1 && fixture_commits_at_cancel == 1 &&
+            cmd.buffer == NULL,
+        "ready non-final layer commits routed experts before prefetch work");
+  held_release();
+
+  fixture_commits = 0;
+  fixture_commits_at_cancel = -1;
+  fixture_is_ready_val = 1;
+  cmd = (GpuCommandBuffer){0};
+  routed_rows(&cmd, &(Batch){1, 0, 0}, LAYERS - 1, AHEAD, INFLIGHT, 0, 1);
+  check(fixture_commits == 0 && fixture_commits_at_cancel == 0 &&
+            cmd.buffer != NULL,
+        "final layer leaves command buffer open for head and draft kernels");
+  model_commit(&cmd);
+  held_release();
+
+  fixture_commits = 0;
+  fixture_commits_at_cancel = -1;
+  fixture_is_ready_val = 0;
+  cmd = (GpuCommandBuffer){0};
+  routed_rows(&cmd, &(Batch){1, 0, 0}, 0, AHEAD, INFLIGHT, 0, 1);
+  check(fixture_commits == 0 && fixture_commits_at_cancel == 0 &&
+            cmd.buffer != NULL,
+        "unready layer cancels stale read-aheads before waiting for reads");
+  model_commit(&cmd);
+  held_release();
+  fixture_is_ready_val = 1;
 
   cleanup_fixture();
   check(fixture_live_bytes == 0, "all fixture allocations are released");
