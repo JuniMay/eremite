@@ -34,6 +34,12 @@ const MAX_SECONDS: f64 = 1e6;
 /// and up to 15 more rows. A model's lookup gives up to this many unless its
 /// entry says otherwise.
 const MOST_LOOKUP_PROPOSALS: i32 = 15;
+/// The most draft-head proposals per pass that DeepSeek V4.1 supports.
+const MAX_DEEPSEEK_DRAFTS: usize = 5;
+/// The most draft-head proposals per pass that Inkling-2-Mini supports.
+const MAX_INKLING2_DRAFTS: usize = 7;
+/// The most draft-head proposals per pass that Nemotron-3.5-Transcribe supports.
+const MAX_NEMOTRON_DRAFTS: usize = 8;
 /// Default context capacity in tokens for Nemotron-3.5-Transcribe when `ctx`
 /// is omitted (matches the checkpoint's trained context size, fitting 1-hour
 /// recordings plus transcripts).
@@ -140,6 +146,19 @@ pub fn list_model_keys(family: engine::Architecture) -> Vec<&'static str> {
             .collect(),
     };
     COMMON_MODEL_KEYS.iter().copied().chain(own).collect()
+}
+
+/// Returns the most draft-head proposals per pass supported by `family`, or 0
+/// when the family has no draft head.
+pub fn max_drafts_for_family(family: engine::Architecture) -> usize {
+    match family {
+        engine::Architecture::DeepSeek => MAX_DEEPSEEK_DRAFTS,
+        engine::Architecture::Inkling2 => MAX_INKLING2_DRAFTS,
+        engine::Architecture::NemotronTranscribe => MAX_NEMOTRON_DRAFTS,
+        engine::Architecture::D1
+        | engine::Architecture::MinimaxH3Image
+        | engine::Architecture::MinimaxH3Video => 0,
+    }
 }
 
 impl ModelConfig {
@@ -1833,5 +1852,25 @@ mod tests {
         ] {
             assert!(fit(bad).is_err());
         }
+    }
+
+    /// Each model family reports its supported draft-head proposal ceiling.
+    #[test]
+    fn family_max_drafts_matches_model_limits() {
+        assert_eq!(max_drafts_for_family(engine::Architecture::DeepSeek), 5);
+        assert_eq!(max_drafts_for_family(engine::Architecture::Inkling2), 7);
+        assert_eq!(
+            max_drafts_for_family(engine::Architecture::NemotronTranscribe),
+            8
+        );
+        assert_eq!(max_drafts_for_family(engine::Architecture::D1), 0);
+        assert_eq!(
+            max_drafts_for_family(engine::Architecture::MinimaxH3Image),
+            0
+        );
+        assert_eq!(
+            max_drafts_for_family(engine::Architecture::MinimaxH3Video),
+            0
+        );
     }
 }

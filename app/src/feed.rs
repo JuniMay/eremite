@@ -57,6 +57,9 @@ pub struct ServedModel {
     pub folder: String,
     /// The keys that the model's entry takes.
     pub settings: Vec<String>,
+    /// The most draft-head proposals per pass that the model supports, or 0
+    /// when unreported or without a draft head.
+    pub max_drafts: usize,
     /// What the model does now.
     pub status: ModelStatus,
 }
@@ -395,6 +398,7 @@ mod tests {
             "models": [
                 {"id": "first", "kind": "chat", "folder": "/m/first",
                     "settings": ["model", "id", "draft"],
+                    "max_drafts": 5,
                     "status": {"loaded": true, "phase": "decode",
                     "requests": [{"request": 12, "status": "decoding"},
                                  {"request": 14, "status": "waiting"}]}},
@@ -409,6 +413,8 @@ mod tests {
         assert_eq!(status.models.len(), 2);
         assert_eq!(status.models[0].folder, "/m/first");
         assert_eq!(status.models[0].settings, ["model", "id", "draft"]);
+        assert_eq!(status.models[0].max_drafts, 5);
+        assert_eq!(status.models[1].max_drafts, 0);
         assert_eq!(status.models[1].kind, Kind::Image);
         assert!(Kind::Image.makes_jobs() && !Kind::Chat.makes_jobs());
         assert!(status.models[0].status.loaded);

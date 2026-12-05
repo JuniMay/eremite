@@ -395,9 +395,9 @@ A served model's settings show under its heading, in up to five groups:
   `docs/server.md`); and the seconds idle after which it unloads, 0 for
   never;
 - Context and decoding: its context in tokens; the most draft proposals per
-  pass; the context-copy proposals per pass, or off; the tokens that an
-  approximate prefill replays, or off; and whether its state is approximate
-  in FP8, from a switch;
+  pass, from a dropdown capped at the model's supported limit; the context-copy
+  proposals per pass, or off; the tokens that an approximate prefill replays,
+  or off; and whether its state is approximate in FP8, from a switch;
 - Images and videos: its text and vision encoder, its diffusion transformer,
   its decoder and its audio decoder, from the catalog's files on disk; the
   size of an image whose size is auto; its denoising steps; its video and
@@ -410,9 +410,12 @@ the server does not serve it, those that every model takes and those that
 its entry gives. When the server begins or stops serving the chosen model,
 its rows follow, unless a field is being edited. A setting saves into the
 model's entry only while the entry at that place names the same folder;
-else the page says that the file no longer lists it there. The page takes up
-to 15 draft proposals; a model whose draft head makes fewer refuses more
-when the server starts.
+else the page says that the file no longer lists it there. The draft dropdown
+runs from `0 (off)` to the model's `max_drafts` from `/v1/status` (falling back
+to the family limit when the server is stopped: 5 for DeepSeek, 7 for
+Inkling-2-Mini, 8 for Nemotron-3.5-Transcribe, or 15 when unknown); choosing
+`0 (off)` removes `draft` from the entry, and an existing out-of-range or
+invalid file value stays shown until replaced.
 
 The Tools page holds the tools that the server gives a client's agent, each
 in its groups. Web search is the first:

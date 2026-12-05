@@ -83,6 +83,8 @@ struct Served {
     folder: String,
     /// The keys that the model's entry takes.
     setting_keys: Vec<&'static str>,
+    /// The most draft-head proposals per pass that the model family supports.
+    max_drafts: usize,
 }
 
 /// A model family's format, with a served model's defaults.
@@ -497,6 +499,7 @@ async fn report_server_status(State(shared): App) -> Response {
             object["kind"] = find_model_kind(&model.format).name().into();
             object["folder"] = model.folder.clone().into();
             object["settings"] = model.setting_keys.clone().into();
+            object["max_drafts"] = model.max_drafts.into();
             object["status"] = worker::build_model_status_json(index);
             object
         })
@@ -1917,6 +1920,7 @@ fn main() {
             format,
             folder: settings.options.model.clone(),
             setting_keys: config::list_model_keys(*family),
+            max_drafts: config::max_drafts_for_family(*family),
         });
     }
     // The ranking model's prompts take its checkpoint and its tokenizer.

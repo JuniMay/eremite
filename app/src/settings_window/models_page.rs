@@ -116,11 +116,7 @@ pub(super) static MODEL_SETTINGS: [SettingSpec; 24] = [
         label: "Draft proposals per pass, at most",
         unit: "",
         default: "0",
-        kind: SettingKind::Number {
-            least: 0.0,
-            most: MOST_PROPOSALS,
-            whole: true,
-        },
+        kind: SettingKind::DraftLimit,
     },
     SettingSpec {
         group: "Context and decoding",
@@ -443,6 +439,33 @@ pub(super) fn resolve_model_default(
     }
 }
 
+/// Maximum draft-head proposals per pass for DeepSeek V4.1 checkpoints.
+const MAX_DEEPSEEK_DRAFTS: usize = 5;
+/// Maximum draft-head proposals per pass for Inkling-2-Mini checkpoints.
+const MAX_INKLING2_DRAFTS: usize = 7;
+/// Maximum draft-head proposals per pass for Nemotron-3.5-Transcribe checkpoints.
+const MAX_NEMOTRON_DRAFTS: usize = 8;
+
+/// Returns the maximum draft-head proposals per pass for the model at `folder`,
+/// preferring live server metadata and falling back to family naming when the
+/// server is not serving it.
+pub(super) fn resolve_model_max_drafts(folder: &str, served: Option<&ServedModel>) -> usize {
+    if let Some(limit) = served.map(|model| model.max_drafts).filter(|&n| n > 0) {
+        return limit;
+    }
+    let lower = folder.to_ascii_lowercase();
+    if served.is_some_and(|model| model.kind == Kind::Transcription) || lower.contains("nemotron") {
+        return MAX_NEMOTRON_DRAFTS;
+    }
+    if lower.contains("inkling") {
+        return MAX_INKLING2_DRAFTS;
+    }
+    if lower.contains("deepseek") {
+        return MAX_DEEPSEEK_DRAFTS;
+    }
+    MOST_PROPOSALS as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,5 +592,40 @@ mod tests {
             resolve_model_default(find("ctx"), d1_dir.to_str().unwrap(), &empty, &empty, None);
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(d1_ctx, "128000");
+    }
+
+    /// Draft ceilings come from live server metadata first, else the model's
+    /// family folder name, and fall back to the verify-pass ceiling.
+    #[test]
+    fn model_max_drafts_prefers_server_then_family_name() {
+        let served = ServedModel {
+            max_drafts: 6,
+            ..ServedModel::default()
+        };
+        assert_eq!(resolve_model_max_drafts("/m/deepseek", Some(&served)), 6);
+        assert_eq!(
+            resolve_model_max_drafts("/m/DeepSeek-V4.1-Flash", None),
+            MAX_DEEPSEEK_DRAFTS
+        );
+        assert_eq!(
+            resolve_model_max_drafts("/m/Inkling-2-Mini", None),
+            MAX_INKLING2_DRAFTS
+        );
+        assert_eq!(
+            resolve_model_max_drafts("/m/Nemotron-3.5-Transcribe", None),
+            MAX_NEMOTRON_DRAFTS
+        );
+        let audio = ServedModel {
+            kind: Kind::Transcription,
+            ..ServedModel::default()
+        };
+        assert_eq!(
+            resolve_model_max_drafts("/m/custom-asr", Some(&audio)),
+            MAX_NEMOTRON_DRAFTS
+        );
+        assert_eq!(
+            resolve_model_max_drafts("/m/unknown-model", None),
+            MOST_PROPOSALS as usize
+        );
     }
 }
