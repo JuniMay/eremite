@@ -44,6 +44,12 @@ typedef struct {
   uint64_t number;
   // Whether it was begun in the queue, rather than detached.
   int in_queue;
+  // Whether its compute encoder allows overlapping dispatches.
+  int concurrent;
+  // Nesting depth of active parallel dispatch groups.
+  int parallel_depth;
+  // Whether a prior dispatch needs a buffer barrier before the next one.
+  int needs_barrier;
 } GpuCommandBuffer;
 
 // An event: a counter on the GPU. Command buffers raise it as they run, and the
@@ -136,6 +142,26 @@ GpuCommandBuffer gpu_begin(Gpu *gpu);
 // joins the end of the queue when it is committed. So it runs after every
 // command buffer committed before it, even one begun after it.
 GpuCommandBuffer gpu_begin_detached(Gpu *gpu);
+
+// Begins a command buffer at the end of the queue with a concurrent compute
+// encoder. Dispatches stay ordered unless wrapped in a parallel group.
+GpuCommandBuffer gpu_begin_concurrent(Gpu *gpu);
+
+// Begins a detached command buffer with a concurrent compute encoder.
+// Dispatches stay ordered unless wrapped in a parallel group.
+GpuCommandBuffer gpu_begin_detached_concurrent(Gpu *gpu);
+
+// Orders prior dispatches' buffer writes before later dispatches' reads,
+// writes, and indirect grid arguments. No-op on a serial encoder.
+void gpu_barrier(GpuCommandBuffer *c);
+
+// Starts a group of independent dispatches that may overlap on a concurrent
+// encoder. Synchronizes against prior dispatches on entry to an outer group.
+void gpu_parallel_begin(GpuCommandBuffer *c);
+
+// Ends a parallel dispatch group. Subsequent dispatches wait for the group's
+// buffer writes before running.
+void gpu_parallel_end(GpuCommandBuffer *c);
 
 // Ends the encoding and commits the command buffer. Ends the program if it was
 // committed before.
