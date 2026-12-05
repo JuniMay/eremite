@@ -648,6 +648,34 @@ int main(void) {
   check(fixture_kernel_hits[K_copy_rows] == 4,
         "odd-position ratio-2 attend_rows stages prior row for compression");
 
+  // Small-batch FP8 wo_b outputs fuse hc_post up to MV_HC_POST_MAX_M rows.
+  K_hc_post = 10;
+  K_mvm_fp8 = 11;
+  K_mv_fp8_hc_post = 12;
+  K_mvm_fp8_hc_post = 13;
+  L[0].wo_b.s = fixture_dummy_buf;
+
+  memset(fixture_kernel_hits, 0, sizeof fixture_kernel_hits);
+  linear_hc_post(&cmd, &L[0].wo_b, 1, &OA, 0, OGROUPS * ORANK, &MA, &HS, 0,
+                 &H1);
+  check(fixture_kernel_hits[K_mv_fp8_hc_post] == 1 &&
+            fixture_kernel_hits[K_hc_post] == 0,
+        "m=1 FP8 wo_b uses fused mv_fp8_hc_post");
+
+  memset(fixture_kernel_hits, 0, sizeof fixture_kernel_hits);
+  linear_hc_post(&cmd, &L[0].wo_b, 2, &OA, 0, OGROUPS * ORANK, &MA, &HS, 0,
+                 &H1);
+  check(fixture_kernel_hits[K_mvm_fp8_hc_post] == 1 &&
+            fixture_kernel_hits[K_hc_post] == 0,
+        "m=2 FP8 wo_b uses fused mvm_fp8_hc_post");
+
+  memset(fixture_kernel_hits, 0, sizeof fixture_kernel_hits);
+  linear_hc_post(&cmd, &L[0].wo_b, 3, &OA, 0, OGROUPS * ORANK, &MA, &HS, 0,
+                 &H1);
+  check(fixture_kernel_hits[K_mvm_fp8] == 1 &&
+            fixture_kernel_hits[K_hc_post] == 1,
+        "m=3 FP8 wo_b falls back to separate mvm_fp8 and hc_post");
+
   cleanup_fixture();
   check(fixture_live_bytes == 0, "all fixture allocations are released");
   return failures != 0;

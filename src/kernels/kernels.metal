@@ -651,6 +651,120 @@ MV_KERNELS(mvm_fp8)
 MV_KERNELS(mvm_fp8_8)
 MV_KERNELS(mvm_bf16)
 
+// Expands one DIM-wide projection value into four hyper-connection residual streams.
+inline void hc_post_write(float v0, uint d, device const float *mix,
+                          device const bfloat *res, device bfloat *out) {
+  float r0 = res[d];
+  float r1 = res[5120u + d];
+  float r2 = res[10240u + d];
+  float r3 = res[15360u + d];
+  for (uint k = 0; k < 4u; k++) {
+    float v = mix[4u + k] * v0;
+    v += mix[8u + k] * r0;
+    v += mix[12u + k] * r1;
+    v += mix[16u + k] * r2;
+    v += mix[20u + k] * r3;
+    out[k * 5120u + d] = bfloat(bf(v));
+  }
+}
+
+// Single-row FP8 matrix-vector product with fused hyper-connection stream expansion.
+kernel void mv_fp8_hc_post(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
+                           device const float *x [[buffer(2)]], device const float *mix [[buffer(3)]],
+                           constant MV &p [[buffer(4)]], device const bfloat *res [[buffer(5)]],
+                           device bfloat *out [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float4 part[8];
+  uint row = (tg * (8u / p.split) + sg / p.split) * 4u, chunks = p.k / 16u;
+  float4 acc = 0;
+  if (row < p.n) {
+    device const uint4 *wr = (device const uint4 *)(w + (ulong)row * p.k);
+    device const uchar *sr = s + (row / 32u) * (p.k / 32u);
+    device const float4 *xr = (device const float4 *)x;
+    for (uint c = (sg % p.split) * 32u + lane; c < chunks; c += 32u * p.split) {
+      uint4 q[4];
+      for (uint r = 0; r < 4u; r++) q[r] = wr[r * chunks + c];
+      float sc = e8m0(sr[c / 2u]) * 256.0f;
+      float4 x0 = xr[4u * c], x1 = xr[4u * c + 1u], x2 = xr[4u * c + 2u], x3 = xr[4u * c + 3u];
+      for (uint r = 0; r < 4u; r++) {
+        float4 d = fp8x4(q[r].x) * x0 + fp8x4(q[r].y) * x1 + fp8x4(q[r].z) * x2 + fp8x4(q[r].w) * x3;
+        acc[r] += (d.x + d.y + d.z + d.w) * sc;
+      }
+    }
+  }
+  acc = float4(simd_sum(acc.x), simd_sum(acc.y), simd_sum(acc.z), simd_sum(acc.w));
+  if (p.split > 1u) {
+    if (lane == 0u) part[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg % p.split) return;
+    for (uint i = 1u; i < p.split; i++) acc += part[sg + i];
+  }
+  if (lane < 4u && row < p.n) {
+    float v0 = p.round ? bf(acc[lane]) : acc[lane];
+    hc_post_write(v0, row + lane, mix, res, out);
+  }
+}
+
+// Finishes reduction for one batch row and expands it into four residual streams.
+inline void mvm_emit_hc_post(float4 a, uint j, threadgroup float4 (*part)[8],
+                             device const float *mix, device const bfloat *res,
+                             device bfloat *out, constant MVM &p, uint row,
+                             uint sg, uint lane) {
+  if (p.mv.split > 1u) {
+    for (uint i = 1u; i < p.mv.split; i++) a += part[j][sg + i];
+  }
+  if (lane < 4u && row < p.mv.n) {
+    float v0 = p.mv.round ? bf(a[lane]) : a[lane];
+    hc_post_write(v0, row + lane, mix + (ulong)j * 24u,
+                  res + (ulong)j * 20480u, out + (ulong)j * 20480u);
+  }
+}
+
+// Two-row FP8 matrix-vector product with fused hyper-connection stream expansion.
+kernel void mvm_fp8_hc_post(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
+                            device const float *x [[buffer(2)]], device const float *mix [[buffer(3)]],
+                            constant MVM &p [[buffer(4)]], device const bfloat *res [[buffer(5)]],
+                            device bfloat *out [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float4 part[2][8];
+  uint row = (tg * (8u / p.mv.split) + sg / p.mv.split) * 4u, chunks = p.mv.k / 16u;
+  uint c_start = (sg % p.mv.split) * 32u + lane;
+  uint c_step = 32u * p.mv.split;
+  float4 a0 = 0, a1 = 0;
+  if (row < p.mv.n) {
+    device const uint4 *wr = (device const uint4 *)(w + (ulong)row * p.mv.k);
+    device const uchar *sr = s + (row / 32u) * (p.mv.k / 32u);
+    device const float4 *xr0 = (device const float4 *)x;
+    device const float4 *xr1 = (device const float4 *)(x + p.lda);
+    for (uint c = c_start; c < chunks; c += c_step) {
+      uint4 q[4];
+#pragma unroll
+      for (uint r = 0; r < 4u; r++) q[r] = wr[r * chunks + c];
+      float sc = e8m0(sr[c / 2u]) * 256.0f;
+      float4 x00 = xr0[4u * c], x01 = xr0[4u * c + 1u], x02 = xr0[4u * c + 2u], x03 = xr0[4u * c + 3u];
+      float4 x10 = xr1[4u * c], x11 = xr1[4u * c + 1u], x12 = xr1[4u * c + 2u], x13 = xr1[4u * c + 3u];
+#pragma unroll
+      for (uint r = 0; r < 4u; r++) {
+        float4 w0 = fp8x4(q[r].x), w1v = fp8x4(q[r].y), w2v = fp8x4(q[r].z), w3v = fp8x4(q[r].w);
+        float4 d0 = w0 * x00 + w1v * x01 + w2v * x02 + w3v * x03;
+        a0[r] += (d0.x + d0.y + d0.z + d0.w) * sc;
+        float4 d1 = w0 * x10 + w1v * x11 + w2v * x12 + w3v * x13;
+        a1[r] += (d1.x + d1.y + d1.z + d1.w) * sc;
+      }
+    }
+  }
+  mvm_reduce_row(a0, 0u, part, p.mv.split, sg, lane);
+  mvm_reduce_row(a1, 1u, part, p.mv.split, sg, lane);
+  if (p.mv.split > 1u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg % p.mv.split) return;
+  }
+  mvm_emit_hc_post(a0, 0u, part, mix, res, out, p, row, sg, lane);
+  mvm_emit_hc_post(a1, 1u, part, mix, res, out, p, row, sg, lane);
+}
+
 // ---- routed experts: MXFP4 codes and scales in cache slots ----
 
 // p: an MXFP4 expert's codes (w1, w2, w3 back to back) and scales; or the
