@@ -868,53 +868,17 @@ async fn answer_generation(
     let (from, handlers) = (peer.clone(), shared.clone());
     let queued = tokio::task::spawn_blocking(move || match &handlers.models[index].format {
         Format::DeepSeek(defaults) => {
-            let prepared =
-                deepseek::prepare_request(&body, defaults, handlers.models[index].tokenizer, api)?;
-            let note = match api {
-                Api::ChatCompletions => format!(
-                    "{} messages, {} tools",
-                    prepared.message_count, prepared.tool_count
-                ),
-                Api::Responses => format!(
-                    "Responses API: {} input items, {} tools ({} not supported and left out)",
-                    prepared.message_count, prepared.tool_count, prepared.dropped_tool_count
-                ),
-            };
-            let note = format!(
-                "http {arrival} from {from}: {note}, {}; {}",
-                if prepared.is_streamed {
-                    "streamed"
-                } else {
-                    "one response"
-                },
-                prepared.describe_thinking()
-            );
-            let (cancel, events) = submit_request(prepared.build_worker_request(index, note)?)?;
+            use eremite_server::chat::{ChatFormat, PreparedChatRequest};
+            let prepared = defaults.prepare(&body, handlers.models[index].tokenizer, api)?;
+            let note = chat::format_arrival_note(api, arrival, &from, &prepared);
+            let (cancel, events) = submit_request(prepared.to_worker_request(index, note)?)?;
             Ok::<_, chat::Error>((Prepared::DeepSeek(Box::new(prepared)), cancel, events))
         }
         Format::Inkling2(defaults) => {
-            let prepared =
-                inkling2::prepare_request(&body, defaults, handlers.models[index].tokenizer, api)?;
-            let note = match api {
-                Api::ChatCompletions => format!(
-                    "{} messages, {} tools",
-                    prepared.message_count, prepared.tool_count
-                ),
-                Api::Responses => format!(
-                    "Responses API: {} input items, {} tools ({} not supported and left out)",
-                    prepared.message_count, prepared.tool_count, prepared.dropped_tool_count
-                ),
-            };
-            let note = format!(
-                "http {arrival} from {from}: {note}, {}; {}",
-                if prepared.is_streamed {
-                    "streamed"
-                } else {
-                    "one response"
-                },
-                prepared.describe_thinking()
-            );
-            let (cancel, events) = submit_request(prepared.build_worker_request(index, note)?)?;
+            use eremite_server::chat::{ChatFormat, PreparedChatRequest};
+            let prepared = defaults.prepare(&body, handlers.models[index].tokenizer, api)?;
+            let note = chat::format_arrival_note(api, arrival, &from, &prepared);
+            let (cancel, events) = submit_request(prepared.to_worker_request(index, note)?)?;
             Ok::<_, chat::Error>((Prepared::Inkling2(Box::new(prepared)), cancel, events))
         }
         Format::D1(_) => Err(chat::Error::new_bad_request(format!(
