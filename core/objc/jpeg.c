@@ -1,4 +1,4 @@
-#include "base/error.h"
+#include "shim.h"
 #include <stdio.h>
 #include <jpeglib.h>
 #include <jerror.h>

@@ -1,7 +1,5 @@
-#include "platform/video.h"
-#include "base/clock.h"
-#include "base/error.h"
-#include "base/shutdown.h"
+#include "video.h"
+#include "shim.h"
 #include <AVFoundation/AVFoundation.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreMedia/CoreMedia.h>
