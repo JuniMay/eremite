@@ -15,6 +15,11 @@ name = "eremite"
 path = "src/bin/eremite.rs"
 required-features = ["engine"]
 
+[[test]]
+name = "gpu"
+path = "tests/gpu/main.rs"
+required-features = ["engine"]
+
 [features]
 # Default feature set keeps the crate lightweight (serde only) so the desktop
 # app can read status JSON without linking Metal or media libraries.
