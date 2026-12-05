@@ -34,7 +34,7 @@ const MSG_STREAM_GRID: u32 = 3;
 /// Number of concatenated hidden vectors entering a message controller (`[h, m]`).
 const MSG_CAT_FACTORS: usize = 2;
 
-/// Single-vector matrix-vector parameters matching `src/kernels/kernels.metal`.
+/// Single-vector matrix-vector parameters matching `core/kernels/kernels.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -53,7 +53,7 @@ pub(super) struct MvParam {
     pub split: u32,
 }
 
-/// Small-batch matrix-vector parameters matching `src/kernels/kernels.metal`.
+/// Small-batch matrix-vector parameters matching `core/kernels/kernels.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -68,7 +68,7 @@ pub(super) struct MvmParam {
     pub ldy: u32,
 }
 
-/// Tiled matrix-matrix parameters matching `src/kernels/kernels.metal`.
+/// Tiled matrix-matrix parameters matching `core/kernels/kernels.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -87,7 +87,7 @@ pub(super) struct MmParam {
     pub ldy: u32,
 }
 
-/// Weighted RMSNorm parameters matching `src/kernels/inkling2.metal`.
+/// Weighted RMSNorm parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -100,7 +100,7 @@ pub(super) struct NormParam {
     pub eps: f32,
 }
 
-/// Block Attention Residuals parameters matching `src/kernels/inkling2.metal`.
+/// Block Attention Residuals parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -121,7 +121,7 @@ pub(super) struct AttnResParam {
     pub eps: f32,
 }
 
-/// Three-way Q/K/V message gate parameters matching `src/kernels/inkling2.metal`.
+/// Three-way Q/K/V message gate parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -142,7 +142,7 @@ pub(super) struct Msg3Param {
     pub eps: f32,
 }
 
-/// Single-stream message gate parameters matching `src/kernels/inkling2.metal`.
+/// Single-stream message gate parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -157,7 +157,7 @@ pub(super) struct MsgGateParam {
     pub eps: f32,
 }
 
-/// Short convolution parameters matching `src/kernels/inkling2.metal`.
+/// Short convolution parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -202,7 +202,7 @@ pub(super) struct KvTarget {
     pub ring_rows: u32,
 }
 
-/// Q/K/V/R preparation parameters matching `src/kernels/inkling2.metal`.
+/// Q/K/V/R preparation parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -229,7 +229,7 @@ pub(super) struct QkvrParam {
     pub skip_kv: u32,
 }
 
-/// FlashDecoding attention parameters matching `src/kernels/inkling2.metal`.
+/// FlashDecoding attention parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -258,7 +258,7 @@ pub(super) struct AttendDecodeParam {
     pub v_slice_off: u32,
 }
 
-/// Sliding prefill history staging parameters matching `src/kernels/inkling2.metal`.
+/// Sliding prefill history staging parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -271,7 +271,7 @@ pub(super) struct SlideStageParam {
     pub ring_rows: u32,
 }
 
-/// Sliding prefill Q/K/V/R preparation parameters matching `src/kernels/inkling2.metal`.
+/// Sliding prefill Q/K/V/R preparation parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -288,7 +288,7 @@ pub(super) struct SlidePrepParam {
     pub ring_rows: u32,
 }
 
-/// FlashAttention prefill parameters matching `src/kernels/inkling2.metal`.
+/// FlashAttention prefill parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -311,7 +311,7 @@ pub(super) struct AttendPrefillParam {
     pub v_slice_off: u32,
 }
 
-/// FP8 E4M3 KV dequantization parameters matching `src/kernels/inkling2.metal`.
+/// FP8 E4M3 KV dequantization parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -328,7 +328,7 @@ pub(super) struct Fp8DequantParam {
     pub v_slice_off: u32,
 }
 
-/// Multi-slab FP8 global prefill attention parameters matching `src/kernels/inkling2.metal`.
+/// Multi-slab FP8 global prefill attention parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -349,7 +349,7 @@ pub(super) struct AttendSlabParam {
     pub is_last: u32,
 }
 
-/// Router top-k selection parameters matching `src/kernels/inkling2.metal`.
+/// Router top-k selection parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -364,7 +364,7 @@ pub(super) struct RouteParam {
     pub scale: f32,
 }
 
-/// Single-token fused MoE down/combine/short-conv parameters matching `src/kernels/inkling2.metal`.
+/// Single-token fused MoE down/combine/short-conv parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -379,7 +379,7 @@ pub(super) struct MoeDownM1Param {
     pub ring_rows: u32,
 }
 
-/// Grouped MoE expert matrix parameters matching `src/kernels/inkling2.metal`.
+/// Grouped MoE expert matrix parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -398,7 +398,7 @@ pub(super) struct MoeParam {
     pub up_cap: f32,
 }
 
-/// Indirect GPU MoE tile-grouping parameters matching `src/kernels/inkling2.metal`.
+/// Indirect GPU MoE tile-grouping parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -419,7 +419,7 @@ pub(super) struct MoeGroupIndParam {
     pub gx_gather: u32,
 }
 
-/// Routed MoE pair-combine parameters matching `src/kernels/inkling2.metal`.
+/// Routed MoE pair-combine parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -432,7 +432,7 @@ pub(super) struct MoeCombineParam {
     pub topk: u32,
 }
 
-/// Fused unembedding and logit softcap parameters matching `src/kernels/inkling2.metal`.
+/// Fused unembedding and logit softcap parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -451,7 +451,7 @@ pub(super) struct UnembedParam {
     pub inv_cap: f32,
 }
 
-/// Standalone logit softcap parameters matching `src/kernels/inkling2.metal`.
+/// Standalone logit softcap parameters matching `core/kernels/inkling2.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
