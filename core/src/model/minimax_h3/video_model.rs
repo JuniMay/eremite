@@ -412,7 +412,6 @@ fn round_patch_px(value: f64) -> c_int {
 ///
 /// # Safety
 /// `out_w` and `out_h` must be valid writable pointers; `height` must be non-zero.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_adapt_canvas(
     width: c_int,
     height: c_int,
@@ -441,7 +440,6 @@ pub unsafe extern "C" fn minimax_h3_video_adapt_canvas(
 ///
 /// # Safety
 /// Nullable `out_w` and `out_h` must be writable when non-null; `src_h` must be non-zero.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_plan_ref_size(
     src_w: c_int,
     src_h: c_int,
@@ -468,7 +466,6 @@ pub unsafe extern "C" fn minimax_h3_video_plan_ref_size(
 
 /// Computes retained host memory bytes for one decoded REF2VA reference video from its allocated
 /// RGB frame capacity, Qwen3-VL frame count, resized dimensions, and paired stereo audio samples.
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_video_retained_ref_bytes(
     rgb_frame_cap: c_int,
     qwen_frames: c_int,
@@ -529,7 +526,6 @@ fn ref_decode_peak_bytes(
 /// Nullable `slot` must point to a live `MemorySlot` with valid account and `Memory` when
 /// non-null. Nullable output pointers must be writable when non-null.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_reserve_ref_decode(
     slot: *mut MemorySlot,
     src_w: c_int,
@@ -623,7 +619,6 @@ pub unsafe extern "C" fn minimax_h3_video_reserve_ref_decode(
 /// # Safety
 /// Nullable `out_w` and `out_h` must be writable when non-null. When `error` is non-null and
 /// `error_cap > 0`, `error` must be writable for `error_cap` bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_plan_canvas(
     width: c_int,
     height: c_int,
@@ -691,7 +686,6 @@ pub unsafe extern "C" fn minimax_h3_video_plan_canvas(
 /// # Safety
 /// Nullable output pointers must be writable when non-null. When `error` is non-null and
 /// `error_cap > 0`, `error` must be writable for `error_cap` bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_plan_frames(
     seconds: c_int,
     frames: c_int,
@@ -750,7 +744,6 @@ pub unsafe extern "C" fn minimax_h3_video_plan_frames(
 
 /// Computes full-residence and staged peak GPU memory bytes for a video request given weight
 /// sizes, stage workspaces, and on-demand encoder flags.
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_video_plan_request_memory(
     weights: MinimaxH3VideoWeightBytes,
     stages: MinimaxH3VideoStageBytes,
@@ -796,7 +789,6 @@ pub extern "C" fn minimax_h3_video_plan_request_memory(
 /// writable when non-null. When `error` is non-null and `error_cap > 0`, `error` must be writable
 /// for `error_cap` bytes.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_admit_request(
     account: *mut MemoryAccount,
     prefer_full: c_int,
@@ -2910,7 +2902,6 @@ static MINIMAX_H3_VIDEO_TYPES: ModelTypeList = ModelTypeList([
 
 /// `ModelOps` table registering MiniMax-H3 Video with the engine.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static minimax_h3_video_ops: ModelOps = ModelOps {
     family: c"MiniMax-H3-Video".as_ptr(),
     model_types: (&raw const MINIMAX_H3_VIDEO_TYPES).cast::<*const c_char>(),

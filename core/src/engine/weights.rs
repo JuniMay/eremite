@@ -889,7 +889,6 @@ unsafe fn load_group_inner(group: *mut WeightGroup, mark_resident: bool) -> (boo
 /// # Safety
 /// `account` must point to a live `MemoryAccount`; `gpu` must be valid when allocating buffers;
 /// `name` must remain valid for the lifetime of the group (or be null).
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_new(
     gpu: *mut Gpu,
     account: *mut MemoryAccount,
@@ -925,7 +924,6 @@ pub unsafe extern "C" fn weight_group_new(
 ///
 /// # Safety
 /// `backbone` must point to a live `WeightGroup`; `name` must remain valid for the group's life.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_new_dependent(
     backbone: *mut WeightGroup,
     name: *const c_char,
@@ -960,7 +958,6 @@ pub unsafe extern "C" fn weight_group_new_dependent(
 ///
 /// # Safety
 /// `group` must point to a live `WeightGroup`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_slot(group: *mut WeightGroup) -> *mut MemorySlot {
     // SAFETY: Caller supplies a live `WeightGroup`.
     unsafe { &raw mut (*group).slot }
@@ -970,7 +967,6 @@ pub unsafe extern "C" fn weight_group_slot(group: *mut WeightGroup) -> *mut Memo
 ///
 /// # Safety
 /// `group` must be null or point to a live `WeightGroup`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_required_bytes(group: *const WeightGroup) -> u64 {
     if group.is_null() {
         return 0;
@@ -983,7 +979,6 @@ pub unsafe extern "C" fn weight_group_required_bytes(group: *const WeightGroup) 
 ///
 /// # Safety
 /// `group` must be null or point to a live `WeightGroup`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_resident_bytes(group: *const WeightGroup) -> u64 {
     if group.is_null() {
         return 0;
@@ -1003,7 +998,6 @@ pub unsafe extern "C" fn weight_group_resident_bytes(group: *const WeightGroup) 
 /// # Safety
 /// `group` and `target` must be live (and `target` must stay at a stable address until removed
 /// or freed). When `parameter_bytes > 0`, `parameters` must point to `parameter_bytes` bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_add_generated(
     group: *mut WeightGroup,
     target: *mut Buf,
@@ -1031,7 +1025,6 @@ pub unsafe extern "C" fn weight_group_add_generated(
 ///
 /// # Safety
 /// `group`, `target`, and `source` must remain at valid stable addresses until removed or freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_add_alias(
     group: *mut WeightGroup,
     target: *mut Buf,
@@ -1053,7 +1046,6 @@ pub unsafe extern "C" fn weight_group_add_alias(
 ///
 /// # Safety
 /// `group` and `target` must remain at live stable addresses until removed or freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_add_tensor(
     group: *mut WeightGroup,
     target: *mut Buf,
@@ -1082,7 +1074,6 @@ pub unsafe extern "C" fn weight_group_add_tensor(
 /// When dimensions and sizes are valid, `out` must hold `rows * cols` writable bytes,
 /// `fixed` must hold `fixed_bytes` readable bytes, and when `exception_count > 0`,
 /// `exceptions` must hold `exception_count` readable `u32` words.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_decode_compressed_scales(
     out: *mut u8,
     fixed: *const u8,
@@ -1146,7 +1137,6 @@ pub unsafe extern "C" fn weight_group_decode_compressed_scales(
 ///
 /// # Safety
 /// `group` and `target` must remain at live stable addresses until removed or freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_add_compressed_scales(
     group: *mut WeightGroup,
     target: *mut Buf,
@@ -1188,7 +1178,6 @@ pub unsafe extern "C" fn weight_group_add_compressed_scales(
 ///
 /// # Safety
 /// `group` and `target` must remain at live stable addresses until removed or freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_add_vector(
     group: *mut WeightGroup,
     target: *mut Buf,
@@ -1227,7 +1216,6 @@ pub unsafe extern "C" fn weight_group_add_vector(
 ///
 /// # Safety
 /// `group` and `target` must remain at live stable addresses until removed or freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_add_product(
     group: *mut WeightGroup,
     target: *mut Buf,
@@ -1262,7 +1250,6 @@ pub unsafe extern "C" fn weight_group_add_product(
 ///
 /// # Safety
 /// `group` and `target` must remain at live stable addresses until removed or freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_add_padded(
     group: *mut WeightGroup,
     target: *mut Buf,
@@ -1295,7 +1282,6 @@ pub unsafe extern "C" fn weight_group_add_padded(
 ///
 /// # Safety
 /// `group` and `target` must remain at live stable addresses until removed or freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_add_expanded(
     group: *mut WeightGroup,
     target: *mut Buf,
@@ -1334,7 +1320,6 @@ pub unsafe extern "C" fn weight_group_add_expanded(
 ///
 /// # Safety
 /// `group` must point to a live `WeightGroup`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_load(group: *mut WeightGroup) -> c_int {
     // SAFETY: Caller supplies a live `WeightGroup`.
     unsafe {
@@ -1347,7 +1332,6 @@ pub unsafe extern "C" fn weight_group_load(group: *mut WeightGroup) -> c_int {
 }
 
 /// Controls whether a shutdown request aborts active weight loads.
-#[unsafe(no_mangle)]
 pub extern "C" fn weight_group_set_stop_on_quit(on: c_int) {
     STOP_ON_QUIT.store(on, Ordering::Relaxed);
 }
@@ -1356,7 +1340,6 @@ pub extern "C" fn weight_group_set_stop_on_quit(on: c_int) {
 ///
 /// # Safety
 /// `group` must be null or point to a live `WeightGroup`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_set_resident(group: *mut WeightGroup, resident: c_int) {
     if group.is_null() {
         return;
@@ -1381,7 +1364,6 @@ pub unsafe extern "C" fn weight_group_set_resident(group: *mut WeightGroup, resi
 /// # Safety
 /// `group` must be null or a live pointer returned by `weight_group_new` or
 /// `weight_group_new_dependent`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_free(group: *mut WeightGroup) {
     if group.is_null() {
         return;
@@ -1400,7 +1382,6 @@ pub unsafe extern "C" fn weight_group_free(group: *mut WeightGroup) {
 ///
 /// # Safety
 /// `group` and `target` must point to live objects, and `group` must not be resident.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn weight_group_remove(group: *mut WeightGroup, target: *mut Buf) {
     // SAFETY: Caller provides a live `WeightGroup` and `target`.
     unsafe {

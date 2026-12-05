@@ -242,7 +242,6 @@ pub fn remove_key(
 /// # Safety
 /// When `pixels > 0`, `edited` must be writable for `pixels * 3` bytes, `original` readable for
 /// `pixels * 3` bytes without aliasing `edited`, and `mask` readable for `pixels` bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn matte_keep_masked(
     edited: *mut u8,
     original: *const u8,
@@ -266,7 +265,6 @@ pub unsafe extern "C" fn matte_keep_masked(
 /// # Safety
 /// When `pixels > 0`, `edited` must be writable for `pixels * 4` bytes, `original` readable for
 /// `pixels * 3` bytes without aliasing `edited`, and `mask` readable for `pixels` bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn matte_keep_masked_rgba(
     edited: *mut u8,
     original: *const u8,
@@ -292,7 +290,6 @@ pub unsafe extern "C" fn matte_keep_masked_rgba(
 /// When `width >= 1` and `height >= 1`, `rgb` must be readable for `width * height * 3` bytes,
 /// `requested` readable for 3 bytes, and `rgba` writable for `width * height * 4` bytes without
 /// aliasing `rgb`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn matte_remove_key(
     rgb: *const u8,
     width: c_int,

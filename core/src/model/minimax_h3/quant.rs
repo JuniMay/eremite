@@ -300,7 +300,6 @@ fn splitmix64_next(state: &mut u64) -> u64 {
 ///
 /// # Safety
 /// When `count > 0`, `out` must point to at least `count` writable `f32` values.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_fill_gaussian(out: *mut f32, count: usize, seed: u64) {
     let mut state = seed;
     let mut i = 0usize;
@@ -329,7 +328,6 @@ pub unsafe extern "C" fn minimax_h3_fill_gaussian(out: *mut f32, count: usize, s
 /// # Safety
 /// `out` must hold `rows * cols` writable bytes and `blocked` must hold the full swizzled tile
 /// matrix when `rows > 0` and `cols > 0`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_unswizzle_nvfp4_scales(
     out: *mut u8,
     blocked: *const u8,
@@ -369,7 +367,6 @@ pub unsafe extern "C" fn minimax_h3_unswizzle_nvfp4_scales(
 /// # Safety
 /// `tensor.fd` must be a valid open file descriptor when `tensor.size > 0`, and `out` must
 /// point to at least `capacity` writable bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_read_tensor_bytes(
     tensor: Tensor,
     out: *mut c_void,
@@ -426,7 +423,6 @@ pub unsafe extern "C" fn minimax_h3_read_tensor_bytes(
 ///
 /// # Safety
 /// `tensor.fd` must be a valid open file descriptor containing the scalar bytes at `tensor.off`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_read_scalar_f32(tensor: Tensor) -> f32 {
     if tensor.dtype != c_int::from(b'f') || tensor.size != size_of::<f32>() as u64 {
         die_msg("expected an F32 scalar tensor");
@@ -457,7 +453,6 @@ unsafe extern "C" fn fill_nvfp4_scales(buffer: *mut Buf, context: *const c_void)
 /// # Safety
 /// `group` and `target` must point to live objects, and `target` must remain at a stable
 /// address until `group` is freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_nvfp4_scales_add(
     group: *mut WeightGroup,
     target: *mut Buf,
@@ -514,7 +509,6 @@ unsafe extern "C" fn gpu_wait_block(context: *mut c_void) {
 /// # Safety
 /// `hooks` must be null or point to a valid [`MinimaxH3RunHooks`] whose `cancelled` pointer is
 /// null or points to a live atomic 32-bit integer.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_should_stop(hooks: *const MinimaxH3RunHooks) -> c_int {
     if is_shutdown_requested() {
         return 1;
@@ -534,7 +528,6 @@ pub unsafe extern "C" fn minimax_h3_should_stop(hooks: *const MinimaxH3RunHooks)
 /// # Safety
 /// `hooks` must be null or point to a valid [`MinimaxH3RunHooks`] whose `other_passes` pointer
 /// is null or readable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_hooks_contended(hooks: *const MinimaxH3RunHooks) -> c_int {
     if hooks.is_null() {
         return 0;
@@ -551,7 +544,6 @@ pub unsafe extern "C" fn minimax_h3_hooks_contended(hooks: *const MinimaxH3RunHo
 /// # Safety
 /// `hooks` must be null or point to a valid [`MinimaxH3RunHooks`] whose `turn_budget` pointer
 /// is null or readable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_hooks_turn_budget(hooks: *const MinimaxH3RunHooks) -> c_double {
     if hooks.is_null() {
         return 0.0;
@@ -568,7 +560,6 @@ pub unsafe extern "C" fn minimax_h3_hooks_turn_budget(hooks: *const MinimaxH3Run
 /// # Safety
 /// `hooks` must be null or point to a valid [`MinimaxH3RunHooks`] whose `yield_wait` and
 /// `cancelled` pointers are null or live.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_yield_hooks(hooks: *const MinimaxH3RunHooks) {
     if pass_current().is_null() || hooks.is_null() {
         return;
@@ -586,7 +577,6 @@ pub unsafe extern "C" fn minimax_h3_yield_hooks(hooks: *const MinimaxH3RunHooks)
 ///
 /// # Safety
 /// `gpu` must point to a live `Gpu` handle when `number != 0`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_gpu_wait(gpu: *mut Gpu, number: u64) {
     if number == 0 {
         return;
@@ -614,7 +604,6 @@ pub unsafe extern "C" fn minimax_h3_gpu_wait(gpu: *mut Gpu, number: u64) {
 ///
 /// # Safety
 /// `gpu` must be live when `number != 0`, and `hooks` must be null or valid.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_gpu_wait_hooks(
     gpu: *mut Gpu,
     number: u64,

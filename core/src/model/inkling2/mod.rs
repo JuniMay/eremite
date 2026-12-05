@@ -1376,7 +1376,6 @@ pub(super) fn pass_local() -> *mut PassLocal {
 ///
 /// # Safety
 /// `out` must be writable for [`INK2_TOTAL_LAYERS`] (`48`) [`Ink2Visit`] entries.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_build_schedule(out: *mut Ink2Visit) {
     let mut v = 0usize;
     let mut gslot: c_int = 0;
@@ -1428,7 +1427,6 @@ pub unsafe extern "C" fn inkling2_build_schedule(out: *mut Ink2Visit) {
 ///
 /// # Safety
 /// `sched` must be readable and `out` must be writable for [`INK2_TOTAL_LAYERS`] entries.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_replay_starts(
     k: c_int,
     mtp_on: c_int,
@@ -1477,7 +1475,6 @@ pub unsafe extern "C" fn inkling2_replay_starts(
 /// `ptok`, `pw`, and `tp` must be writable for `rows * INK2_TOPK` elements;
 /// `tiles` must hold enough capacity for all emitted tiles (at most `rows * INK2_TOPK + 128`).
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_group_expert_tiles(
     route_ids: *const u32,
     route_w: *const f32,
@@ -6245,7 +6242,6 @@ static INK2_MODEL_TYPES: ModelTypeList = ModelTypeList([
 
 /// Operations table exported for `thinkingmachines/Inkling-2-Mini`.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static inkling2_ops: ModelOps = ModelOps {
     family: c"Inkling-2-Mini".as_ptr(),
     model_types: INK2_MODEL_TYPES.0.as_ptr(),

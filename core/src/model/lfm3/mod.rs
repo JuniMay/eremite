@@ -3528,7 +3528,6 @@ static LFM3_TYPES: ModelTypeList = ModelTypeList([c"lfm3_vl".as_ptr(), ptr::null
 
 /// Exported C-ABI operations table for the LFM3-VL (`d1`) model family.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static lfm3_ops: ModelOps = ModelOps {
     family: c"LFM3 d1".as_ptr(),
     model_types: (&raw const LFM3_TYPES).cast::<*const c_char>(),

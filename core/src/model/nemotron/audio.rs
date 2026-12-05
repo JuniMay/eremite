@@ -724,7 +724,6 @@ fn read_scalar_f32(t: StTensor) -> f32 {
 }
 
 /// Returns the number of valid log-mel frames produced from `pcm_samples` at 16 kHz.
-#[unsafe(no_mangle)]
 pub extern "C" fn nemo_audio_mel_frames(pcm_samples: c_int) -> c_int {
     if pcm_samples <= 0 {
         return 0;
@@ -733,7 +732,6 @@ pub extern "C" fn nemo_audio_mel_frames(pcm_samples: c_int) -> c_int {
 }
 
 /// Returns the number of encoded audio tokens produced from `pcm_samples` at 16 kHz.
-#[unsafe(no_mangle)]
 pub extern "C" fn nemo_audio_token_count(pcm_samples: c_int) -> c_int {
     let frames = nemo_audio_mel_frames(pcm_samples);
     if frames <= 0 {
@@ -855,7 +853,6 @@ fn run_mel_block(job: &MelJob, block_idx: usize) {
 /// When `nemo_audio_mel_frames(pcm_samples) > 0`, `pcm` must hold `pcm_samples` floats,
 /// `window` must hold 400 floats, `fb` must hold `128 * 257` floats, and `out_mel` must
 /// hold `mel_frames * 128` writable floats.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_mel_spectrogram(
     pcm: *const f32,
     pcm_samples: c_int,
@@ -901,7 +898,6 @@ pub unsafe extern "C" fn nemo_audio_mel_spectrogram(
 ///
 /// # Safety
 /// When `frames > 0`, `mel` must be readable and `out` writable for `frames * 128` floats.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_normalize_per_feature(
     mel: *const f32,
     frames: c_int,
@@ -946,7 +942,6 @@ pub unsafe extern "C" fn nemo_audio_normalize_per_feature(
 /// # Safety
 /// When `frames > 0`, `mel` must hold `frames * 128` readable floats and `out_stacked`
 /// must hold `ceil(frames / 8) * 1024` writable non-overlapping floats.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_stack_frames(
     mel: *const f32,
     frames: c_int,
@@ -983,7 +978,6 @@ pub unsafe extern "C" fn nemo_audio_stack_frames(
 ///
 /// # Safety
 /// When `n_spk > 0` and `dim > 0`, `out_kernel` must hold `n_spk * dim` writable floats.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_build_sinusoid_kernel(
     out_kernel: *mut f32,
     n_spk: c_int,
@@ -1074,7 +1068,6 @@ fn boost_topk_scores(
 /// `sil_emb` `emb_dim` floats, `out_embs` `spkcache_len * emb_dim` writable floats, and
 /// `out_preds` `spkcache_len * n_spk` writable floats.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_sortformer_compress_spkcache(
     emb_seq: *const f32,
     preds: *const f32,
@@ -1363,7 +1356,6 @@ unsafe fn register_ln(
 /// # Safety
 /// `gpu`, `account`, `work`, and NUL-terminated `dir` must remain valid while the
 /// returned encoder is open.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_open(
     gpu: *mut Gpu,
     account: *mut MemoryAccount,
@@ -1715,7 +1707,6 @@ pub unsafe extern "C" fn nemo_audio_open(
 ///
 /// # Safety
 /// `enc` must be null or a pointer returned by opening the audio encoder with no further uses.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_close(enc: *mut NemoAudioEncoder) {
     if enc.is_null() {
         return;
@@ -1732,7 +1723,6 @@ pub unsafe extern "C" fn nemo_audio_close(enc: *mut NemoAudioEncoder) {
 ///
 /// # Safety
 /// `enc` must be null or point to a live `NemoAudioEncoder`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_pin(enc: *mut NemoAudioEncoder, active: c_int) {
     if enc.is_null() {
         return;
@@ -1745,7 +1735,6 @@ pub unsafe extern "C" fn nemo_audio_pin(enc: *mut NemoAudioEncoder, active: c_in
 ///
 /// # Safety
 /// `enc` must be null or point to a live `NemoAudioEncoder`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_is_loaded(enc: *const NemoAudioEncoder) -> c_int {
     if enc.is_null() {
         return 0;
@@ -1758,7 +1747,6 @@ pub unsafe extern "C" fn nemo_audio_is_loaded(enc: *const NemoAudioEncoder) -> c
 ///
 /// # Safety
 /// `enc` must be null or point to a live `NemoAudioEncoder`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_weight_slot(enc: *mut NemoAudioEncoder) -> *mut MemorySlot {
     if enc.is_null() {
         return ptr::null_mut();
@@ -1771,7 +1759,6 @@ pub unsafe extern "C" fn nemo_audio_weight_slot(enc: *mut NemoAudioEncoder) -> *
 ///
 /// # Safety
 /// `enc` must be null or point to a live `NemoAudioEncoder`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_weight_bytes(enc: *const NemoAudioEncoder) -> u64 {
     if enc.is_null() {
         return 0;
@@ -2498,7 +2485,6 @@ fn pack_f32_to_bf16_alloc(src: &[f32]) -> *mut u16 {
 /// non-null output pointers and `error[..error_cap]` must be writable. Caller frees
 /// non-null `*out_embeds` and `*out_asr_bf16` via `free()`.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_encode_with_asr(
     enc: *mut NemoAudioEncoder,
     pcm: *const f32,
@@ -2845,7 +2831,6 @@ pub unsafe extern "C" fn nemo_audio_encode_with_asr(
 /// `enc` must point to a live `NemoAudioEncoder`; `pcm` must hold `pcm_samples` floats;
 /// non-null output pointers and `error[..error_cap]` must be writable. Caller frees `*out_embeds`.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_encode(
     enc: *mut NemoAudioEncoder,
     pcm: *const f32,
@@ -2879,7 +2864,6 @@ pub unsafe extern "C" fn nemo_audio_encode(
 /// `enc` must point to a live `NemoAudioEncoder`; `pcm` must hold `pcm_samples` floats;
 /// non-null output pointers and `error[..error_cap]` must be writable. Caller frees `*out_asr_bf16`.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_audio_encode_asr_only(
     enc: *mut NemoAudioEncoder,
     pcm: *const f32,

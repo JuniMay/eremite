@@ -111,53 +111,43 @@ const LAYER_ROW_HOST_SCRATCH: u64 = 64;
 
 /// Exported file spans `[layer][expert][part]` read by DeepSeek's expert store.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut expert_span: [[[FileSpan; 3]; EXPERTS as usize]; CACHE_LAYERS as usize] =
     [[[EMPTY_FILE_SPAN; 3]; EXPERTS as usize]; CACHE_LAYERS as usize];
 
 /// Exported per-layer span count (`2` for native MXFP4, `3` for GGUF, `0` unset).
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut expert_spans: [c_int; CACHE_LAYERS as usize] = [0; CACHE_LAYERS as usize];
 
 /// Exported cumulative expert cache counts attributed to decode rows.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut decode_stats: ExpertStoreCounts = empty_store_counts();
 
 /// Exported cumulative expert cache counts attributed to prompt prefill rows.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut prefill_stats: ExpertStoreCounts = empty_store_counts();
 
 /// Exported cumulative decoded token rows since load.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut decode_rows: u64 = 0;
 
 /// Exported cumulative prefilled token rows since load.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut prefill_rows: u64 = 0;
 
 /// Exported cumulative GPU busy seconds spent decoding.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut decode_gpu_s: c_double = 0.0;
 
 /// Exported cumulative wall seconds spent decoding.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut decode_s: c_double = 0.0;
 
 /// Exported active prompt prefill layer (`0` when idle).
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut prefill_layer: c_int = 0;
 
 /// Exported active prompt prefill row count (`0` when idle).
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut prefill_n: c_int = 0;
 
 /// Active Metal GPU handle executing DeepSeek.
@@ -2353,7 +2343,6 @@ pub(super) unsafe fn allocate_initial_buffers() {
 ///
 /// # Safety
 /// `model_gpu`, `work`, `dir`, and `options` must point to live initialized inputs.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_load(
     model_gpu: *mut Gpu,
     work: *mut MemorySlot,
@@ -2414,7 +2403,6 @@ pub unsafe extern "C" fn deepseek_load(
 ///
 /// # Safety
 /// Must be called on the engine thread after or before initialization.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_dense_bytes() -> u64 {
     // SAFETY: `weight_group_resident_bytes` handles null pointers cleanly.
     unsafe {
@@ -2426,7 +2414,6 @@ pub unsafe extern "C" fn deepseek_dense_bytes() -> u64 {
 ///
 /// # Safety
 /// Must be called on the engine thread.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_workspace_bytes() -> u64 {
     // SAFETY: Reads static buffer `size` fields on the engine thread.
     unsafe {
@@ -2699,7 +2686,6 @@ pub(super) unsafe fn saved_bytes() -> usize {
 ///
 /// # Safety
 /// `s` must be null or point to a live [`State`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_state_bytes(s: *const State, positions: c_int) -> usize {
     // SAFETY: Caller passes null or a valid `State` pointer.
     unsafe {
@@ -2723,7 +2709,6 @@ pub unsafe extern "C" fn deepseek_state_bytes(s: *const State, positions: c_int)
 ///
 /// # Safety
 /// `src` must point to a live [`State`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_state_copy_bytes(
     src: *const State,
     positions: c_int,
@@ -2792,7 +2777,6 @@ unsafe fn state_buffer(b: *mut Buf, bytes: usize) -> bool {
 ///
 /// # Safety
 /// Must be called on the engine thread after model load (or test layout initialization).
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_state_new() -> *mut State {
     // SAFETY: Single engine thread manages state allocation and layout tables.
     unsafe {
@@ -2842,7 +2826,6 @@ pub unsafe extern "C" fn deepseek_state_new() -> *mut State {
 ///
 /// # Safety
 /// `s` must point to a live [`State`] not equal to the currently active state.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_state_free(s: *mut State) {
     // SAFETY: Caller supplies a valid inactive `State` created by `deepseek_state_new` or `base_state`.
     unsafe {
@@ -2894,7 +2877,6 @@ pub(super) unsafe fn bind(s: *const State) {
 ///
 /// # Safety
 /// `s` must point to a live [`State`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_set_state_in_use(s: *mut State) {
     // SAFETY: Caller supplies a valid `State` pointer.
     unsafe {
@@ -2909,7 +2891,6 @@ pub unsafe extern "C" fn deepseek_set_state_in_use(s: *mut State) {
 ///
 /// # Safety
 /// `active` must point to a live initialized [`State`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_zero_state() {
     // SAFETY: Synchronizes GPU work before clearing every buffer of `active`.
     unsafe {
@@ -2984,7 +2965,6 @@ unsafe fn save_rows(restore: bool) {
 ///
 /// # Safety
 /// `active` must point to a live initialized [`State`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_save_rewind_point() {
     // SAFETY: Caller ensures `active` is valid.
     unsafe { save_rows(false) };
@@ -2994,7 +2974,6 @@ pub unsafe extern "C" fn deepseek_save_rewind_point() {
 ///
 /// # Safety
 /// `active` must point to a live [`State`] with a previously saved rewind point.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_restore_rewind_point() {
     // SAFETY: Caller ensures `active` is valid.
     unsafe { save_rows(true) };
@@ -3040,7 +3019,6 @@ unsafe fn rolling(s: *mut State, mut p: *mut u8, restore: bool) {
 ///
 /// # Safety
 /// `s` must point to a live [`State`]; when non-null, `lg` must hold `VOCAB` readable floats.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_snapshot_take(
     s: *mut State,
     pos: c_int,
@@ -3077,7 +3055,6 @@ pub unsafe extern "C" fn deepseek_snapshot_take(
 ///
 /// # Safety
 /// `s` and `x` must point to live initialized structs.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_snapshot_restore(s: *mut State, x: *const Snapshot) {
     // SAFETY: Caller supplies live `s` and `x`.
     unsafe {
@@ -3093,7 +3070,6 @@ pub unsafe extern "C" fn deepseek_snapshot_restore(s: *mut State, x: *const Snap
 ///
 /// # Safety
 /// `x` must be null or a pointer previously returned by `deepseek_snapshot_take` or `snapshot_alloc`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_snapshot_free(x: *mut Snapshot) {
     if x.is_null() {
         return;
@@ -3114,7 +3090,6 @@ pub unsafe extern "C" fn deepseek_snapshot_free(x: *mut Snapshot) {
 ///
 /// # Safety
 /// Must be called on the engine thread after state layout initialization.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_snapshot_bytes(with_logits: c_int) -> usize {
     // SAFETY: Reads static state layout sizes.
     unsafe {
@@ -3131,7 +3106,6 @@ pub unsafe extern "C" fn deepseek_snapshot_bytes(with_logits: c_int) -> usize {
 ///
 /// # Safety
 /// `x` must point to a live [`Snapshot`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_snapshot_pos(x: *const Snapshot) -> c_int {
     // SAFETY: Caller supplies a live `Snapshot`.
     unsafe { (*x).pos }
@@ -3141,7 +3115,6 @@ pub unsafe extern "C" fn deepseek_snapshot_pos(x: *const Snapshot) -> c_int {
 ///
 /// # Safety
 /// `x` must point to a live [`Snapshot`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_snapshot_extent(x: *const Snapshot) -> c_int {
     // SAFETY: Caller supplies a live `Snapshot`.
     unsafe { (*x).extent }
@@ -3151,7 +3124,6 @@ pub unsafe extern "C" fn deepseek_snapshot_extent(x: *const Snapshot) -> c_int {
 ///
 /// # Safety
 /// `x` must point to a live [`Snapshot`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_snapshot_logits(x: *const Snapshot) -> *const f32 {
     // SAFETY: Caller supplies a live `Snapshot`.
     unsafe { (*x).logits.cast_const() }
@@ -3239,7 +3211,6 @@ pub(super) unsafe fn state_regions(
 ///
 /// # Safety
 /// `dst` and `src` must be distinct live [`State`] pointers and `dst` must not be active.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_state_copy(dst: *mut State, src: *const State, positions: c_int) {
     // SAFETY: Caller provides distinct live states; `dst` is not active.
     unsafe {
@@ -3365,7 +3336,6 @@ pub(super) unsafe fn snapshot_alloc(
 /// # Safety
 /// When `pos > 0`, `tokens` must be readable for at least `pos` entries; `history` and
 /// `ngram.map` must be initialized.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_continue_at(tokens: *const c_int, pos: c_int) {
     // SAFETY: Caller provides `tokens[..pos]` and initialized `ngram.map`/`history`.
     unsafe {
@@ -3420,7 +3390,6 @@ unsafe extern "C" fn rebind() {
 /// # Safety
 /// `body` must be safe to execute with `argument` on a 64 MiB pass stack; `experts_store` must
 /// be initialized.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_pass_new(
     body: unsafe extern "C" fn(*mut c_void),
     argument: *mut c_void,
@@ -3455,7 +3424,6 @@ pub unsafe extern "C" fn deepseek_pass_new(
 ///
 /// # Safety
 /// Must be called once inside a pass created by [`deepseek_pass_new`] (or with `pass_own` set).
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_pass_begin() {
     // SAFETY: Duplicates constant-initialized fixed buffers and zeroes growable pass buffers.
     unsafe {
@@ -3512,7 +3480,6 @@ pub(super) unsafe extern "C" fn deepseek_pass_release() {
 ///
 /// # Safety
 /// Must be called inside a pass initialized by [`deepseek_pass_begin`] before returning.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_pass_end() {
     // SAFETY: Drains this pass's GPU work, releases holds, marks per-pass buffers free, shrinks shared.
     unsafe {

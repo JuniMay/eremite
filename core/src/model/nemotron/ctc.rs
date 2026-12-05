@@ -556,7 +556,6 @@ fn normalize_bytes(tk: Option<&NemoSpmTokenizer>, text: &[u8]) -> Vec<u8> {
 ///
 /// # Safety
 /// When `proto_len > 0`, `proto` must point to `proto_len` readable bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_spm_open_bytes(
     proto: *const u8,
     proto_len: usize,
@@ -676,7 +675,6 @@ pub unsafe extern "C" fn nemo_spm_open_bytes(
 ///
 /// # Safety
 /// `tk` must be null or a pointer returned by opening a tokenizer with no further uses.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_spm_close(tk: *mut NemoSpmTokenizer) {
     if !tk.is_null() {
         // SAFETY: Reclaims uniquely owned `Box<NemoSpmTokenizer>`.
@@ -688,7 +686,6 @@ pub unsafe extern "C" fn nemo_spm_close(tk: *mut NemoSpmTokenizer) {
 ///
 /// # Safety
 /// `tk` must be null or point to a live `NemoSpmTokenizer`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_spm_vocab_size(tk: *const NemoSpmTokenizer) -> c_int {
     if tk.is_null() {
         return 0;
@@ -701,7 +698,6 @@ pub unsafe extern "C" fn nemo_spm_vocab_size(tk: *const NemoSpmTokenizer) -> c_i
 ///
 /// # Safety
 /// `tk` must be null or point to a live `NemoSpmTokenizer`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_spm_piece(tk: *const NemoSpmTokenizer, id: c_int) -> *const c_char {
     if tk.is_null() || id < 0 {
         return c"".as_ptr();
@@ -720,7 +716,6 @@ pub unsafe extern "C" fn nemo_spm_piece(tk: *const NemoSpmTokenizer, id: c_int) 
 /// # Safety
 /// `tk` may be null or live; when `len > 0`, `text` must be readable for `len` bytes;
 /// `out` must be writable and `out_len` may be null or writable. Caller frees `*out`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_spm_normalize(
     tk: *const NemoSpmTokenizer,
     text: *const c_char,
@@ -878,7 +873,6 @@ fn bpe_try_pair(
 /// # Safety
 /// `tk` must be null or live; when `len > 0`, `word` must be readable for `len` bytes;
 /// when `max > 0`, `out` must be writable for `max` `c_int` slots.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_spm_encode_word(
     tk: *const NemoSpmTokenizer,
     word: *const c_char,
@@ -990,7 +984,6 @@ pub unsafe extern "C" fn nemo_spm_encode_word(
 /// # Safety
 /// `tk` may be null or live; when `count > 0`, `ids` must be readable for `count` items.
 /// Caller frees the returned pointer via `free()`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_spm_decode(
     tk: *const NemoSpmTokenizer,
     ids: *const c_int,
@@ -1131,7 +1124,6 @@ fn split_words_vec(transcript: &[u8]) -> Vec<NemoCtcWord> {
 /// # Safety
 /// When `len > 0`, `transcript` must be readable for `len` bytes; `out_words` and `out_count`
 /// must be writable. Caller frees non-null `*out_words` via `free()`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_ctc_split_words(
     transcript: *const c_char,
     len: usize,
@@ -1468,7 +1460,6 @@ fn can_skip_state(tokens: &[c_int], s: usize) -> bool {
 /// `logp` must hold `frames * n_gather` floats; `tokens` and `token_slot` must hold
 /// `n_tokens` entries; `tok_first` and `tok_last` must hold `n_tokens` writable slots.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_ctc_viterbi_align(
     logp: *const f32,
     frames: c_int,
@@ -1914,7 +1905,6 @@ unsafe fn add_ctc_linear(
 ///
 /// # Safety
 /// `dir` must be null or a valid NUL-terminated directory path string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_ctc_available(dir: *const c_char) -> c_int {
     if dir.is_null() {
         return 0;
@@ -1934,7 +1924,6 @@ pub unsafe extern "C" fn nemo_ctc_available(dir: *const c_char) -> c_int {
 /// # Safety
 /// `gpu`, `account`, `work`, and NUL-terminated `dir` must remain valid while the
 /// returned aligner stays open.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_ctc_open(
     gpu: *mut Gpu,
     account: *mut MemoryAccount,
@@ -2226,7 +2215,6 @@ pub unsafe extern "C" fn nemo_ctc_open(
 ///
 /// # Safety
 /// `ctc` must be null or a pointer returned by opening the CTC aligner with no further uses.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_ctc_close(ctc: *mut NemoCtcAligner) {
     if ctc.is_null() {
         return;
@@ -2248,7 +2236,6 @@ pub unsafe extern "C" fn nemo_ctc_close(ctc: *mut NemoCtcAligner) {
 ///
 /// # Safety
 /// `ctc` must be null or point to a live `NemoCtcAligner`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_ctc_pin(ctc: *mut NemoCtcAligner, active: c_int) {
     if ctc.is_null() {
         return;
@@ -2265,7 +2252,6 @@ pub unsafe extern "C" fn nemo_ctc_pin(ctc: *mut NemoCtcAligner, active: c_int) {
 ///
 /// # Safety
 /// `ctc` must be null or point to a live `NemoCtcAligner`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_ctc_is_loaded(ctc: *const NemoCtcAligner) -> c_int {
     if ctc.is_null() {
         return 0;
@@ -2280,7 +2266,6 @@ pub unsafe extern "C" fn nemo_ctc_is_loaded(ctc: *const NemoCtcAligner) -> c_int
 ///
 /// # Safety
 /// `ctc` must be null or point to a live `NemoCtcAligner`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_ctc_weight_bytes(ctc: *const NemoCtcAligner) -> u64 {
     if ctc.is_null() {
         return 0;
@@ -2916,7 +2901,6 @@ fn fill_unaligned_words(words: &mut [NemoCtcWord], has_time: &[bool], duration: 
 /// BF16 values; `transcript` must hold `transcript_len` bytes when non-zero; non-null
 /// output pointers and `error[..error_cap]` must be writable. Caller frees `*out_words`.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_ctc_align(
     ctc: *mut NemoCtcAligner,
     asr_bf16: *const u16,
@@ -3160,7 +3144,6 @@ pub unsafe extern "C" fn nemo_ctc_align(
 /// `ctc` must point to a live `NemoCtcAligner`; `asr_bf16` must hold `asr_tokens * 1280`
 /// BF16 values; non-null `out_text` and `error[..error_cap]` must be writable.
 /// Caller frees `*out_text` via `free()`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemo_ctc_greedy_decode(
     ctc: *mut NemoCtcAligner,
     asr_bf16: *const u16,

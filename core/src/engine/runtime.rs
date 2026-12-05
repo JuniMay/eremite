@@ -1587,7 +1587,6 @@ unsafe fn state_bytes() -> u64 {
 ///
 /// # Safety
 /// `line` must be null or point to a valid NUL-terminated C string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_log(line: *const c_char) {
     if line.is_null() {
         return;
@@ -1606,7 +1605,6 @@ pub unsafe extern "C" fn eremite_log(line: *const c_char) {
 ///
 /// # Safety
 /// `p` must be null or point to a valid initialized [`EremiteProcess`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_init(p: *const EremiteProcess) -> c_int {
     // SAFETY: Runs once on the engine thread before any other model calls.
     unsafe {
@@ -1677,19 +1675,16 @@ pub unsafe extern "C" fn eremite_init(p: *const EremiteProcess) -> c_int {
 }
 
 /// Returns non-zero if a stop was requested via `SIGINT`, `SIGTERM`, or [`eremite_request_stop`].
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_is_stopping() -> c_int {
     shutdown_requested()
 }
 
 /// Returns how many stop requests have been recorded.
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_count_stop_requests() -> c_int {
     shutdown_requests()
 }
 
 /// Requests a stop and wakes the shutdown hook thread if installed.
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_request_stop() {
     shutdown_request();
 }
@@ -1730,7 +1725,6 @@ unsafe fn open_model_tokenizer(dir: *const c_char, media: *const c_char) -> *mut
 /// # Safety
 /// `c` must be null or point to a valid initialized [`EremiteConfig`] whose non-null
 /// string fields are valid NUL-terminated C strings.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteModel {
     // SAFETY: Single engine thread validates config and registers into `MODELS`.
     unsafe {
@@ -2000,7 +1994,6 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_is_loaded(m: *const EremiteModel) -> c_int {
     // SAFETY: Caller supplies a valid registered `EremiteModel`.
     unsafe {
@@ -2022,7 +2015,6 @@ pub unsafe extern "C" fn eremite_is_loaded(m: *const EremiteModel) -> c_int {
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_set_request_running(m: *mut EremiteModel, active: c_int) {
     // SAFETY: Caller supplies a valid registered `EremiteModel`.
     unsafe { model_set_request_running((*m).m, active) };
@@ -2032,7 +2024,6 @@ pub unsafe extern "C" fn eremite_set_request_running(m: *mut EremiteModel, activ
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_load(m: *mut EremiteModel) -> c_int {
     // SAFETY: Runs on the engine thread with a valid registered `EremiteModel`.
     unsafe {
@@ -2136,7 +2127,6 @@ pub unsafe extern "C" fn eremite_load(m: *mut EremiteModel) -> c_int {
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_run_idle_work(m: *mut EremiteModel) -> c_int {
     // SAFETY: Single engine thread invokes `read_counters` and `run_idle_work`.
     unsafe {
@@ -2160,7 +2150,6 @@ pub unsafe extern "C" fn eremite_run_idle_work(m: *mut EremiteModel) -> c_int {
 }
 
 /// Returns the available-memory reading interval in seconds after [`eremite_init`], or `0.0`.
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_idle_work_interval_seconds() -> c_double {
     // SAFETY: Reads global `MEMORY` initialized by `eremite_init` on the engine thread.
     unsafe {
@@ -2177,7 +2166,6 @@ pub extern "C" fn eremite_idle_work_interval_seconds() -> c_double {
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_max_rows(m: *const EremiteModel) -> c_int {
     // SAFETY: Caller supplies a valid registered `EremiteModel`.
     unsafe { (*(*m).ops).max_rows.map_or(0, |f| f()) }
@@ -2187,7 +2175,6 @@ pub unsafe extern "C" fn eremite_max_rows(m: *const EremiteModel) -> c_int {
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_drafts_per_pass(m: *const EremiteModel) -> c_int {
     // SAFETY: Caller supplies a valid registered `EremiteModel`.
     unsafe {
@@ -2206,7 +2193,6 @@ pub unsafe extern "C" fn eremite_drafts_per_pass(m: *const EremiteModel) -> c_in
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_max_verify(m: *const EremiteModel) -> c_int {
     // SAFETY: Caller supplies a valid registered `EremiteModel`.
     unsafe { (*(*m).ops).max_verify.map_or(0, |f| f()) }
@@ -2216,7 +2202,6 @@ pub unsafe extern "C" fn eremite_max_verify(m: *const EremiteModel) -> c_int {
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_rewind_margin(m: *const EremiteModel) -> c_int {
     // SAFETY: Caller supplies a valid registered `EremiteModel`.
     unsafe { (*(*m).ops).rewind_margin.map_or(0, |f| f()) }
@@ -2226,7 +2211,6 @@ pub unsafe extern "C" fn eremite_rewind_margin(m: *const EremiteModel) -> c_int 
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_vocab_size(m: *const EremiteModel) -> c_int {
     // SAFETY: Caller supplies a valid registered `EremiteModel`.
     unsafe {
@@ -2241,7 +2225,6 @@ pub unsafe extern "C" fn eremite_vocab_size(m: *const EremiteModel) -> c_int {
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_is_stop_token(m: *const EremiteModel, token: i32) -> c_int {
     // SAFETY: Caller supplies a valid registered `EremiteModel`.
     unsafe { c_int::from((*(*m).ops).is_stop_token.is_some_and(|f| f(token) != 0)) }
@@ -2253,7 +2236,6 @@ pub unsafe extern "C" fn eremite_is_stop_token(m: *const EremiteModel, token: i3
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_is_decision_model(m: *const EremiteModel) -> c_int {
     // SAFETY: Caller supplies a valid registered `EremiteModel`.
     unsafe { c_int::from((*(*m).ops).decide.is_some()) }
@@ -2316,7 +2298,6 @@ unsafe fn run_decide(
 /// `m` must be a live decision model; `tokens`, `question_ends`, `rows`, and `ids` must
 /// cover their respective lengths; `images` must be null or encoded media for `m`.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_decide(
     m: *mut EremiteModel,
     tokens: *const i32,
@@ -2353,7 +2334,6 @@ pub unsafe extern "C" fn eremite_decide(
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_is_image_model(m: *const EremiteModel) -> c_int {
     // SAFETY: Caller supplies a valid registered `EremiteModel`.
     unsafe { c_int::from((*(*m).ops).generate_image.is_some()) }
@@ -2363,7 +2343,6 @@ pub unsafe extern "C" fn eremite_is_image_model(m: *const EremiteModel) -> c_int
 ///
 /// # Safety
 /// `m` and `out` may be null; when non-null, they must point to live objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_image_model_limits(
     m: *const EremiteModel,
     out: *mut EremiteImageLimits,
@@ -2407,7 +2386,6 @@ pub unsafe extern "C" fn eremite_image_model_limits(
 /// # Safety
 /// `data` must cover `len` readable bytes when `len > 0`; `width` and `height` must be
 /// writable; `error` must be writable for `error_cap` bytes when `error_cap > 0`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_image_read_size(
     data: *const u8,
     len: usize,
@@ -2437,7 +2415,6 @@ pub unsafe extern "C" fn eremite_image_read_size(
 /// # Safety
 /// `m` must point to a live image model; `out_width` and `out_height` must be writable;
 /// `error` must be writable for `error_cap` bytes when `error_cap > 0`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_image_fit_size(
     m: *const EremiteModel,
     width: c_int,
@@ -2538,7 +2515,6 @@ unsafe fn run_image_generation(
 ///
 /// # Safety
 /// `m`, `request`, and `out` must point to live objects matching the image request contract.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_generate_image(
     m: *mut EremiteModel,
     request: *const EremiteImageRequest,
@@ -2553,7 +2529,6 @@ pub unsafe extern "C" fn eremite_generate_image(
 /// # Safety
 /// `result` must be null or point to a live [`EremiteImageResult`] whose `data` pointer
 /// is null or came from the C heap allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_image_result_free(result: *mut EremiteImageResult) {
     if result.is_null() {
         return;
@@ -2571,7 +2546,6 @@ pub unsafe extern "C" fn eremite_image_result_free(result: *mut EremiteImageResu
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_is_video_model(m: *const EremiteModel) -> c_int {
     // SAFETY: Caller supplies a valid registered `EremiteModel`.
     unsafe { c_int::from((*(*m).ops).generate_video.is_some()) }
@@ -2583,7 +2557,6 @@ pub unsafe extern "C" fn eremite_is_video_model(m: *const EremiteModel) -> c_int
 ///
 /// # Safety
 /// `m` and `out` may be null; when non-null, they must point to live objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_video_model_limits(
     m: *const EremiteModel,
     out: *mut EremiteVideoLimits,
@@ -2704,7 +2677,6 @@ unsafe fn run_video_generation(
 ///
 /// # Safety
 /// `m`, `request`, and `out` must point to live objects matching the video request contract.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_generate_video(
     m: *mut EremiteModel,
     request: *const EremiteVideoRequest,
@@ -2719,7 +2691,6 @@ pub unsafe extern "C" fn eremite_generate_video(
 /// # Safety
 /// `result` must be null or point to a live [`EremiteVideoResult`] whose `data` pointer
 /// is null or came from the C heap allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_video_result_free(result: *mut EremiteVideoResult) {
     if result.is_null() {
         return;
@@ -2763,7 +2734,6 @@ unsafe fn require_states(m: *const EremiteModel) {
 ///
 /// # Safety
 /// `m` must point to a live stateful [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_state_new(m: *mut EremiteModel) -> *mut EremiteState {
     // SAFETY: Single engine thread delegates to family's `state_new`.
     unsafe {
@@ -2779,7 +2749,6 @@ pub unsafe extern "C" fn eremite_state_new(m: *mut EremiteModel) -> *mut Eremite
 ///
 /// # Safety
 /// `m` must be a live stateful model and `s` must be null or owned by `m`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_state_free(m: *mut EremiteModel, s: *mut EremiteState) {
     // SAFETY: Single engine thread delegates to family's `state_free`.
     unsafe {
@@ -2799,7 +2768,6 @@ pub unsafe extern "C" fn eremite_state_free(m: *mut EremiteModel, s: *mut Eremit
 ///
 /// # Safety
 /// `m` must be a live stateful model; `s` must be null or owned by `m`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_state_bytes(
     m: *const EremiteModel,
     s: *const EremiteState,
@@ -2819,7 +2787,6 @@ pub unsafe extern "C" fn eremite_state_bytes(
 ///
 /// # Safety
 /// `m` must be a live stateful model; `src` must be null or owned by `m`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_state_copy_bytes(
     m: *const EremiteModel,
     src: *const EremiteState,
@@ -2844,7 +2811,6 @@ pub unsafe extern "C" fn eremite_state_copy_bytes(
 ///
 /// # Safety
 /// `m` must be a live stateful model; `dst` and `src` must be valid states of `m`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_state_copy(
     m: *mut EremiteModel,
     dst: *mut EremiteState,
@@ -2866,7 +2832,6 @@ pub unsafe extern "C" fn eremite_state_copy(
 /// # Safety
 /// `m` must be a live stateful model, `s` a valid state of `m`, and `logits` null or readable
 /// for one vocabulary row.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_snapshot_take(
     m: *mut EremiteModel,
     s: *mut EremiteState,
@@ -2887,7 +2852,6 @@ pub unsafe extern "C" fn eremite_snapshot_take(
 ///
 /// # Safety
 /// `m` must be a live stateful model; `s` and `x` must belong to `m`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_snapshot_restore(
     m: *mut EremiteModel,
     s: *mut EremiteState,
@@ -2907,7 +2871,6 @@ pub unsafe extern "C" fn eremite_snapshot_restore(
 ///
 /// # Safety
 /// `m` must be a live stateful model; `x` must be null or owned by `m`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_snapshot_free(m: *mut EremiteModel, x: *mut EremiteSnapshot) {
     // SAFETY: Caller supplies valid model and snapshot.
     unsafe {
@@ -2923,7 +2886,6 @@ pub unsafe extern "C" fn eremite_snapshot_free(m: *mut EremiteModel, x: *mut Ere
 ///
 /// # Safety
 /// `m` must be a live stateful model.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_snapshot_bytes(
     m: *const EremiteModel,
     with_logits: c_int,
@@ -2942,7 +2904,6 @@ pub unsafe extern "C" fn eremite_snapshot_bytes(
 ///
 /// # Safety
 /// `m` must be a live stateful model and `x` a valid snapshot of `m`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_snapshot_logits(
     m: *const EremiteModel,
     x: *const EremiteSnapshot,
@@ -2963,7 +2924,6 @@ pub unsafe extern "C" fn eremite_snapshot_logits(
 ///
 /// # Safety
 /// `m` must be a live stateful model and `s` a valid state holding at least `to` positions.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_state_write(
     m: *mut EremiteModel,
     s: *mut EremiteState,
@@ -2982,7 +2942,6 @@ pub unsafe extern "C" fn eremite_state_write(
 ///
 /// # Safety
 /// `m` must be a live stateful model, `s` a valid state of `m`, and `fds` readable for `count`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_state_read(
     m: *mut EremiteModel,
     s: *mut EremiteState,
@@ -3002,7 +2961,6 @@ pub unsafe extern "C" fn eremite_state_read(
 /// # Safety
 /// `m` must be a live stateful model, `s` a valid state populated up to `keep`, and `fds`
 /// readable for `count`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_state_read_from(
     m: *mut EremiteModel,
     s: *mut EremiteState,
@@ -3022,7 +2980,6 @@ pub unsafe extern "C" fn eremite_state_read_from(
 ///
 /// # Safety
 /// `m` must be a live stateful model; either `x` or `s` must be valid for `m`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_snapshot_write(
     m: *mut EremiteModel,
     x: *const EremiteSnapshot,
@@ -3041,7 +2998,6 @@ pub unsafe extern "C" fn eremite_snapshot_write(
 ///
 /// # Safety
 /// `m` must be a live stateful model and `fd` an open readable file descriptor.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_snapshot_read(
     m: *mut EremiteModel,
     fd: c_int,
@@ -3057,7 +3013,6 @@ pub unsafe extern "C" fn eremite_snapshot_read(
 ///
 /// # Safety
 /// `m` must be a live registered model and `out` must be writable for 32 bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_state_identity(m: *mut EremiteModel, out: *mut u8) {
     // SAFETY: Single engine thread computes and caches `m.identity`.
     unsafe {
@@ -3196,7 +3151,6 @@ unsafe fn run_prefill(
 /// `m` must be a live stateful model, `s` a valid state of `m`, `tokens` readable for `n`,
 /// and any non-null `captured`, `info`, or `images` pointers valid.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_prefill(
     m: *mut EremiteModel,
     s: *mut EremiteState,
@@ -3812,7 +3766,6 @@ unsafe extern "C" fn stream_body(argument: *mut c_void) {
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_new(m: *mut EremiteModel) -> *mut EremiteStream {
     // SAFETY: Allocates zeroed `EremiteStream` and attaches a family coroutine pass.
     unsafe {
@@ -3837,7 +3790,6 @@ pub unsafe extern "C" fn eremite_stream_new(m: *mut EremiteModel) -> *mut Eremit
 ///
 /// # Safety
 /// `x` must be null or a live idle [`EremiteStream`] returned by [`eremite_stream_new`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_free(x: *mut EremiteStream) {
     if x.is_null() {
         return;
@@ -3871,7 +3823,6 @@ unsafe fn post_call(x: *mut EremiteStream, call: StreamCall) {
 /// `x` must be idle and bound to a stateful model; pointer arguments must stay valid until
 /// the call completes.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_prefill(
     x: *mut EremiteStream,
     s: *mut EremiteState,
@@ -3902,7 +3853,6 @@ pub unsafe extern "C" fn eremite_stream_prefill(
 /// # Safety
 /// `x` must be idle and bound to a stateful model; `states`, `tokens`, and `pos` must be
 /// readable for `count` (`1..=16`) entries.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_decode_rows(
     x: *mut EremiteStream,
     states: *mut *mut EremiteState,
@@ -3936,7 +3886,6 @@ pub unsafe extern "C" fn eremite_stream_decode_rows(
 /// # Safety
 /// `x` must be idle and bound to a stateful model; `rows` must hold `drafts + 1` elements
 /// and stay valid until the call finishes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_verify(
     x: *mut EremiteStream,
     s: *mut EremiteState,
@@ -3967,7 +3916,6 @@ pub unsafe extern "C" fn eremite_stream_verify(
 /// `x` must be idle and bound to a decision model; pointer arguments must stay valid until
 /// the call completes.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_decide(
     x: *mut EremiteStream,
     tokens: *const i32,
@@ -4004,7 +3952,6 @@ pub unsafe extern "C" fn eremite_stream_decide(
 /// # Safety
 /// `x` must be idle and bound to an image model; `request` and referenced data must stay
 /// valid until the call completes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_generate_image(
     x: *mut EremiteStream,
     request: *const EremiteImageRequest,
@@ -4027,7 +3974,6 @@ pub unsafe extern "C" fn eremite_stream_generate_image(
 /// # Safety
 /// `x` must be idle and bound to a video model; `request` and referenced data must stay
 /// valid until the call completes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_generate_video(
     x: *mut EremiteStream,
     request: *const EremiteVideoRequest,
@@ -4049,7 +3995,6 @@ pub unsafe extern "C" fn eremite_stream_generate_video(
 ///
 /// # Safety
 /// `x` must be null or point to a live [`EremiteStream`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_cancel(x: *mut EremiteStream) {
     if !x.is_null() {
         // SAFETY: Atomic store is safe on a live stream.
@@ -4097,7 +4042,6 @@ unsafe fn set_stream_run(streams: *const *mut EremiteStream, n: c_int, run: *con
 ///
 /// # Safety
 /// When `n > 0`, `streams` must point to `n` live [`EremiteStream`] pointers on the engine thread.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_run_streams(
     streams: *const *mut EremiteStream,
     n: c_int,
@@ -4181,7 +4125,6 @@ pub unsafe extern "C" fn eremite_run_streams(
 }
 
 /// Signals [`eremite_run_streams`] to return `-1` promptly. Safe to call from any thread.
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_wake() {
     WOKEN.store(1, Ordering::SeqCst);
     let event = WAKE.load(Ordering::Acquire);
@@ -4195,7 +4138,6 @@ pub extern "C" fn eremite_wake() {
 ///
 /// # Safety
 /// `x` must point to a live [`EremiteStream`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_logits(x: *const EremiteStream) -> *const f32 {
     // SAFETY: Caller supplies a live stream.
     unsafe { (*x).logits }
@@ -4205,7 +4147,6 @@ pub unsafe extern "C" fn eremite_stream_logits(x: *const EremiteStream) -> *cons
 ///
 /// # Safety
 /// `x` must point to a live [`EremiteStream`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_captured_snapshot(
     x: *const EremiteStream,
 ) -> *mut EremiteSnapshot {
@@ -4217,7 +4158,6 @@ pub unsafe extern "C" fn eremite_stream_captured_snapshot(
 ///
 /// # Safety
 /// `x` must point to a live stream and `info` must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_prefill_info(
     x: *const EremiteStream,
     info: *mut EremitePrefillInfo,
@@ -4230,7 +4170,6 @@ pub unsafe extern "C" fn eremite_stream_prefill_info(
 ///
 /// # Safety
 /// `x` must point to a live stream; `accepted` must be null or writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_next_token(
     x: *const EremiteStream,
     accepted: *mut c_int,
@@ -4248,7 +4187,6 @@ pub unsafe extern "C" fn eremite_stream_next_token(
 ///
 /// # Safety
 /// `x` must point to a live stream and `out` must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_image_result(
     x: *mut EremiteStream,
     out: *mut EremiteImageResult,
@@ -4265,7 +4203,6 @@ pub unsafe extern "C" fn eremite_stream_image_result(
 ///
 /// # Safety
 /// `x` must point to a live stream and `out` must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_stream_video_result(
     x: *mut EremiteStream,
     out: *mut EremiteVideoResult,
@@ -4282,7 +4219,6 @@ pub unsafe extern "C" fn eremite_stream_video_result(
 ///
 /// # Safety
 /// `m` must be a live stateful model.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_replay_rows(m: *const EremiteModel, k: c_int) -> c_int {
     // SAFETY: Caller supplies a valid stateful model.
     unsafe {
@@ -4298,7 +4234,6 @@ pub unsafe extern "C" fn eremite_replay_rows(m: *const EremiteModel, k: c_int) -
 ///
 /// # Safety
 /// `m` must be a live stateful model.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_replay_start(m: *const EremiteModel, k: c_int) -> c_int {
     // SAFETY: Caller supplies a valid stateful model.
     unsafe {
@@ -4311,7 +4246,6 @@ pub unsafe extern "C" fn eremite_replay_start(m: *const EremiteModel, k: c_int) 
 ///
 /// # Safety
 /// `m` must be a live stateful model; `states`, `tokens`, and `pos` must be readable for `count`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_decode_rows(
     m: *mut EremiteModel,
     states: *mut *mut EremiteState,
@@ -4333,7 +4267,6 @@ pub unsafe extern "C" fn eremite_decode_rows(
 ///
 /// # Safety
 /// `m` must be a live stateful model, `s` a valid state, `drafts` writable for `n`, and `sampler` live.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_propose_drafts(
     m: *mut EremiteModel,
     s: *mut EremiteState,
@@ -4357,7 +4290,6 @@ pub unsafe extern "C" fn eremite_propose_drafts(
 ///
 /// # Safety
 /// `m` must be a live stateful model, `s` a valid state, and `rows` readable for `count`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_verify(
     m: *mut EremiteModel,
     s: *mut EremiteState,
@@ -4379,7 +4311,6 @@ pub unsafe extern "C" fn eremite_verify(
 ///
 /// # Safety
 /// `m` must be a live stateful model, `s` a valid state, and `rows` readable for `n`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_accept(
     m: *mut EremiteModel,
     s: *mut EremiteState,
@@ -4401,7 +4332,6 @@ pub unsafe extern "C" fn eremite_accept(
 ///
 /// # Safety
 /// `m` must be a live stateful model, `s` a valid state, and `tokens` readable for `pos`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_set_history(
     m: *mut EremiteModel,
     s: *mut EremiteState,
@@ -4420,7 +4350,6 @@ pub unsafe extern "C" fn eremite_set_history(
 // ---- sampling ----
 
 /// Allocates a new sampler for the given parameters, or returns null when invalid.
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_sampler_new(
     temperature: c_double,
     top_p: c_double,
@@ -4457,7 +4386,6 @@ pub extern "C" fn eremite_sampler_new(
 ///
 /// # Safety
 /// `s` must be null or returned by [`eremite_sampler_new`] and not yet freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_sampler_free(s: *mut EremiteSampler) {
     // SAFETY: Matches allocation by `xmalloc`.
     unsafe { libc::free(s.cast::<c_void>()) };
@@ -4467,7 +4395,6 @@ pub unsafe extern "C" fn eremite_sampler_free(s: *mut EremiteSampler) {
 ///
 /// # Safety
 /// `m` and `s` must be live; `logits` must cover `eremite_vocab_size(m)` floats.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_sample(
     m: *const EremiteModel,
     logits: *const f32,
@@ -4485,7 +4412,6 @@ pub unsafe extern "C" fn eremite_sample(
 /// # Safety
 /// `m`, `s`, and `accepted` must be live; `logits` must hold `(n + 1) * vocab` floats;
 /// `drafts` must hold `n` tokens; `q` must be null or hold `n * vocab` doubles.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_sample_verify_drafts(
     m: *const EremiteModel,
     logits: *const f32,
@@ -4514,7 +4440,6 @@ pub unsafe extern "C" fn eremite_sample_verify_drafts(
 // ---- context-copy drafts ----
 
 /// Allocates a context lookup table for up to `capacity` tokens, or returns null.
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_lookup_new(capacity: c_int) -> *mut EremiteLookup {
     context_lookup_new(capacity)
 }
@@ -4523,7 +4448,6 @@ pub extern "C" fn eremite_lookup_new(capacity: c_int) -> *mut EremiteLookup {
 ///
 /// # Safety
 /// `x` must be null or returned by [`eremite_lookup_new`] and not yet freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_lookup_free(x: *mut EremiteLookup) {
     // SAFETY: Delegates directly to `context_lookup_free`.
     unsafe { context_lookup_free(x) };
@@ -4533,7 +4457,6 @@ pub unsafe extern "C" fn eremite_lookup_free(x: *mut EremiteLookup) {
 ///
 /// # Safety
 /// `x` may be null; when `n > 0`, `tokens` must be readable for `n` entries.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_lookup_append(
     x: *mut EremiteLookup,
     tokens: *const i32,
@@ -4547,7 +4470,6 @@ pub unsafe extern "C" fn eremite_lookup_append(
 ///
 /// # Safety
 /// `x` may be null; `drafts` must be writable for up to `max` entries when proposals exist.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_lookup_propose(
     x: *const EremiteLookup,
     max: c_int,
@@ -4567,7 +4489,6 @@ pub unsafe extern "C" fn eremite_lookup_propose(
 ///
 /// # Safety
 /// `x` must be null or point to a live [`EremiteLookup`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_lookup_record_verification(
     x: *mut EremiteLookup,
     offered: c_int,
@@ -4580,7 +4501,6 @@ pub unsafe extern "C" fn eremite_lookup_record_verification(
 }
 
 /// Allocates and initializes an adaptive draft-count selector.
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_draft_choice_new() -> *mut EremiteDraftChoice {
     // SAFETY: Allocates zeroed `DraftChoice` via `xmalloc` and initializes it.
     unsafe {
@@ -4594,7 +4514,6 @@ pub extern "C" fn eremite_draft_choice_new() -> *mut EremiteDraftChoice {
 ///
 /// # Safety
 /// `x` must be null or returned by [`eremite_draft_choice_new`] and not yet freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_draft_choice_free(x: *mut EremiteDraftChoice) {
     // SAFETY: Matches allocation by `xmalloc`.
     unsafe { libc::free(x.cast::<c_void>()) };
@@ -4604,7 +4523,6 @@ pub unsafe extern "C" fn eremite_draft_choice_free(x: *mut EremiteDraftChoice) {
 ///
 /// # Safety
 /// `x` must point to a live initialized [`EremiteDraftChoice`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_draft_choice_next_count(
     x: *mut EremiteDraftChoice,
     most: c_int,
@@ -4617,7 +4535,6 @@ pub unsafe extern "C" fn eremite_draft_choice_next_count(
 ///
 /// # Safety
 /// `x` must point to a live initialized [`EremiteDraftChoice`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_draft_choice_record_pass(
     x: *mut EremiteDraftChoice,
     count: c_int,
@@ -4637,7 +4554,6 @@ pub unsafe extern "C" fn eremite_draft_choice_record_pass(
 /// # Safety
 /// `m` must be live; when `n > 0`, `data` and `len` must cover `n` readable entries;
 /// `message` must be writable for `cap` bytes when `cap > 0`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_media_open(
     m: *mut EremiteModel,
     data: *const *const u8,
@@ -4686,7 +4602,6 @@ pub unsafe extern "C" fn eremite_media_open(
 /// # Safety
 /// `x` must be live; `input` must cover `n` entries when `n > 0`; `out` must cover `max` entries
 /// when `max > 0` and non-null.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_media_expand(
     x: *mut EremiteMedia,
     input: *const i32,
@@ -4706,7 +4621,6 @@ pub unsafe extern "C" fn eremite_media_expand(
 ///
 /// # Safety
 /// `x` must be a live [`EremiteMedia`] returned by [`eremite_media_open`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_media_encode(x: *mut EremiteMedia, from: c_int) -> c_int {
     // SAFETY: `eremite_media_open` already verified `encode_media` is present.
     unsafe {
@@ -4731,7 +4645,6 @@ pub unsafe extern "C" fn eremite_media_encode(x: *mut EremiteMedia, from: c_int)
 ///
 /// # Safety
 /// `x` must be null or returned by [`eremite_media_open`] and not yet freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_media_close(x: *mut EremiteMedia) {
     if x.is_null() {
         return;
@@ -4753,7 +4666,6 @@ pub unsafe extern "C" fn eremite_media_close(x: *mut EremiteMedia) {
 ///
 /// # Safety
 /// `m` must be null or point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_can_align_audio(m: *const EremiteModel) -> c_int {
     if m.is_null() {
         return 0;
@@ -4777,7 +4689,6 @@ pub unsafe extern "C" fn eremite_can_align_audio(m: *const EremiteModel) -> c_in
 /// Non-null input pointers must cover their stated byte lengths; non-null output pointers
 /// must be writable.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_align_audio(
     m: *mut EremiteModel,
     audio_data: *const u8,
@@ -4874,7 +4785,6 @@ pub unsafe extern "C" fn eremite_align_audio(
 ///
 /// # Safety
 /// `words` must be null or returned by [`eremite_align_audio`] and not yet freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_audio_words_free(words: *mut EremiteAudioWord) {
     // SAFETY: Matches allocation by `xmalloc`.
     unsafe { libc::free(words.cast::<c_void>()) };
@@ -4909,7 +4819,6 @@ const fn copy_cache_counts(c: &ExpertStoreCounts) -> EremiteCacheCounts {
 ///
 /// # Safety
 /// `m` must be live; `experts` and `sources` must hold `experts_per_row` entries when `m` is MoE.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_read_routes(
     m: *const EremiteModel,
     row: c_int,
@@ -4925,7 +4834,6 @@ pub unsafe extern "C" fn eremite_read_routes(
 }
 
 /// Refreshes cached process-wide OS and GPU memory counters for subsequent [`eremite_read_stats`].
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_refresh_stats() {
     // SAFETY: Runs on the engine thread between passes.
     unsafe {
@@ -4973,14 +4881,12 @@ pub extern "C" fn eremite_refresh_stats() {
 }
 
 /// Evicts idle memory until `bytes` are freed or none remains, returning bytes freed.
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_reclaim(bytes: u64) -> u64 {
     // SAFETY: `MEMORY` is initialized by `eremite_init` on the engine thread.
     unsafe { memory_reclaim(ptr::read(&raw const MEMORY), bytes) }
 }
 
 /// Maintains the platform policy's releasable guard pool, returning occupied bytes afterward.
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_maintain_memory(max_grow_bytes: u64) -> u64 {
     // SAFETY: Guards null `MEMORY` before calling `memory_maintain`.
     unsafe {
@@ -4997,14 +4903,12 @@ pub extern "C" fn eremite_maintain_memory(max_grow_bytes: u64) -> u64 {
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_unload(m: *mut EremiteModel) -> u64 {
     // SAFETY: Caller supplies a valid registered model.
     unsafe { memory_unload(&raw mut (*(*m).m).memory) }
 }
 
 /// Returns the global memory limit, allocated model bytes, and total state bytes.
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_read_memory() -> EremiteMemoryInfo {
     // SAFETY: Runs on the engine thread after `eremite_init`.
     unsafe {
@@ -5018,14 +4922,12 @@ pub extern "C" fn eremite_read_memory() -> EremiteMemoryInfo {
 }
 
 /// Sets the global model memory limit in bytes.
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_set_memory_limit(bytes: u64) {
     // SAFETY: Runs on the engine thread after `eremite_init`.
     unsafe { memory_set_limit(ptr::read(&raw const MEMORY), bytes) };
 }
 
 /// Waits for all pending GPU work and expert-cache reads to finish.
-#[unsafe(no_mangle)]
 pub extern "C" fn eremite_drain() {
     // SAFETY: Runs on the engine thread at a pass boundary.
     unsafe {
@@ -5042,7 +4944,6 @@ pub extern "C" fn eremite_drain() {
 ///
 /// # Safety
 /// `m` must point to a live registered model and `s` must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_read_stats(m: *const EremiteModel, s: *mut EremiteStats) {
     // SAFETY: Runs on the engine thread with valid `m` and writable `s`.
     unsafe {
@@ -5135,7 +5036,6 @@ pub unsafe extern "C" fn eremite_read_stats(m: *const EremiteModel, s: *mut Erem
 ///
 /// # Safety
 /// `m` must point to a live registered [`EremiteModel`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_model_tokenizer(m: *const EremiteModel) -> *mut EremiteTokenizer {
     // SAFETY: `m.tk` is immutable after `eremite_open`.
     unsafe { (*m).tk }
@@ -5145,7 +5045,6 @@ pub unsafe extern "C" fn eremite_model_tokenizer(m: *const EremiteModel) -> *mut
 ///
 /// # Safety
 /// `dir` must be a valid NUL-terminated path; `image` must be null or NUL-terminated.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_tokenizer_open(
     dir: *const c_char,
     image: *const c_char,
@@ -5161,7 +5060,6 @@ pub unsafe extern "C" fn eremite_tokenizer_open(
 /// # Safety
 /// `t` must be live; when `len > 0`, `text` must cover `len` readable bytes; when `max > 0`,
 /// `out` must be writable for `max` token IDs.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_tokenize(
     t: *mut EremiteTokenizer,
     text: *const c_char,
@@ -5195,7 +5093,6 @@ pub unsafe extern "C" fn eremite_tokenize(
 ///
 /// # Safety
 /// `t` must be live and `len` must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_token_bytes(
     t: *const EremiteTokenizer,
     id: i32,
@@ -5214,7 +5111,6 @@ pub unsafe extern "C" fn eremite_token_bytes(
 ///
 /// # Safety
 /// `t` must point to a live [`EremiteTokenizer`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_token_kind(t: *const EremiteTokenizer, id: i32) -> c_int {
     // SAFETY: Caller supplies a live tokenizer.
     unsafe { tokenizer_token_kind(t, id) as c_int }
@@ -5224,7 +5120,6 @@ pub unsafe extern "C" fn eremite_token_kind(t: *const EremiteTokenizer, id: i32)
 ///
 /// # Safety
 /// `t` must be live; when `len > 0`, `text` must cover `len` readable bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eremite_find_added_token(
     t: *const EremiteTokenizer,
     text: *const c_char,

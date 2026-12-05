@@ -3173,7 +3173,6 @@ unsafe fn read_ahead_rows(m: c_int, l: c_int, pr: *const c_int, ahead: c_int, in
 /// # Safety
 /// When returning `1`, `id` must point to `LAYERS * TOPK` writable `u16` entries and `from`
 /// must point to `LAYERS * TOPK` writable `u8` entries.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_read_routes(row: c_int, id: *mut u16, from: *mut u8) -> c_int {
     // SAFETY: Reads static routing telemetry arrays using raw pointers without forming references.
     unsafe {
@@ -4822,7 +4821,6 @@ unsafe fn replay_starts(k: c_int) {
 ///
 /// # Safety
 /// Reads global model options set by `deepseek_load`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_rewind_margin() -> c_int {
     // SAFETY: Single engine thread reads `opt`.
     unsafe { replay_margin() }
@@ -4832,7 +4830,6 @@ pub unsafe extern "C" fn deepseek_rewind_margin() -> c_int {
 ///
 /// # Safety
 /// Reads global model options and layer metadata initialized by `deepseek_load`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_replay_rows(k: c_int) -> c_int {
     if k <= 0 {
         return 0;
@@ -4857,7 +4854,6 @@ pub unsafe extern "C" fn deepseek_replay_rows(k: c_int) -> c_int {
 ///
 /// # Safety
 /// Reads global model options and layer metadata initialized by `deepseek_load`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_replay_start(k: c_int) -> c_int {
     if k <= 0 {
         return 0;
@@ -5287,7 +5283,6 @@ unsafe fn forward(c: *mut GpuCommandBuffer, args: ForwardArgs) -> *const f32 {
 ///
 /// # Safety
 /// `deepseek_load` must have succeeded and `tokens` must point to `n` readable token IDs.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_forward(
     tokens: *const c_int,
     n: c_int,
@@ -5316,7 +5311,6 @@ pub unsafe extern "C" fn deepseek_forward(
 /// # Safety
 /// `tokens` must point to `n` readable token IDs. When `capture >= 0`, `captured` must be
 /// non-null and writable. `wait`, when non-null, must remain valid for the duration of the call.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_prefill(
     tokens: *const c_int,
     n: c_int,
@@ -5399,7 +5393,6 @@ pub unsafe extern "C" fn deepseek_prefill(
 ///
 /// # Safety
 /// Reads the per-pass `forward_info` global on the engine thread.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_last_forward_info() -> DeepSeekForwardInfo {
     // SAFETY: Single engine thread owns `forward_info`.
     unsafe { forward_info }
@@ -5410,7 +5403,6 @@ pub unsafe extern "C" fn deepseek_last_forward_info() -> DeepSeekForwardInfo {
 /// # Safety
 /// `st`, `tokens`, and `pos` must each point to `m` valid entries with `1 <= m <= BATCH_ROWS`,
 /// and `active` must point to a live [`State`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_decode_rows(
     st: *mut *mut State,
     tokens: *const c_int,
@@ -5756,7 +5748,6 @@ unsafe fn draft_stage(c: *mut GpuCommandBuffer, d: c_int, pos: c_int) {
 /// # Safety
 /// The model must be loaded with draft support enabled and `drafts` must point to `n`
 /// writable `c_int` elements.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_propose_drafts(
     token: c_int,
     pos: c_int,
@@ -5863,7 +5854,6 @@ pub unsafe extern "C" fn deepseek_propose_drafts(
 ///
 /// # Safety
 /// `tokens` must point to `m` readable token IDs with `1 <= m <= min(replay_margin() + 1, FEW)`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_verify(tokens: *const c_int, m: c_int, pos: c_int) -> *const f32 {
     let mut cmd = empty_cmd();
     // SAFETY: Single engine thread saves `history` and executes `step` with `verifying = 1`.
@@ -5887,7 +5877,6 @@ pub unsafe extern "C" fn deepseek_verify(tokens: *const c_int, m: c_int, pos: c_
 ///
 /// # Safety
 /// Must follow a matching [`deepseek_verify`] call; `tokens` must hold `n` valid token IDs.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_accept(tokens: *const c_int, n: c_int, pos: c_int) {
     let mut cmd = empty_cmd();
     // SAFETY: Single engine thread restores `verify_history`, advances `n` tokens, and updates keys.

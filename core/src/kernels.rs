@@ -54,7 +54,6 @@ pub const fn source() -> &'static str {
 ///
 /// # Safety
 /// `length` must be null or point to a writable `usize`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kernel_library_source(length: *mut usize) -> *const c_char {
     if !length.is_null() {
         // SAFETY: Caller supplies a valid writable `length`.

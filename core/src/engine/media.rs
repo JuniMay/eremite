@@ -142,7 +142,6 @@ pub fn expand_prompt(
 ///
 /// # Safety
 /// `im` must point to a live, initialized `Media`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn media_span_length(im: *const Media) -> c_int {
     // SAFETY: Caller supplies a valid `Media` pointer.
     unsafe { (*im).span_length() }
@@ -153,7 +152,6 @@ pub unsafe extern "C" fn media_span_length(im: *const Media) -> c_int {
 /// # Safety
 /// `im` must point to a live `Media`, and when `im.ntokens > 0`, `keys` must be writable for
 /// `im.ntokens` contiguous `c_int` values.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn media_write_keys(im: *const Media, keys: *mut c_int) {
     // SAFETY: Caller guarantees `im` is readable and `keys` holds `im.ntokens` elements.
     unsafe {
@@ -175,7 +173,6 @@ pub unsafe extern "C" fn media_write_keys(im: *const Media, keys: *mut c_int) {
 /// `input` must be readable for `n` elements when `n > 0`. `im` must be writable for `nim`
 /// elements when `nim > 0`. `out` must be writable for `max` elements when `max > 0` and
 /// non-null.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn media_expand_prompt(
     input: *const c_int,
     n: c_int,
@@ -214,7 +211,6 @@ pub unsafe extern "C" fn media_expand_prompt(
 /// # Safety
 /// `im` must point to a live `Media`. Non-null `patch` and `pcm` pointers must come from the C
 /// heap allocator, and a non-null `rows` pointer must belong to `im.memory`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn media_free(im: *mut Media) {
     // SAFETY: Releases owned allocations per struct contract and resets fields to zero.
     unsafe {

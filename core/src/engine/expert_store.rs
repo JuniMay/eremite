@@ -2812,7 +2812,6 @@ unsafe fn units_as_slots(st: *const ExpertStore, units: c_int) -> c_int {
 /// # Safety
 /// `gpu` must be null (when unused) or a live `Gpu`; `layout` and its `span`/`spans`
 /// arrays must be valid and remain alive for the lifetime of the store.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_new(
     gpu: *mut Gpu,
     layout: *const ExpertLayout,
@@ -2898,7 +2897,6 @@ pub unsafe extern "C" fn expert_store_new(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_counts(st: *mut ExpertStore) -> *mut ExpertStoreCounts {
     // SAFETY: Caller supplies a live `ExpertStore`.
     unsafe { &raw mut (*st).stats }
@@ -2908,7 +2906,6 @@ pub unsafe extern "C" fn expert_store_counts(st: *mut ExpertStore) -> *mut Exper
 ///
 /// # Safety
 /// `memory` must point to a live, initialized `Memory` controller.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_set_memory(memory: *mut Memory, settings: MemorySettings) {
     let d = EXPERT_STORE_DEFAULT_SETTINGS;
     CACHE_MEMORY.store(memory, Ordering::Release);
@@ -2959,7 +2956,6 @@ pub unsafe extern "C" fn expert_store_set_memory(memory: *mut Memory, settings: 
 }
 
 /// Sets the GiB left available to other programs (`0` or negative selects the default).
-#[unsafe(no_mangle)]
 pub extern "C" fn expert_store_set_reserve(gib: c_double) {
     let effective = if gib > 0.0 {
         gib
@@ -2973,7 +2969,6 @@ pub extern "C" fn expert_store_set_reserve(gib: c_double) {
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`, and `backbone` must be null or outlive `st`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_set_backbone(
     st: *mut ExpertStore,
     backbone: *mut MemorySlot,
@@ -2986,7 +2981,6 @@ pub unsafe extern "C" fn expert_store_set_backbone(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_set_request_running(st: *mut ExpertStore, running: c_int) {
     // SAFETY: Caller supplies a live `ExpertStore`.
     unsafe { (*st).cache_busy = c_int::from(running != 0) };
@@ -2996,7 +2990,6 @@ pub unsafe extern "C" fn expert_store_set_request_running(st: *mut ExpertStore, 
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_set_other_passes(st: *mut ExpertStore, passes: c_int) {
     // SAFETY: Atomic store synchronizes relaxed visibility with reader threads.
     unsafe { (*st).other_passes.store(passes, Ordering::Relaxed) };
@@ -3006,7 +2999,6 @@ pub unsafe extern "C" fn expert_store_set_other_passes(st: *mut ExpertStore, pas
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_set_pass_rows(st: *mut ExpertStore, rows: c_int) {
     // SAFETY: Engine thread owns `minimum_slots`, `cap`, and `mcap`.
     unsafe {
@@ -3031,7 +3023,6 @@ pub unsafe extern "C" fn expert_store_set_pass_rows(st: *mut ExpertStore, rows: 
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore` with valid `span` and `spans` arrays.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_minimum_bytes(st: *mut ExpertStore, layers: c_int) -> u64 {
     // SAFETY: Reads caller-owned layout arrays and caches computed slot dimensions.
     unsafe {
@@ -3099,7 +3090,6 @@ pub unsafe extern "C" fn expert_store_minimum_bytes(st: *mut ExpertStore, layers
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_pass_minimum_bytes(
     st: *mut ExpertStore,
     rows: c_int,
@@ -3121,7 +3111,6 @@ pub unsafe extern "C" fn expert_store_pass_minimum_bytes(
 ///
 /// # Safety
 /// `st` must point to a live, unstarted `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, layers: c_int) {
     // SAFETY: Initializes slot tables and spawns detached reader threads once.
     unsafe {
@@ -3340,7 +3329,6 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
 ///
 /// # Safety
 /// `st` may be null or point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c_int {
     // SAFETY: Checks null/unstarted before reading fields and allocating batches.
     unsafe {
@@ -3480,7 +3468,6 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
 /// # Safety
 /// `st` must point to a live `ExpertStore`, `at` to at least `parts` writable `u32`s,
 /// and `fresh` to a writable `c_int`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_get_buffer(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3508,7 +3495,6 @@ pub unsafe extern "C" fn expert_store_get_buffer(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`; when `n > 0`, `experts` must hold `n` valid indices.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_start_reads(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3573,7 +3559,6 @@ pub unsafe extern "C" fn expert_store_start_reads(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`; every listed expert must currently have a slot.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_wait_for_reads(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3611,7 +3596,6 @@ pub unsafe extern "C" fn expert_store_wait_for_reads(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`; when `n > 0`, `experts` must hold `n` valid indices.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_read_and_wait(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3629,7 +3613,6 @@ pub unsafe extern "C" fn expert_store_read_and_wait(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`; when `n > 0`, `experts` must hold `n` valid indices.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_count_use(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3663,7 +3646,6 @@ pub unsafe extern "C" fn expert_store_count_use(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`; `experts` must contain `n` valid expert indices.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_hold(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3705,7 +3687,6 @@ pub unsafe extern "C" fn expert_store_hold(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`; each listed expert must be currently held.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_release(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3733,7 +3714,6 @@ pub unsafe extern "C" fn expert_store_release(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore` and `0 <= layer < layers`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_hold_layer(st: *mut ExpertStore, layer: c_int) {
     // SAFETY: Caller passes an in-bounds layer index.
     unsafe { *(*st).layer_holds.add(layer as usize) += 1 };
@@ -3743,7 +3723,6 @@ pub unsafe extern "C" fn expert_store_hold_layer(st: *mut ExpertStore, layer: c_
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore` and `0 <= layer < layers`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_release_layer(st: *mut ExpertStore, layer: c_int) {
     // SAFETY: Caller passes an in-bounds layer index.
     unsafe {
@@ -3759,7 +3738,6 @@ pub unsafe extern "C" fn expert_store_release_layer(st: *mut ExpertStore, layer:
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore` and `out` to at least `EXPERT_STORE_PASS_VARIABLES` items.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_write_pass_variables(
     st: *mut ExpertStore,
     out: *mut PassVariable,
@@ -3781,7 +3759,6 @@ pub unsafe extern "C" fn expert_store_write_pass_variables(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore` with in-bounds `layer` and `expert`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_has_slot(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3795,7 +3772,6 @@ pub unsafe extern "C" fn expert_store_has_slot(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore` with in-bounds `layer` and `expert`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_is_ready(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3812,7 +3788,6 @@ pub unsafe extern "C" fn expert_store_is_ready(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore` and `generation` to a writable `u64`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_layer_is_reachable(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3855,7 +3830,6 @@ pub unsafe extern "C" fn expert_store_layer_is_reachable(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore` with in-bounds `layer` and `expert`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_locate(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3883,7 +3857,6 @@ pub unsafe extern "C" fn expert_store_locate(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`; when `n > 0`, `experts` must hold `n` valid indices.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_read_ahead(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3931,7 +3904,6 @@ pub unsafe extern "C" fn expert_store_read_ahead(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`; `keep` may be null only when `n <= 0`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_cancel_read_aheads(
     st: *mut ExpertStore,
     layer: c_int,
@@ -3948,7 +3920,6 @@ pub unsafe extern "C" fn expert_store_cancel_read_aheads(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore` with an in-bounds `layer`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_unprotect_read_aheads(st: *mut ExpertStore, layer: c_int) {
     // SAFETY: Engine thread clears `prefetched` only on slots issued by the current pass.
     unsafe {
@@ -3969,7 +3940,6 @@ pub unsafe extern "C" fn expert_store_unprotect_read_aheads(st: *mut ExpertStore
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`; when `n > 0`, `experts` must hold `n` valid indices.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_credit_near_misses(
     st: *mut ExpertStore,
     layer: c_int,
@@ -4000,7 +3970,6 @@ pub unsafe extern "C" fn expert_store_credit_near_misses(
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_set_prompt_layer(st: *mut ExpertStore, layer: c_int) {
     // SAFETY: Caller supplies a live `ExpertStore`.
     unsafe { (*st).pass_layer = layer };
@@ -4010,7 +3979,6 @@ pub unsafe extern "C" fn expert_store_set_prompt_layer(st: *mut ExpertStore, lay
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_age_and_resize(st: *mut ExpertStore) {
     // SAFETY: Delegates to `expert_store_resize_in_prompt(st, -1)`.
     unsafe { expert_store_resize_in_prompt(st, -1) };
@@ -4020,7 +3988,6 @@ pub unsafe extern "C" fn expert_store_age_and_resize(st: *mut ExpertStore) {
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_resize_in_prompt(st: *mut ExpertStore, layer: c_int) {
     // SAFETY: Uses raw pointers across optional `memory_admit` cache-growth probe and `resize`.
     unsafe {
@@ -4061,14 +4028,12 @@ pub unsafe extern "C" fn expert_store_resize_in_prompt(st: *mut ExpertStore, lay
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_resize_when_idle(st: *mut ExpertStore) {
     // SAFETY: Caller supplies a live `ExpertStore`.
     unsafe { resize(st, (*st).layers) };
 }
 
 /// Waits for every in-flight expert read across all registered stores.
-#[unsafe(no_mangle)]
 pub extern "C" fn expert_store_wait_for_all_reads() {
     let count = NSTORES.load(Ordering::Acquire);
     for slot_ptr in STORES_TABLE.iter().take(count) {
@@ -4093,7 +4058,6 @@ pub extern "C" fn expert_store_wait_for_all_reads() {
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_bytes(st: *mut ExpertStore) -> u64 {
     // SAFETY: Reads byte counters on live `st`.
     unsafe {
@@ -4110,7 +4074,6 @@ pub unsafe extern "C" fn expert_store_bytes(st: *mut ExpertStore) -> u64 {
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_slot_count(st: *mut ExpertStore) -> c_int {
     // SAFETY: Caller supplies a live `ExpertStore`.
     unsafe { (*st).nslots }
@@ -4120,7 +4083,6 @@ pub unsafe extern "C" fn expert_store_slot_count(st: *mut ExpertStore) -> c_int 
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_mapped_count(st: *mut ExpertStore) -> c_int {
     // SAFETY: Caller supplies a live `ExpertStore`.
     unsafe { (*st).nmapped }
@@ -4130,7 +4092,6 @@ pub unsafe extern "C" fn expert_store_mapped_count(st: *mut ExpertStore) -> c_in
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_slot_limit(st: *mut ExpertStore) -> c_int {
     // SAFETY: Caller supplies a live `ExpertStore`.
     unsafe { units_as_slots(st, (*st).cap) }
@@ -4140,7 +4101,6 @@ pub unsafe extern "C" fn expert_store_slot_limit(st: *mut ExpertStore) -> c_int 
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_slot_maximum(st: *mut ExpertStore) -> c_int {
     // SAFETY: Caller supplies a live `ExpertStore`.
     unsafe { units_as_slots(st, cap_ceiling(st)) }
@@ -4150,7 +4110,6 @@ pub unsafe extern "C" fn expert_store_slot_maximum(st: *mut ExpertStore) -> c_in
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_slot_bytes(st: *mut ExpertStore) -> u64 {
     // SAFETY: Caller supplies a live `ExpertStore`.
     unsafe {
@@ -4166,7 +4125,6 @@ pub unsafe extern "C" fn expert_store_slot_bytes(st: *mut ExpertStore) -> u64 {
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_resized_buffer_count(st: *mut ExpertStore) -> u64 {
     // SAFETY: Caller supplies a live `ExpertStore`.
     unsafe { (*st).conversions }
@@ -4176,7 +4134,6 @@ pub unsafe extern "C" fn expert_store_resized_buffer_count(st: *mut ExpertStore)
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore` and `experts` to a writable `c_int`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_bytes_without_slot(
     st: *mut ExpertStore,
     experts: *mut c_int,
@@ -4205,7 +4162,6 @@ pub unsafe extern "C" fn expert_store_bytes_without_slot(
 ///
 /// # Safety
 /// `busy`, `demand`, and `background` must each be null or point to a writable `c_double`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn expert_store_read_times(
     busy: *mut c_double,
     demand: *mut c_double,

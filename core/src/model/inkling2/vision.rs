@@ -707,7 +707,6 @@ unsafe fn vis_ln(
 /// # Safety
 /// When `width > 0` and `height > 0`, `rgb` must hold `width * height * 3` writable
 /// bytes and `alpha` must hold `width * height` readable bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_vision_composite_checkerboard(
     rgb: *mut u8,
     alpha: *const u8,
@@ -743,7 +742,6 @@ pub unsafe extern "C" fn inkling2_vision_composite_checkerboard(
 ///
 /// # Safety
 /// `indices` and `weights` must each be writable for `vh * vw * INK2_VIS_TAPS` elements.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_vision_bilinear_taps(
     vh: c_int,
     vw: c_int,
@@ -803,7 +801,6 @@ pub unsafe extern "C" fn inkling2_vision_bilinear_taps(
 ///
 /// # Safety
 /// `cos_sin` must be writable for `(1 + vh * vw) * INK2_VIS_ROPE_PAIRS * 2` floats.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_vision_rope_table(vh: c_int, vw: c_int, cos_sin: *mut f32) {
     let mut inv_freq = [0.0f32; ROPE_AXIS_PAIRS];
     for (k, slot) in inv_freq.iter_mut().enumerate() {
@@ -850,7 +847,6 @@ pub unsafe extern "C" fn inkling2_vision_rope_table(vh: c_int, vw: c_int, cos_si
 /// # Safety
 /// `gpu`, `work_slot`, `checkpoint`, and `text_weights` must remain valid for the
 /// lifetime of the loaded model.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_vision_init(
     gpu: *mut Gpu,
     work_slot: *mut MemorySlot,
@@ -886,7 +882,6 @@ pub unsafe extern "C" fn inkling2_vision_init(
 /// # Safety
 /// `im` and `error` must be writable; `data` must cover `len` readable bytes when `len > 0`.
 /// `dir` is unused and may be null.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_prepare_media(
     _dir: *const c_char,
     im: *mut Media,
@@ -1010,7 +1005,6 @@ pub unsafe extern "C" fn inkling2_prepare_media(
 /// # Safety
 /// `im` must point to a live [`Media`] prepared by [`inkling2_prepare_media`], after
 /// [`inkling2_vision_init`] has initialized the vision module.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_encode_media(im: *mut Media) -> c_int {
     let vs = vis_state();
     // SAFETY: Operates strictly through raw pointers across weight loading and GPU calls.
@@ -1483,7 +1477,6 @@ pub unsafe extern "C" fn inkling2_encode_media(im: *mut Media) -> c_int {
 }
 
 /// Returns the resident bytes of the lazy vision weight group, or `0` while unloaded.
-#[unsafe(no_mangle)]
 pub extern "C" fn inkling2_vision_resident_bytes() -> u64 {
     let vs = vis_state();
     // SAFETY: Reads the module-level weight-group pointer and forwards null safely.

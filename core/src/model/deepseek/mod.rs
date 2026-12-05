@@ -664,7 +664,6 @@ unsafe extern "C" fn ds_prepare_image(
 
 /// Exported C-ABI operations table registered for DeepSeek V4.1 checkpoints.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static deepseek_ops: ModelOps = ModelOps {
     family: c"DeepSeek V4.1".as_ptr(),
     model_types: DS_TYPES.as_ptr().cast::<*const c_char>(),

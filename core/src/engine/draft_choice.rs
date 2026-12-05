@@ -137,7 +137,6 @@ impl DraftChoice {
 ///
 /// # Safety
 /// `choice` must be non-null, properly aligned, and writable for one `DraftChoice`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn draft_choice_init(choice: *mut DraftChoice) {
     // SAFETY: Caller supplies a valid writable destination, which may be uninitialized.
     unsafe { ptr::write(choice, DraftChoice::new()) };
@@ -147,7 +146,6 @@ pub unsafe extern "C" fn draft_choice_init(choice: *mut DraftChoice) {
 ///
 /// # Safety
 /// `choice` must point to a live, initialized `DraftChoice`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn draft_choice_next_count(choice: *mut DraftChoice, most: c_int) -> c_int {
     // SAFETY: Caller supplies a live, exclusively accessed `DraftChoice`.
     unsafe { (*choice).next_count(most) }
@@ -157,7 +155,6 @@ pub unsafe extern "C" fn draft_choice_next_count(choice: *mut DraftChoice, most:
 ///
 /// # Safety
 /// `choice` must point to a live, initialized `DraftChoice`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn draft_choice_record_pass(
     choice: *mut DraftChoice,
     count: c_int,

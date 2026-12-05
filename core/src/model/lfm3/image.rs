@@ -181,7 +181,6 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// # Safety
 /// `im` and `error` must point to live writable locations. When `len > 0`, `data` must point
 /// to `len` readable bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn lfm3_image_open(
     im: *mut Media,
     data: *const c_void,

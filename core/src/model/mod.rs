@@ -45,7 +45,6 @@ fn registered_families() -> [&'static ModelOps; 6] {
 ///
 /// # Safety
 /// `dir` must point to a valid NUL-terminated directory path string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn model_find_family(dir: *const c_char) -> *const ModelOps {
     // SAFETY: Caller passes a valid NUL-terminated path.
     let dir_str = unsafe { CStr::from_ptr(dir) }.to_string_lossy();
@@ -87,7 +86,6 @@ pub unsafe extern "C" fn model_find_family(dir: *const c_char) -> *const ModelOp
 ///
 /// # Safety
 /// `memory`, `gpu`, and `dir` must remain valid for the lifetime of the returned [`Model`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn model_create(
     memory: *mut Memory,
     gpu: *mut Gpu,
@@ -126,7 +124,6 @@ pub unsafe extern "C" fn model_create(
 ///
 /// # Safety
 /// `model` and `options` must point to live initialized structs.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn model_load(model: *mut Model, options: *const Options) -> c_int {
     // SAFETY: Caller supplies valid `model` and `options`.
     unsafe {
@@ -144,7 +141,6 @@ pub unsafe extern "C" fn model_load(model: *mut Model, options: *const Options) 
 ///
 /// # Safety
 /// `model` must point to a live [`Model`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn model_set_request_running(model: *mut Model, active: c_int) {
     // SAFETY: Caller supplies a valid `model`.
     unsafe {
@@ -168,7 +164,6 @@ pub unsafe extern "C" fn model_set_request_running(model: *mut Model, active: c_
 ///
 /// # Safety
 /// `memory`, `gpu`, `dir`, and `options` must point to valid live inputs.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn model_open(
     memory: *mut Memory,
     gpu: *mut Gpu,

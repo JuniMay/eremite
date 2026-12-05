@@ -441,7 +441,6 @@ unsafe fn add_nvfp4_lin(
 /// # Safety
 /// `gpu` and `account` must outlive the returned handle; `weights_path` and `tokenizer_dir`
 /// must be valid NUL-terminated filesystem path strings.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_open(
     gpu: *mut Gpu,
     account: *mut MemoryAccount,
@@ -619,7 +618,6 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_open(
 /// # Safety
 /// `enc` must be null or returned by `minimax_h3_text_encoder_open`, after closing any
 /// dependent vision encoder sharing its tensor index.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_close(enc: *mut MinimaxH3TextEncoder) {
     if enc.is_null() {
         return;
@@ -638,7 +636,6 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_close(enc: *mut MinimaxH3TextEn
 ///
 /// # Safety
 /// `enc` must point to a live [`MinimaxH3TextEncoder`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_tensors(
     enc: *const MinimaxH3TextEncoder,
 ) -> *const TensorIndex {
@@ -650,7 +647,6 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_tensors(
 ///
 /// # Safety
 /// `enc` must point to a live [`MinimaxH3TextEncoder`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_gpu(enc: *const MinimaxH3TextEncoder) -> *mut Gpu {
     // SAFETY: Caller supplies a live `MinimaxH3TextEncoder`.
     unsafe { (*enc).gpu }
@@ -660,7 +656,6 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_gpu(enc: *const MinimaxH3TextEn
 ///
 /// # Safety
 /// `enc` must point to a live [`MinimaxH3TextEncoder`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_tokenizer(
     enc: *const MinimaxH3TextEncoder,
 ) -> *mut Tokenizer {
@@ -672,7 +667,6 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_tokenizer(
 ///
 /// # Safety
 /// `enc` must point to a live [`MinimaxH3TextEncoder`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_weights(
     enc: *mut MinimaxH3TextEncoder,
 ) -> *mut WeightGroup {
@@ -684,7 +678,6 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_weights(
 ///
 /// # Safety
 /// `enc` must point to a live [`MinimaxH3TextEncoder`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_required_bytes(
     enc: *const MinimaxH3TextEncoder,
 ) -> u64 {
@@ -696,7 +689,6 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_required_bytes(
 ///
 /// # Safety
 /// `enc` must point to a live [`MinimaxH3TextEncoder`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_resident_bytes(
     enc: *const MinimaxH3TextEncoder,
 ) -> u64 {
@@ -709,7 +701,6 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_resident_bytes(
 ///
 /// # Safety
 /// `enc` must point to a live [`MinimaxH3TextEncoder`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_load(enc: *mut MinimaxH3TextEncoder) -> c_int {
     // SAFETY: Caller supplies a live `MinimaxH3TextEncoder`.
     unsafe { weight_group_load((*enc).weights) }
@@ -759,7 +750,6 @@ unsafe fn append_plain_tokens(
 /// # Safety
 /// `enc` must point to a live [`MinimaxH3TextEncoder`], `prompt` must be null or NUL-terminated,
 /// and when `max_ids > 0`, `ids` must hold `max_ids` writable `c_int` values.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_tokenize(
     enc: *const MinimaxH3TextEncoder,
     prompt: *const c_char,
@@ -795,7 +785,6 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_tokenize(
 /// # Safety
 /// `tokenizer` must be live (null aborts via `die`), `text` must be null or NUL-terminated,
 /// and when `max_ids > 0`, `ids` must hold `max_ids` writable `c_int` values.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_tokenize_video_text(
     tokenizer: *mut Tokenizer,
     text: *const c_char,
@@ -855,7 +844,6 @@ pub unsafe extern "C" fn minimax_h3_tokenize_video_text(
 /// # Safety
 /// `enc` must point to a live [`MinimaxH3TextEncoder`], `prompt` must be null or NUL-terminated,
 /// and when `max_ids > 0`, `ids` must hold `max_ids` writable `c_int` values.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_tokenize_video(
     enc: *const MinimaxH3TextEncoder,
     prompt: *const c_char,
@@ -894,7 +882,6 @@ unsafe fn free_workspace(ws: *mut TextWorkspace) {
 ///
 /// # Safety
 /// `seq_len` must be non-negative so byte counts do not overflow.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_workspace_bytes(
     seq_len: c_int,
     visual_count: c_int,
@@ -1173,7 +1160,6 @@ unsafe fn run_add(
 /// `deepstack` (3 `*const Buf`), `visual_indices` (`visual_count`), and `hooks` must be valid
 /// when non-null.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_encode_tokens(
     enc: *mut MinimaxH3TextEncoder,
     ids: *const c_int,
@@ -1551,7 +1537,6 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_encode_tokens(
 /// # Safety
 /// `enc`, `out_slot`, `out_hidden`, and `out_seq_len` must point to live objects; `prompt` and
 /// `hooks` must be null or valid.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_text_encoder_encode_prompt(
     enc: *mut MinimaxH3TextEncoder,
     prompt: *const c_char,

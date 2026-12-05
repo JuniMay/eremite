@@ -373,7 +373,6 @@ fn crc32c_slice(crc: u32, bytes: &[u8]) -> u32 {
 ///
 /// # Safety
 /// When `n > 0`, `data` must point to at least `n` readable bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn crc32c(crc: u32, data: *const c_void, n: usize) -> u32 {
     if n == 0 {
         return crc;
@@ -718,7 +717,6 @@ fn read_header(fd: c_int, magic: [u8; 8], size_at: usize, crc_at: usize) -> Opti
 ///
 /// # Safety
 /// `ops` must point to a valid `ModelOps`, and `s` must be valid for `ops.write_state_regions`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn state_file_write(
     ops: *const ModelOps,
     s: *mut ModelState,
@@ -880,7 +878,6 @@ impl Part {
 /// # Safety
 /// `ops` must point to a valid `ModelOps`, `s` must be valid for `ops.write_state_regions`, and
 /// `fds` must point to `count` open file descriptors when `count > 0`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn state_file_read_from(
     ops: *const ModelOps,
     s: *mut ModelState,
@@ -1060,7 +1057,6 @@ pub unsafe extern "C" fn state_file_read_from(
 /// # Safety
 /// `ops` must point to a valid `ModelOps`, `s` must be valid for `ops.write_state_regions`, and
 /// `fds` must point to `count` open file descriptors when `count > 0`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn state_file_read(
     ops: *const ModelOps,
     s: *mut ModelState,
@@ -1084,7 +1080,6 @@ fn parts_bytes(parts: &[SnapshotPart]) -> u64 {
 ///
 /// # Safety
 /// `ops` must point to a valid `ModelOps`, and `x` or `s` must be valid for `ops.write_snapshot_parts`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn snapshot_file_write(
     ops: *const ModelOps,
     x: *mut ModelSnapshot,
@@ -1204,7 +1199,6 @@ pub unsafe extern "C" fn snapshot_file_write(
 ///
 /// # Safety
 /// `ops` must point to a valid `ModelOps` whose snapshot callbacks match the model family.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn snapshot_file_read(ops: *const ModelOps, fd: c_int) -> *mut ModelSnapshot {
     if ops.is_null() {
         return ptr::null_mut();
@@ -1511,7 +1505,6 @@ fn parse_split_gguf_total(base: &[u8]) -> Option<i32> {
 ///
 /// # Safety
 /// `h` must point to an initialized `CcSha256Ctx` and `dir` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn identity_add_folder(h: *mut CcSha256Ctx, dir: *const c_char) {
     // SAFETY: Caller passes a valid NUL-terminated directory path.
     let root = unsafe { CStr::from_ptr(dir).to_bytes() };
@@ -1538,7 +1531,6 @@ pub unsafe extern "C" fn identity_add_folder(h: *mut CcSha256Ctx, dir: *const c_
 ///
 /// # Safety
 /// `h` must point to an initialized `CcSha256Ctx` and `dir` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn identity_add_config(h: *mut CcSha256Ctx, dir: *const c_char) {
     // SAFETY: Caller passes a valid NUL-terminated directory path.
     let root = unsafe { CStr::from_ptr(dir).to_bytes() };
@@ -1554,7 +1546,6 @@ pub unsafe extern "C" fn identity_add_config(h: *mut CcSha256Ctx, dir: *const c_
 ///
 /// # Safety
 /// `h` must point to an initialized `CcSha256Ctx` and `path` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn identity_add_gguf_set(h: *mut CcSha256Ctx, path: *const c_char) {
     // SAFETY: Caller passes a valid NUL-terminated path.
     let c_path = unsafe { CStr::from_ptr(path) };
@@ -1595,7 +1586,6 @@ pub unsafe extern "C" fn identity_add_gguf_set(h: *mut CcSha256Ctx, path: *const
 /// # Safety
 /// `input` must point to a valid `StateIdentity` whose non-null string pointers are NUL-terminated
 /// and whose `settings` covers `settings_count` entries; `out` must point to 32 writable bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn state_identity_write(input: *const StateIdentity, out: *mut u8) {
     // SAFETY: Caller passes a valid `StateIdentity` descriptor.
     let desc = unsafe { &*input };
