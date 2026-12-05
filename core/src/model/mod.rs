@@ -12,6 +12,7 @@ use crate::memory::{
     Memory, MemoryAccount, MemoryAdmission, MemoryKind, MemorySlot, memory_account_init,
     memory_pin, memory_set_minimum, memory_slot_init,
 };
+use crate::traits::ModelFamily;
 
 /// Canonical `#[repr(C)]` model options, counters, media requests, and `ModelOps`.
 pub mod abi;
@@ -28,16 +29,110 @@ pub mod nemotron;
 
 pub use abi::{Model, ModelOps, Options};
 
-/// Returns all registered model family operation tables.
-fn registered_families() -> [&'static ModelOps; 6] {
-    [
-        &deepseek::deepseek_ops,
-        &inkling2::inkling2_ops,
-        &lfm3::lfm3_ops,
+/// Number of compiled-in model families in [`REGISTERED_FAMILIES`].
+const REGISTERED_FAMILY_COUNT: usize = 6;
+
+/// Model family registration tying a [`ModelFamily`] implementation to its [`ModelOps`] table.
+struct RegisteredFamily {
+    /// Human-readable family name declared by [`ModelFamily::FAMILY`].
+    family: &'static str,
+    /// Accepted checkpoint `model_type` or `_class_name` values declared by [`ModelFamily::MODEL_TYPES`].
+    model_types: &'static [&'static str],
+    /// Maximum draft proposals per pass declared by [`ModelFamily::MAX_DRAFTS`].
+    max_drafts: c_int,
+    /// Static runtime operations table for this family.
+    ops: &'static ModelOps,
+}
+
+/// Registers a family operations table, requiring `M` to implement [`ModelFamily`].
+const fn register_family<M: ModelFamily>(ops: &'static ModelOps) -> RegisteredFamily {
+    assert!(
+        !M::FAMILY.is_empty(),
+        "ModelFamily::FAMILY must be non-empty"
+    );
+    assert!(
+        !M::MODEL_TYPES.is_empty(),
+        "ModelFamily::MODEL_TYPES must list at least one type"
+    );
+    let mut i = 0;
+    while i < M::MODEL_TYPES.len() {
+        assert!(
+            !M::MODEL_TYPES[i].is_empty(),
+            "ModelFamily::MODEL_TYPES entries must be non-empty"
+        );
+        i += 1;
+    }
+    RegisteredFamily {
+        family: M::FAMILY,
+        model_types: M::MODEL_TYPES,
+        max_drafts: M::MAX_DRAFTS.get() as c_int,
+        ops,
+    }
+}
+
+/// Returns whether two byte slices hold identical bytes in `const` evaluation.
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// All registered model families compiled into this engine.
+static REGISTERED_FAMILIES: [RegisteredFamily; REGISTERED_FAMILY_COUNT] = [
+    register_family::<deepseek::DeepSeekModel>(&deepseek::deepseek_ops),
+    register_family::<inkling2::Inkling2Model>(&inkling2::inkling2_ops),
+    register_family::<lfm3::Lfm3Model>(&lfm3::lfm3_ops),
+    register_family::<minimax_h3::traits_impl::MinimaxH3ImageModel>(
         &minimax_h3::image_model::minimax_h3_image_ops,
+    ),
+    register_family::<minimax_h3::traits_impl::MinimaxH3VideoModel>(
         &minimax_h3::video_model::minimax_h3_video_ops,
-        &nemotron::nemotron_ops,
-    ]
+    ),
+    register_family::<nemotron::NemotronModel>(&nemotron::nemotron_ops),
+];
+
+const _: () = {
+    let all_types: [&'static [&'static str]; REGISTERED_FAMILY_COUNT] = [
+        deepseek::DeepSeekModel::MODEL_TYPES,
+        inkling2::Inkling2Model::MODEL_TYPES,
+        lfm3::Lfm3Model::MODEL_TYPES,
+        minimax_h3::traits_impl::MinimaxH3ImageModel::MODEL_TYPES,
+        minimax_h3::traits_impl::MinimaxH3VideoModel::MODEL_TYPES,
+        nemotron::NemotronModel::MODEL_TYPES,
+    ];
+    let mut fi = 0;
+    while fi < all_types.len() {
+        let mut ti = 0;
+        while ti < all_types[fi].len() {
+            let mut fj = fi;
+            while fj < all_types.len() {
+                let mut tj = if fj == fi { ti + 1 } else { 0 };
+                while tj < all_types[fj].len() {
+                    assert!(
+                        !bytes_eq(all_types[fi][ti].as_bytes(), all_types[fj][tj].as_bytes()),
+                        "duplicate ModelFamily::MODEL_TYPES entry across registered families"
+                    );
+                    tj += 1;
+                }
+                fj += 1;
+            }
+            ti += 1;
+        }
+        fi += 1;
+    }
+};
+
+/// Returns all registered model families bound to their [`ModelFamily`] metadata.
+fn registered_families() -> &'static [RegisteredFamily; REGISTERED_FAMILY_COUNT] {
+    &REGISTERED_FAMILIES
 }
 
 /// Resolves the [`ModelOps`] table matching `dir/config.json` (`model_type`) or
@@ -64,16 +159,17 @@ pub unsafe extern "C" fn model_find_family(dir: *const c_char) -> *const ModelOp
     let Some(model_type) = root.get(key).and_then(serde_json::Value::as_str) else {
         die_msg(&format!("{}: no {key}", path.display()));
     };
-    for ops in registered_families() {
-        let mut cursor = ops.model_types;
-        // SAFETY: `ops.model_types` is a null-terminated list of static NUL-terminated strings.
-        unsafe {
-            while !cursor.is_null() && !(*cursor).is_null() {
-                if CStr::from_ptr(*cursor).to_bytes() == model_type.as_bytes() {
-                    return ptr::from_ref(ops);
-                }
-                cursor = cursor.add(1);
+    for entry in registered_families() {
+        if entry.model_types.contains(&model_type) {
+            // SAFETY: `entry.ops.family` is a static NUL-terminated family label.
+            let ops_family = unsafe { CStr::from_ptr(entry.ops.family) }.to_bytes();
+            if ops_family != entry.family.as_bytes() || entry.ops.max_drafts != entry.max_drafts {
+                die_msg(&format!(
+                    "{}: ModelOps metadata disagrees with ModelFamily",
+                    entry.family
+                ));
             }
+            return ptr::from_ref(entry.ops);
         }
     }
     die_msg(&format!(
@@ -284,5 +380,30 @@ mod tests {
             .expect("spawn child");
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(status.status.code(), Some(1));
+    }
+
+    #[test]
+    fn registered_families_match_model_family_metadata() {
+        for entry in registered_families() {
+            assert!(!entry.ops.family.is_null());
+            assert!(!entry.ops.model_types.is_null());
+            assert!(entry.ops.load.is_some());
+            assert!(entry.ops.dense_weight_slot.is_some());
+            assert_eq!(entry.ops.max_drafts, entry.max_drafts);
+            // SAFETY: Static NUL-terminated family label and null-terminated type list.
+            unsafe {
+                let family = CStr::from_ptr(entry.ops.family)
+                    .to_str()
+                    .expect("utf8 family");
+                assert_eq!(family, entry.family);
+                let mut ops_types = Vec::new();
+                let mut cursor = entry.ops.model_types;
+                while !(*cursor).is_null() {
+                    ops_types.push(CStr::from_ptr(*cursor).to_str().expect("utf8 model_type"));
+                    cursor = cursor.add(1);
+                }
+                assert_eq!(ops_types.as_slice(), entry.model_types);
+            }
+        }
     }
 }
