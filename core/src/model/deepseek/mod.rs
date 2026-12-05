@@ -46,6 +46,8 @@ mod types;
 mod vision;
 
 #[cfg(test)]
+mod checkpoint_tests;
+#[cfg(test)]
 mod tests;
 
 pub use engram::{Engram, engram_free, engram_init};
