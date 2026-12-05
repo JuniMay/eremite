@@ -1,11 +1,11 @@
 //! Model family registry, checkpoint type lookup, and shared ABI structures.
 
-use core::ffi::{CStr, c_char, c_int, c_void};
+use core::ffi::{CStr, c_char, c_int};
 use core::ptr;
 use std::fs;
 use std::path::PathBuf;
 
-use crate::base::die_msg;
+use crate::base::{die_msg, xmalloc};
 use crate::engine::weights::weight_group_set_stop_on_quit;
 use crate::gpu::Gpu;
 use crate::memory::{
@@ -28,25 +28,16 @@ pub mod nemotron;
 
 pub use abi::{Model, ModelOps, Options};
 
-unsafe extern "C" {
-    fn xmalloc(n: usize) -> *mut c_void;
-    static minimax_h3_image_ops: ModelOps;
-    static minimax_h3_video_ops: ModelOps;
-}
-
 /// Returns all registered model family operation tables.
 fn registered_families() -> [&'static ModelOps; 6] {
-    // SAFETY: Each symbol is an immutable static `ModelOps` table exported by its family.
-    unsafe {
-        [
-            &deepseek::deepseek_ops,
-            &inkling2::inkling2_ops,
-            &lfm3::lfm3_ops,
-            &minimax_h3_image_ops,
-            &minimax_h3_video_ops,
-            &nemotron::nemotron_ops,
-        ]
-    }
+    [
+        &deepseek::deepseek_ops,
+        &inkling2::inkling2_ops,
+        &lfm3::lfm3_ops,
+        &minimax_h3::image_model::minimax_h3_image_ops,
+        &minimax_h3::video_model::minimax_h3_video_ops,
+        &nemotron::nemotron_ops,
+    ]
 }
 
 /// Resolves the [`ModelOps`] table matching `dir/config.json` (`model_type`) or
@@ -199,6 +190,7 @@ pub unsafe extern "C" fn model_open(
 mod tests {
     use super::*;
     use crate::memory::memory_new;
+    use core::ffi::c_void;
     use core::sync::atomic::{AtomicI32, Ordering};
     use std::ffi::CString;
     use std::process::Command;
