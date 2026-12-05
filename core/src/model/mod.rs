@@ -19,6 +19,8 @@ pub mod abi;
 pub mod inkling2;
 /// LFM3 (`d1`) decision model family and image preprocessing.
 pub mod lfm3;
+/// Nemotron-H hybrid Mamba/attention/MoE family, audio encoder, and CTC aligner.
+pub mod nemotron;
 
 pub use abi::{Model, ModelOps, Options};
 
@@ -27,7 +29,6 @@ unsafe extern "C" {
     static deepseek_ops: ModelOps;
     static minimax_h3_image_ops: ModelOps;
     static minimax_h3_video_ops: ModelOps;
-    static nemotron_ops: ModelOps;
 }
 
 /// Returns all registered model family operation tables.
@@ -40,7 +41,7 @@ fn registered_families() -> [&'static ModelOps; 6] {
             &lfm3::lfm3_ops,
             &minimax_h3_image_ops,
             &minimax_h3_video_ops,
-            &nemotron_ops,
+            &nemotron::nemotron_ops,
         ]
     }
 }
