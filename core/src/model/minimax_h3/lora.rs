@@ -364,7 +364,6 @@ unsafe fn add_lora_block(
 /// # Safety
 /// `gpu` and `account` must point to live objects outliving the returned handle, and `path`
 /// must be a valid NUL-terminated filesystem path string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_lora_open(
     gpu: *mut Gpu,
     account: *mut MemoryAccount,
@@ -411,7 +410,6 @@ pub unsafe extern "C" fn minimax_h3_lora_open(
 ///
 /// # Safety
 /// `lora` must be null or a pointer returned by `minimax_h3_lora_open` with no further uses.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_lora_close(lora: *mut MinimaxH3Lora) {
     if lora.is_null() {
         return;
@@ -428,7 +426,6 @@ pub unsafe extern "C" fn minimax_h3_lora_close(lora: *mut MinimaxH3Lora) {
 ///
 /// # Safety
 /// `lora` must point to a live [`MinimaxH3Lora`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_lora_weights(lora: *mut MinimaxH3Lora) -> *mut WeightGroup {
     // SAFETY: Caller supplies a live `MinimaxH3Lora`.
     unsafe { (*lora).weights }
@@ -438,7 +435,6 @@ pub unsafe extern "C" fn minimax_h3_lora_weights(lora: *mut MinimaxH3Lora) -> *m
 ///
 /// # Safety
 /// `lora` must be null or point to a live [`MinimaxH3Lora`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_lora_required_bytes(lora: *const MinimaxH3Lora) -> u64 {
     if lora.is_null() {
         return 0;
@@ -451,7 +447,6 @@ pub unsafe extern "C" fn minimax_h3_lora_required_bytes(lora: *const MinimaxH3Lo
 ///
 /// # Safety
 /// `lora` must be null or point to a live [`MinimaxH3Lora`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_lora_resident_bytes(lora: *const MinimaxH3Lora) -> u64 {
     if lora.is_null() {
         return 0;
@@ -464,7 +459,6 @@ pub unsafe extern "C" fn minimax_h3_lora_resident_bytes(lora: *const MinimaxH3Lo
 ///
 /// # Safety
 /// `lora` must be null or point to a live [`MinimaxH3Lora`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_lora_max_rank(lora: *const MinimaxH3Lora) -> c_int {
     if lora.is_null() {
         return 0;
@@ -478,7 +472,6 @@ pub unsafe extern "C" fn minimax_h3_lora_max_rank(lora: *const MinimaxH3Lora) ->
 ///
 /// # Safety
 /// `lora` must be null or point to a live [`MinimaxH3Lora`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_lora_workspace_bytes(
     lora: *const MinimaxH3Lora,
     seq_len: c_int,
@@ -500,7 +493,6 @@ pub unsafe extern "C" fn minimax_h3_lora_workspace_bytes(
 ///
 /// # Safety
 /// `lora` must be null or point to a live [`MinimaxH3Lora`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_lora_load(lora: *mut MinimaxH3Lora) -> c_int {
     if lora.is_null() {
         return 1;
@@ -514,7 +506,6 @@ pub unsafe extern "C" fn minimax_h3_lora_load(lora: *mut MinimaxH3Lora) -> c_int
 ///
 /// # Safety
 /// `lora` must be null or point to a live [`MinimaxH3Lora`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_lora_refiner_block(
     lora: *const MinimaxH3Lora,
     index: c_int,
@@ -534,7 +525,6 @@ pub unsafe extern "C" fn minimax_h3_lora_refiner_block(
 ///
 /// # Safety
 /// `lora` must be null or point to a live [`MinimaxH3Lora`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_lora_dit_block(
     lora: *const MinimaxH3Lora,
     index: c_int,
@@ -562,7 +552,6 @@ pub unsafe extern "C" fn minimax_h3_lora_dit_block(
 /// `xb_ready == 0`) must point to valid live objects sized for `rows` and the given offsets, and
 /// `lora`'s weights must be resident.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_lora_apply_at(
     lora: *const MinimaxH3Lora,
     cmd: *mut GpuCommandBuffer,
@@ -680,7 +669,6 @@ pub unsafe extern "C" fn minimax_h3_lora_apply_at(
 /// # Safety
 /// Same buffer, residency, and lifetime requirements as `minimax_h3_lora_apply_at`.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_lora_apply(
     lora: *const MinimaxH3Lora,
     cmd: *mut GpuCommandBuffer,

@@ -1188,7 +1188,6 @@ unsafe fn work_resizable_ptrs(w: *mut NemoWork) -> [*mut Buf; WORK_RESIZABLE_BUF
 /// `tiles` must have space for the emitted tiles (at most `rows * NEMO_TOPK + NEMO_EXPERTS`),
 /// and `max_tile` must be positive.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nemotron_group_expert_tiles(
     route_ids: *const u32,
     route_w: *const f32,
@@ -6650,7 +6649,6 @@ unsafe extern "C" fn nemo_pass_end() {
 
 /// Exported 61-field C-ABI operations table for the Nemotron-H / Nemotron-3.5 family.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static nemotron_ops: ModelOps = ModelOps {
     family: c"Nemotron-H".as_ptr(),
     model_types: NEMO_MODEL_TYPES.0.as_ptr(),

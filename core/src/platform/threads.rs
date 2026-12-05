@@ -103,7 +103,6 @@ pub fn set_current_priority(priority: ThreadsPriority) {
 ///
 /// # Safety
 /// `fn_ptr` and `context` must be safe to run concurrently on a detached thread.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn threads_spawn(
     priority: ThreadsPriority,
     fn_ptr: extern "C" fn(*mut c_void) -> *mut c_void,
@@ -126,13 +125,11 @@ pub unsafe extern "C" fn threads_spawn(
 }
 
 /// Sets the calling thread's scheduling priority (C-ABI `threads_set_priority`).
-#[unsafe(no_mangle)]
 pub extern "C" fn threads_set_priority(priority: ThreadsPriority) {
     set_current_priority(priority);
 }
 
 /// Allocates a new unsignaled [`ThreadsEvent`] (C-ABI `threads_event_new`).
-#[unsafe(no_mangle)]
 pub extern "C" fn threads_event_new() -> *mut ThreadsEvent {
     Box::into_raw(Box::new(ThreadsEvent::new()))
 }
@@ -142,7 +139,6 @@ pub extern "C" fn threads_event_new() -> *mut ThreadsEvent {
 /// # Safety
 /// `event` must be null or a live pointer returned by [`threads_event_new`]
 /// with no remaining pending notifications or waiters.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn threads_event_free(event: *mut ThreadsEvent) {
     if !event.is_null() {
         // SAFETY: Reclaims the box created in `threads_event_new`.
@@ -164,7 +160,6 @@ pub unsafe extern "C" fn threads_event_signal(event: *mut ThreadsEvent) {
 ///
 /// # Safety
 /// `event` must point to a live [`ThreadsEvent`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn threads_event_wait(event: *mut ThreadsEvent) {
     // SAFETY: Caller provides a live `ThreadsEvent`.
     unsafe { (&*event).wait() };
@@ -174,7 +169,6 @@ pub unsafe extern "C" fn threads_event_wait(event: *mut ThreadsEvent) {
 ///
 /// # Safety
 /// `event` must point to a live [`ThreadsEvent`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn threads_event_take(event: *mut ThreadsEvent) -> c_int {
     // SAFETY: Caller provides a live `ThreadsEvent`.
     c_int::from(unsafe { (&*event).take() })
@@ -296,13 +290,11 @@ mod pthread_pool {
     }
 
     /// Returns `"pthread"` as the active threads backend name.
-    #[unsafe(no_mangle)]
     pub extern "C" fn threads_backend() -> *const c_char {
         c"pthread".as_ptr()
     }
 
     /// Creates a new empty [`ThreadsGroup`].
-    #[unsafe(no_mangle)]
     pub extern "C" fn threads_group_new() -> *mut ThreadsGroup {
         Box::into_raw(Box::new(ThreadsGroup {
             inner: Mutex::new(GroupInner {
@@ -317,7 +309,6 @@ mod pthread_pool {
     ///
     /// # Safety
     /// `group` must be a live pointer returned by [`threads_group_new`].
-    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn threads_group_free(group: *mut ThreadsGroup) {
         if !group.is_null() {
             // SAFETY: Reclaims the box created in `threads_group_new`.
@@ -329,7 +320,6 @@ mod pthread_pool {
     ///
     /// # Safety
     /// `group` must point to a live [`ThreadsGroup`].
-    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn threads_group_enter(group: *mut ThreadsGroup) {
         // SAFETY: Valid `ThreadsGroup`.
         let g = unsafe { &*group };
@@ -340,7 +330,6 @@ mod pthread_pool {
     ///
     /// # Safety
     /// `group` must point to a live [`ThreadsGroup`] with count >= 1.
-    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn threads_group_leave(group: *mut ThreadsGroup) {
         // SAFETY: Valid `ThreadsGroup`.
         let g = unsafe { &*group };
@@ -364,7 +353,6 @@ mod pthread_pool {
     ///
     /// # Safety
     /// `group` must point to a live [`ThreadsGroup`].
-    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn threads_group_done(group: *mut ThreadsGroup) -> c_int {
         // SAFETY: Valid `ThreadsGroup`.
         let g = unsafe { &*group };
@@ -375,7 +363,6 @@ mod pthread_pool {
     ///
     /// # Safety
     /// `group` must point to a live [`ThreadsGroup`].
-    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn threads_group_wait(group: *mut ThreadsGroup) {
         // SAFETY: Valid `ThreadsGroup`.
         let g = unsafe { &*group };
@@ -389,7 +376,6 @@ mod pthread_pool {
     ///
     /// # Safety
     /// `group` and `event` must point to live objects.
-    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn threads_group_notify(
         group: *mut ThreadsGroup,
         event: *mut ThreadsEvent,
@@ -418,7 +404,6 @@ mod pthread_pool {
     ///
     /// # Safety
     /// `group` must be null or live; `func(context)` must be safe to run asynchronously.
-    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn threads_async(
         group: *mut ThreadsGroup,
         priority: ThreadsPriority,
@@ -479,7 +464,6 @@ mod pthread_pool {
     ///
     /// # Safety
     /// `func(context, i)` must be safe to execute concurrently for distinct indices `i`.
-    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn threads_apply(
         count: usize,
         priority: ThreadsPriority,

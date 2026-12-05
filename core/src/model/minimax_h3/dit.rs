@@ -1194,7 +1194,6 @@ unsafe fn add_int8_lin(
 /// # Safety
 /// `gpu` and `account` must point to live objects outliving the returned handle, and
 /// `weights_path` must be a valid NUL-terminated filesystem path string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_dit_open(
     gpu: *mut Gpu,
     account: *mut MemoryAccount,
@@ -1591,7 +1590,6 @@ pub unsafe extern "C" fn minimax_h3_dit_open(
 ///
 /// # Safety
 /// `dit` must be null or a pointer returned by [`minimax_h3_dit_open`] with no further uses.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_dit_close(dit: *mut MinimaxH3Dit) {
     if dit.is_null() {
         return;
@@ -1609,7 +1607,6 @@ pub unsafe extern "C" fn minimax_h3_dit_close(dit: *mut MinimaxH3Dit) {
 ///
 /// # Safety
 /// `dit` must point to a live [`MinimaxH3Dit`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_dit_weights(dit: *mut MinimaxH3Dit) -> *mut WeightGroup {
     // SAFETY: Caller supplies a live `MinimaxH3Dit`.
     unsafe { (*dit).weights }
@@ -1619,7 +1616,6 @@ pub unsafe extern "C" fn minimax_h3_dit_weights(dit: *mut MinimaxH3Dit) -> *mut 
 ///
 /// # Safety
 /// `dit` must point to a live [`MinimaxH3Dit`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_dit_required_bytes(dit: *const MinimaxH3Dit) -> u64 {
     // SAFETY: Caller supplies a live `MinimaxH3Dit`.
     unsafe { weight_group_required_bytes((*dit).weights) }
@@ -1629,7 +1625,6 @@ pub unsafe extern "C" fn minimax_h3_dit_required_bytes(dit: *const MinimaxH3Dit)
 ///
 /// # Safety
 /// `dit` must point to a live [`MinimaxH3Dit`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_dit_resident_bytes(dit: *const MinimaxH3Dit) -> u64 {
     // SAFETY: Caller supplies a live `MinimaxH3Dit`.
     unsafe { weight_group_resident_bytes((*dit).weights) }
@@ -1639,7 +1634,6 @@ pub unsafe extern "C" fn minimax_h3_dit_resident_bytes(dit: *const MinimaxH3Dit)
 ///
 /// # Safety
 /// `dit` must point to a live [`MinimaxH3Dit`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_dit_pdd_steps(dit: *const MinimaxH3Dit) -> c_int {
     // SAFETY: Caller supplies a live `MinimaxH3Dit`.
     unsafe { (*dit).pdd_steps }
@@ -1650,14 +1644,12 @@ pub unsafe extern "C" fn minimax_h3_dit_pdd_steps(dit: *const MinimaxH3Dit) -> c
 ///
 /// # Safety
 /// `dit` must point to a live [`MinimaxH3Dit`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_dit_has_audio(dit: *const MinimaxH3Dit) -> c_int {
     // SAFETY: Caller supplies a live `MinimaxH3Dit`.
     unsafe { (*dit).has_audio }
 }
 
 /// Rounds `frame_count` up to the MiniMax-H3 `17k + 5` video frame grid (minimum `5`).
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_video_align_frames(frame_count: c_int) -> c_int {
     let mut n = frame_count.max(VIDEO_FRAME_GRID_BASE);
     while n % VIDEO_FRAME_GRID_STEP != VIDEO_FRAME_GRID_BASE {
@@ -1667,7 +1659,6 @@ pub extern "C" fn minimax_h3_video_align_frames(frame_count: c_int) -> c_int {
 }
 
 /// Returns the video VAE latent temporal length (`5k + 2`) for `frame_count` video frames.
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_video_latent_t(frame_count: c_int) -> c_int {
     if frame_count <= VIDEO_FRAME_GRID_BASE {
         return VIDEO_LATENT_GRID_BASE;
@@ -1677,7 +1668,6 @@ pub extern "C" fn minimax_h3_video_latent_t(frame_count: c_int) -> c_int {
 }
 
 /// Returns the 40 Hz audio latent frame count matching `frame_count` frames at 24 fps.
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_video_audio_t(frame_count: c_int) -> c_int {
     let aligned = minimax_h3_video_align_frames(frame_count);
     let duration = f64::from(aligned) / f64::from(MINIMAX_H3_VIDEO_FPS);
@@ -1685,7 +1675,6 @@ pub extern "C" fn minimax_h3_video_audio_t(frame_count: c_int) -> c_int {
 }
 
 /// Maps `sigma` from flow shift `from_shift` onto flow shift `to_shift` via the shared base grid.
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_time_shift_sigma(
     sigma: c_double,
     from_shift: c_double,
@@ -1700,7 +1689,6 @@ pub extern "C" fn minimax_h3_time_shift_sigma(
 ///
 /// # Safety
 /// `dit` must point to a live [`MinimaxH3Dit`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_dit_load(dit: *mut MinimaxH3Dit) -> c_int {
     // SAFETY: Caller supplies a live `MinimaxH3Dit`.
     unsafe { weight_group_load((*dit).weights) }
@@ -1952,7 +1940,6 @@ unsafe fn dit_workspace_bytes_impl(
 
 /// Returns the GPU workspace bytes needed by one image sampling call for `text_len` prompt
 /// tokens, `ref_patches` reference patches, and `target_patches` canvas patches.
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_dit_workspace_bytes(
     text_len: c_int,
     ref_patches: c_int,
@@ -1977,7 +1964,6 @@ pub extern "C" fn minimax_h3_dit_workspace_bytes(
 ///
 /// # Safety
 /// `lora` must be null or point to a live [`MinimaxH3Lora`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_dit_video_workspace_bytes(
     text_len: c_int,
     total_vis: c_int,
@@ -3780,7 +3766,6 @@ unsafe fn apply_visual_cond_noise(dst: *mut f32, count: usize, seed: u64) {
 /// floats) must be live. Optional `text_tags` (`text_len` entries), `refs` (`ref_count` entries
 /// with readable latents), and `hooks` must be valid when non-null.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_dit_sample(
     dit: *mut MinimaxH3Dit,
     text_hidden: *const Buf,
@@ -4322,7 +4307,6 @@ unsafe fn push_segment(
 /// # Safety
 /// `layout` must be null or point to a [`MinimaxH3PackedLayout`] populated by
 /// [`minimax_h3_packed_layout_build`] (or zero-initialized).
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_packed_layout_free(layout: *mut MinimaxH3PackedLayout) {
     if layout.is_null() {
         return;
@@ -4343,7 +4327,6 @@ pub unsafe extern "C" fn minimax_h3_packed_layout_free(layout: *mut MinimaxH3Pac
 /// `out` must be writable; optional `text_tags` (`text_len`), `keyframes` (`keyframe_count`), and
 /// `refs` (`ref_count`) must be valid when non-null.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_packed_layout_build(
     text_len: c_int,
     text_tags: *const c_int,
@@ -4774,7 +4757,6 @@ unsafe fn unpack_audio_euler_step(rows: *const f32, audio_t: c_int, dt: f32, z: 
 /// # Safety
 /// `dit` and `params` must point to live objects, with all required pointers inside `params` sized
 /// for the declared dimensions and optional pointers null or valid.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_dit_sample_video(
     dit: *mut MinimaxH3Dit,
     params: *const MinimaxH3VideoSampleParams,

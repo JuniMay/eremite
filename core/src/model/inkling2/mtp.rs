@@ -1597,7 +1597,6 @@ unsafe fn run_add(
 /// # Safety
 /// `gpu` and `weights` must point to live objects that remain valid for the model's
 /// lifetime; `dir` must point to a valid NUL-terminated directory path string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_mtp_init(
     gpu: *mut Gpu,
     weights: *mut WeightGroup,
@@ -1849,7 +1848,6 @@ pub unsafe extern "C" fn inkling2_mtp_init(
 ///
 /// # Safety
 /// `gpu` and `unembed_w` must point to live resident GPU objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_mtp_prepare_weights(gpu: *mut Gpu, unembed_w: *const Buf) {
     let mg = mtp_global();
     // SAFETY: Dispatches one-time GPU precomputation into resident derived buffers.
@@ -1892,14 +1890,12 @@ pub unsafe extern "C" fn inkling2_mtp_prepare_weights(gpu: *mut Gpu, unembed_w: 
 }
 
 /// Returns the active maximum drafts per pass, or `0` when MTP is disabled.
-#[unsafe(no_mangle)]
 pub extern "C" fn inkling2_mtp_active_drafts() -> c_int {
     // SAFETY: Single-threaded read of plain integer field.
     unsafe { (*mtp_global()).active_drafts }
 }
 
 /// Returns the byte width of one MTP KV cache row (BF16 or packed FP8).
-#[unsafe(no_mangle)]
 pub extern "C" fn inkling2_mtp_kv_row_bytes() -> usize {
     // SAFETY: Single-threaded read of plain integer flag.
     unsafe {
@@ -1912,13 +1908,11 @@ pub extern "C" fn inkling2_mtp_kv_row_bytes() -> usize {
 }
 
 /// Returns the total byte size of one state's MTP sliding-window KV rings.
-#[unsafe(no_mangle)]
 pub extern "C" fn inkling2_mtp_slide_kv_bytes() -> usize {
     (INK2_MTP_LOCAL_COUNT as usize) * 2 * mtp_slide_one_bytes()
 }
 
 /// Returns the rolling snapshot byte size contributed by MTP (`0` when disabled).
-#[unsafe(no_mangle)]
 pub extern "C" fn inkling2_mtp_snap_rolling_bytes() -> usize {
     if inkling2_mtp_active_drafts() != 0 {
         inkling2_mtp_slide_kv_bytes() + INK2_MTP_FRNN_BYTES
@@ -1928,7 +1922,6 @@ pub extern "C" fn inkling2_mtp_snap_rolling_bytes() -> usize {
 }
 
 /// Estimates GPU workspace bytes needed by MTP for `rows` forward tokens.
-#[unsafe(no_mangle)]
 pub extern "C" fn inkling2_mtp_estimate_work_bytes(rows: c_int) -> u64 {
     if inkling2_mtp_active_drafts() == 0 {
         return 0;
@@ -1977,7 +1970,6 @@ pub extern "C" fn inkling2_mtp_estimate_work_bytes(rows: c_int) -> u64 {
 ///
 /// # Safety
 /// `w` must point to a valid initialized [`Ink2MtpWork`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_mtp_work_bytes(w: *const Ink2MtpWork) -> u64 {
     // SAFETY: Caller supplies a valid initialized `Ink2MtpWork`.
     unsafe {
@@ -1993,7 +1985,6 @@ pub unsafe extern "C" fn inkling2_mtp_work_bytes(w: *const Ink2MtpWork) -> u64 {
 ///
 /// # Safety
 /// `w` must point to a valid initialized [`Ink2MtpWork`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_mtp_free_work(w: *mut Ink2MtpWork) {
     // SAFETY: Defers freeing every live Metal buffer and zeroes `*w`.
     unsafe {
@@ -2010,7 +2001,6 @@ pub unsafe extern "C" fn inkling2_mtp_free_work(w: *mut Ink2MtpWork) {
 ///
 /// # Safety
 /// `gpu`, `work_slot`, and `w` must point to live initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_mtp_ensure_work(
     gpu: *mut Gpu,
     work_slot: *mut MemorySlot,
@@ -2131,7 +2121,6 @@ pub unsafe extern "C" fn inkling2_mtp_ensure_work(
 /// # Safety
 /// `gpu`, `state_slot`, `ms`, and `global_kv` must point to live objects. `global_kv`
 /// must outlive `ms`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_mtp_state_init(
     gpu: *mut Gpu,
     state_slot: *mut MemorySlot,
@@ -2174,7 +2163,6 @@ pub unsafe extern "C" fn inkling2_mtp_state_init(
 ///
 /// # Safety
 /// `ms` must point to a valid initialized [`Ink2MtpState`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_mtp_state_free(ms: *mut Ink2MtpState) {
     // SAFETY: Defers freeing live buffers and clears `*ms`.
     unsafe {
@@ -2190,7 +2178,6 @@ pub unsafe extern "C" fn inkling2_mtp_state_free(ms: *mut Ink2MtpState) {
 
 /// Returns the fixed rolling byte footprint of one [`Ink2MtpState`] (excluding global
 /// KV slices stored in the parent state's page table).
-#[unsafe(no_mangle)]
 pub extern "C" fn inkling2_mtp_state_rolling_bytes() -> usize {
     if inkling2_mtp_active_drafts() == 0 {
         return 0;
@@ -2208,7 +2195,6 @@ pub extern "C" fn inkling2_mtp_state_rolling_bytes() -> usize {
 /// # Safety
 /// `cmd`, `src`, and `w` must point to live objects, with `0 <= tap_idx < 4` and
 /// `rows <= w.cap_rows`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_mtp_capture_tap(
     cmd: *mut GpuCommandBuffer,
     src: *const Buf,
@@ -2254,7 +2240,6 @@ pub unsafe extern "C" fn inkling2_mtp_capture_tap(
 /// `cmd`, `w`, `states`, and `pos` must point to live initialized objects covering
 /// `rows` (when `batched != 0`) or `1` entry (when `batched == 0`).
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_mtp_inject(
     cmd: *mut GpuCommandBuffer,
     w: *mut Ink2MtpWork,
@@ -2486,7 +2471,6 @@ pub unsafe extern "C" fn inkling2_mtp_inject(
 /// All buffer, state, workspace, and output pointers must refer to valid live objects,
 /// `drafts` must be writable for `n` integers, and `sync_fn` must synchronize the GPU.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn inkling2_mtp_propose(
     gpu: *mut Gpu,
     work_slot: *mut MemorySlot,

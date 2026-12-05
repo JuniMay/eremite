@@ -1042,7 +1042,6 @@ unsafe fn register_encoder_weights(vae: *mut MinimaxH3VideoVae) {
 
 /// Computes the temporal decoding chunk plan and final frame count for `z_len`
 /// video latent frames (`z_len >= 1`).
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_video_vae_decode_plan(z_len: c_int) -> MinimaxH3VvaeTemporalPlan {
     if z_len <= 0 {
         die_msg(&format!("video VAE latent length {z_len} must be positive"));
@@ -1111,7 +1110,6 @@ pub extern "C" fn minimax_h3_video_vae_decode_plan(z_len: c_int) -> MinimaxH3Vva
 
 /// Returns the latent temporal length produced by encoding `frame_count` video
 /// frames (`frame_count >= 1`).
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_video_vae_encode_latent_t(frame_count: c_int) -> c_int {
     if frame_count <= 0 {
         die_msg(&format!(
@@ -1131,7 +1129,6 @@ pub extern "C" fn minimax_h3_video_vae_encode_latent_t(frame_count: c_int) -> c_
 /// # Safety
 /// `gpu` and `account` must point to live objects outliving the returned handle,
 /// and `weights_path` must be a valid NUL-terminated filesystem path.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_vae_open(
     gpu: *mut Gpu,
     account: *mut MemoryAccount,
@@ -1366,7 +1363,6 @@ pub unsafe extern "C" fn minimax_h3_video_vae_open(
 ///
 /// # Safety
 /// `vae` must be null or a pointer returned by [`minimax_h3_video_vae_open`] with no further uses.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_vae_close(vae: *mut MinimaxH3VideoVae) {
     if vae.is_null() {
         return;
@@ -1385,7 +1381,6 @@ pub unsafe extern "C" fn minimax_h3_video_vae_close(vae: *mut MinimaxH3VideoVae)
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3VideoVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_vae_weights(
     vae: *mut MinimaxH3VideoVae,
 ) -> *mut WeightGroup {
@@ -1397,7 +1392,6 @@ pub unsafe extern "C" fn minimax_h3_video_vae_weights(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3VideoVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_vae_required_bytes(vae: *const MinimaxH3VideoVae) -> u64 {
     // SAFETY: Caller provides a live handle.
     unsafe { weight_group_required_bytes((*vae).dec_weights) }
@@ -1407,7 +1401,6 @@ pub unsafe extern "C" fn minimax_h3_video_vae_required_bytes(vae: *const Minimax
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3VideoVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_vae_resident_bytes(vae: *const MinimaxH3VideoVae) -> u64 {
     // SAFETY: Caller provides a live handle.
     unsafe { weight_group_resident_bytes((*vae).dec_weights) }
@@ -1418,7 +1411,6 @@ pub unsafe extern "C" fn minimax_h3_video_vae_resident_bytes(vae: *const Minimax
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3VideoVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_vae_load(vae: *mut MinimaxH3VideoVae) -> c_int {
     // SAFETY: Caller provides a live handle.
     unsafe { weight_group_load((*vae).dec_weights) }
@@ -1428,7 +1420,6 @@ pub unsafe extern "C" fn minimax_h3_video_vae_load(vae: *mut MinimaxH3VideoVae) 
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3VideoVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_vae_encoder_weights(
     vae: *mut MinimaxH3VideoVae,
 ) -> *mut WeightGroup {
@@ -1440,7 +1431,6 @@ pub unsafe extern "C" fn minimax_h3_video_vae_encoder_weights(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3VideoVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_vae_encoder_required_bytes(
     vae: *const MinimaxH3VideoVae,
 ) -> u64 {
@@ -1452,7 +1442,6 @@ pub unsafe extern "C" fn minimax_h3_video_vae_encoder_required_bytes(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3VideoVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_vae_encoder_resident_bytes(
     vae: *const MinimaxH3VideoVae,
 ) -> u64 {
@@ -1465,7 +1454,6 @@ pub unsafe extern "C" fn minimax_h3_video_vae_encoder_resident_bytes(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3VideoVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_vae_load_encoder(vae: *mut MinimaxH3VideoVae) -> c_int {
     // SAFETY: Caller provides a live handle.
     unsafe { weight_group_load((*vae).enc_weights) }
@@ -1473,7 +1461,6 @@ pub unsafe extern "C" fn minimax_h3_video_vae_load_encoder(vae: *mut MinimaxH3Vi
 
 /// Returns the GPU workspace bytes needed to encode `frame_count` frames of
 /// `width` by `height` pixels (positive multiples of 16).
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_video_vae_encode_workspace_bytes(
     frame_count: c_int,
     width: c_int,
@@ -1506,7 +1493,6 @@ pub extern "C" fn minimax_h3_video_vae_encode_workspace_bytes(
 }
 
 /// Returns the GPU workspace bytes needed to decode one 7-latent `256 x 256` tile.
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_video_vae_decode_workspace_bytes() -> u64 {
     let max_patches =
         (VVAE_MAX_CHUNK_LATENTS as usize) * (VVAE_TILE_CELLS as usize) * (VVAE_TILE_CELLS as usize);
@@ -2322,7 +2308,6 @@ unsafe fn finalize_frames(
 /// `24 * t_lat * h_lat * w_lat` readable `f32` values, `out_rgb` must hold
 /// `decode_plan(t_lat).out_frames * (h_lat * 16) * (w_lat * 16) * 3` writable bytes,
 /// and `hooks` must be null or valid.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_vae_decode(
     vae: *mut MinimaxH3VideoVae,
     latents: *const f32,
@@ -3145,7 +3130,6 @@ unsafe fn encode_clip_tiled(
 /// `frame_count * height * width * 3` readable bytes, `out_latents` must hold
 /// `24 * encode_latent_t(frame_count) * (height / 16) * (width / 16)` writable
 /// `f32` values, and `hooks` must be null or valid.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_vae_encode(
     vae: *mut MinimaxH3VideoVae,
     rgb: *const u8,

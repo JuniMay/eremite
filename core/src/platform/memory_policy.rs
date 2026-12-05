@@ -654,7 +654,6 @@ static MACOS_OPS: PlatformMemoryOps = PlatformMemoryOps {
 ///
 /// # Safety
 /// `config` must be null or point to a valid [`PlatformMemoryMacosConfig`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn platform_memory_new_macos(
     config: *const PlatformMemoryMacosConfig,
 ) -> *mut PlatformMemory {
@@ -693,7 +692,6 @@ pub unsafe extern "C" fn platform_memory_new_macos(
 ///
 /// # Safety
 /// `pm` must be null or an unfreed handle from [`platform_memory_new_macos`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn platform_memory_free(pm: *mut PlatformMemory) {
     if pm.is_null() {
         return;
@@ -713,7 +711,6 @@ pub unsafe extern "C" fn platform_memory_free(pm: *mut PlatformMemory) {
 ///
 /// # Safety
 /// `pm` must be null or point to a live [`PlatformMemory`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn platform_memory_read(pm: *mut PlatformMemory) -> PlatformMemoryState {
     if pm.is_null() {
         return PlatformMemoryState::default();
@@ -733,7 +730,6 @@ pub unsafe extern "C" fn platform_memory_read(pm: *mut PlatformMemory) -> Platfo
 ///
 /// # Safety
 /// `pm` must be null or point to a live [`PlatformMemory`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn platform_memory_set_occupied(
     pm: *mut PlatformMemory,
     target_bytes: u64,
@@ -757,7 +753,6 @@ pub unsafe extern "C" fn platform_memory_set_occupied(
 ///
 /// # Safety
 /// `pm` must be null or point to a live [`PlatformMemory`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn platform_memory_release_occupied(
     pm: *mut PlatformMemory,
     bytes: u64,
@@ -780,7 +775,6 @@ pub unsafe extern "C" fn platform_memory_release_occupied(
 ///
 /// # Safety
 /// `pm` must be null or point to a live [`PlatformMemory`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn platform_memory_occupied_bytes(pm: *const PlatformMemory) -> u64 {
     if pm.is_null() {
         return 0;
@@ -800,7 +794,6 @@ pub unsafe extern "C" fn platform_memory_occupied_bytes(pm: *const PlatformMemor
 ///
 /// # Safety
 /// `pm` must be null or point to a live [`PlatformMemory`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn platform_memory_raise_file_cache_floor(
     pm: *mut PlatformMemory,
     bytes: u64,
@@ -822,7 +815,6 @@ pub unsafe extern "C" fn platform_memory_raise_file_cache_floor(
 ///
 /// # Safety
 /// `pm` must be null or point to a live [`PlatformMemory`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn platform_memory_hysteresis_bytes(pm: *const PlatformMemory) -> u64 {
     if pm.is_null() {
         return 0;
@@ -840,7 +832,6 @@ pub unsafe extern "C" fn platform_memory_hysteresis_bytes(pm: *const PlatformMem
 ///
 /// # Safety
 /// `pm` must be null or point to a live [`PlatformMemory`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn platform_memory_occupy_enabled(pm: *const PlatformMemory) -> c_int {
     if pm.is_null() {
         return 0;

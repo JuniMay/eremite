@@ -804,7 +804,6 @@ unsafe fn add_f16_lin(
 
 /// Computes the spatial tiling plan for an axis of length `input_len` pixels
 /// (must be a positive multiple of `MINIMAX_H3_VAE_SPATIAL_RATIO`).
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_image_vae_split_tiles(input_len: c_int) -> MinimaxH3VaeTilePlan {
     if input_len <= 0 || input_len % MINIMAX_H3_VAE_SPATIAL_RATIO != 0 {
         die_msg(&format!(
@@ -858,7 +857,6 @@ pub extern "C" fn minimax_h3_image_vae_split_tiles(input_len: c_int) -> MinimaxH
 /// # Safety
 /// `gpu` and `account` must point to live objects outliving the returned handle,
 /// and `weights_path` must be a valid NUL-terminated filesystem path.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_open(
     gpu: *mut Gpu,
     account: *mut MemoryAccount,
@@ -1197,7 +1195,6 @@ pub unsafe extern "C" fn minimax_h3_image_vae_open(
 ///
 /// # Safety
 /// `vae` must be null or a pointer returned by [`minimax_h3_image_vae_open`] with no further uses.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_close(vae: *mut MinimaxH3ImageVae) {
     if vae.is_null() {
         return;
@@ -1216,7 +1213,6 @@ pub unsafe extern "C" fn minimax_h3_image_vae_close(vae: *mut MinimaxH3ImageVae)
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3ImageVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_tensors(
     vae: *const MinimaxH3ImageVae,
 ) -> *const TensorIndex {
@@ -1228,7 +1224,6 @@ pub unsafe extern "C" fn minimax_h3_image_vae_tensors(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3ImageVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_gpu(vae: *const MinimaxH3ImageVae) -> *mut Gpu {
     // SAFETY: Caller provides a live handle.
     unsafe { (*vae).gpu }
@@ -1238,7 +1233,6 @@ pub unsafe extern "C" fn minimax_h3_image_vae_gpu(vae: *const MinimaxH3ImageVae)
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3ImageVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_weights(
     vae: *mut MinimaxH3ImageVae,
 ) -> *mut WeightGroup {
@@ -1250,7 +1244,6 @@ pub unsafe extern "C" fn minimax_h3_image_vae_weights(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3ImageVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_required_bytes(vae: *const MinimaxH3ImageVae) -> u64 {
     // SAFETY: Caller provides a live handle.
     unsafe { weight_group_required_bytes((*vae).weights) }
@@ -1260,7 +1253,6 @@ pub unsafe extern "C" fn minimax_h3_image_vae_required_bytes(vae: *const Minimax
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3ImageVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_resident_bytes(vae: *const MinimaxH3ImageVae) -> u64 {
     // SAFETY: Caller provides a live handle.
     unsafe { weight_group_resident_bytes((*vae).weights) }
@@ -1271,7 +1263,6 @@ pub unsafe extern "C" fn minimax_h3_image_vae_resident_bytes(vae: *const Minimax
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3ImageVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_load(vae: *mut MinimaxH3ImageVae) -> c_int {
     // SAFETY: Caller provides a live handle.
     unsafe { weight_group_load((*vae).weights) }
@@ -1281,7 +1272,6 @@ pub unsafe extern "C" fn minimax_h3_image_vae_load(vae: *mut MinimaxH3ImageVae) 
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3ImageVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_encoder_weights(
     vae: *mut MinimaxH3ImageVae,
 ) -> *mut WeightGroup {
@@ -1293,7 +1283,6 @@ pub unsafe extern "C" fn minimax_h3_image_vae_encoder_weights(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3ImageVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_encoder_required_bytes(
     vae: *const MinimaxH3ImageVae,
 ) -> u64 {
@@ -1305,7 +1294,6 @@ pub unsafe extern "C" fn minimax_h3_image_vae_encoder_required_bytes(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3ImageVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_encoder_resident_bytes(
     vae: *const MinimaxH3ImageVae,
 ) -> u64 {
@@ -1318,7 +1306,6 @@ pub unsafe extern "C" fn minimax_h3_image_vae_encoder_resident_bytes(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3ImageVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_load_encoder(vae: *mut MinimaxH3ImageVae) -> c_int {
     // SAFETY: Caller provides a live handle.
     unsafe { weight_group_load((*vae).enc_weights) }
@@ -1344,7 +1331,6 @@ unsafe fn free_vae_workspace(ws: *mut VaeWorkspace) {
 }
 
 /// Returns the GPU workspace bytes needed to decode one full spatial tile.
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_image_vae_workspace_bytes() -> u64 {
     let tile_cells = (VAE_TILE_SIZE / MINIMAX_H3_VAE_SPATIAL_RATIO) as u64;
     let max_patches = tile_cells * tile_cells;
@@ -1817,7 +1803,6 @@ unsafe fn decode_one_tile(
 /// `vae` must point to a live [`MinimaxH3ImageVae`], `latents` must hold
 /// `24 * h_lat * w_lat` readable `f32` values, `out_rgb` must hold
 /// `(h_lat * 16) * (w_lat * 16) * 3` writable bytes, and `hooks` must be null or valid.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_decode(
     vae: *mut MinimaxH3ImageVae,
     latents: *const f32,
@@ -2088,7 +2073,6 @@ fn longest_tile(plan: &MinimaxH3VaeTilePlan) -> c_int {
 
 /// Returns the GPU workspace bytes held while encoding a `width` by `height` image
 /// (positive multiples of 16).
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_image_vae_encoder_workspace_bytes(width: c_int, height: c_int) -> u64 {
     let y_plan = minimax_h3_image_vae_split_tiles(height);
     let x_plan = minimax_h3_image_vae_split_tiles(width);
@@ -2514,7 +2498,6 @@ unsafe fn encode_one_tile(
 /// `vae` must point to a live [`MinimaxH3ImageVae`], `rgb` must hold `height * width * 3`
 /// readable bytes, `out_latents` must hold `24 * (height / 16) * (width / 16)` writable
 /// `f32` values, and `hooks` must be null or valid.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_vae_encode(
     vae: *mut MinimaxH3ImageVae,
     rgb: *const u8,

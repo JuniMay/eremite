@@ -426,7 +426,6 @@ pub(super) unsafe fn run_background_job(context: *mut c_void, func: extern "C" f
 /// # Safety
 /// Nullable `out_canvas_w` and `out_canvas_h` must be writable when non-null. When `error` is
 /// non-null and `error_cap > 0`, `error` must be writable for `error_cap` bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_plan_canvas(
     width: c_int,
     height: c_int,
@@ -540,7 +539,6 @@ pub unsafe extern "C" fn minimax_h3_image_plan_canvas(
 /// # Safety
 /// `out_w` and `out_h` must be valid writable pointers. When `error` is non-null and
 /// `error_cap > 0`, `error` must be writable for `error_cap` bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_fit_size(
     width: c_int,
     height: c_int,
@@ -611,7 +609,6 @@ fn latent_patches(width: c_int, height: c_int) -> c_int {
 ///
 /// # Safety
 /// `width` and `height` must be positive.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_ref_sizes(
     width: c_int,
     height: c_int,
@@ -635,7 +632,6 @@ pub unsafe extern "C" fn minimax_h3_image_ref_sizes(
 ///
 /// # Safety
 /// When `ref_count > 0`, `refs` must point to `ref_count` readable [`MinimaxH3RefSizes`] entries.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_stage_bytes(
     seq_len: c_int,
     refs: *const MinimaxH3RefSizes,
@@ -687,7 +683,6 @@ pub unsafe extern "C" fn minimax_h3_image_stage_bytes(
 /// images and per-stage workspaces `stages`.
 ///
 /// With `partials` non-zero, sampling also holds the VAE decoder weights and workspace.
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_image_plan_request_memory(
     weights: MinimaxH3WeightBytes,
     stages: MinimaxH3StageBytes,
@@ -716,7 +711,6 @@ pub extern "C" fn minimax_h3_image_plan_request_memory(
 
 /// Returns the finished denoising step count, out of `steps`, after which partial image `index`
 /// of `count` is emitted (`count < steps`).
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_image_partial_step(index: c_int, count: c_int, steps: c_int) -> c_int {
     (index + 1) * steps / (count + 1)
 }
@@ -766,7 +760,6 @@ pub(super) unsafe fn restore_base_minimum(
 /// writable when non-null. When `error` is non-null and `error_cap > 0`, `error` must be writable
 /// for `error_cap` bytes.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_image_admit_request(
     account: *mut MemoryAccount,
     prefer_full: c_int,
@@ -2244,7 +2237,6 @@ static MINIMAX_H3_IMAGE_TYPES: ModelTypeList = ModelTypeList([
 
 /// `ModelOps` table registering MiniMax-H3-Image with the engine.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static minimax_h3_image_ops: ModelOps = ModelOps {
     family: c"MiniMax-H3-Image".as_ptr(),
     model_types: (&raw const MINIMAX_H3_IMAGE_TYPES).cast::<*const c_char>(),

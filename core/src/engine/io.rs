@@ -153,7 +153,6 @@ const _: () = {
 /// # Safety
 /// `pieces` must point to a valid array of `IoPiece` values with index `i` in bounds, and the
 /// destination slice of that piece must be writable for `len` bytes without aliasing other writes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn io_read_piece(pieces: *mut c_void, i: usize) {
     // SAFETY: Caller guarantees `pieces` holds a valid `IoPiece` at index `i`.
     let piece = unsafe { *pieces.cast::<IoPiece>().add(i) };
@@ -211,7 +210,6 @@ fn aligned_bounds(off: u64, len: u64) -> (u64, u64, u64) {
 ///
 /// # Safety
 /// `at` must be a valid writable pointer, and `out` must have space for every generated piece.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn io_split(
     out: *mut IoPiece,
     fd: c_int,
@@ -255,7 +253,6 @@ pub unsafe extern "C" fn io_split(
 ///
 /// # Safety
 /// `dst` must point to a valid `Buf` whose `ptr` covers at least `dst.size` writable bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn io_read(fd: c_int, off: u64, len: u64, dst: *mut Buf) {
     let (start, end, _) = aligned_bounds(off, len);
     let cap = (end - start).div_ceil(IO_PIECE) as usize;
@@ -289,7 +286,6 @@ pub unsafe extern "C" fn io_read(fd: c_int, off: u64, len: u64, dst: *mut Buf) {
 }
 
 /// Returns the temporary host memory bytes needed to read `rows` rows.
-#[unsafe(no_mangle)]
 pub extern "C" fn io_read_rows_memory(rows: c_int) -> u64 {
     let per_row = (size_of::<u64>() + size_of::<Row>() + size_of::<RowSpan>()) as u64;
     (rows as i64 as u64).wrapping_mul(per_row)
@@ -518,7 +514,6 @@ fn coalesce_spans(unique_rows: &[Row], rowbytes: u32, spans: &mut [RowSpan]) -> 
 /// # Safety
 /// When `n > 0`, `rows` must point to `n` readable row indices and `dst` must point to
 /// `n * rowbytes` writable bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn io_read_rows(
     fd: c_int,
     base: u64,

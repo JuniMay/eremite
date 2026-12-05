@@ -802,7 +802,6 @@ fn smart_resize_32(width: c_int, height: c_int) -> (c_int, c_int) {
 ///
 /// # Safety
 /// `out_w` and `out_h` must be valid writable pointers, and `width` and `height` positive.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vision_ref_size(
     width: c_int,
     height: c_int,
@@ -823,7 +822,6 @@ pub unsafe extern "C" fn minimax_h3_vision_ref_size(
 ///
 /// # Safety
 /// `out_w` and `out_h` must be valid writable pointers, and `width` and `height` positive.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vision_smart_size(
     width: c_int,
     height: c_int,
@@ -843,7 +841,6 @@ pub unsafe extern "C" fn minimax_h3_vision_smart_size(
 ///
 /// # Safety
 /// `out_w` and `out_h` must be valid writable pointers, and `width` and `height` positive.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vae_ref_size(
     width: c_int,
     height: c_int,
@@ -868,7 +865,6 @@ pub unsafe extern "C" fn minimax_h3_vae_ref_size(
 ///
 /// # Safety
 /// `width` and `height` must be positive.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vision_ref_tokens(
     width: c_int,
     height: c_int,
@@ -890,7 +886,6 @@ pub unsafe extern "C" fn minimax_h3_vision_ref_tokens(
 ///
 /// # Safety
 /// `text_enc` and `account` must point to live objects outliving the returned handle.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vision_encoder_open(
     text_enc: *mut MinimaxH3TextEncoder,
     account: *mut MemoryAccount,
@@ -1059,7 +1054,6 @@ pub unsafe extern "C" fn minimax_h3_vision_encoder_open(
 ///
 /// # Safety
 /// `vis` must be null or returned by `minimax_h3_vision_encoder_open` with no further uses.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vision_encoder_close(vis: *mut MinimaxH3VisionEncoder) {
     if vis.is_null() {
         return;
@@ -1076,7 +1070,6 @@ pub unsafe extern "C" fn minimax_h3_vision_encoder_close(vis: *mut MinimaxH3Visi
 ///
 /// # Safety
 /// `vis` must point to a live [`MinimaxH3VisionEncoder`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vision_encoder_weights(
     vis: *mut MinimaxH3VisionEncoder,
 ) -> *mut WeightGroup {
@@ -1088,7 +1081,6 @@ pub unsafe extern "C" fn minimax_h3_vision_encoder_weights(
 ///
 /// # Safety
 /// `vis` must point to a live [`MinimaxH3VisionEncoder`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vision_encoder_required_bytes(
     vis: *const MinimaxH3VisionEncoder,
 ) -> u64 {
@@ -1100,7 +1092,6 @@ pub unsafe extern "C" fn minimax_h3_vision_encoder_required_bytes(
 ///
 /// # Safety
 /// `vis` must point to a live [`MinimaxH3VisionEncoder`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vision_encoder_resident_bytes(
     vis: *const MinimaxH3VisionEncoder,
 ) -> u64 {
@@ -1113,7 +1104,6 @@ pub unsafe extern "C" fn minimax_h3_vision_encoder_resident_bytes(
 ///
 /// # Safety
 /// `vis` must point to a live [`MinimaxH3VisionEncoder`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vision_encoder_load(vis: *mut MinimaxH3VisionEncoder) -> c_int {
     // SAFETY: Caller supplies a live `MinimaxH3VisionEncoder`.
     unsafe { weight_group_load((*vis).weights) }
@@ -1161,7 +1151,6 @@ fn vis_workspace_sizes(num_patches: c_int) -> VisWorkspaceSizes {
 ///
 /// # Safety
 /// `patches` must be non-negative so byte counts do not overflow.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vision_encoder_workspace_bytes(patches: c_int) -> u64 {
     let sizes = vis_workspace_sizes(patches);
     (sizes.patch_in
@@ -1781,7 +1770,6 @@ unsafe fn encode_vision_pair(
 /// `out_grid_w` must be valid live pointers; `rgb` must hold `width * height * 3` readable
 /// bytes; `hooks` must be null or valid.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vision_encoder_encode_image(
     vis: *mut MinimaxH3VisionEncoder,
     rgb: *const u8,
@@ -1827,7 +1815,6 @@ pub unsafe extern "C" fn minimax_h3_vision_encoder_encode_image(
 /// `out_grid_w` must be valid live pointers; `rgb0` and `rgb1` must each hold
 /// `width * height * 3` readable bytes; `hooks` must be null or valid.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_vision_encoder_encode_video_block(
     vis: *mut MinimaxH3VisionEncoder,
     rgb0: *const u8,
@@ -1915,7 +1902,6 @@ unsafe fn tokenize_edit_prompt(
 /// # Safety
 /// `text_enc` must be live; `prompt` must be null or NUL-terminated; when `ref_count > 0`,
 /// `refs` must point to `ref_count` readable [`MinimaxH3RefTokens`] entries.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_multimodal_prompt_tokens(
     text_enc: *const MinimaxH3TextEncoder,
     prompt: *const c_char,
@@ -1954,7 +1940,6 @@ pub unsafe extern "C" fn minimax_h3_multimodal_prompt_tokens(
 ///
 /// # Safety
 /// When `ref_count > 0`, `refs` must point to `ref_count` readable [`MinimaxH3RefTokens`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_multimodal_prompt_peak_bytes(
     seq_len: c_int,
     refs: *const MinimaxH3RefTokens,
@@ -2077,7 +2062,6 @@ unsafe fn free_encoded_blocks(blocks: &mut [EncodedRefVis]) {
 /// pointers; `vis` and `refs` (`ref_count` entries with readable RGB pixels) must be valid
 /// when `ref_count > 0`; `prompt` and `hooks` must be null or valid.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_encode_multimodal_prompt(
     text_enc: *mut MinimaxH3TextEncoder,
     vis: *mut MinimaxH3VisionEncoder,
@@ -2452,7 +2436,6 @@ unsafe fn fill_video_mrope_positions(out: *mut MinimaxH3VideoPromptLayout) {
 /// # Safety
 /// `layout` must be null or point to a [`MinimaxH3VideoPromptLayout`] populated by
 /// `minimax_h3_video_prompt_build_layout` (or zero-initialized).
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_prompt_layout_free(
     layout: *mut MinimaxH3VideoPromptLayout,
 ) {
@@ -2480,7 +2463,6 @@ pub unsafe extern "C" fn minimax_h3_video_prompt_layout_free(
 /// `tokenizer` and `out` must be live; `prompt` must be null or NUL-terminated; when
 /// `item_count > 0`, `items` must point to `item_count` readable [`MinimaxH3VideoCondItem`]
 /// entries (each video item's `timestamps`, when non-null, must hold `frame_count` doubles).
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_video_prompt_build_layout(
     tokenizer: *mut Tokenizer,
     prompt: *const c_char,
@@ -2675,7 +2657,6 @@ pub unsafe extern "C" fn minimax_h3_video_prompt_build_layout(
 /// image/video items) when `item_count > 0`; `vis` must be live when any image or video item is
 /// present; `prompt` and `hooks` must be null or valid.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_encode_video_prompt(
     text_enc: *mut MinimaxH3TextEncoder,
     vis: *mut MinimaxH3VisionEncoder,

@@ -383,7 +383,6 @@ unsafe fn c_resize_bridge(
 /// # Safety
 /// `pixels` must be readable for `width * height * 3` bytes when dimensions are positive. The
 /// caller owns the returned buffer and must release it with `free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_resize_rgb(
     pixels: *const u8,
     width: c_int,
@@ -411,7 +410,6 @@ pub unsafe extern "C" fn image_resize_rgb(
 /// # Safety
 /// `pixels` must be readable for `width * height * 3` bytes when dimensions are positive. The
 /// caller owns the returned buffer and must release it with `free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_resize_rgb_lanczos(
     pixels: *const u8,
     width: c_int,
@@ -439,7 +437,6 @@ pub unsafe extern "C" fn image_resize_rgb_lanczos(
 /// # Safety
 /// `pixels` must be readable for `width * height * 3` bytes when dimensions are positive. The
 /// caller owns the returned buffer and must release it with `free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_resize_rgb_bilinear(
     pixels: *const u8,
     width: c_int,
@@ -467,7 +464,6 @@ pub unsafe extern "C" fn image_resize_rgb_bilinear(
 /// # Safety
 /// `pixels` must be readable for `width * height * 3` bytes when dimensions are positive. The
 /// caller owns the returned buffer and must release it with `free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_resize_rgb_torchvision(
     pixels: *const u8,
     width: c_int,

@@ -375,7 +375,6 @@ unsafe fn format_name(fmt: *const c_char, ap: VaList<'_>) -> ([c_char; TENSOR_NA
 ///
 /// # Safety
 /// `path` must be a valid NUL-terminated filesystem path string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tensor_index_open_file(path: *const c_char) -> *mut TensorIndex {
     // SAFETY: Caller passes a valid NUL-terminated path.
     let c_path = unsafe { CStr::from_ptr(path) };
@@ -386,7 +385,6 @@ pub unsafe extern "C" fn tensor_index_open_file(path: *const c_char) -> *mut Ten
 ///
 /// # Safety
 /// `dir` must be a valid NUL-terminated directory path string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tensor_index_open(dir: *const c_char) -> *mut TensorIndex {
     // SAFETY: Caller passes a valid NUL-terminated directory path.
     let dir_bytes = unsafe { CStr::from_ptr(dir).to_bytes() };
@@ -440,7 +438,6 @@ pub unsafe extern "C" fn tensor_index_open(dir: *const c_char) -> *mut TensorInd
 /// # Safety
 /// `index` must point to a live `TensorIndex`, and `fmt` must be a valid NUL-terminated printf
 /// format string matching the supplied variadic arguments.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tensor_index_get(
     index: *const TensorIndex,
     fmt: *const c_char,
@@ -464,7 +461,6 @@ pub unsafe extern "C" fn tensor_index_get(
 /// # Safety
 /// `index` must point to a live `TensorIndex`, and `fmt` must be a valid NUL-terminated printf
 /// format string matching the supplied variadic arguments.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tensor_index_has(
     index: *const TensorIndex,
     fmt: *const c_char,
@@ -481,7 +477,6 @@ pub unsafe extern "C" fn tensor_index_has(
 ///
 /// # Safety
 /// `index` must point to a live `TensorIndex` and `key` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tensor_index_metadata(
     index: *const TensorIndex,
     key: *const c_char,
@@ -498,7 +493,6 @@ pub unsafe extern "C" fn tensor_index_metadata(
 ///
 /// # Safety
 /// When `expected_bytes > 0`, `dst` must point to at least `expected_bytes` writable bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tensor_read_exact(
     tensor: Tensor,
     dst: *mut c_void,
@@ -528,7 +522,6 @@ pub unsafe extern "C" fn tensor_read_exact(
 ///
 /// # Safety
 /// When `tensor.size > 0`, `dst` must point to at least `capacity` writable bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tensor_read_into(tensor: Tensor, dst: *mut c_void, capacity: usize) {
     if tensor.size > capacity as u64 {
         die_msg(&format!(
@@ -554,7 +547,6 @@ pub unsafe extern "C" fn tensor_read_into(tensor: Tensor, dst: *mut c_void, capa
 ///
 /// # Safety
 /// `index` must be null or a pointer returned by opening a tensor index, with no further uses.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tensor_index_close(index: *mut TensorIndex) {
     if !index.is_null() {
         // SAFETY: Reclaims the owned `TensorIndex` and closes its file descriptors in `Drop`.

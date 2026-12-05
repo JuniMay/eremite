@@ -382,7 +382,6 @@ pub fn read_gpu_driver_bytes() -> u64 {
 // ---- Temporary C-ABI compatibility exports ----
 
 /// C-ABI `system_memory_read_counters`.
-#[unsafe(no_mangle)]
 pub extern "C" fn system_memory_read_counters() -> SystemMemoryCounters {
     read_counters()
 }
@@ -391,7 +390,6 @@ pub extern "C" fn system_memory_read_counters() -> SystemMemoryCounters {
 ///
 /// # Safety
 /// `out` must be null or point to a writable [`SystemMemoryInfo`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn system_memory_read_info(out: *mut SystemMemoryInfo) {
     if !out.is_null() {
         // SAFETY: Caller supplies a valid writable `SystemMemoryInfo`.
@@ -400,25 +398,21 @@ pub unsafe extern "C" fn system_memory_read_info(out: *mut SystemMemoryInfo) {
 }
 
 /// C-ABI `system_memory_pressure`.
-#[unsafe(no_mangle)]
 pub extern "C" fn system_memory_pressure() -> SystemMemoryPressure {
     read_pressure()
 }
 
 /// C-ABI `system_memory_footprint`.
-#[unsafe(no_mangle)]
 pub extern "C" fn system_memory_footprint() -> u64 {
     read_footprint()
 }
 
 /// C-ABI `system_memory_compressed`.
-#[unsafe(no_mangle)]
 pub extern "C" fn system_memory_compressed(peak: c_int) -> u64 {
     read_compressed(peak != 0)
 }
 
 /// C-ABI `system_memory_gpu_driver`.
-#[unsafe(no_mangle)]
 pub extern "C" fn system_memory_gpu_driver() -> u64 {
     read_gpu_driver_bytes()
 }

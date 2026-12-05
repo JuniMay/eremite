@@ -479,7 +479,6 @@ fn add_file(files: &mut GgufFiles, path: &CStr) {
 }
 
 /// Allocates and returns an empty `GgufFiles` tensor set.
-#[unsafe(no_mangle)]
 pub extern "C" fn gguf_files_new() -> *mut GgufFiles {
     Box::into_raw(Box::new(GgufFiles::new()))
 }
@@ -488,7 +487,6 @@ pub extern "C" fn gguf_files_new() -> *mut GgufFiles {
 ///
 /// # Safety
 /// `files` must point to a live `GgufFiles` instance and `path` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gguf_files_add(files: *mut GgufFiles, path: *const c_char) {
     // SAFETY: Caller passes valid pointers for `files` and `path`.
     let (files, c_path) = unsafe { (&mut *files, CStr::from_ptr(path)) };
@@ -534,7 +532,6 @@ pub unsafe extern "C" fn gguf_files_add(files: *mut GgufFiles, path: *const c_ch
 /// # Safety
 /// `files` must point to a live `GgufFiles`, `name` must be a valid NUL-terminated string, and `t`
 /// must be writable when a matching tensor exists.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gguf_files_find(
     files: *const GgufFiles,
     name: *const c_char,
@@ -558,7 +555,6 @@ pub unsafe extern "C" fn gguf_files_find(
 ///
 /// # Safety
 /// `t` must be null or point to a valid `GgufTensor`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gguf_tensor_fits(t: *const GgufTensor, bytes: u64) -> c_int {
     if t.is_null() {
         return 0;
@@ -572,7 +568,6 @@ pub unsafe extern "C" fn gguf_tensor_fits(t: *const GgufTensor, bytes: u64) -> c
 ///
 /// # Safety
 /// `files` must be null or a pointer previously returned by `gguf_files_new`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gguf_files_free(files: *mut GgufFiles) {
     if !files.is_null() {
         // SAFETY: Reclaims the allocation created in `gguf_files_new`.

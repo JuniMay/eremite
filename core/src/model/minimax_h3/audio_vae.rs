@@ -1402,7 +1402,6 @@ unsafe fn register_encoder_weights(vae: *mut MinimaxH3AudioVae) {
 /// # Safety
 /// `gpu` and `account` must point to live objects outliving the returned handle,
 /// and `weights_path` must be a valid NUL-terminated filesystem path.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_audio_vae_open(
     gpu: *mut Gpu,
     account: *mut MemoryAccount,
@@ -1450,7 +1449,6 @@ pub unsafe extern "C" fn minimax_h3_audio_vae_open(
 ///
 /// # Safety
 /// `vae` must be null or a pointer returned by [`minimax_h3_audio_vae_open`] with no further uses.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_audio_vae_close(vae: *mut MinimaxH3AudioVae) {
     if vae.is_null() {
         return;
@@ -1469,7 +1467,6 @@ pub unsafe extern "C" fn minimax_h3_audio_vae_close(vae: *mut MinimaxH3AudioVae)
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3AudioVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_audio_vae_weights(
     vae: *mut MinimaxH3AudioVae,
 ) -> *mut WeightGroup {
@@ -1481,7 +1478,6 @@ pub unsafe extern "C" fn minimax_h3_audio_vae_weights(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3AudioVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_audio_vae_required_bytes(vae: *const MinimaxH3AudioVae) -> u64 {
     // SAFETY: Caller provides a live handle.
     unsafe { weight_group_required_bytes((*vae).dec_weights) }
@@ -1491,7 +1487,6 @@ pub unsafe extern "C" fn minimax_h3_audio_vae_required_bytes(vae: *const Minimax
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3AudioVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_audio_vae_resident_bytes(vae: *const MinimaxH3AudioVae) -> u64 {
     // SAFETY: Caller provides a live handle.
     unsafe { weight_group_resident_bytes((*vae).dec_weights) }
@@ -1502,7 +1497,6 @@ pub unsafe extern "C" fn minimax_h3_audio_vae_resident_bytes(vae: *const Minimax
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3AudioVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_audio_vae_load(vae: *mut MinimaxH3AudioVae) -> c_int {
     // SAFETY: Caller provides a live handle.
     unsafe { weight_group_load((*vae).dec_weights) }
@@ -1512,7 +1506,6 @@ pub unsafe extern "C" fn minimax_h3_audio_vae_load(vae: *mut MinimaxH3AudioVae) 
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3AudioVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_audio_vae_encoder_weights(
     vae: *mut MinimaxH3AudioVae,
 ) -> *mut WeightGroup {
@@ -1524,7 +1517,6 @@ pub unsafe extern "C" fn minimax_h3_audio_vae_encoder_weights(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3AudioVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_audio_vae_encoder_required_bytes(
     vae: *const MinimaxH3AudioVae,
 ) -> u64 {
@@ -1536,7 +1528,6 @@ pub unsafe extern "C" fn minimax_h3_audio_vae_encoder_required_bytes(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3AudioVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_audio_vae_encoder_resident_bytes(
     vae: *const MinimaxH3AudioVae,
 ) -> u64 {
@@ -1549,7 +1540,6 @@ pub unsafe extern "C" fn minimax_h3_audio_vae_encoder_resident_bytes(
 ///
 /// # Safety
 /// `vae` must point to a live [`MinimaxH3AudioVae`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_audio_vae_load_encoder(vae: *mut MinimaxH3AudioVae) -> c_int {
     // SAFETY: Caller provides a live handle.
     unsafe { weight_group_load((*vae).enc_weights) }
@@ -1557,7 +1547,6 @@ pub unsafe extern "C" fn minimax_h3_audio_vae_load_encoder(vae: *mut MinimaxH3Au
 
 /// Returns the number of latent frames produced for `samples` PCM frames per channel
 /// (`ceil(samples / 800)`), or `0` when `samples <= 0`.
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_audio_vae_encoded_frames(samples: c_int) -> c_int {
     if samples <= 0 {
         return 0;
@@ -1566,7 +1555,6 @@ pub extern "C" fn minimax_h3_audio_vae_encoded_frames(samples: c_int) -> c_int {
 }
 
 /// Returns the GPU workspace bytes needed to decode `audio_t` latent frames.
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_audio_vae_decode_workspace_bytes(audio_t: c_int) -> u64 {
     if audio_t <= 0 {
         return 0;
@@ -1578,7 +1566,6 @@ pub extern "C" fn minimax_h3_audio_vae_decode_workspace_bytes(audio_t: c_int) ->
 }
 
 /// Returns the GPU workspace bytes needed to encode `samples` PCM frames per channel.
-#[unsafe(no_mangle)]
 pub extern "C" fn minimax_h3_audio_vae_encode_workspace_bytes(samples: c_int) -> u64 {
     let audio_t = minimax_h3_audio_vae_encoded_frames(samples);
     if audio_t <= 0 {
@@ -1690,7 +1677,6 @@ unsafe fn enc_amp_block(
 /// When non-null and `audio_t > 0`, `vae` must be live, `latents` must hold
 /// `32 * 2 * audio_t` readable `f32` values, `out_pcm` must hold
 /// `2 * audio_t * 800` writable `f32` values, and `hooks` must be null or valid.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_audio_vae_decode(
     vae: *mut MinimaxH3AudioVae,
     latents: *const f32,
@@ -1905,7 +1891,6 @@ pub unsafe extern "C" fn minimax_h3_audio_vae_decode(
 /// When non-null and `samples > 0`, `vae` must be live, `pcm` must hold
 /// `2 * samples` readable `f32` values, `out_latents` must hold
 /// `32 * 2 * ceil(samples / 800)` writable `f32` values, and `hooks` must be null or valid.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn minimax_h3_audio_vae_encode(
     vae: *mut MinimaxH3AudioVae,
     pcm: *const f32,

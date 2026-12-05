@@ -17,7 +17,6 @@ use core::ffi::c_void;
 /// `save` must be a valid writable pointer and `to` must be a 16-byte-aligned
 /// stack frame created by [`context_new`] or a prior [`context_switch`].
 #[cfg(target_arch = "aarch64")]
-#[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "C" fn context_switch(_save: *mut *mut c_void, _to: *mut c_void) {
     naked_asm!(
@@ -57,7 +56,6 @@ pub unsafe extern "C" fn context_switch(_save: *mut *mut c_void, _to: *mut c_voi
 /// `top` must be 16-byte aligned with at least 160 writable bytes below it,
 /// and `entry` must never return off the top of the empty stack.
 #[cfg(target_arch = "aarch64")]
-#[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "C" fn context_new(
     _top: *mut c_void,

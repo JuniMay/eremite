@@ -176,7 +176,6 @@ fn bf16(f: f32) -> u16 {
 /// # Safety
 /// `im` and `error` must be valid writable pointers; `data` must cover `len` readable bytes
 /// when `len > 0`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_open(
     im: *mut Media,
     data: *const c_void,
@@ -269,7 +268,6 @@ pub unsafe extern "C" fn image_open(
 /// # Safety
 /// `im` must point to a live initialized [`Media`], and `cs` must hold `im.vh * im.vw * 64`
 /// writable `f32` entries.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_rope(im: *const Media, cs: *mut f32) {
     let mut inv = [0.0f32; ROPE_AXIS_PAIRS];
     for (i, slot) in inv.iter_mut().enumerate() {

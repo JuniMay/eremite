@@ -596,7 +596,6 @@ pub fn greedy_token(logits: &[f32]) -> c_int {
 ///
 /// # Safety
 /// `s` must point to a live, initialized `Sampler`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sampler_is_valid(s: *const Sampler) -> c_int {
     // SAFETY: Caller supplies a valid `Sampler` pointer.
     c_int::from(unsafe { (*s).is_valid() })
@@ -606,7 +605,6 @@ pub unsafe extern "C" fn sampler_is_valid(s: *const Sampler) -> c_int {
 ///
 /// # Safety
 /// `s` must point to a live, writable `Sampler`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sampler_set_seed(s: *mut Sampler, seed: u64) {
     // SAFETY: Caller supplies an exclusively accessible `Sampler` pointer.
     unsafe { (*s).set_seed(seed) };
@@ -616,7 +614,6 @@ pub unsafe extern "C" fn sampler_set_seed(s: *mut Sampler, seed: u64) {
 ///
 /// # Safety
 /// When `count > 1`, `logits` must be readable for `count` contiguous `f32` values.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sample_greedy(logits: *const f32, count: c_int) -> c_int {
     if count <= 1 {
         return 0;
@@ -631,7 +628,6 @@ pub unsafe extern "C" fn sample_greedy(logits: *const f32, count: c_int) -> c_in
 /// # Safety
 /// `s` must point to a live `Sampler`. When `count > 0`, `logits` must be readable for `count`
 /// contiguous `f32` values.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sample_token(logits: *const f32, count: c_int, s: *mut Sampler) -> c_int {
     if count <= 0 {
         return 0;
@@ -652,7 +648,6 @@ pub unsafe extern "C" fn sample_token(logits: *const f32, count: c_int, s: *mut 
 /// # Safety
 /// `s` must point to a live `Sampler`. When `count > 0`, `logits` must be readable for `count`
 /// `f32` values, and when `s.temperature != 0.0`, `out` must be writable for `count` `f64` values.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sample_proposal(
     logits: *const f32,
     count: c_int,
@@ -680,7 +675,6 @@ pub unsafe extern "C" fn sample_proposal(
 /// `logits` must be readable for `(ndraft + 1) * count` floats when `count > 0` and `ndraft >= 0`.
 /// `drafts` must be readable for `ndraft` ints when `ndraft > 0`. `s` and `accepted` must point
 /// to live, writable values.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sample_verify_drafts(
     logits: *const f32,
     count: c_int,
@@ -722,7 +716,6 @@ pub unsafe extern "C" fn sample_verify_drafts(
 /// `q` must be readable for `ndraft * count` doubles, and each `drafts[i]` must lie in
 /// `0..count`. `s` and `accepted` must point to live, writable values.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sample_verify_sampled_drafts(
     logits: *const f32,
     count: c_int,

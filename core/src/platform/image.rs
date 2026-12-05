@@ -658,7 +658,6 @@ pub fn read_size(data: &[u8]) -> Result<(usize, usize), String> {
 ///
 /// # Safety
 /// `data` must cover `len` readable bytes; `width`, `height`, and `error` must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_decode_rgb(
     data: *const c_void,
     len: usize,
@@ -747,7 +746,6 @@ pub unsafe extern "C" fn image_decode_rgb(
 ///
 /// # Safety
 /// `data` must cover `len` readable bytes; `width`, `height`, and `error` must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_decode_alpha(
     data: *const c_void,
     len: usize,
@@ -853,7 +851,6 @@ pub unsafe extern "C" fn image_decode_alpha(
 ///
 /// # Safety
 /// `data` must cover `len` readable bytes; `width`, `height`, and `error` must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_read_size(
     data: *const c_void,
     len: usize,
@@ -929,7 +926,6 @@ pub unsafe extern "C" fn image_read_size(
 ///
 /// # Safety
 /// `pixels` must hold `width * height * 3` readable bytes when positive; outputs must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_encode_png(
     pixels: *const u8,
     width: c_int,
@@ -945,7 +941,6 @@ pub unsafe extern "C" fn image_encode_png(
 ///
 /// # Safety
 /// `pixels` must hold `width * height * 4` readable bytes when positive; outputs must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_encode_png_rgba(
     pixels: *const u8,
     width: c_int,
@@ -961,7 +956,6 @@ pub unsafe extern "C" fn image_encode_png_rgba(
 ///
 /// # Safety
 /// `pixels` must hold `width * height * 3` readable bytes when positive; outputs must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_encode_jpeg(
     pixels: *const u8,
     width: c_int,
@@ -990,7 +984,6 @@ pub unsafe extern "C" fn image_encode_jpeg(
 ///
 /// # Safety
 /// `pixels` must hold `width * height * 3` readable bytes when positive; outputs must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_encode_webp(
     pixels: *const u8,
     width: c_int,
@@ -1007,7 +1000,6 @@ pub unsafe extern "C" fn image_encode_webp(
 ///
 /// # Safety
 /// `pixels` must hold `width * height * 4` readable bytes when positive; outputs must be writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn image_encode_webp_rgba(
     pixels: *const u8,
     width: c_int,

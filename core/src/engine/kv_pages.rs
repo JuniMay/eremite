@@ -359,7 +359,6 @@ unsafe fn table_set_slot(t: *mut KvPageTable, idx: c_int, page: *mut KvPage) {
 }
 
 /// Returns a Metal GPU page backend counting allocations in `slot`.
-#[unsafe(no_mangle)]
 pub extern "C" fn kv_page_backend_gpu(gpu: *mut Gpu, slot: *mut MemorySlot) -> KvPageBackend {
     KvPageBackend {
         ctx: gpu.cast::<c_void>(),
@@ -372,7 +371,6 @@ pub extern "C" fn kv_page_backend_gpu(gpu: *mut Gpu, slot: *mut MemorySlot) -> K
 }
 
 /// Initializes a page layout with `slice_count` uniform slices of `slice_bytes` bytes each.
-#[unsafe(no_mangle)]
 pub extern "C" fn kv_page_layout_init(
     page_tokens: c_int,
     slice_bytes: usize,
@@ -383,7 +381,6 @@ pub extern "C" fn kv_page_layout_init(
 }
 
 /// Initializes a packed page layout covering `page_tokens` positions in `page_bytes` bytes.
-#[unsafe(no_mangle)]
 pub extern "C" fn kv_page_layout_init_packed(
     page_tokens: c_int,
     page_bytes: usize,
@@ -396,7 +393,6 @@ pub extern "C" fn kv_page_layout_init_packed(
 ///
 /// # Safety
 /// `backend` may be null or live; `layout` must point to a live `KvPageLayout`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kv_page_alloc_bytes(
     backend: *const KvPageBackend,
     layout: *const KvPageLayout,
@@ -410,7 +406,6 @@ pub unsafe extern "C" fn kv_page_alloc_bytes(
 /// # Safety
 /// `t` must be non-null, aligned, and writable (it may be uninitialized). `layout` must point to
 /// a live `KvPageLayout`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kv_page_table_init(
     t: *mut KvPageTable,
     backend: KvPageBackend,
@@ -433,7 +428,6 @@ pub unsafe extern "C" fn kv_page_table_init(
 ///
 /// # Safety
 /// `t` must be null or point to an initialized `KvPageTable`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kv_page_table_free(t: *mut KvPageTable) {
     if t.is_null() {
         return;
@@ -473,7 +467,6 @@ pub unsafe extern "C" fn kv_page_table_free(t: *mut KvPageTable) {
 ///
 /// # Safety
 /// `t` must point to a live, initialized `KvPageTable`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kv_page_table_needs_sync(
     t: *const KvPageTable,
     pos: c_int,
@@ -509,7 +502,6 @@ pub unsafe extern "C" fn kv_page_table_needs_sync(
 ///
 /// # Safety
 /// `t` must point to a live, initialized `KvPageTable`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kv_page_table_prepare_write(
     t: *mut KvPageTable,
     pos: c_int,
@@ -604,7 +596,6 @@ pub unsafe extern "C" fn kv_page_table_prepare_write(
 ///
 /// # Safety
 /// `t` must point to a live, initialized `KvPageTable`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kv_page_table_reset_writable(
     t: *mut KvPageTable,
     positions: c_int,
@@ -689,7 +680,6 @@ pub unsafe extern "C" fn kv_page_table_reset_writable(
 ///
 /// # Safety
 /// `dst` and `src` must point to distinct, live, initialized `KvPageTable` values.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kv_page_table_fork(
     dst: *mut KvPageTable,
     src: *const KvPageTable,
@@ -771,7 +761,6 @@ pub unsafe extern "C" fn kv_page_table_fork(
 ///
 /// # Safety
 /// `t` and `backend` may be null or live; `layout` must point to a live `KvPageLayout`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kv_page_table_bytes(
     t: *const KvPageTable,
     backend: *const KvPageBackend,
@@ -827,7 +816,6 @@ pub unsafe extern "C" fn kv_page_table_bytes(
 ///
 /// # Safety
 /// `src` must point to a live, initialized `KvPageTable`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kv_page_table_fork_delta_bytes(
     src: *const KvPageTable,
     shared_positions: c_int,

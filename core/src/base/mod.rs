@@ -33,12 +33,10 @@ static SHUTDOWN_HOOK: OnceLock<extern "C" fn()> = OnceLock::new();
 
 /// Optional hook executed before [`die`] prints its error line and exits.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut die_hook: Option<unsafe extern "C" fn()> = None;
 
 /// Optional hook receiving each formatted log line instead of `stderr`.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut log_hook: Option<unsafe extern "C" fn(*const c_char)> = None;
 
 /// Serializes timestamped log lines across threads.
@@ -165,7 +163,6 @@ pub extern "C" fn xmalloc(n: usize) -> *mut c_void {
 ///
 /// # Safety
 /// `fmt` must be a valid NUL-terminated printf format string matching the trailing arguments.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn say(fmt: *const c_char, ap: ...) {
     // SAFETY: Caller supplies a valid printf format string and matching variadic arguments.
     let bytes = unsafe { format_va(fmt, ap) };
@@ -323,7 +320,6 @@ pub extern "C" fn now() -> c_double {
 }
 
 /// C-ABI `sleep_seconds()`.
-#[unsafe(no_mangle)]
 pub extern "C" fn sleep_seconds(seconds: c_double) {
     sleep_secs(seconds);
 }
@@ -332,7 +328,6 @@ pub extern "C" fn sleep_seconds(seconds: c_double) {
 ///
 /// # Safety
 /// `path` must be a valid NUL-terminated string; `len` may be null or writable.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn read_file(path: *const c_char, len: *mut usize) -> *mut c_char {
     // SAFETY: Caller passes a valid NUL-terminated path string.
     let path_str = unsafe { CStr::from_ptr(path) }.to_string_lossy();
@@ -351,13 +346,11 @@ pub unsafe extern "C" fn read_file(path: *const c_char, len: *mut usize) -> *mut
 }
 
 /// C-ABI `shutdown_request()`.
-#[unsafe(no_mangle)]
 pub extern "C" fn shutdown_request() {
     request_shutdown();
 }
 
 /// C-ABI `shutdown_watch()`.
-#[unsafe(no_mangle)]
 pub extern "C" fn shutdown_watch(hook: Option<extern "C" fn()>) {
     watch_shutdown(hook);
 }
@@ -369,7 +362,6 @@ pub extern "C" fn shutdown_requested() -> c_int {
 }
 
 /// C-ABI `shutdown_requests()`.
-#[unsafe(no_mangle)]
 pub extern "C" fn shutdown_requests() -> c_int {
     shutdown_request_count()
 }

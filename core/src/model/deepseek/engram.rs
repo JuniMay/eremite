@@ -376,7 +376,6 @@ fn is_prime(n: i64) -> bool {
 /// # Safety
 /// `layout` must be a valid writable pointer and `checkpoint` must be a valid NUL-terminated
 /// directory path string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn engram_init(layout: *mut Engram, checkpoint: *const c_char) {
     // SAFETY: Zeroes `*layout`, opens the checkpoint tokenizer, and allocates `layout.map`.
     unsafe {
@@ -441,7 +440,6 @@ pub unsafe extern "C" fn engram_init(layout: *mut Engram, checkpoint: *const c_c
 ///
 /// # Safety
 /// `layout` must point to a live [`Engram`] whose `map` is null or allocated by [`engram_init`].
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn engram_free(layout: *mut Engram) {
     // SAFETY: Caller provides a valid `Engram` pointer owning `layout.map`.
     unsafe {

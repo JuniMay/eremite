@@ -127,7 +127,6 @@ fn current_resumer_sp_slot() -> *mut *mut c_void {
 
 /// Optional callback invoked immediately before a pass yields.
 #[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
 pub static mut pass_before_yield: Option<unsafe extern "C" fn()> = None;
 
 #[cfg(not(threads_pthread))]
@@ -276,7 +275,6 @@ unsafe extern "C" fn group_notify(group: *mut c_void, event: *mut ThreadsEvent) 
 ///
 /// # Safety
 /// `body` must be safe to call with `argument` on the newly mapped stack.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_new(
     body: unsafe extern "C" fn(*mut c_void),
     argument: *mut c_void,
@@ -327,7 +325,6 @@ pub unsafe extern "C" fn pass_new(
 /// # Safety
 /// `pass` must be live and not running; when `count > 0`, `variables` must point to
 /// `count` entries whose memory ranges stay valid across every resume of `pass`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_set_variables(
     pass: *mut Pass,
     variables: *const PassVariable,
@@ -369,7 +366,6 @@ pub unsafe extern "C" fn pass_set_variables(
 ///
 /// # Safety
 /// `pass` must point to a live `Pass`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_set_resume_callback(
     pass: *mut Pass,
     resumed: Option<unsafe extern "C" fn()>,
@@ -384,7 +380,6 @@ pub unsafe extern "C" fn pass_set_resume_callback(
 ///
 /// # Safety
 /// `pass` must be null or a live pointer created for a pass not currently running.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_free(pass: *mut Pass) {
     if pass.is_null() {
         return;
@@ -405,7 +400,6 @@ pub unsafe extern "C" fn pass_free(pass: *mut Pass) {
 ///
 /// # Safety
 /// `pass` must point to a live, unfinished `Pass` on the single engine thread.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_resume(pass: *mut Pass) -> c_int {
     // SAFETY: Single-threaded cooperative switch; never holds `&mut Pass` across
     // user callbacks or `context_switch`.
@@ -437,7 +431,6 @@ pub unsafe extern "C" fn pass_resume(pass: *mut Pass) -> c_int {
 ///
 /// # Safety
 /// `pass` must point to a live `Pass`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_ready(pass: *const Pass) -> c_int {
     // SAFETY: Copies callback and context before invocation because `ready` may
     // update the pass's wait kind.
@@ -455,7 +448,6 @@ pub unsafe extern "C" fn pass_ready(pass: *const Pass) -> c_int {
 ///
 /// # Safety
 /// `pass` must point to a live `Pass`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_waiting_for(pass: *const Pass) -> c_int {
     // SAFETY: Caller supplies a live `Pass`.
     unsafe {
@@ -471,7 +463,6 @@ pub unsafe extern "C" fn pass_waiting_for(pass: *const Pass) -> c_int {
 ///
 /// # Safety
 /// `pass` must point to a live `Pass`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_has_notify(pass: *const Pass) -> c_int {
     // SAFETY: Caller supplies a live `Pass`.
     unsafe { c_int::from((*pass).wait.ready.is_some() && (*pass).wait.notify.is_some()) }
@@ -481,7 +472,6 @@ pub unsafe extern "C" fn pass_has_notify(pass: *const Pass) -> c_int {
 ///
 /// # Safety
 /// `pass` must point to a live `Pass`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_set_wait_kind(pass: *mut Pass, kind: c_int) {
     // SAFETY: Caller supplies a live `Pass`.
     unsafe {
@@ -493,7 +483,6 @@ pub unsafe extern "C" fn pass_set_wait_kind(pass: *mut Pass, kind: c_int) {
 ///
 /// # Safety
 /// `pass` must point to a live `Pass`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_block(pass: *const Pass) {
     // SAFETY: Copies callback and context before invoking the wait callback.
     unsafe {
@@ -509,7 +498,6 @@ pub unsafe extern "C" fn pass_block(pass: *const Pass) {
 ///
 /// # Safety
 /// `pass` must point to a live, unfinished `Pass` on the single engine thread.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_run(pass: *mut Pass) {
     // SAFETY: Caller supplies a live, unfinished `Pass`.
     unsafe {
@@ -527,7 +515,6 @@ pub unsafe extern "C" fn pass_run(pass: *mut Pass) {
 /// # Safety
 /// When `n > 0`, `passes` must point to `n` live `Pass` pointers. `event` must
 /// point to a live `ThreadsEvent` whenever polling or waiting on notifications.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_wait_for_any(
     passes: *const *mut Pass,
     n: c_int,
@@ -580,7 +567,6 @@ pub unsafe extern "C" fn pass_wait_for_any(
 }
 
 /// Returns the currently executing pass, or null when called outside a resume.
-#[unsafe(no_mangle)]
 pub extern "C" fn pass_current() -> *mut Pass {
     current_running()
 }
@@ -589,7 +575,6 @@ pub extern "C" fn pass_current() -> *mut Pass {
 ///
 /// # Safety
 /// Must be called inside a running pass with `wait` pointing to a valid `PassWait`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_wait(wait: *const PassWait) {
     // SAFETY: Single-threaded cooperative yield using raw pointers across `context_switch`.
     unsafe {
@@ -616,7 +601,6 @@ pub unsafe extern "C" fn pass_wait(wait: *const PassWait) {
 ///
 /// # Safety
 /// `group` must point to a live `ThreadsGroup`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_wait_group(group: *mut ThreadsGroup) {
     let ctx = group.cast::<c_void>();
     // SAFETY: Caller supplies a live task group.
@@ -640,7 +624,6 @@ pub unsafe extern "C" fn pass_wait_group(group: *mut ThreadsGroup) {
 ///
 /// # Safety
 /// `group` must point to a live `ThreadsGroup`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pass_wait_background(group: *mut ThreadsGroup) {
     let ctx = group.cast::<c_void>();
     // SAFETY: Caller supplies a live task group.

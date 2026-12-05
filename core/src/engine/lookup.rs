@@ -273,7 +273,6 @@ impl ContextLookup {
 }
 
 /// Allocates a context lookup for up to `capacity` tokens, or returns null on invalid input or OOM.
-#[unsafe(no_mangle)]
 pub extern "C" fn context_lookup_new(capacity: c_int) -> *mut ContextLookup {
     if capacity < 1 {
         return ptr::null_mut();
@@ -289,7 +288,6 @@ pub extern "C" fn context_lookup_new(capacity: c_int) -> *mut ContextLookup {
 /// # Safety
 /// `lookup` must be null or a pointer previously allocated by the lookup constructor and not yet
 /// freed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn context_lookup_free(lookup: *mut ContextLookup) {
     if !lookup.is_null() {
         // SAFETY: Reclaims the allocation produced with `Box::into_raw`.
@@ -301,7 +299,6 @@ pub unsafe extern "C" fn context_lookup_free(lookup: *mut ContextLookup) {
 ///
 /// # Safety
 /// `lookup` must point to a live `ContextLookup`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn context_lookup_reset(lookup: *mut ContextLookup) {
     if lookup.is_null() {
         return;
@@ -316,7 +313,6 @@ pub unsafe extern "C" fn context_lookup_reset(lookup: *mut ContextLookup) {
 /// # Safety
 /// `lookup` may be null. When `count > 0`, `tokens` must be null (rejected with `0`) or readable
 /// for `count` contiguous `i32` elements.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn context_lookup_append(
     lookup: *mut ContextLookup,
     tokens: *const i32,
@@ -339,7 +335,6 @@ pub unsafe extern "C" fn context_lookup_append(
 ///
 /// # Safety
 /// `lookup` must be null or point to a live `ContextLookup`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn context_lookup_propose(
     lookup: *const ContextLookup,
     max_drafts: c_int,
@@ -356,7 +351,6 @@ pub unsafe extern "C" fn context_lookup_propose(
 ///
 /// # Safety
 /// `lookup` must be null or point to a live `ContextLookup`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn context_lookup_record_verification(
     lookup: *mut ContextLookup,
     offered: c_int,

@@ -1541,7 +1541,6 @@ pub unsafe fn memory_free(memory: *mut Memory) {
 // ---- Public Rust / C-ABI API (matches src/engine/memory.h) ----
 
 /// Allocates and initializes a new [`Memory`] controller with no limit or reserve.
-#[unsafe(no_mangle)]
 pub extern "C" fn memory_new() -> *mut Memory {
     let size = core::mem::size_of::<Memory>();
     // SAFETY: Allocates zeroed `Memory` with `libc::calloc` so C callers calling `free` stay valid.
@@ -1577,7 +1576,6 @@ pub extern "C" fn memory_new() -> *mut Memory {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_set_limit(memory: *mut Memory, bytes: u64) {
     // SAFETY: Caller passes a valid `Memory`.
     unsafe { (*memory).usage.limit = bytes };
@@ -1587,7 +1585,6 @@ pub unsafe extern "C" fn memory_set_limit(memory: *mut Memory, bytes: u64) {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_set_times(memory: *mut Memory, times: MemoryTimes) {
     let d = MEMORY_DEFAULT_TIMES;
     // SAFETY: Caller passes a valid `Memory`.
@@ -1621,7 +1618,6 @@ pub unsafe extern "C" fn memory_set_times(memory: *mut Memory, times: MemoryTime
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_times(memory: *const Memory) -> MemoryTimes {
     // SAFETY: Caller passes a valid `Memory`.
     unsafe { (*memory).times }
@@ -1631,7 +1627,6 @@ pub unsafe extern "C" fn memory_times(memory: *const Memory) -> MemoryTimes {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_set_reserve(
     memory: *mut Memory,
     bytes: u64,
@@ -1652,7 +1647,6 @@ pub unsafe extern "C" fn memory_set_reserve(
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_set_policy(memory: *mut Memory, policy: *mut PlatformMemory) {
     // SAFETY: Caller passes a valid `Memory` and either null or a live `PlatformMemory`.
     unsafe {
@@ -1672,7 +1666,6 @@ pub unsafe extern "C" fn memory_set_policy(memory: *mut Memory, policy: *mut Pla
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_occupied(memory: *const Memory) -> u64 {
     if memory.is_null() {
         return 0;
@@ -1692,7 +1685,6 @@ pub unsafe extern "C" fn memory_occupied(memory: *const Memory) -> u64 {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_yield_if_pressured(memory: *mut Memory) -> u64 {
     if memory.is_null() {
         return 0;
@@ -1714,7 +1706,6 @@ pub unsafe extern "C" fn memory_yield_if_pressured(memory: *mut Memory) -> u64 {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_yield_compression(memory: *mut Memory, comp_delta: u64) -> u64 {
     if memory.is_null() || comp_delta == 0 {
         return 0;
@@ -1742,7 +1733,6 @@ pub unsafe extern "C" fn memory_yield_compression(memory: *mut Memory, comp_delt
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_maintain(memory: *mut Memory, max_grow_bytes: u64) -> u64 {
     if memory.is_null() {
         return 0;
@@ -1805,7 +1795,6 @@ pub unsafe extern "C" fn memory_maintain(memory: *mut Memory, max_grow_bytes: u6
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_read_system(
     memory: *mut Memory,
     out_available: *mut u64,
@@ -1836,7 +1825,6 @@ pub unsafe extern "C" fn memory_read_system(
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_kept_file_cache(memory: *const Memory) -> u64 {
     // SAFETY: Caller passes a valid `Memory`.
     unsafe { kept_file_cache(&*memory) }
@@ -1846,7 +1834,6 @@ pub unsafe extern "C" fn memory_kept_file_cache(memory: *const Memory) -> u64 {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_keep_file_cache(memory: *mut Memory, bytes: u64) {
     // SAFETY: Caller passes a valid `Memory`.
     unsafe {
@@ -1865,7 +1852,6 @@ pub unsafe extern "C" fn memory_keep_file_cache(memory: *mut Memory, bytes: u64)
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_current_limit(memory: *mut Memory) -> u64 {
     // SAFETY: Caller passes a valid `Memory`.
     unsafe {
@@ -1883,7 +1869,6 @@ pub unsafe extern "C" fn memory_current_limit(memory: *mut Memory) -> u64 {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_ceiling(memory: *mut Memory) -> u64 {
     // SAFETY: Caller passes a valid `Memory`.
     unsafe {
@@ -1905,7 +1890,6 @@ pub unsafe extern "C" fn memory_ceiling(memory: *mut Memory) -> u64 {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_account_init(
     memory: *mut Memory,
     account: *mut MemoryAccount,
@@ -1933,7 +1917,6 @@ pub unsafe extern "C" fn memory_account_init(
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_slot_init(
     slot: *mut MemorySlot,
     account: *mut MemoryAccount,
@@ -1986,7 +1969,6 @@ pub unsafe extern "C" fn memory_slot_init(
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_slot_set_role(slot: *mut MemorySlot, role: c_int) {
     // SAFETY: Caller passes a valid `slot`.
     unsafe {
@@ -2011,7 +1993,6 @@ pub unsafe extern "C" fn memory_slot_set_role(slot: *mut MemorySlot, role: c_int
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_slot_remove(slot: *mut MemorySlot) {
     // SAFETY: Caller passes a registered `slot`.
     unsafe {
@@ -2039,7 +2020,6 @@ pub unsafe extern "C" fn memory_slot_remove(slot: *mut MemorySlot) {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_touch(slot: *mut MemorySlot) {
     // SAFETY: Caller passes a valid `slot`.
     unsafe { (*slot).touched = clock_now() };
@@ -2049,7 +2029,6 @@ pub unsafe extern "C" fn memory_touch(slot: *mut MemorySlot) {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_pin(slot: *mut MemorySlot, pinned: c_int) {
     // SAFETY: Caller passes a valid `slot`.
     unsafe {
@@ -2064,7 +2043,6 @@ pub unsafe extern "C" fn memory_pin(slot: *mut MemorySlot, pinned: c_int) {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_ready(slot: *const MemorySlot) -> c_int {
     // SAFETY: Caller passes a valid `slot`.
     unsafe { (*slot).ready.load(Ordering::Acquire) }
@@ -2074,7 +2052,6 @@ pub unsafe extern "C" fn memory_ready(slot: *const MemorySlot) -> c_int {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_set_ready(slot: *mut MemorySlot, ready: c_int) {
     // SAFETY: Caller passes a valid `slot`.
     unsafe {
@@ -2088,7 +2065,6 @@ pub unsafe extern "C" fn memory_set_ready(slot: *mut MemorySlot, ready: c_int) {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_admit(
     slots: *const *mut MemorySlot,
     bytes: *const u64,
@@ -2120,7 +2096,6 @@ pub unsafe extern "C" fn memory_admit(
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_set_minimum(
     account: *mut MemoryAccount,
     bytes: u64,
@@ -2169,7 +2144,6 @@ pub unsafe extern "C" fn memory_set_minimum(
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_wait_for_minimum(account: *mut MemoryAccount, bytes: u64) -> c_int {
     // SAFETY: Caller passes a valid `account`.
     unsafe {
@@ -2255,7 +2229,6 @@ pub unsafe extern "C" fn memory_release(slot: *mut MemorySlot, bytes: u64) {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_shrink(slot: *mut MemorySlot) {
     // SAFETY: Caller passes a valid `slot`.
     unsafe { change(slot, (*slot).payload) };
@@ -2265,7 +2238,6 @@ pub unsafe extern "C" fn memory_shrink(slot: *mut MemorySlot) {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_usage(memory: *const Memory) -> MemoryUsage {
     // SAFETY: Caller passes a valid `Memory`.
     unsafe { (*memory).usage }
@@ -2275,7 +2247,6 @@ pub unsafe extern "C" fn memory_usage(memory: *const Memory) -> MemoryUsage {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_set_eviction_callback(
     memory: *mut Memory,
     callback: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -2292,7 +2263,6 @@ pub unsafe extern "C" fn memory_set_eviction_callback(
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_shared(memory: *mut Memory) -> *mut MemorySlot {
     // SAFETY: Caller passes a valid `Memory`.
     unsafe { &raw mut (*memory).shared }
@@ -2302,7 +2272,6 @@ pub unsafe extern "C" fn memory_shared(memory: *mut Memory) -> *mut MemorySlot {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_room(account: *const MemoryAccount) -> u64 {
     // SAFETY: Caller passes a valid `account`.
     unsafe {
@@ -2322,7 +2291,6 @@ pub unsafe extern "C" fn memory_room(account: *const MemoryAccount) -> u64 {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_counted(account: *const MemoryAccount) -> u64 {
     // SAFETY: Caller passes a valid `account`.
     unsafe { counted(&*account) }
@@ -2332,7 +2300,6 @@ pub unsafe extern "C" fn memory_counted(account: *const MemoryAccount) -> u64 {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_account_breakdown(
     account: *const MemoryAccount,
 ) -> MemoryAccountBreakdown {
@@ -2353,7 +2320,6 @@ pub unsafe extern "C" fn memory_account_breakdown(
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_reclaim(memory: *mut Memory, bytes: u64) -> u64 {
     // SAFETY: Caller passes a valid `Memory`.
     unsafe {
@@ -2403,7 +2369,6 @@ pub unsafe extern "C" fn memory_reclaim(memory: *mut Memory, bytes: u64) -> u64 
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_unload(account: *mut MemoryAccount) -> u64 {
     // SAFETY: Caller passes a valid `account`.
     unsafe {
@@ -2440,7 +2405,6 @@ pub unsafe extern "C" fn memory_unload(account: *mut MemoryAccount) -> u64 {
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_host_alloc(slot: *mut MemorySlot, bytes: usize) -> *mut c_void {
     if slot.is_null() {
         die_msg(&format!(
@@ -2460,7 +2424,6 @@ pub unsafe extern "C" fn memory_host_alloc(slot: *mut MemorySlot, bytes: usize) 
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_host_alloc_required(
     slot: *mut MemorySlot,
     bytes: usize,
@@ -2493,7 +2456,6 @@ pub unsafe extern "C" fn memory_host_alloc_required(
 ///
 /// # Safety
 /// Pointers passed across the C ABI must refer to live, initialized objects.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memory_host_free(slot: *mut MemorySlot, pointer: *mut c_void) {
     if slot.is_null() {
         die_msg("host memory freed without a memory slot");

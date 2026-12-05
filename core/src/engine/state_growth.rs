@@ -145,7 +145,6 @@ impl StateGrowthPolicy {
 ///
 /// # Safety
 /// `policy` must be null or point to a live, initialized `StateGrowthPolicy`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn state_growth_next(
     policy: *const StateGrowthPolicy,
     current: c_int,
@@ -159,7 +158,6 @@ pub unsafe extern "C" fn state_growth_next(
 }
 
 /// Builds a byte-budgeted state growth policy with geometric doubling capped at a linear step.
-#[unsafe(no_mangle)]
 pub extern "C" fn state_growth_policy_for_bytes(
     start_cap: c_int,
     bytes_per_pos: usize,

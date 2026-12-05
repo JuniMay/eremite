@@ -959,7 +959,6 @@ impl Tokenizer {
 ///
 /// # Safety
 /// `dir` must be a valid NUL-terminated UTF-8 path; `image` must be null or NUL-terminated UTF-8.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tokenizer_open(
     dir: *const c_char,
     image: *const c_char,
@@ -982,7 +981,6 @@ pub unsafe extern "C" fn tokenizer_open(
 ///
 /// # Safety
 /// `tokenizer` must be null or a live pointer returned by `tokenizer_open` with no active callers.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tokenizer_close(tokenizer: *mut Tokenizer) {
     if !tokenizer.is_null() {
         // SAFETY: Reclaims the owned `Tokenizer` box once.
@@ -994,7 +992,6 @@ pub unsafe extern "C" fn tokenizer_close(tokenizer: *mut Tokenizer) {
 ///
 /// # Safety
 /// `t` must point to a live `Tokenizer`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tokenizer_vocab_size(t: *const Tokenizer) -> c_int {
     // SAFETY: Caller supplies a live `Tokenizer`.
     unsafe { (*t).pieces.len() as c_int }
@@ -1005,7 +1002,6 @@ pub unsafe extern "C" fn tokenizer_vocab_size(t: *const Tokenizer) -> c_int {
 /// # Safety
 /// `t` must be live; when `len > 0`, `text` must point to `len` readable bytes;
 /// when `max > 0`, `out` must point to `max` writable `c_int` elements.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tokenizer_encode_bytes(
     t: *mut Tokenizer,
     text: *const c_char,
@@ -1037,7 +1033,6 @@ pub unsafe extern "C" fn tokenizer_encode_bytes(
 ///
 /// # Safety
 /// `t` must be live, `text` must be NUL-terminated, and `out` must hold `max` writable ints.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tokenizer_encode_text(
     t: *mut Tokenizer,
     text: *const c_char,
@@ -1055,7 +1050,6 @@ pub unsafe extern "C" fn tokenizer_encode_text(
 ///
 /// # Safety
 /// `t` must be live, `text` must be NUL-terminated, and `out` must hold `max` writable ints.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tokenizer_encode_with_added(
     t: *mut Tokenizer,
     text: *const c_char,
@@ -1073,7 +1067,6 @@ pub unsafe extern "C" fn tokenizer_encode_with_added(
 ///
 /// # Safety
 /// `t` must be live, `text` must be NUL-terminated, and `out` must hold `max` writable ints.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tokenizer_encode_prompt(
     t: *mut Tokenizer,
     text: *const c_char,
@@ -1093,7 +1086,6 @@ pub unsafe extern "C" fn tokenizer_encode_prompt(
 ///
 /// # Safety
 /// `t` must point to a live `Tokenizer` and `len` must be a valid writable pointer.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tokenizer_token_bytes(
     t: *const Tokenizer,
     id: c_int,
@@ -1118,7 +1110,6 @@ pub unsafe extern "C" fn tokenizer_token_bytes(
 ///
 /// # Safety
 /// `t` must point to a live `Tokenizer`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tokenizer_token_kind(t: *const Tokenizer, id: c_int) -> TokenKind {
     // SAFETY: Caller provides a live `Tokenizer`.
     let tok = unsafe { &*t };
@@ -1138,7 +1129,6 @@ pub unsafe extern "C" fn tokenizer_token_kind(t: *const Tokenizer, id: c_int) ->
 ///
 /// # Safety
 /// `t` must point to a live `Tokenizer`; when `len > 0`, `text` must point to `len` readable bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tokenizer_find_added(
     t: *const Tokenizer,
     text: *const c_char,
@@ -1164,7 +1154,6 @@ pub unsafe extern "C" fn tokenizer_find_added(
 ///
 /// # Safety
 /// `t` must point to a live `Tokenizer` and `special` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tokenizer_require_added(
     t: *const Tokenizer,
     special: *const c_char,

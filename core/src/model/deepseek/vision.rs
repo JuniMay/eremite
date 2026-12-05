@@ -319,7 +319,6 @@ unsafe fn vit_gelu_row(ctx: *mut c_void, r: usize) {
 /// # Safety
 /// `deepseek_load` must have succeeded and `im` must point to a valid [`Media`] initialized
 /// by `image_open`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_encode_image(im: *mut Media) -> c_int {
     // SAFETY: Single engine thread admits memory, pins vision weights, and runs ViT blocks.
     unsafe {
@@ -602,7 +601,6 @@ pub unsafe extern "C" fn deepseek_encode_image(im: *mut Media) -> c_int {
 /// # Safety
 /// `im` must remain valid (with `n` readable [`Media`] records) until the prefill completes
 /// or a subsequent call clears it.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_set_prefill_images(im: *const Media, n: c_int) {
     // SAFETY: Per-pass globals `imgs` and `nimgs` are swapped across cooperative passes.
     unsafe {
@@ -886,7 +884,6 @@ unsafe fn bench_check_cand_topk() {
 ///
 /// # Safety
 /// `deepseek_load` must have succeeded before calling this function.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn deepseek_run_bench() {
     // SAFETY: Single engine thread runs standalone GPU timing passes on the loaded model.
     unsafe {
