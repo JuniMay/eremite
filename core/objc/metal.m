@@ -1,6 +1,5 @@
-#include "gpu/gpu.h"
-#include "base/error.h"
-#include "engine/memory.h"
+#include "gpu.h"
+#include "shim.h"
 #include <Metal/Metal.h>
 #include <math.h>
 #include <stdlib.h>

@@ -1,6 +1,7 @@
-//! Compiles remaining C, Objective-C SDK shims, and assembly files under `src/`
-//! directly with `clang` and `ar` when the `engine` feature is active.
-//! When `engine` is off (such as for `eremite-app`), emits no link flags.
+//! Compiles the thin native SDK shims under `core/objc/` (`metal.m`,
+//! `video.m`, `jpeg.c`) directly with `clang` and `ar` when the `engine`
+//! feature is active. When `engine` is off (such as for `eremite-app`), emits
+//! no link flags.
 
 use std::env;
 use std::fs;
@@ -39,17 +40,14 @@ fn main() {
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let root = manifest.parent().expect("core/ sits in workspace root");
-    let src_dir = root.join("src");
     let objc_dir = manifest.join("objc");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let obj_root = out_dir.join("obj");
 
-    println!("cargo:rerun-if-changed={}", src_dir.display());
     println!("cargo:rerun-if-changed={}", objc_dir.display());
     let mut sources = Vec::new();
     let mut newest_header = mtime(&manifest.join("build.rs"));
-    collect_files(root, &objc_dir, &mut sources, &mut newest_header);
-    collect_files(root, &src_dir, &mut sources, &mut newest_header);
+    collect_files(&objc_dir, &mut sources, &mut newest_header);
     sources.sort();
 
     let cc = env::var("CC").unwrap_or_else(|_| "clang".to_string());
@@ -68,7 +66,7 @@ fn main() {
         "-O2".to_string(),
         "-Wall".to_string(),
         "-Wextra".to_string(),
-        format!("-I{}", src_dir.display()),
+        format!("-I{}", objc_dir.display()),
         threads_flag.to_string(),
     ];
     base_flags.extend(cflags_out);
@@ -177,14 +175,9 @@ fn main() {
     }
 }
 
-/// Recursively collects native sources (excluding `src/cli/`) and tracks the
-/// newest header timestamp so header edits recompile cleanly.
-fn collect_files(
-    src_root: &Path,
-    dir: &Path,
-    sources: &mut Vec<PathBuf>,
-    newest_header: &mut SystemTime,
-) {
+/// Recursively collects native SDK shim sources and tracks the newest header
+/// timestamp so header edits recompile cleanly.
+fn collect_files(dir: &Path, sources: &mut Vec<PathBuf>, newest_header: &mut SystemTime) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -192,10 +185,7 @@ fn collect_files(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if path.strip_prefix(src_root).ok() == Some(Path::new("src/cli")) {
-                continue;
-            }
-            collect_files(src_root, &path, sources, newest_header);
+            collect_files(&path, sources, newest_header);
             continue;
         }
         match path.extension().and_then(|e| e.to_str()) {
