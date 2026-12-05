@@ -341,13 +341,14 @@ static Buf PARTS;  // decoded rows' experts' down products, row r's at 8 DIM r,
 
 static int K_mm_fp8, K_mm_bf16, K_mv_fp8, K_mv_bf16, K_mvm_fp8, K_mvm_fp8_8,
     K_mvm_bf16, K_mv_fp8_3, K_mv_bf16_3, K_mvm_fp8_3, K_mvm_fp8_8_3,
-    K_mvm_bf16_3, K_moe_up, K_moe_down, K_moe_up_g, K_moe_down_g, K_moe_up_m,
-    K_moe_up_m_q, K_moe_down_m, K_gg_gather, K_act_quant_h, K_gather_mxfp4,
-    K_act_quant_mxfp4, K_moe_combine, K_moe_parts, K_moe_parts_m,
-    K_resolve_experts_row, K_resolve_expert_groups, K_act_quant, K_embed,
-    K_rmsnorm, K_hc_mix, K_hc_pre_norm, K_hc_post, K_swiglu, K_kv_window,
-    K_kv_window_batch, K_compress, K_index_key, K_index_score, K_index_topk,
-    K_attend_scores, K_attend_values, K_attend_combine, K_attend_scores_batch,
+    K_mvm_bf16_3, K_mv_fp8_hc_post, K_mvm_fp8_hc_post, K_moe_up, K_moe_down,
+    K_moe_up_g, K_moe_down_g, K_moe_up_m, K_moe_up_m_q, K_moe_down_m,
+    K_gg_gather, K_act_quant_h, K_gather_mxfp4, K_act_quant_mxfp4,
+    K_moe_combine, K_moe_parts, K_moe_parts_m, K_resolve_experts_row,
+    K_resolve_expert_groups, K_act_quant, K_embed, K_rmsnorm, K_hc_mix,
+    K_hc_pre_norm, K_hc_post, K_swiglu, K_kv_window, K_kv_window_batch,
+    K_compress, K_index_key, K_index_score, K_index_topk, K_attend_scores,
+    K_attend_values, K_attend_combine, K_attend_scores_batch,
     K_attend_values_batch, K_attend_combine_batch, K_attn_out, K_attn_out_batch,
     K_route, K_engram_rows, K_engram_gate, K_copy_rows, K_copy_keys, K_attend_m,
     K_hc_mean, K_markov, K_argmax, K_cand_topk, K_x_bf16, K_q_rope, K_vit_bias,
@@ -1031,8 +1032,9 @@ static void prepare_weights(const char *dir, const Options *options) {
 #define K(name) K_##name = gpu_find_kernel(gpu, #name)
   K(mm_fp8), K(mm_bf16), K(mv_fp8), K(mv_bf16), K(mvm_fp8), K(mvm_fp8_8),
       K(mvm_bf16), K(mv_fp8_3), K(mv_bf16_3), K(mvm_fp8_3), K(mvm_fp8_8_3);
-  K(mvm_bf16_3), K(moe_up), K(moe_down), K(moe_up_g), K(moe_down_g),
-      K(moe_up_m), K(moe_up_m_q), K(moe_down_m), K(gg_gather), K(act_quant_h);
+  K(mvm_bf16_3), K(mv_fp8_hc_post), K(mvm_fp8_hc_post), K(moe_up), K(moe_down),
+      K(moe_up_g), K(moe_down_g), K(moe_up_m), K(moe_up_m_q), K(moe_down_m),
+      K(gg_gather), K(act_quant_h);
   K(gather_mxfp4), K(act_quant_mxfp4);
   K(moe_combine), K(moe_parts), K(moe_parts_m), K(resolve_experts_row),
       K(resolve_expert_groups), K(act_quant), K(embed), K(rmsnorm), K(hc_mix),
@@ -2114,6 +2116,38 @@ static void attend_multi_states(GpuCommandBuffer *c, int l, int m, int srow) {
   gpu_run_kernel(c, HEADS * HEAD_DIM / 256, (uint32_t)m, 1, 256, 1, 1);
 }
 
+// Largest small-batch row count that fuses stream expansion into FP8
+// projection; wider batches avoid extra register pressure in separate passes.
+static constexpr int MV_HC_POST_MAX_M = 2;
+
+// Multiplies an input matrix by a DIM-row weight and expands outputs into four
+// hyper-connection residual streams.
+static void linear_hc_post(GpuCommandBuffer *c, const Lin *w, int m,
+                           const Buf *in, size_t in_off, uint32_t lda,
+                           const Buf *mix, const Buf *res, size_t res_off,
+                           const Buf *out) {
+  if (small_rows(m) && m <= MV_HC_POST_MAX_M && w->s.obj != 0 && !w->group &&
+      w->n == DIM) {
+    MVM q = {mv_params(w, 1), (uint32_t)m, lda, DIM};
+    uint32_t tgs = ((uint32_t)w->n * q.mv.split + 31u) / 32u;
+    gpu_select_kernel(c, m == 1 ? K_mv_fp8_hc_post : K_mvm_fp8_hc_post);
+    gpu_bind_buffer(c, 0, &w->w, 0);
+    gpu_bind_buffer(c, 1, &w->s, 0);
+    gpu_bind_buffer(c, 2, in, in_off);
+    gpu_bind_buffer(c, 3, mix, 0);
+    gpu_copy_bytes(c, 4, &q, m == 1 ? sizeof q.mv : sizeof q);
+    gpu_bind_buffer(c, 5, res, res_off);
+    gpu_bind_buffer(c, 6, out, 0);
+    gpu_run_kernel(c, tgs, 1, 1, 256, 1, 1);
+    return;
+  }
+  linear(c, w, m, in, in_off, lda, &AO, 0, DIM, 1);
+  gpu_select_kernel(c, K_hc_post);
+  gpu_bind_buffer(c, 0, &AO, 0), gpu_bind_buffer(c, 1, mix, 0),
+      gpu_bind_buffer(c, 2, res, res_off), gpu_bind_buffer(c, 3, out, 0);
+  gpu_run_kernel(c, DIM / 256, m, 1, 256, 1, 1);
+}
+
 static void attention(GpuCommandBuffer *c, const Batch *b, int l) {
   Layer *y = &L[l];
   int m = b->m;
@@ -2151,11 +2185,8 @@ static void attention(GpuCommandBuffer *c, const Batch *b, int l) {
   }
   linear(c, &y->wo_a, m, &O, 0, HEADS * HEAD_DIM, &OA, 0, OGROUPS * ORANK, 1);
   quant(c, &OA, &OA, (size_t)m * OGROUPS * ORANK);
-  linear(c, &y->wo_b, m, &OA, 0, OGROUPS * ORANK, &AO, 0, DIM, 1);
-  gpu_select_kernel(c, K_hc_post);
-  gpu_bind_buffer(c, 0, &AO, 0), gpu_bind_buffer(c, 1, &MA, 0),
-      gpu_bind_buffer(c, 2, &HS, hs_off(b)), gpu_bind_buffer(c, 3, &H1, 0);
-  gpu_run_kernel(c, DIM / 256, m, 1, 256, 1, 1);
+  linear_hc_post(c, &y->wo_b, m, &OA, 0, OGROUPS * ORANK, &MA, &HS, hs_off(b),
+                 &H1);
 }
 
 // The top k of each routing's experts per row, up to 3 routings of the same
@@ -4177,11 +4208,7 @@ static void draft_stage(GpuCommandBuffer *c, int d, int pos) {
   gpu_run_kernel(c, m * HEADS * HEAD_DIM / 256, 1, 1, 256, 1, 1);
   linear(c, &y->wo_a, m, &O, 0, HEADS * HEAD_DIM, &OA, 0, OGROUPS * ORANK, 1);
   quant(c, &OA, &OA, (size_t)m * OGROUPS * ORANK);
-  linear(c, &y->wo_b, m, &OA, 0, OGROUPS * ORANK, &AO, 0, DIM, 1);
-  gpu_select_kernel(c, K_hc_post);
-  gpu_bind_buffer(c, 0, &AO, 0), gpu_bind_buffer(c, 1, &MA, 0),
-      gpu_bind_buffer(c, 2, &DHS, 0), gpu_bind_buffer(c, 3, &H1, 0);
-  gpu_run_kernel(c, DIM / 256, m, 1, 256, 1, 1);
+  linear_hc_post(c, &y->wo_b, m, &OA, 0, OGROUPS * ORANK, &MA, &DHS, 0, &H1);
   hc_mix(c, m, &H1, 0, y, 1, &DMF, 0, &MA, 0, 0);
   linear(c, &y->gate, m, &X, 0, DIM, &GL, 0, DRAFT_EXPERTS, 0);
   route_top(c, m, &(Routing){&GL, 0, y, &RT, 0, DRAFT_TOPK, 16, 1}, 1, 0);

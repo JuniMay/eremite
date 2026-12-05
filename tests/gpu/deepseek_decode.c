@@ -969,6 +969,78 @@ static void test_prefill_kernels(Gpu *gpu, MemorySlot *slot) {
         "multi-group x_bf16 + mm_fp8 matches single-group bit-for-bit");
 }
 
+// Verifies fused FP8 projection with hyper-connection stream expansion matches
+// separate projection and expansion kernels bit-for-bit for 1..2 rows.
+static void test_mv_fp8_hc_post(Gpu *gpu, MemorySlot *slot) {
+  int k_mv = gpu_find_kernel(gpu, "mv_fp8");
+  int k_mvm = gpu_find_kernel(gpu, "mvm_fp8");
+  int k_post = gpu_find_kernel(gpu, "hc_post");
+  int k_mv_post = gpu_find_kernel(gpu, "mv_fp8_hc_post");
+  int k_mvm_post = gpu_find_kernel(gpu, "mvm_fp8_hc_post");
+
+  const uint32_t K = 1024, MIX_N = 24, MAX_R = 2;
+  Buf w = gpu_alloc(gpu, slot, (size_t)DIM * K);
+  Buf s = gpu_alloc(gpu, slot, (size_t)(DIM / 32u) * (K / 32u));
+  Buf x = gpu_alloc(gpu, slot, (size_t)MAX_R * K * sizeof(float));
+  Buf ao = gpu_alloc(gpu, slot, (size_t)MAX_R * DIM * sizeof(float));
+  Buf mix = gpu_alloc(gpu, slot, (size_t)MAX_R * MIX_N * sizeof(float));
+  Buf res = gpu_alloc(gpu, slot, (size_t)MAX_R * HC * DIM * sizeof(uint16_t));
+  Buf out_ref =
+      gpu_alloc(gpu, slot, (size_t)MAX_R * HC * DIM * sizeof(uint16_t));
+  Buf out_got =
+      gpu_alloc(gpu, slot, (size_t)MAX_R * HC * DIM * sizeof(uint16_t));
+
+  fill_bytes(w.ptr, w.size);
+  uint8_t *sp = s.ptr;
+  for (size_t i = 0; i < s.size; i++) sp[i] = (uint8_t)(122 + next_u32() % 5);
+  fill_floats(x.ptr, (size_t)MAX_R * K, 0.25f);
+  fill_floats(mix.ptr, (size_t)MAX_R * MIX_N, 0.5f);
+  for (size_t i = 0; i < (size_t)MAX_R * HC * DIM; i++)
+    ((uint16_t *)res.ptr)[i] = to_bf16(next_f32() * 0.25f);
+
+  const uint32_t splits[2] = {1u, 8u};
+  for (int si = 0; si < 2; si++) {
+    uint32_t split = splits[si];
+    uint32_t tgs = (DIM * split + 31u) / 32u;
+    for (uint32_t m = 1; m <= MAX_R; m++) {
+      MvmParams mp = {{DIM, K, DIM, 0u, 1u, split}, m, K, DIM};
+      size_t out_bytes = (size_t)m * HC * DIM * sizeof(uint16_t);
+      memset(out_ref.ptr, 0, out_bytes);
+      memset(out_got.ptr, 0, out_bytes);
+
+      GpuCommandBuffer cmd = gpu_begin(gpu);
+      gpu_select_kernel(&cmd, m == 1u ? k_mv : k_mvm);
+      gpu_bind_buffer(&cmd, 0, &w, 0);
+      gpu_bind_buffer(&cmd, 1, &s, 0);
+      gpu_bind_buffer(&cmd, 2, &x, 0);
+      gpu_bind_buffer(&cmd, 3, &ao, 0);
+      gpu_copy_bytes(&cmd, 4, &mp, m == 1u ? sizeof mp.mv : sizeof mp);
+      gpu_run_kernel(&cmd, tgs, 1, 1, 256, 1, 1);
+
+      gpu_select_kernel(&cmd, k_post);
+      gpu_bind_buffer(&cmd, 0, &ao, 0);
+      gpu_bind_buffer(&cmd, 1, &mix, 0);
+      gpu_bind_buffer(&cmd, 2, &res, 0);
+      gpu_bind_buffer(&cmd, 3, &out_ref, 0);
+      gpu_run_kernel(&cmd, DIM / 256u, m, 1, 256, 1, 1);
+
+      gpu_select_kernel(&cmd, m == 1u ? k_mv_post : k_mvm_post);
+      gpu_bind_buffer(&cmd, 0, &w, 0);
+      gpu_bind_buffer(&cmd, 1, &s, 0);
+      gpu_bind_buffer(&cmd, 2, &x, 0);
+      gpu_bind_buffer(&cmd, 3, &mix, 0);
+      gpu_copy_bytes(&cmd, 4, &mp, m == 1u ? sizeof mp.mv : sizeof mp);
+      gpu_bind_buffer(&cmd, 5, &res, 0);
+      gpu_bind_buffer(&cmd, 6, &out_got, 0);
+      gpu_run_kernel(&cmd, tgs, 1, 1, 256, 1, 1);
+      gpu_commit(&cmd), gpu_sync(gpu);
+
+      check(!memcmp(out_ref.ptr, out_got.ptr, out_bytes),
+            "fused mv_fp8_hc_post matches separate projection and hc_post");
+    }
+  }
+}
+
 int main(void) {
   Memory *memory = memory_new();
   MemorySlot *slot = memory_shared(memory);
@@ -980,5 +1052,6 @@ int main(void) {
   test_gg_head(gpu, slot);
   test_batched_attention(gpu, slot);
   test_prefill_kernels(gpu, slot);
+  test_mv_fp8_hc_post(gpu, slot);
   return failures != 0;
 }
