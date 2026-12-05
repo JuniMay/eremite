@@ -39,11 +39,17 @@ static void spy_go(GpuCommandBuffer *c, uint32_t x, uint32_t y, uint32_t z,
   (void)c, (void)x, (void)y, (void)z, (void)tx, (void)ty, (void)tz;
 }
 
+static void spy_parallel(GpuCommandBuffer *c) { (void)c; }
+
+#define gpu_parallel_begin spy_parallel
+#define gpu_parallel_end spy_parallel
 #define gpu_select_kernel spy_kernel
 #define gpu_bind_buffer spy_buffer
 #define gpu_copy_bytes spy_bytes
 #define gpu_run_kernel spy_go
 #include "model/deepseek/model.c"
+#undef gpu_parallel_begin
+#undef gpu_parallel_end
 #undef gpu_select_kernel
 #undef gpu_bind_buffer
 #undef gpu_copy_bytes
