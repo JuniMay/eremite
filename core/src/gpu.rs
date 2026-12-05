@@ -51,7 +51,7 @@ impl KernelId {
     }
 }
 
-/// ABI-compatible GPU buffer or view descriptor matching `Buf` in `src/gpu/gpu.h`.
+/// ABI-compatible GPU buffer or view descriptor matching `Buf` in `core/objc/gpu.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Buf {

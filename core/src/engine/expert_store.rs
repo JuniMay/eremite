@@ -2805,7 +2805,7 @@ unsafe fn units_as_slots(st: *const ExpertStore, units: c_int) -> c_int {
     }
 }
 
-// ---- Public C-ABI exports (exact parity with `src/engine/expert_store.h`) ----
+// ---- Public expert store operations ----
 
 /// Allocates and registers a new unstarted store for `layout` on `gpu`.
 ///

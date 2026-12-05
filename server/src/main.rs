@@ -2,7 +2,7 @@
 //! and Codex's model catalog, over eremite's engine, for one model or several
 //! in one process.
 //!
-//! - The engine (src/eremite.h, and engine.rs here) runs the models. It owns
+//! - The engine (`eremite_core::engine::runtime`, wrapped by `engine.rs`) runs the models. It owns
 //!   the stop on SIGINT or SIGTERM.
 //! - The worker (worker.rs) runs every model's requests on the engine thread.
 //! - The state cache (state_cache.rs) keeps every model's states between

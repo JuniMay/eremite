@@ -1538,7 +1538,7 @@ pub unsafe fn memory_free(memory: *mut Memory) {
     }
 }
 
-// ---- Public Rust / C-ABI API (matches src/engine/memory.h) ----
+// ---- Public memory accounting and guard-pool operations ----
 
 /// Allocates and initializes a new [`Memory`] controller with no limit or reserve.
 pub extern "C" fn memory_new() -> *mut Memory {

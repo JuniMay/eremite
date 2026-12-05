@@ -652,7 +652,7 @@ pub fn read_size(data: &[u8]) -> Result<(usize, usize), String> {
     Ok((w as usize, h as usize))
 }
 
-// ---- Public C-ABI exports (match src/platform/image.h) ----
+// ---- Public image decoding and encoding operations ----
 
 /// Decodes an encoded image into newly allocated 8-bit RGB rows (`free`-able).
 ///

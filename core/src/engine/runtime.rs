@@ -1,4 +1,4 @@
-//! Public C-ABI inference runtime matching `src/eremite.h`.
+//! Public inference runtime interface for loading, running, and inspecting models.
 //!
 //! Manages process initialization, shutdown flags, logging, model registration
 //! and on-demand loading, attention states, snapshots, saved state files,
