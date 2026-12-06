@@ -1647,6 +1647,27 @@ kernel void q4_route_topk(device const float *logits [[buffer(0)]],
   }
 }
 
+// Shared expert scalar gate dot product: `out[row] = bf(dot(x[row], w))`.
+// Grid: (rows, 1), threadgroup: 256.
+kernel void q4_shared_gate_dot(device const ushort *w [[buffer(0)]],
+                               device const float *x [[buffer(1)]],
+                               device float *out [[buffer(2)]],
+                               constant Q4RouteParam &p [[buffer(3)]],
+                               uint row [[threadgroup_position_in_grid]],
+                               uint t [[thread_index_in_threadgroup]]) {
+  threadgroup float tmp[8];
+  if (row >= p.rows) return;
+  device const float4 *xr = (device const float4 *)(x + (ulong)row * Q4_HIDDEN);
+  device const uint2 *wr = (device const uint2 *)w;
+  float acc = 0.0f;
+  for (uint c = t; c < Q4_HIDDEN / 4u; c += 256u) {
+    float4 prod = bf16x4(wr[c]) * xr[c];
+    acc += prod.x + prod.y + prod.z + prod.w;
+  }
+  float total = q4_tg_sum(acc, tmp, t, 256u);
+  if (t == 0u) out[row] = bf(total);
+}
+
 // Shared expert SwiGLU: `out[i] = bf(bf(silu(g[i])) * u[i])`.
 // Grid: ceil(count / 256), threadgroup: 256.
 kernel void q4_swiglu_bf(device const float *g [[buffer(0)]],
@@ -1807,18 +1828,21 @@ inline void q4_stage_fp8_block_tile(device const uchar *w, device const float *s
   float sc = s[(r_global >> 7u) * k_blocks + (k0 >> 7u)] * Q4_FP8_UNSCALE;
   threadgroup bfloat4 *dst = (threadgroup bfloat4 *)(ws + r_local * Q4_MOE_MM_TILE + half_k);
   if (r_global < n) {
-    device const uint4 *src =
-        (device const uint4 *)(w + (ulong)r_global * k + k0 + half_k);
-    uint4 a = src[0];
-    uint4 b = src[1];
-    dst[0] = bfloat4(fp8x4(a.x) * sc);
-    dst[1] = bfloat4(fp8x4(a.y) * sc);
-    dst[2] = bfloat4(fp8x4(a.z) * sc);
-    dst[3] = bfloat4(fp8x4(a.w) * sc);
-    dst[4] = bfloat4(fp8x4(b.x) * sc);
-    dst[5] = bfloat4(fp8x4(b.y) * sc);
-    dst[6] = bfloat4(fp8x4(b.z) * sc);
-    dst[7] = bfloat4(fp8x4(b.w) * sc);
+    // Safetensors expert offsets are guaranteed 8-byte aligned (not always 16-byte).
+    device const uint2 *src =
+        (device const uint2 *)(w + (ulong)r_global * k + k0 + half_k);
+    uint2 a0 = src[0];
+    uint2 a1 = src[1];
+    uint2 b0 = src[2];
+    uint2 b1 = src[3];
+    dst[0] = bfloat4(fp8x4(a0.x) * sc);
+    dst[1] = bfloat4(fp8x4(a0.y) * sc);
+    dst[2] = bfloat4(fp8x4(a1.x) * sc);
+    dst[3] = bfloat4(fp8x4(a1.y) * sc);
+    dst[4] = bfloat4(fp8x4(b0.x) * sc);
+    dst[5] = bfloat4(fp8x4(b0.y) * sc);
+    dst[6] = bfloat4(fp8x4(b1.x) * sc);
+    dst[7] = bfloat4(fp8x4(b1.y) * sc);
   } else {
     for (uint i = 0u; i < 8u; i++) dst[i] = bfloat4(bfloat(0.0f));
   }
