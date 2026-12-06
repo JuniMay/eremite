@@ -10,6 +10,12 @@
 //! use eremite_core::gpu::{Buf, ClaimedGpuBuf};
 //! let _forged = ClaimedGpuBuf { raw: Buf::default() };
 //! ```
+//!
+//! ```compile_fail
+//! use eremite_core::gpu::Buf;
+//! let buf = Buf::default();
+//! let _bad: &[bool] = unsafe { buf.as_slice::<bool>() };
+//! ```
 
 use core::ffi::{CStr, c_char, c_double, c_int, c_void};
 use core::ptr;
@@ -50,6 +56,38 @@ impl KernelId {
         self.0
     }
 }
+
+/// Marker trait for plain numeric element types safely readable from any initialized byte pattern.
+///
+/// # Safety
+/// Every possible bit pattern of `Self` must be a valid initialized value with no interior
+/// padding requirements or pointer provenance constraints.
+pub unsafe trait HostElement: Copy {}
+
+// SAFETY: Primitive integers and IEEE-754 floats accept every bit pattern with no padding.
+unsafe impl HostElement for u8 {}
+// SAFETY: Primitive signed byte accepts every bit pattern.
+unsafe impl HostElement for i8 {}
+// SAFETY: Primitive 16-bit unsigned integer accepts every bit pattern.
+unsafe impl HostElement for u16 {}
+// SAFETY: Primitive 16-bit signed integer accepts every bit pattern.
+unsafe impl HostElement for i16 {}
+// SAFETY: Primitive 32-bit unsigned integer accepts every bit pattern.
+unsafe impl HostElement for u32 {}
+// SAFETY: Primitive 32-bit signed integer accepts every bit pattern.
+unsafe impl HostElement for i32 {}
+// SAFETY: Primitive 64-bit unsigned integer accepts every bit pattern.
+unsafe impl HostElement for u64 {}
+// SAFETY: Primitive 64-bit signed integer accepts every bit pattern.
+unsafe impl HostElement for i64 {}
+// SAFETY: Pointer-sized unsigned integer accepts every bit pattern.
+unsafe impl HostElement for usize {}
+// SAFETY: Pointer-sized signed integer accepts every bit pattern.
+unsafe impl HostElement for isize {}
+// SAFETY: IEEE-754 binary32 accepts every bit pattern.
+unsafe impl HostElement for f32 {}
+// SAFETY: IEEE-754 binary64 accepts every bit pattern.
+unsafe impl HostElement for f64 {}
 
 /// ABI-compatible GPU buffer or view descriptor matching `Buf` in `core/objc/gpu.h`.
 #[repr(C)]
@@ -117,6 +155,158 @@ impl Buf {
             memory: self.memory,
             allocated: 0,
         })
+    }
+
+    /// Returns a shared byte slice bounded strictly by `self.size`.
+    ///
+    /// Panics if `self.size > 0` and `self.ptr` is null.
+    ///
+    /// # Safety
+    /// When `self.size > 0`, `self.ptr` must point to `self.size` live, initialized bytes
+    /// without concurrent CPU or GPU writers for the returned lifetime.
+    pub unsafe fn as_bytes(&self) -> &[u8] {
+        if self.size == 0 {
+            return &[];
+        }
+        assert!(
+            !self.ptr.is_null(),
+            "Buf::as_bytes called on null ptr with size {}",
+            self.size
+        );
+        // SAFETY: Caller guarantees `self.ptr[..self.size]` is live, initialized, and immutable.
+        unsafe { core::slice::from_raw_parts(self.ptr, self.size) }
+    }
+
+    /// Returns a mutable byte slice bounded strictly by `self.size`.
+    ///
+    /// Panics if `self.size > 0` and `self.ptr` is null.
+    ///
+    /// # Safety
+    /// When `self.size > 0`, `self.ptr` must point to `self.size` live, initialized bytes
+    /// with exclusive access (no concurrent CPU or GPU access) for the returned lifetime.
+    pub unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
+        if self.size == 0 {
+            return &mut [];
+        }
+        assert!(
+            !self.ptr.is_null(),
+            "Buf::as_bytes_mut called on null ptr with size {}",
+            self.size
+        );
+        // SAFETY: Caller guarantees exclusive access to `self.ptr[..self.size]`.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.size) }
+    }
+
+    /// Fills the entire `self.size` span with `value`.
+    ///
+    /// Panics if `self.size > 0` and `self.ptr` is null.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::as_bytes_mut`].
+    pub unsafe fn fill_bytes(&mut self, value: u8) {
+        // SAFETY: Forwarded to caller's exclusive-access guarantee.
+        unsafe { self.as_bytes_mut() }.fill(value);
+    }
+
+    /// Zeroes the entire `self.size` span.
+    ///
+    /// Panics if `self.size > 0` and `self.ptr` is null.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::as_bytes_mut`].
+    pub unsafe fn zero_fill(&mut self) {
+        // SAFETY: Forwarded to caller's exclusive-access guarantee.
+        unsafe { self.fill_bytes(0) };
+    }
+
+    /// Zeroes the first `len` bytes of this buffer, panicking if `len > self.size`.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::as_bytes_mut`].
+    pub unsafe fn zero_prefix(&mut self, len: usize) {
+        assert!(
+            len <= self.size,
+            "Buf::zero_prefix length {len} exceeds buffer size {}",
+            self.size
+        );
+        // SAFETY: Forwarded to caller's exclusive-access guarantee; `len <= self.size`.
+        let bytes = unsafe { self.as_bytes_mut() };
+        bytes[..len].fill(0);
+    }
+
+    /// Copies `src` into the start of this buffer, panicking if `src.len() > self.size`.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::as_bytes_mut`]; `src` must not alias `self.ptr`.
+    pub unsafe fn copy_from_bytes(&mut self, src: &[u8]) {
+        assert!(
+            src.len() <= self.size,
+            "Buf::copy_from_bytes length {} exceeds buffer size {}",
+            src.len(),
+            self.size
+        );
+        // SAFETY: Forwarded to caller's exclusive-access guarantee; `src.len() <= self.size`.
+        let bytes = unsafe { self.as_bytes_mut() };
+        bytes[..src.len()].copy_from_slice(src);
+    }
+
+    /// Returns a shared typed slice covering `self.size / size_of::<T>()` elements.
+    ///
+    /// Panics if `self.size >= size_of::<T>()` and `self.ptr` is null or misaligned for `T`.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::as_bytes`].
+    pub unsafe fn as_slice<T: HostElement>(&self) -> &[T] {
+        let elem = core::mem::size_of::<T>();
+        assert!(elem > 0, "Buf::as_slice does not accept zero-sized types");
+        let count = self.size / elem;
+        if count == 0 {
+            return &[];
+        }
+        assert!(
+            !self.ptr.is_null(),
+            "Buf::as_slice called on null ptr with size {}",
+            self.size
+        );
+        let align = core::mem::align_of::<T>();
+        assert!(
+            (self.ptr as usize).is_multiple_of(align),
+            "Buf::as_slice pointer {:p} is not aligned to {align}",
+            self.ptr
+        );
+        // SAFETY: Alignment verified, `count * elem <= self.size`, and `T: HostElement`.
+        unsafe { core::slice::from_raw_parts(self.ptr.cast::<T>(), count) }
+    }
+
+    /// Returns a mutable typed slice covering `self.size / size_of::<T>()` elements.
+    ///
+    /// Panics if `self.size >= size_of::<T>()` and `self.ptr` is null or misaligned for `T`.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::as_bytes_mut`].
+    pub unsafe fn as_slice_mut<T: HostElement>(&mut self) -> &mut [T] {
+        let elem = core::mem::size_of::<T>();
+        assert!(
+            elem > 0,
+            "Buf::as_slice_mut does not accept zero-sized types"
+        );
+        let count = self.size / elem;
+        if count == 0 {
+            return &mut [];
+        }
+        assert!(
+            !self.ptr.is_null(),
+            "Buf::as_slice_mut called on null ptr with size {}",
+            self.size
+        );
+        let align = core::mem::align_of::<T>();
+        assert!(
+            (self.ptr as usize).is_multiple_of(align),
+            "Buf::as_slice_mut pointer {:p} is not aligned to {align}",
+            self.ptr
+        );
+        // SAFETY: Alignment verified, `count * elem <= self.size`, exclusive access, and `T: HostElement`.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<T>(), count) }
     }
 }
 
@@ -374,6 +564,40 @@ impl ClaimedGpuBuf {
         }
     }
 
+    /// Fills all CPU-mapped bytes of this buffer with `value`.
+    pub fn fill_bytes(&mut self, value: u8) {
+        self.as_mut_slice().fill(value);
+    }
+
+    /// Zeroes all CPU-mapped bytes of this buffer.
+    pub fn zero_fill(&mut self) {
+        self.fill_bytes(0);
+    }
+
+    /// Returns a shared typed slice over the CPU-mapped unified-memory bytes.
+    ///
+    /// Panics if the mapped base pointer is misaligned for `T`.
+    pub fn as_typed_slice<T: HostElement>(&self) -> &[T] {
+        if self.raw.ptr.is_null() || self.raw.size == 0 {
+            &[]
+        } else {
+            // SAFETY: `ClaimedGpuBuf` owns the live unified-memory buffer for `&self`.
+            unsafe { self.raw.as_slice::<T>() }
+        }
+    }
+
+    /// Returns a mutable typed slice over the CPU-mapped unified-memory bytes.
+    ///
+    /// Panics if the mapped base pointer is misaligned for `T`.
+    pub fn as_typed_slice_mut<T: HostElement>(&mut self) -> &mut [T] {
+        if self.raw.ptr.is_null() || self.raw.size == 0 {
+            &mut []
+        } else {
+            // SAFETY: `ClaimedGpuBuf` exclusively owns the live buffer for `&mut self`.
+            unsafe { self.raw.as_slice_mut::<T>() }
+        }
+    }
+
     /// Sets whether this buffer belongs to a Metal residency set.
     pub fn set_resident(&self, resident: bool) {
         // SAFETY: `self.raw` is a valid live `Buf`.
@@ -474,4 +698,103 @@ where
     F: FnOnce(*mut GpuCommandBuffer),
 {
     encode(scope.encoder_mut().raw_mut());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wraps an aligned byte slice in a non-owning `Buf` view for host unit tests.
+    fn host_buf(bytes: &mut [u8]) -> Buf {
+        Buf {
+            ptr: bytes.as_mut_ptr(),
+            size: bytes.len(),
+            ..Buf::default()
+        }
+    }
+
+    #[test]
+    fn buf_checked_byte_and_typed_slices_round_trip() {
+        let mut backing = [0u32; 4];
+        let raw_bytes = backing.as_mut_ptr().cast::<u8>();
+        let mut buf = Buf {
+            ptr: raw_bytes,
+            size: core::mem::size_of_val(&backing) - 2,
+            ..Buf::default()
+        };
+        // SAFETY: `backing` stays uniquely owned by `buf` for this test scope.
+        unsafe {
+            buf.fill_bytes(0xAB);
+            assert_eq!(buf.as_bytes().len(), 14);
+            assert!(buf.as_bytes().iter().all(|&b| b == 0xAB));
+            buf.zero_prefix(4);
+            assert_eq!(&buf.as_bytes()[..4], &[0, 0, 0, 0]);
+            assert_eq!(buf.as_bytes()[4], 0xAB);
+            buf.copy_from_bytes(&[1, 2, 3, 4]);
+            assert_eq!(&buf.as_bytes()[..4], &[1, 2, 3, 4]);
+            buf.zero_fill();
+            assert!(buf.as_bytes().iter().all(|&b| b == 0));
+
+            let ints = buf.as_slice_mut::<i32>();
+            assert_eq!(ints.len(), 3);
+            ints.copy_from_slice(&[10, -20, 30]);
+            assert_eq!(buf.as_slice::<i32>(), &[10, -20, 30]);
+        }
+
+        let mut empty = Buf::default();
+        // SAFETY: Zero-length `Buf` produces empty slices without dereferencing `ptr`.
+        unsafe {
+            assert!(empty.as_bytes().is_empty());
+            assert!(empty.as_bytes_mut().is_empty());
+            assert!(empty.as_slice::<i32>().is_empty());
+            assert!(empty.as_slice_mut::<i32>().is_empty());
+            empty.zero_fill();
+            empty.zero_prefix(0);
+            empty.copy_from_bytes(&[]);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds buffer size")]
+    fn buf_zero_prefix_panics_on_overflow() {
+        let mut backing = [0u8; 8];
+        let mut buf = host_buf(&mut backing);
+        // SAFETY: Panics before writing past `buf.size`.
+        unsafe { buf.zero_prefix(9) };
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds buffer size")]
+    fn buf_copy_from_bytes_panics_on_overflow() {
+        let mut backing = [0u8; 4];
+        let mut buf = host_buf(&mut backing);
+        // SAFETY: Panics before copying past `buf.size`.
+        unsafe { buf.copy_from_bytes(&[1, 2, 3, 4, 5]) };
+    }
+
+    #[test]
+    #[should_panic(expected = "not aligned")]
+    fn buf_as_slice_panics_when_misaligned() {
+        let mut backing = [0u64; 2];
+        // SAFETY: Byte offset 1 stays inside `backing` and guarantees `u32` misalignment.
+        let unaligned = unsafe { backing.as_mut_ptr().cast::<u8>().add(1) };
+        let buf = Buf {
+            ptr: unaligned,
+            size: 8,
+            ..Buf::default()
+        };
+        // SAFETY: Panics on alignment check before creating the slice.
+        let _ = unsafe { buf.as_slice::<u32>() };
+    }
+
+    #[test]
+    #[should_panic(expected = "null ptr")]
+    fn buf_as_bytes_panics_on_null_with_nonzero_size() {
+        let buf = Buf {
+            size: 16,
+            ..Buf::default()
+        };
+        // SAFETY: Panics on null pointer check before dereferencing.
+        let _ = unsafe { buf.as_bytes() };
+    }
 }
