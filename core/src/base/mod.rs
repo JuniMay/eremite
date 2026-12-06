@@ -495,7 +495,19 @@ mod tests {
             .output()
             .expect("spawn die child");
         assert_eq!(output.status.code(), Some(1));
-        assert_eq!(output.stderr, b"hook\neremite: bad layer 7\n");
+        let expected = b"hook\neremite: bad layer 7\n";
+        if std::env::var_os("DYLD_INSERT_LIBRARIES").is_some()
+            || std::env::var_os("MallocScribble").is_some()
+            || std::env::var_os("MallocGuardEdges").is_some()
+        {
+            assert!(
+                output.stderr.ends_with(expected),
+                "unexpected stderr under malloc diagnostics: {:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        } else {
+            assert_eq!(output.stderr, expected);
+        }
 
         let p = xmalloc(64).cast::<u8>();
         // SAFETY: `xmalloc(64)` returns 64 zeroed heap bytes.
