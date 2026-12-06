@@ -25,6 +25,9 @@ const GREEDY: worker::Sampling = worker::Sampling {
     temperature: 0.0,
     top_p: 1.0,
     top_k: 0,
+    min_p: 0.0,
+    presence_penalty: 0.0,
+    repetition_penalty: 1.0,
     seed: None,
 };
 /// The most tokens that the reply about the image has.

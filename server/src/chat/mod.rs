@@ -92,10 +92,29 @@ pub fn read_sampling(
             "top_k exceeds the engine's integer range",
         ));
     }
+    let min_p = read_finite_number("min_p", defaults.min_p)?;
+    if !(0.0..=1.0).contains(&min_p) {
+        return Err(Error::new_bad_request("min_p must be in [0, 1]"));
+    }
+    let presence_penalty = read_finite_number("presence_penalty", defaults.presence_penalty)?;
+    if !(-2.0..=2.0).contains(&presence_penalty) {
+        return Err(Error::new_bad_request(
+            "presence_penalty must be in [-2, 2]",
+        ));
+    }
+    let repetition_penalty = read_finite_number("repetition_penalty", defaults.repetition_penalty)?;
+    if repetition_penalty <= 0.0 {
+        return Err(Error::new_bad_request(
+            "repetition_penalty must be positive",
+        ));
+    }
     Ok(crate::worker::Sampling {
         temperature,
         top_p,
         top_k: top_k as u32,
+        min_p,
+        presence_penalty,
+        repetition_penalty,
         seed: read_nonnegative_integer("seed", defaults.seed)?,
     })
 }
@@ -294,6 +313,7 @@ mod request_tests {
                 top_p: 1.0,
                 top_k: 20,
                 seed: Some(73),
+                ..Sampling::default()
             },
             is_thinking_on: false,
         };
@@ -323,6 +343,7 @@ mod request_tests {
                 top_p: 1.0,
                 top_k: 0,
                 seed: None,
+                ..Sampling::default()
             },
             is_thinking_on: false,
         };
@@ -344,5 +365,36 @@ mod request_tests {
             }
         }
         assert!(accepted.is_empty(), "{}", accepted.join("; "));
+    }
+
+    #[test]
+    fn read_sampling_parses_and_validates_min_p_and_penalties() {
+        let defaults = Sampling::default();
+        let ok = json!({
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "top_k": 20,
+            "min_p": 0.05,
+            "presence_penalty": 1.5,
+            "repetition_penalty": 1.1
+        });
+        let parsed = read_sampling(ok.as_object().unwrap(), defaults).unwrap();
+        assert_eq!(parsed.min_p, 0.05);
+        assert_eq!(parsed.presence_penalty, 1.5);
+        assert_eq!(parsed.repetition_penalty, 1.1);
+
+        for bad in [
+            json!({"min_p": -0.1}),
+            json!({"min_p": 1.1}),
+            json!({"presence_penalty": -2.1}),
+            json!({"presence_penalty": 2.1}),
+            json!({"repetition_penalty": 0.0}),
+            json!({"repetition_penalty": -1.0}),
+        ] {
+            assert!(
+                read_sampling(bad.as_object().unwrap(), defaults).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
     }
 }

@@ -32,7 +32,9 @@ use crate::engine::pass::{
     pass_ready, pass_resume, pass_run, pass_set_wait_kind, pass_wait, pass_wait_for_any,
     pass_waiting_for,
 };
-use crate::engine::sampling::{Sampler, sample_token, sample_verify_sampled_drafts};
+use crate::engine::sampling::{
+    NEUTRAL_REPETITION_PENALTY, Sampler, bitset_mark, sample_token, sample_verify_sampled_drafts,
+};
 use crate::engine::state_file::{
     StateIdentity, snapshot_file_read, snapshot_file_write, state_file_read, state_file_read_from,
     state_file_write, state_identity_write,
@@ -1051,10 +1053,41 @@ impl Default for EremiteStats {
 }
 
 /// Owned sampler state exposed behind the C ABI.
-#[repr(C)]
 pub struct EremiteSampler {
     /// Underlying token sampler settings and RNG state.
     sp: Sampler,
+    /// Bitset of generated token identifiers tracked when penalties are enabled.
+    seen_generated: Vec<u64>,
+    /// Bitset of prompt token identifiers tracked when repetition penalty is enabled.
+    seen_prompt: Vec<u64>,
+}
+
+impl EremiteSampler {
+    /// Synchronizes the raw bitset pointers inside `self.sp` after vector growth.
+    fn sync_bitset_ptrs(&mut self) {
+        self.sp.seen_generated = if self.seen_generated.is_empty() {
+            ptr::null()
+        } else {
+            self.seen_generated.as_ptr()
+        };
+        self.sp.seen_prompt = if self.seen_prompt.is_empty() {
+            ptr::null()
+        } else {
+            self.seen_prompt.as_ptr()
+        };
+    }
+
+    /// Ensures both active bitsets cover `self.sp.seen_vocab` words so bounds match.
+    fn equalize_bitset_lengths(&mut self) {
+        let words = (self.sp.seen_vocab.max(0) as usize).div_ceil(64);
+        if !self.seen_generated.is_empty() && self.seen_generated.len() < words {
+            self.seen_generated.resize(words, 0);
+        }
+        if !self.seen_prompt.is_empty() && self.seen_prompt.len() < words {
+            self.seen_prompt.resize(words, 0);
+        }
+        self.sync_bitset_ptrs();
+    }
 }
 
 /// Registered checkpoint instance exposed behind the C ABI.
@@ -4010,6 +4043,7 @@ pub extern "C" fn eremite_sampler_new(
         top_p,
         seed: [0; 3],
         top_k,
+        ..Sampler::default()
     };
     if !sp.is_valid() {
         return ptr::null_mut();
@@ -4025,12 +4059,83 @@ pub extern "C" fn eremite_sampler_new(
             );
         }
     }
-    let s = xmalloc(size_of::<EremiteSampler>()).cast::<EremiteSampler>();
-    // SAFETY: `s` is freshly allocated and properly sized for `EremiteSampler`.
-    unsafe {
-        ptr::write(s, EremiteSampler { sp });
+    Box::into_raw(Box::new(EremiteSampler {
+        sp,
+        seen_generated: Vec::new(),
+        seen_prompt: Vec::new(),
+    }))
+}
+
+/// Configures `min_p`, `presence_penalty`, and `repetition_penalty` on `s`, returning `1` when valid.
+///
+/// # Safety
+/// `s` must point to a live, exclusively accessible `EremiteSampler`.
+pub unsafe extern "C" fn eremite_sampler_set_penalties(
+    s: *mut EremiteSampler,
+    min_p: c_double,
+    presence_penalty: c_double,
+    repetition_penalty: c_double,
+) -> c_int {
+    if s.is_null() {
+        return 0;
     }
-    s
+    // SAFETY: Caller supplies an exclusively accessible live sampler pointer.
+    let sampler = unsafe { &mut *s };
+    let candidate = Sampler {
+        min_p,
+        presence_penalty,
+        repetition_penalty,
+        ..sampler.sp
+    };
+    if !candidate.is_valid() {
+        return 0;
+    }
+    sampler.sp = candidate;
+    1
+}
+
+/// Records prompt tokens in `s` when `repetition_penalty` is active.
+///
+/// # Safety
+/// `s` must be live and `tokens` must cover `count` elements when `count > 0`.
+pub unsafe extern "C" fn eremite_sampler_note_prompt(
+    s: *mut EremiteSampler,
+    tokens: *const i32,
+    count: usize,
+) {
+    if s.is_null() || tokens.is_null() || count == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees live sampler and readable `tokens[..count]`.
+    let (sampler, slice) = unsafe { (&mut *s, core::slice::from_raw_parts(tokens, count)) };
+    if sampler.sp.repetition_penalty == NEUTRAL_REPETITION_PENALTY {
+        return;
+    }
+    for &tok in slice {
+        bitset_mark(&mut sampler.seen_prompt, &mut sampler.sp.seen_vocab, tok);
+    }
+    sampler.equalize_bitset_lengths();
+}
+
+/// Records one generated token in `s` when presence or repetition penalty is active.
+///
+/// # Safety
+/// `s` must be live and exclusively accessible.
+pub unsafe extern "C" fn eremite_sampler_note_token(s: *mut EremiteSampler, token: i32) {
+    if s.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees an exclusively accessible live sampler pointer.
+    let sampler = unsafe { &mut *s };
+    if !sampler.sp.has_penalties() {
+        return;
+    }
+    bitset_mark(
+        &mut sampler.seen_generated,
+        &mut sampler.sp.seen_vocab,
+        token,
+    );
+    sampler.equalize_bitset_lengths();
 }
 
 /// Frees a sampler created by [`eremite_sampler_new`].
@@ -4038,8 +4143,10 @@ pub extern "C" fn eremite_sampler_new(
 /// # Safety
 /// `s` must be null or returned by [`eremite_sampler_new`] and not yet freed.
 pub unsafe extern "C" fn eremite_sampler_free(s: *mut EremiteSampler) {
-    // SAFETY: Matches allocation by `xmalloc`.
-    unsafe { libc::free(s.cast::<c_void>()) };
+    if !s.is_null() {
+        // SAFETY: Reclaims the owned box allocated by `eremite_sampler_new`.
+        unsafe { drop(Box::from_raw(s)) };
+    }
 }
 
 /// Samples one token from a vocabulary row of `logits` using `s`.
@@ -4850,6 +4957,36 @@ impl SamplerHandle {
             c_int::from(seed.is_some()),
         );
         NonNull::new(raw).map(Self)
+    }
+
+    /// Applies `min_p`, `presence_penalty`, and `repetition_penalty`, returning `false` if invalid.
+    pub fn set_penalties(
+        &mut self,
+        min_p: f64,
+        presence_penalty: f64,
+        repetition_penalty: f64,
+    ) -> bool {
+        // SAFETY: `self.0` is exclusively borrowed and live for `&mut self`.
+        unsafe {
+            eremite_sampler_set_penalties(
+                self.0.as_ptr(),
+                min_p,
+                presence_penalty,
+                repetition_penalty,
+            ) != 0
+        }
+    }
+
+    /// Records prompt token identifiers for repetition-penalty tracking.
+    pub fn note_prompt(&mut self, tokens: &[i32]) {
+        // SAFETY: `self.0` is exclusively borrowed and `tokens` is readable for `tokens.len()`.
+        unsafe { eremite_sampler_note_prompt(self.0.as_ptr(), tokens.as_ptr(), tokens.len()) };
+    }
+
+    /// Records one generated token identifier for presence and repetition penalties.
+    pub fn note_token(&mut self, token: i32) {
+        // SAFETY: `self.0` is exclusively borrowed and live for `&mut self`.
+        unsafe { eremite_sampler_note_token(self.0.as_ptr(), token) };
     }
 }
 

@@ -1101,6 +1101,7 @@ pub fn render_test_case(case: &Value) -> Result<String, Error> {
             top_p: 1.0,
             top_k: 0,
             seed: None,
+            ..Sampling::default()
         },
         is_thinking_on: false,
     };
@@ -1145,6 +1146,7 @@ mod tests {
                 top_p: 1.0,
                 top_k: 0,
                 seed: None,
+                ..Sampling::default()
             },
             is_thinking_on: true,
         }

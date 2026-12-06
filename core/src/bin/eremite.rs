@@ -1067,6 +1067,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                     top_p: DEFAULT_TOP_P,
                     seed: [0; 3],
                     top_k: 0,
+                    ..Sampler::default()
                 };
                 let propose_fn = ops_ref
                     .propose_drafts
@@ -1193,6 +1194,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             top_p,
             seed: [0; 3],
             top_k: 0,
+            ..Sampler::default()
         };
         if seed_set {
             sampler_set_seed(&raw mut sampler, seed);

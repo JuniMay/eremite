@@ -1,12 +1,14 @@
 //! Token sampling and speculative draft verification.
 //!
-//! Supports greedy decoding, temperature-scaled softmax, top-k, and exact
-//! radix-sorted nucleus (top-p) sampling backed by a per-thread reusable
-//! workspace. Draft verification keeps only drafts confirmed by target draws
-//! so speculative execution preserves the exact target token distribution.
+//! Supports greedy decoding, temperature-scaled softmax, top-k, min-p,
+//! presence and repetition penalties, and exact radix-sorted nucleus (top-p)
+//! sampling backed by a per-thread reusable workspace. Draft verification keeps
+//! only drafts confirmed by target draws so speculative execution preserves the
+//! exact target token distribution.
 
 use core::cell::RefCell;
 use core::ffi::{c_double, c_int, c_ushort};
+use core::ptr;
 
 use crate::platform::threads::{ThreadsPriority, parallel_for};
 
@@ -30,6 +32,12 @@ const RADIX_VALUES: usize = 256;
 const RADIX_MASK: u64 = 0xff;
 /// Number of 16-bit words in the POSIX `erand48` state vector.
 const SEED_WORDS: usize = 3;
+/// Number of token bits stored inside one `u64` seen-token bitset word.
+const BITSET_BITS: usize = 64;
+/// Maximum absolute magnitude permitted for OpenAI-style `presence_penalty`.
+pub const PRESENCE_PENALTY_LIMIT: f64 = 2.0;
+/// Neutral multiplicative `repetition_penalty` value leaving logits unchanged.
+pub const NEUTRAL_REPETITION_PENALTY: f64 = 1.0;
 /// Minimum slice length for the 16-wide NEON greedy argmax loop.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 const NEON_GREEDY_MIN: usize = 16;
@@ -42,9 +50,9 @@ unsafe extern "C" {
 /// Optional C predicate returning non-zero for stop tokens during verification.
 pub type StopTokenFn = unsafe extern "C" fn(c_int) -> c_int;
 
-/// Sampling settings and 48-bit random stream state.
+/// Sampling settings, optional penalty bitsets, and 48-bit random stream state.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sampler {
     /// Softmax temperature divisor; `0.0` selects greedy decoding.
     pub temperature: c_double,
@@ -54,16 +62,58 @@ pub struct Sampler {
     pub seed: [c_ushort; SEED_WORDS],
     /// Maximum ranked tokens drawn from, or `0` for the entire vocabulary.
     pub top_k: c_int,
+    /// Relative probability floor in `[0.0, 1.0]` scaled by the top token's probability.
+    pub min_p: c_double,
+    /// Additive logit penalty in `[-2.0, 2.0]` subtracted once for each generated token.
+    pub presence_penalty: c_double,
+    /// Multiplicative logit penalty (`> 0.0`, `1.0` disabled) applied to seen tokens.
+    pub repetition_penalty: c_double,
+    /// Optional bitset marking generated token identifiers, or null when absent.
+    pub seen_generated: *const u64,
+    /// Optional bitset marking prompt token identifiers, or null when absent.
+    pub seen_prompt: *const u64,
+    /// Exclusive vocabulary bound covered by the seen-token bitsets.
+    pub seen_vocab: c_int,
+}
+
+impl Default for Sampler {
+    /// Returns a greedy zero-seeded sampler with neutral `min_p` and penalty settings.
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 0.0,
+            seed: [0; SEED_WORDS],
+            top_k: 0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            repetition_penalty: NEUTRAL_REPETITION_PENALTY,
+            seen_generated: ptr::null(),
+            seen_prompt: ptr::null(),
+            seen_vocab: 0,
+        }
+    }
 }
 
 impl Sampler {
-    /// Returns whether `temperature`, `top_p`, and `top_k` satisfy valid ranges.
+    /// Returns whether all sampling thresholds and penalty parameters satisfy valid ranges.
     pub fn is_valid(&self) -> bool {
         self.temperature.is_finite()
             && self.temperature >= 0.0
             && self.top_p.is_finite()
             && (0.0..=1.0).contains(&self.top_p)
             && self.top_k >= 0
+            && self.min_p.is_finite()
+            && (0.0..=1.0).contains(&self.min_p)
+            && self.presence_penalty.is_finite()
+            && (-PRESENCE_PENALTY_LIMIT..=PRESENCE_PENALTY_LIMIT).contains(&self.presence_penalty)
+            && self.repetition_penalty.is_finite()
+            && self.repetition_penalty > 0.0
+    }
+
+    /// Returns whether either presence or repetition penalty modifies logits.
+    #[inline]
+    pub fn has_penalties(&self) -> bool {
+        self.presence_penalty != 0.0 || self.repetition_penalty != NEUTRAL_REPETITION_PENALTY
     }
 
     /// Loads the low 48 bits of `seed` into the random stream state.
@@ -95,6 +145,8 @@ struct Distribution {
 
 /// Reusable scratch buffers sized to the largest vocabulary sampled on a thread.
 pub struct SamplerWorkspace {
+    /// Penalized logit copy allocated only when a sampler enables presence or repetition penalty.
+    adjusted_logits: Vec<f32>,
     /// Unnormalized probabilities indexed by token id.
     probability: Vec<f64>,
     /// Normalized target probabilities used during sampled-draft verification.
@@ -147,16 +199,145 @@ const fn neg_pow2(exp: usize) -> f64 {
     f64::from_bits(((IEEE_F64_EXP_BIAS - exp as i32) as u64) << IEEE_F64_EXP_SHIFT)
 }
 
+/// Applies multiplicative `repetition_penalty` to one logit value in place.
+#[inline]
+fn apply_repetition_penalty(slot: &mut f32, penalty: f32) {
+    if *slot > 0.0 {
+        *slot /= penalty;
+    } else {
+        *slot *= penalty;
+    }
+}
+
+/// Returns whether `token` is marked set inside `words`.
+#[inline]
+fn bitset_contains(words: &[u64], token: usize) -> bool {
+    let wi = token / BITSET_BITS;
+    let bit = 1u64 << (token % BITSET_BITS);
+    words.get(wi).is_some_and(|&w| (w & bit) != 0)
+}
+
+/// Sets the bit for non-negative `token` inside a growable bitset, updating `vocab_bound`.
+pub fn bitset_mark(words: &mut Vec<u64>, vocab_bound: &mut c_int, token: c_int) {
+    if token < 0 {
+        return;
+    }
+    let idx = token as usize;
+    let wi = idx / BITSET_BITS;
+    if wi >= words.len() {
+        words.resize(wi + 1, 0);
+    }
+    words[wi] |= 1u64 << (idx % BITSET_BITS);
+    if token >= *vocab_bound {
+        *vocab_bound = token.saturating_add(1);
+    }
+}
+
 impl SamplerWorkspace {
     /// Creates an empty workspace with zero heap allocation until first use.
     pub const fn new() -> Self {
         Self {
+            adjusted_logits: Vec::new(),
             probability: Vec::new(),
             target_probability: Vec::new(),
             order: Vec::new(),
             order_moved: Vec::new(),
             rank_key: Vec::new(),
             rank_key_moved: Vec::new(),
+        }
+    }
+
+    /// Copies `logits` into `adjusted_logits` and applies repetition and presence penalties.
+    fn populate_penalized_logits(
+        &mut self,
+        logits: &[f32],
+        sampler: &Sampler,
+        extra_generated: &[c_int],
+    ) {
+        let count = logits.len();
+        if self.adjusted_logits.len() < count {
+            self.adjusted_logits.resize(count, 0.0);
+        }
+        let dst = &mut self.adjusted_logits[..count];
+        dst.copy_from_slice(logits);
+
+        let bound = (sampler.seen_vocab.max(0) as usize).min(count);
+        let word_count = bound.div_ceil(BITSET_BITS);
+        // SAFETY: Non-null bitset pointers cover at least `seen_vocab.div_ceil(64)` words.
+        let gen_words: &[u64] = if !sampler.seen_generated.is_null() && word_count > 0 {
+            unsafe { core::slice::from_raw_parts(sampler.seen_generated, word_count) }
+        } else {
+            &[]
+        };
+        // SAFETY: Non-null bitset pointers cover at least `seen_vocab.div_ceil(64)` words.
+        let prompt_words: &[u64] = if !sampler.seen_prompt.is_null() && word_count > 0 {
+            unsafe { core::slice::from_raw_parts(sampler.seen_prompt, word_count) }
+        } else {
+            &[]
+        };
+
+        let rep = sampler.repetition_penalty;
+        if rep != NEUTRAL_REPETITION_PENALTY {
+            let rep_f = rep as f32;
+            let nwords = gen_words.len().max(prompt_words.len());
+            for wi in 0..nwords {
+                let gw = gen_words.get(wi).copied().unwrap_or(0);
+                let pw = prompt_words.get(wi).copied().unwrap_or(0);
+                let mut mask = gw | pw;
+                let base = wi * BITSET_BITS;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let tok = base + bit;
+                    if tok < count {
+                        apply_repetition_penalty(&mut dst[tok], rep_f);
+                    }
+                }
+            }
+            for (ei, &tok_raw) in extra_generated.iter().enumerate() {
+                if tok_raw < 0 {
+                    continue;
+                }
+                let tok = tok_raw as usize;
+                if tok >= count
+                    || bitset_contains(gen_words, tok)
+                    || bitset_contains(prompt_words, tok)
+                    || extra_generated[..ei].contains(&tok_raw)
+                {
+                    continue;
+                }
+                apply_repetition_penalty(&mut dst[tok], rep_f);
+            }
+        }
+
+        let pres = sampler.presence_penalty;
+        if pres != 0.0 {
+            let pres_f = pres as f32;
+            for (wi, &word) in gen_words.iter().enumerate() {
+                let mut mask = word;
+                let base = wi * BITSET_BITS;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let tok = base + bit;
+                    if tok < count {
+                        dst[tok] -= pres_f;
+                    }
+                }
+            }
+            for (ei, &tok_raw) in extra_generated.iter().enumerate() {
+                if tok_raw < 0 {
+                    continue;
+                }
+                let tok = tok_raw as usize;
+                if tok >= count
+                    || bitset_contains(gen_words, tok)
+                    || extra_generated[..ei].contains(&tok_raw)
+                {
+                    continue;
+                }
+                dst[tok] -= pres_f;
+            }
         }
     }
 
@@ -306,12 +487,18 @@ impl SamplerWorkspace {
                 }
                 self.order[at] = i as c_int;
             }
+            let mut kept_min_p = 0usize;
             for &tok in &self.order[..n] {
                 let t = tok as usize;
                 let p = ((f64::from(logits[t]) - max_logit) / sampler.temperature).exp();
+                if sampler.min_p > 0.0 && kept_min_p > 0 && p < sampler.min_p {
+                    break;
+                }
                 self.probability[t] = p;
                 sum += p;
+                kept_min_p += 1;
             }
+            n = kept_min_p;
             ranked = true;
         } else {
             if count >= PARALLEL_EXP_MIN {
@@ -324,6 +511,14 @@ impl SamplerWorkspace {
             } else {
                 for (slot, &logit) in self.probability[..count].iter_mut().zip(logits.iter()) {
                     *slot = ((f64::from(logit) - max_logit) / sampler.temperature).exp();
+                }
+            }
+            if sampler.min_p > 0.0 {
+                let floor = sampler.min_p;
+                for (i, slot) in self.probability[..count].iter_mut().enumerate() {
+                    if i != best_idx && *slot < floor {
+                        *slot = 0.0;
+                    }
                 }
             }
             if sampler.top_p < 1.0 {
@@ -423,16 +618,37 @@ impl SamplerWorkspace {
         }
     }
 
-    /// Samples one token from `logits` using `sampler`.
-    pub fn sample(&mut self, logits: &[f32], sampler: &mut Sampler) -> c_int {
+    /// Samples one token from `logits` using `sampler`, plus any pending draft tokens.
+    pub fn sample_with_extra(
+        &mut self,
+        logits: &[f32],
+        sampler: &mut Sampler,
+        extra_generated: &[c_int],
+    ) -> c_int {
         if logits.is_empty() {
             return 0;
+        }
+        if sampler.has_penalties() {
+            self.populate_penalized_logits(logits, sampler, extra_generated);
+            let count = logits.len();
+            if sampler.temperature == 0.0 {
+                return greedy_token(&self.adjusted_logits[..count]);
+            }
+            let buf = core::mem::take(&mut self.adjusted_logits);
+            let dist = self.distribution(&buf[..count], sampler);
+            self.adjusted_logits = buf;
+            return self.draw(dist, sampler);
         }
         if sampler.temperature == 0.0 {
             return greedy_token(logits);
         }
         let dist = self.distribution(logits, sampler);
         self.draw(dist, sampler)
+    }
+
+    /// Samples one token from `logits` using `sampler`.
+    pub fn sample(&mut self, logits: &[f32], sampler: &mut Sampler) -> c_int {
+        self.sample_with_extra(logits, sampler, &[])
     }
 
     /// Samples one token from `logits` and writes its sampling distribution into `out`.
@@ -444,6 +660,18 @@ impl SamplerWorkspace {
     ) -> c_int {
         if logits.is_empty() {
             return 0;
+        }
+        if sampler.has_penalties() {
+            self.populate_penalized_logits(logits, sampler, &[]);
+            let count = logits.len();
+            if sampler.temperature == 0.0 {
+                return greedy_token(&self.adjusted_logits[..count]);
+            }
+            let buf = core::mem::take(&mut self.adjusted_logits);
+            let dist = self.distribution(&buf[..count], sampler);
+            self.adjusted_logits = buf;
+            self.copy_distribution(dist, count, out);
+            return self.draw(dist, sampler);
         }
         if sampler.temperature == 0.0 {
             return greedy_token(logits);
@@ -461,9 +689,18 @@ impl SamplerWorkspace {
         proposal: &[f64],
         draft: c_int,
         sampler: &mut Sampler,
+        extra_generated: &[c_int],
     ) -> Result<(), c_int> {
         let count = logits.len();
-        let dist = self.distribution(logits, sampler);
+        let dist = if sampler.has_penalties() {
+            self.populate_penalized_logits(logits, sampler, extra_generated);
+            let buf = core::mem::take(&mut self.adjusted_logits);
+            let d = self.distribution(&buf[..count], sampler);
+            self.adjusted_logits = buf;
+            d
+        } else {
+            self.distribution(logits, sampler)
+        };
         self.copy_to_target(dist, count);
         let tok = draft as usize;
         if sampler.next_uniform() * proposal[tok] < self.target_probability[tok] {
@@ -628,7 +865,7 @@ pub fn sample_from_logits(logits: &[f32], sampler: &mut Sampler) -> c_int {
     if logits.is_empty() {
         return 0;
     }
-    if sampler.temperature == 0.0 {
+    if sampler.temperature == 0.0 && !sampler.has_penalties() {
         return greedy_token(logits);
     }
     WORKSPACE.with_borrow_mut(|ws| ws.sample(logits, sampler))
@@ -644,7 +881,7 @@ pub fn sample_proposal_from_logits(
     if logits.is_empty() {
         return 0;
     }
-    if sampler.temperature == 0.0 {
+    if sampler.temperature == 0.0 && !sampler.has_penalties() {
         return greedy_token(logits);
     }
     WORKSPACE.with_borrow_mut(|ws| ws.sample_proposal(logits, sampler, out))
@@ -686,12 +923,21 @@ pub unsafe extern "C" fn sample_verify_drafts(
     loop {
         // SAFETY: `n <= ndraft`; no `&mut Sampler` or workspace borrow is held across `stop`.
         unsafe {
-            let row = if stride > 0 {
-                logits.add((n as usize) * stride)
+            let next = if stride > 0 {
+                let row = core::slice::from_raw_parts(logits.add((n as usize) * stride), stride);
+                let extra = if n > 0 && !drafts.is_null() {
+                    core::slice::from_raw_parts(drafts, n as usize)
+                } else {
+                    &[]
+                };
+                if extra.is_empty() || !(*s).has_penalties() {
+                    sample_from_logits(row, &mut *s)
+                } else {
+                    WORKSPACE.with_borrow_mut(|ws| ws.sample_with_extra(row, &mut *s, extra))
+                }
             } else {
-                logits
+                0
             };
-            let next = sample_token(row, count, s);
             if n == ndraft
                 || stop.is_some_and(|pred| pred(next) != 0)
                 || next != *drafts.add(n as usize)
@@ -735,8 +981,13 @@ pub unsafe extern "C" fn sample_verify_sampled_drafts(
             let row = core::slice::from_raw_parts(logits.add(offset), stride);
             let proposal = core::slice::from_raw_parts(q.add(offset), stride);
             let token = *drafts.add(i as usize);
+            let extra = if i > 0 {
+                core::slice::from_raw_parts(drafts, i as usize)
+            } else {
+                &[]
+            };
             let step = WORKSPACE
-                .with_borrow_mut(|ws| ws.verify_sampled_step(row, proposal, token, &mut *s));
+                .with_borrow_mut(|ws| ws.verify_sampled_step(row, proposal, token, &mut *s, extra));
             match step {
                 Ok(()) => {
                     if let Some(pred) = stop
@@ -753,12 +1004,21 @@ pub unsafe extern "C" fn sample_verify_sampled_drafts(
             }
         }
         *accepted = ndraft;
-        let bonus_row = if stride > 0 {
-            logits.add((ndraft.max(0) as usize) * stride)
+        if stride == 0 {
+            return 0;
+        }
+        let bonus_row =
+            core::slice::from_raw_parts(logits.add((ndraft.max(0) as usize) * stride), stride);
+        let extra = if ndraft > 0 && !drafts.is_null() {
+            core::slice::from_raw_parts(drafts, ndraft as usize)
         } else {
-            logits
+            &[]
         };
-        sample_token(bonus_row, count, s)
+        if extra.is_empty() || !(*s).has_penalties() {
+            sample_from_logits(bonus_row, &mut *s)
+        } else {
+            WORKSPACE.with_borrow_mut(|ws| ws.sample_with_extra(bonus_row, &mut *s, extra))
+        }
     }
 }
 
@@ -860,6 +1120,7 @@ mod tests {
             top_p,
             seed: [0; SEED_WORDS],
             top_k: 0,
+            ..Sampler::default()
         };
         sampler.set_seed(982_451_653);
         let mut counts = [0usize; 3];
@@ -880,6 +1141,7 @@ mod tests {
             top_p: 1.0,
             seed: [0; SEED_WORDS],
             top_k: 0,
+            ..Sampler::default()
         };
         assert!(s.is_valid());
         s.temperature = -1.0;
@@ -963,6 +1225,7 @@ mod tests {
                     top_p: if trial % 2 != 0 { 1.0 } else { 0.8 },
                     seed: [0; SEED_WORDS],
                     top_k: 0,
+                    ..Sampler::default()
                 };
                 original.set_seed(98_317 * trial + 12_457);
                 let mut serial = original;
@@ -1030,6 +1293,7 @@ mod tests {
                 top_p: if trial % 2 != 0 { 1.0 } else { 0.8 },
                 seed: [0; SEED_WORDS],
                 top_k: 0,
+                ..Sampler::default()
             };
             initial.set_seed(98_317 * trial + 91);
             for changed in [false, true] {
@@ -1099,6 +1363,7 @@ mod tests {
                 top_p: 1.0,
                 seed: [0; SEED_WORDS],
                 top_k: k as c_int,
+                ..Sampler::default()
             };
             s.set_seed(1234 + k as u64);
             for _ in 0..4000 {
@@ -1120,6 +1385,7 @@ mod tests {
                 top_p: if trial % 2 != 0 { 1.0 } else { 0.9 },
                 seed: [0; SEED_WORDS],
                 top_k: 0,
+                ..Sampler::default()
             };
             let mut b = Sampler {
                 top_k: V as c_int,
@@ -1150,6 +1416,7 @@ mod tests {
             top_p: 1.0,
             seed: [0; SEED_WORDS],
             top_k: 0,
+            ..Sampler::default()
         };
         sampled.set_seed(71_823);
         let mut freq = [0usize; 3];
@@ -1205,6 +1472,7 @@ mod tests {
                 top_p: 1.0,
                 seed: [0; SEED_WORDS],
                 top_k: 1,
+                ..Sampler::default()
             };
             restricted.set_seed(1234 + i);
             let prop2 = sample_proposal_from_logits(&q_logits, &mut restricted, &mut q);
@@ -1272,6 +1540,7 @@ mod tests {
                 top_p,
                 seed: [0; SEED_WORDS],
                 top_k: 0,
+                ..Sampler::default()
             };
             s.set_seed(4242 + trial as u64);
             let mut ref_seed = s.seed;
@@ -1296,6 +1565,7 @@ mod tests {
             top_p: 0.95,
             seed: [0; SEED_WORDS],
             top_k: 0,
+            ..Sampler::default()
         };
         timed.set_seed(7);
         let mut fastest = f64::INFINITY;
@@ -1315,5 +1585,122 @@ mod tests {
         );
         #[cfg(debug_assertions)]
         assert!(fastest.is_finite());
+    }
+
+    #[test]
+    fn min_p_filters_relative_to_top_token_with_and_without_top_k() {
+        let logits = [2.0_f32, 1.0, -1.0, -4.0];
+        let mut out_full = [0.0_f64; 4];
+        let mut s_full = Sampler {
+            temperature: 1.0,
+            top_p: 1.0,
+            min_p: 0.2,
+            ..Sampler::default()
+        };
+        s_full.set_seed(1);
+        let _ = sample_proposal_from_logits(&logits, &mut s_full, &mut out_full);
+        assert!(out_full[0] > 0.0);
+        assert!(out_full[1] > 0.0);
+        assert_eq!(out_full[2], 0.0);
+        assert_eq!(out_full[3], 0.0);
+        assert!((out_full[0] + out_full[1] - 1.0).abs() < 1e-12);
+
+        let mut out_k = [0.0_f64; 4];
+        let mut s_k = Sampler { top_k: 3, ..s_full };
+        s_k.set_seed(1);
+        let _ = sample_proposal_from_logits(&logits, &mut s_k, &mut out_k);
+        for i in 0..4 {
+            assert!((out_full[i] - out_k[i]).abs() < 1e-12);
+        }
+
+        // Validation rejects out-of-range min_p and penalties.
+        assert!(
+            !Sampler {
+                min_p: -0.01,
+                ..Sampler::default()
+            }
+            .is_valid()
+        );
+        assert!(
+            !Sampler {
+                min_p: 1.01,
+                ..Sampler::default()
+            }
+            .is_valid()
+        );
+        assert!(
+            !Sampler {
+                presence_penalty: 2.5,
+                ..Sampler::default()
+            }
+            .is_valid()
+        );
+        assert!(
+            !Sampler {
+                repetition_penalty: 0.0,
+                ..Sampler::default()
+            }
+            .is_valid()
+        );
+    }
+
+    #[test]
+    fn presence_and_repetition_penalties_match_seen_sets_and_verify_drafts() {
+        let mut gen_bits = Vec::new();
+        let mut prompt_bits = Vec::new();
+        let mut vocab_bound = 0;
+        bitset_mark(&mut prompt_bits, &mut vocab_bound, 0);
+        bitset_mark(&mut gen_bits, &mut vocab_bound, 1);
+        let words = (vocab_bound as usize).div_ceil(BITSET_BITS);
+        gen_bits.resize(words, 0);
+        prompt_bits.resize(words, 0);
+
+        // presence_penalty penalizes generated token 1 only, leaving prompt token 0 untouched.
+        let mut s_pres = Sampler {
+            temperature: 0.0,
+            top_p: 1.0,
+            presence_penalty: 1.5,
+            seen_generated: gen_bits.as_ptr(),
+            seen_prompt: prompt_bits.as_ptr(),
+            seen_vocab: vocab_bound,
+            ..Sampler::default()
+        };
+        assert_eq!(sample_from_logits(&[2.0, 3.0, 1.8], &mut s_pres), 0);
+
+        // repetition_penalty divides positive and multiplies negative logits for prompt | generated.
+        let mut s_rep = Sampler {
+            temperature: 0.0,
+            top_p: 1.0,
+            repetition_penalty: 2.0,
+            seen_generated: gen_bits.as_ptr(),
+            seen_prompt: prompt_bits.as_ptr(),
+            seen_vocab: vocab_bound,
+            ..Sampler::default()
+        };
+        assert_eq!(sample_from_logits(&[3.0, 3.0, 1.8], &mut s_rep), 2);
+        assert_eq!(sample_from_logits(&[-1.0, -1.0, -1.5], &mut s_rep), 2);
+
+        // Draft verification includes draft[0] when penalizing row 1.
+        let rows = [
+            0.5_f32, 0.0, 3.0, // row 0: picks draft 2
+            2.2, 0.0,
+            3.0, // row 1: draft 2 is now generated -> 3.0 - 1.5 = 1.5 < 2.2 -> picks 0
+        ];
+        let drafts = [2_i32];
+        let mut accepted = -1_i32;
+        // SAFETY: Valid stack buffers covering 2 rows of 3 logits and 1 draft.
+        let next = unsafe {
+            sample_verify_drafts(
+                rows.as_ptr(),
+                3,
+                drafts.as_ptr(),
+                1,
+                None,
+                &raw mut s_pres,
+                &raw mut accepted,
+            )
+        };
+        assert_eq!(accepted, 1);
+        assert_eq!(next, 0);
     }
 }

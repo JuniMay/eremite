@@ -1437,6 +1437,28 @@ impl Sampler {
     pub fn new(temperature: f64, top_p: f64, top_k: u32, seed: Option<u64>) -> Option<Sampler> {
         SamplerHandle::new(temperature, top_p, top_k, seed).map(Sampler)
     }
+
+    /// Configures `min_p`, `presence_penalty`, and `repetition_penalty`.
+    /// Returns false when any parameter is outside its allowed range.
+    pub fn set_penalties(
+        &mut self,
+        min_p: f64,
+        presence_penalty: f64,
+        repetition_penalty: f64,
+    ) -> bool {
+        self.0
+            .set_penalties(min_p, presence_penalty, repetition_penalty)
+    }
+
+    /// Records prompt token identifiers for repetition-penalty tracking.
+    pub fn note_prompt(&mut self, tokens: &[i32]) {
+        self.0.note_prompt(tokens);
+    }
+
+    /// Records one generated token identifier for presence and repetition penalties.
+    pub fn note_token(&mut self, token: i32) {
+        self.0.note_token(token);
+    }
 }
 
 /// The tokenizer as deepseek-recipe's stream processor reads it: a token's text

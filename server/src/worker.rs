@@ -157,18 +157,30 @@ pub struct Sampling {
     /// Sampling keeps at most this many of the most likely tokens. 0 keeps
     /// every token.
     pub top_k: u32,
+    /// Relative probability floor in `[0, 1]` scaled by the top token's
+    /// probability. 0 disables it.
+    pub min_p: f64,
+    /// Additive penalty in `[-2, 2]` subtracted once per generated token. 0
+    /// disables it.
+    pub presence_penalty: f64,
+    /// Multiplicative penalty (`> 0`) applied to prompt and generated tokens.
+    /// 1 disables it.
+    pub repetition_penalty: f64,
     /// The random seed. None takes a random seed.
     pub seed: Option<u64>,
 }
 
 impl Default for Sampling {
-    /// OpenAI's defaults: temperature 1, top_p 1 and every token, with a random
-    /// seed.
+    /// OpenAI's defaults: temperature 1, top_p 1, neutral min_p and penalties,
+    /// every token, and a random seed.
     fn default() -> Self {
         Self {
             temperature: 1.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            repetition_penalty: 1.0,
             seed: None,
         }
     }
@@ -4291,7 +4303,7 @@ impl WorkerModel {
             return refuse(job, &format_prompt_too_long(prompt_tokens, self.ctx));
         }
         let sampling = job.request.sampling;
-        let Some(sampler) = Sampler::new(
+        let Some(mut sampler) = Sampler::new(
             sampling.temperature,
             sampling.top_p,
             sampling.top_k,
@@ -4299,6 +4311,14 @@ impl WorkerModel {
         ) else {
             return refuse(job, "invalid sampling settings");
         };
+        if !sampler.set_penalties(
+            sampling.min_p,
+            sampling.presence_penalty,
+            sampling.repetition_penalty,
+        ) {
+            return refuse(job, "invalid sampling settings");
+        }
+        sampler.note_prompt(&prompt);
         // A reply has at least one token.
         let max_new_tokens = (job.request.max_tokens.max(1) as usize).min(self.ctx - prompt_tokens);
         // Take the cheapest plan that fits. Each plan keeps the state it
@@ -5085,6 +5105,7 @@ impl WorkerModel {
         }
         drop(prefill.media);
         generation.next_token = self.model.sample(logits, &mut generation.sampler);
+        generation.sampler.note_token(generation.next_token);
         if self.settings.options.lookup > 0 && self.model.max_verify() > 1 {
             let mut lookup =
                 Lookup::new(self.ctx).unwrap_or_else(|| panic!("cannot initialize context lookup"));
@@ -5126,6 +5147,7 @@ impl WorkerModel {
             generation.thinking = Some(token) != think_end;
         }
         cache.add_decoded_token(generation.state_id, token);
+        generation.sampler.note_token(token);
         generation.pos += 1;
         generation.generated += 1;
         // A kept stop token ends the reply.
@@ -5585,6 +5607,7 @@ impl WorkerModel {
             // row holds vocab_size floats.
             generation.next_token =
                 model.sample(unsafe { logits.row(row, vocab) }, &mut generation.sampler);
+            generation.sampler.note_token(generation.next_token);
         }
         for (state_id, prev_pos, pos) in advanced {
             self.maybe_take_interval_snapshot(shared, states, state_id, prev_pos, pos);
@@ -5695,6 +5718,7 @@ impl WorkerModel {
                 .cache
                 .record_rejected_rows(generation.state_id, rows.len() - kept);
             generation.next_token = next;
+            generation.sampler.note_token(next);
             (generation.state_id, prev_pos, generation.pos)
         };
         if offered > 0 {
@@ -6777,6 +6801,7 @@ mod tests {
                     top_p: 1.0,
                     top_k: 0,
                     seed: None,
+                    ..Sampling::default()
                 },
                 max_tokens: 16,
                 note: String::new(),

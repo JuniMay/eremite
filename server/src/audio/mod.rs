@@ -798,6 +798,7 @@ pub fn prepare_request(
             top_p: 1.0,
             top_k: 0,
             seed: parsed.seed,
+            ..worker::Sampling::default()
         },
         max_tokens: DEFAULT_MAX_TOKENS,
         response_format: parsed.response_format,
