@@ -56,7 +56,7 @@ Each entry of the list holds one model's settings:
 | Key | Meaning | Default |
 | --- | --- | --- |
 | `model` | the checkpoint's folder | required |
-| `id` | the name that requests give in `model` | DeepSeek: `deepseek-v4.1-flash`; Inkling-2-Mini: `inkling-2-mini`; a d1 model: its folder's name in lower case; MiniMax-H3-Image: `minimax-h3-image`; MiniMax-H3 Video: `minimax-h3-video`; Nemotron-3.5-Transcribe: `nemotron-3.5-transcribe` |
+| `id` | the name that requests give in `model` | DeepSeek: `deepseek-v4.1-flash`; Inkling-2-Mini: `inkling-2-mini`; Qwen4-35B-A3B: `qwen4-35b-a3b`; a d1 model: its folder's name in lower case; MiniMax-H3-Image: `minimax-h3-image`; MiniMax-H3 Video: `minimax-h3-video`; Nemotron-3.5-Transcribe: `nemotron-3.5-transcribe` |
 | `experts` | DeepSeek: a GGUF file, or the first shard of a set, whose routed experts replace the checkpoint's | the checkpoint's |
 | `text_encoder` | MiniMax-H3: the safetensors file of the Qwen3-VL NVFP4 text and vision encoder | required for MiniMax-H3 image and video models |
 | `dit` | MiniMax-H3: the safetensors file of the pruned INT8-ConvRot DiT | required for MiniMax-H3 image and video models |
@@ -70,7 +70,7 @@ Each entry of the list holds one model's settings:
 | `variant` | MiniMax-H3 Video: checkpoint task variant, `"fl2va"` or `"ref2va"` | `"fl2va"` |
 | `default_size` | MiniMax-H3-Image: the `WIDTHxHEIGHT` of a text-to-image request whose `size` is `auto` or omitted; it must fit the model as it is | `2048x2048`, the default generation canvas |
 | `ctx` | the context in tokens, at most 1048576 and the model's own | the most; a d1 model: its checkpoint's; MiniMax-H3 image and video: 4096; Nemotron-3.5-Transcribe: 65536 |
-| `draft` | the most proposals of the model's draft head per pass: 0 to 5 for DeepSeek, 0 to 7 for Inkling-2-Mini, 0 to 8 for Nemotron-3.5-Transcribe; each pass runs the count that has given the most tokens per second | 0 |
+| `draft` | the most proposals of the model's draft head per pass: 0 to 5 for DeepSeek, 0 to 7 for Inkling-2-Mini, 0 to 8 for Qwen4-35B-A3B, 0 to 8 for Nemotron-3.5-Transcribe; each pass runs the count that has given the most tokens per second | 0 |
 | `lookup` | `off`, or the most context-copy proposals per pass, 1 to 15 | 15 |
 | `ced` | DeepSeek: `off`, or an approximate prefill that replays this many decoder tokens, 128 to 1048576, plus the rewind margin: 8, or the most draft or lookup proposals when more (15 with the default lookup) | `off` |
 | `fp8_kv` | Inkling-2-Mini: approximate state storing global, sliding-window and draft-head KV caches in FP8 E4M3 with per-head scales instead of BF16, in about 51% of BF16's KV bytes | `false` |
@@ -91,7 +91,7 @@ request to the audio transcription model.
 
 Each request sets its own sampling and thinking effort. A request that sets
 none samples with temperature 1, top_p 1 and every token, and thinks at high
-effort (75 for DeepSeek; 0.9 for Inkling-2-Mini). DeepSeek takes the effort as
+effort (75 for DeepSeek; 0.9 for Inkling-2-Mini; `"high"` for Qwen4-35B-A3B). DeepSeek takes the effort as
 one of OpenAI's level names (`docs/codex.md`). A Chat Completions request may
 also set `thinking`: `true` or `false`, or deepseek-recipe's
 `{"type": "enabled"}` or `{"type": "disabled"}`. It turns thinking on or off,
@@ -117,6 +117,28 @@ snapshots (including its sliding-window KV rings, short-convolution rings and
 draft-head state) or by exact rolling-ring replay from shared global KV pages,
 and shares full 256-token global KV pages copy-on-write across forked branches
 in memory.
+
+Qwen4-35B-A3B checkpoints (`model_type` `qwen4_moe`) serve
+`POST /v1/chat/completions`, `POST /v1/responses`, and `GET /v1/codex/models`.
+Their entry takes `model`, `id`, `ctx` (up to 1,048,576), `draft` (0 to 8,
+using the checkpoint's built-in 1-layer MTP draft head), `lookup` (`off` or 1
+to 15), `memory`, `max_cached_states`, `snapshot_prefill`, `snapshot_interval`,
+`state_tag`, and `idle_unload`, and refuses DeepSeek-only, Inkling-2-Mini-only,
+and MiniMax-H3 settings. Its 10,240 routed FP8 experts across 40 layers live in
+the SSD-backed expert cache (about 30.6 GiB when preloaded into GPU memory),
+and its 128 per-layer embedding shards (about 19.1 GiB) preload when memory
+allows or stream on demand from SSD on smaller-memory Macs. Reasoning effort
+takes `"off"`, `"low"`, `"high"` (default), or `"xhigh"` (plus `"none"` as an
+alias for `"off"` on `POST /v1/responses`), with `enable_thinking` and
+`preserve_thinking` (default `true`) also accepted at top level or inside
+`chat_template_kwargs`; conflicting `enable_thinking` and `reasoning_effort`
+return HTTP 400. Default sampling uses temperature 1.0, `top_p` 0.95, `top_k`
+20, `min_p` 0.0, and `presence_penalty` 0.0 when thinking is on, and
+temperature 0.7, `top_p` 0.80, `top_k` 20, `min_p` 0.0, and `presence_penalty`
+1.5 when thinking is off. Images (`image_url` / `input_image`) and videos
+(`video_url` / `input_video`) are accepted as base64 `data:` URLs. Tool calls
+use Qwen4's XML-style `<tool_call><function=...><parameter=...>` tags, and
+stray `</tool_call>` tokens outside an open tool call are ignored.
 
 ## Status
 
@@ -175,7 +197,8 @@ shows the sessions in memory.
 state holds it, for the desktop app's session panel: `session`, the `tokens`
 that its state holds, the model's `context_length`, and its `messages`. A
 message starts at the special token that starts its role (`role`: `system`,
-`user`, `assistant` or, for Inkling-2-Mini, `tool`; `role_token`: that token
+`user`, `assistant`, `tool` (for Inkling-2-Mini), or `turn` (for Qwen4-35B-A3B,
+whose `<|im_start|>` token opens every role); `role_token`: that token
 as it reads; both empty for the tokens before the first role), spans the token
 positions from `start` to before `end`, and holds its `parts` in order:
 `{"text": ...}` for a run of text, and `{"tag": ...}` for every other special

@@ -82,6 +82,10 @@ pub const Q4_VIDEO_DEFAULT_FPS: i32 = 2;
 pub const Q4_VIDEO_DEFAULT_MAX_FRAMES: i32 = 64;
 /// Upper-most bit of `Media::hash` marking a video temporal-pair span (`248057` PLE token).
 pub const Q4_VIDEO_HASH_BIT: u64 = 1u64 << 63;
+/// Eight-byte magic prefix tagging pre-decoded RGB24 two-frame video block packets.
+pub const Q4_VIDEO_PAIR_MAGIC: &[u8; 8] = b"\x89Q4VPAIR";
+/// Byte length of a `Q4_VIDEO_PAIR_MAGIC` packet header (`magic[8] + w[4] + h[4] + hash[8]`).
+const VIDEO_PAIR_HEADER_BYTES: usize = 24;
 /// FNV-1a 64-bit hash offset basis.
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a 64-bit hash prime multiplier.
@@ -669,6 +673,143 @@ unsafe fn pack_frame_pair_bf16(rgb0: &[u8], rgb1: &[u8], width: usize, height: u
     dst_ptr
 }
 
+/// Serializes two aligned RGB24 frames into a self-checking packet accepted by `qwen4_prepare_media`.
+pub fn encode_video_pair_packet(
+    width: usize,
+    height: usize,
+    hash: u64,
+    rgb0: &[u8],
+    rgb1: &[u8],
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(VIDEO_PAIR_HEADER_BYTES + rgb0.len() + rgb1.len());
+    pkt.extend_from_slice(Q4_VIDEO_PAIR_MAGIC);
+    pkt.extend_from_slice(&(width as u32).to_le_bytes());
+    pkt.extend_from_slice(&(height as u32).to_le_bytes());
+    pkt.extend_from_slice(&(hash | Q4_VIDEO_HASH_BIT).to_le_bytes());
+    pkt.extend_from_slice(rgb0);
+    pkt.extend_from_slice(rgb1);
+    pkt
+}
+
+/// Decodes an encoded MP4/MOV video clip into `(packet_bytes, midpoint_timestamp_seconds)` blocks.
+pub fn decode_video_to_pair_packets(
+    data: &[u8],
+    fps: i32,
+    max_frames: i32,
+    cancelled: Option<&AtomicI32>,
+) -> Result<Vec<(Vec<u8>, f64)>, String> {
+    let target_fps = if fps > 0 { fps } else { Q4_VIDEO_DEFAULT_FPS };
+    let cap_frames = if max_frames > 0 {
+        max_frames
+    } else {
+        Q4_VIDEO_DEFAULT_MAX_FRAMES
+    };
+    let decoded = decode_mp4(
+        data,
+        target_fps,
+        0,
+        cap_frames,
+        VIDEO_ENCODE_DEFAULT_TIMEOUT_S,
+        cancelled,
+    )?;
+    let raw = decoded.raw();
+    let count = raw.frame_count.max(0) as usize;
+    let width = raw.width.max(0) as usize;
+    let height = raw.height.max(0) as usize;
+    if count == 0 || width == 0 || height == 0 {
+        return Err("video decoded zero frames".to_string());
+    }
+    let pairs = count.div_ceil(Q4_VIS_TEMPORAL);
+    let (out_w, out_h) = smart_resize_video(pairs, width, height)
+        .ok_or_else(|| "video dimensions or aspect ratio exceed Qwen4 limits".to_string())?;
+    let frame_bytes = width * height * VIS_RGB_CHANNELS;
+    let rgb = decoded.rgb_bytes();
+    let mut frames = Vec::with_capacity(count);
+    for fi in 0..count {
+        let src = &rgb[fi * frame_bytes..(fi + 1) * frame_bytes];
+        if out_w == width && out_h == height {
+            frames.push(src.to_vec());
+        } else {
+            frames.push(resize_rgb_pillow(
+                src,
+                width,
+                height,
+                out_w,
+                out_h,
+                ResampleFilter::Bicubic,
+            ));
+        }
+    }
+    let timestamps = video_pair_timestamps(count, f64::from(target_fps));
+    let source_hash = fnv1a_update(FNV_OFFSET, data);
+    let last = count - 1;
+    let mut out = Vec::with_capacity(pairs);
+    for (p, &ts) in timestamps.iter().enumerate() {
+        let f0 = &frames[p * Q4_VIS_TEMPORAL];
+        let f1 = &frames[(p * Q4_VIS_TEMPORAL + 1).min(last)];
+        let hash = fnv1a_update(source_hash, &(p as u64).to_le_bytes()) | Q4_VIDEO_HASH_BIT;
+        out.push((encode_video_pair_packet(out_w, out_h, hash, f0, f1), ts));
+    }
+    Ok(out)
+}
+
+/// Attempts to unpack a `Q4_VIDEO_PAIR_MAGIC` packet into `im`, returning `Some(status)`.
+unsafe fn try_prepare_video_pair_packet(
+    im: *mut Media,
+    bytes: &[u8],
+    error: *mut *const c_char,
+) -> Option<c_int> {
+    if bytes.len() < VIDEO_PAIR_HEADER_BYTES || &bytes[..8] != Q4_VIDEO_PAIR_MAGIC {
+        return None;
+    }
+    let out_w = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let out_h = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let hash = u64::from_le_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+    ]) | Q4_VIDEO_HASH_BIT;
+    let frame_bytes = out_w
+        .checked_mul(out_h)
+        .and_then(|px| px.checked_mul(VIS_RGB_CHANNELS))?;
+    let expected = VIDEO_PAIR_HEADER_BYTES.checked_add(frame_bytes.checked_mul(2)?)?;
+    if out_w == 0
+        || out_h == 0
+        || !out_w.is_multiple_of(Q4_VIS_CELL)
+        || !out_h.is_multiple_of(Q4_VIS_CELL)
+        || bytes.len() != expected
+    {
+        return None;
+    }
+    let rgb0 = &bytes[VIDEO_PAIR_HEADER_BYTES..VIDEO_PAIR_HEADER_BYTES + frame_bytes];
+    let rgb1 = &bytes[VIDEO_PAIR_HEADER_BYTES + frame_bytes..expected];
+    // SAFETY: `rgb0` and `rgb1` cover `out_w * out_h * 3` aligned bytes each.
+    let patch = unsafe { pack_frame_pair_bf16(rgb0, rgb1, out_w, out_h) };
+    if patch.is_null() {
+        if !error.is_null() {
+            // SAFETY: Caller passed a valid writable `error` slot.
+            unsafe { *error = c"video patches do not fit in memory".as_ptr() };
+        }
+        return Some(0);
+    }
+    let vh = (out_h / Q4_VIS_PATCH) as c_int;
+    let vw = (out_w / Q4_VIS_PATCH) as c_int;
+    let th = vh / (Q4_VIS_MERGE as c_int);
+    let tw = vw / (Q4_VIS_MERGE as c_int);
+    // SAFETY: Caller supplies a live writable `im`.
+    unsafe {
+        *im = Media {
+            ntokens: th * tw,
+            vh,
+            vw,
+            th,
+            tw,
+            patch,
+            hash,
+            ..Media::default()
+        };
+    }
+    Some(1)
+}
+
 /// Decodes and preprocesses one still image into `im` with bicubic resizing and `[-1, 1]` normalization.
 ///
 /// Returns `1` on success or `0` with `*error` populated on decode or allocation failure.
@@ -687,6 +828,12 @@ pub unsafe extern "C" fn qwen4_prepare_media(
     }
     // SAFETY: Caller supplies readable encoded bytes and writable `im`/`error`.
     unsafe {
+        if len >= VIDEO_PAIR_HEADER_BYTES && !data.is_null() {
+            let raw_bytes = core::slice::from_raw_parts(data.cast::<u8>(), len);
+            if let Some(status) = try_prepare_video_pair_packet(im, raw_bytes, error) {
+                return status;
+            }
+        }
         let mut w: c_int = 0;
         let mut h: c_int = 0;
         let rgb_ptr = image_decode_rgb(data, len, &raw mut w, &raw mut h, error);
@@ -1799,6 +1946,50 @@ mod tests {
             for blk in &mut blocks {
                 crate::engine::media::media_free(&raw mut blk.media);
             }
+        }
+    }
+
+    #[test]
+    fn video_pair_packet_roundtrips_through_prepare_media_and_rejects_truncation() {
+        let width = Q4_VIS_CELL;
+        let height = Q4_VIS_CELL;
+        let frame_bytes = width * height * VIS_RGB_CHANNELS;
+        let rgb0 = vec![0u8; frame_bytes];
+        let rgb1 = vec![255u8; frame_bytes];
+        let pkt = encode_video_pair_packet(width, height, 0x1234, &rgb0, &rgb1);
+        let mut media = Media::default();
+        let mut err: *const c_char = ptr::null();
+        // SAFETY: `pkt` stays valid for the duration of `qwen4_prepare_media`, and `media` is freed below.
+        unsafe {
+            assert_eq!(
+                qwen4_prepare_media(
+                    ptr::null(),
+                    &raw mut media,
+                    pkt.as_ptr().cast::<c_void>(),
+                    pkt.len(),
+                    &raw mut err,
+                ),
+                1
+            );
+            assert!(is_video_media(&media));
+            assert_eq!(media.hash, 0x1234 | Q4_VIDEO_HASH_BIT);
+            assert_eq!(media.ntokens, 1);
+            let p0 = core::slice::from_raw_parts(media.patch, VIS_PATCH_DIM);
+            assert!((bf16_to_f32(p0[0]) + 1.0).abs() < 1e-2);
+            assert!((bf16_to_f32(p0[VIS_PATCH_AREA]) - 1.0).abs() < 1e-2);
+            crate::engine::media::media_free(&raw mut media);
+
+            let mut bad = Media::default();
+            assert_eq!(
+                qwen4_prepare_media(
+                    ptr::null(),
+                    &raw mut bad,
+                    pkt.as_ptr().cast::<c_void>(),
+                    pkt.len() - 1,
+                    &raw mut err,
+                ),
+                0
+            );
         }
     }
 }

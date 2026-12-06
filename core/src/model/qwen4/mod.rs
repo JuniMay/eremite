@@ -5979,18 +5979,30 @@ unsafe extern "C" fn q4_render_chat_turn(
         } else {
             CStr::from_ptr(prompt).to_bytes()
         };
-        let mut rendered =
-            Vec::with_capacity(user_bytes.len() + 128 + (media_count.max(0) as usize) * 32);
-        rendered.extend_from_slice(b"<|im_start|>user\n");
-        for _ in 0..media_count.max(0) {
-            rendered.extend_from_slice(b"<|vision_start|>");
+        let prefix = b"<|im_start|>user\n";
+        let vision_start = b"<|vision_start|>";
+        let vision_end = b"<|vision_end|>";
+        let suffix = b"<|im_end|>\n<|im_start|>assistant\n<think>";
+        let close_think = b"</think>";
+        let media_slots = media_count.max(0) as usize;
+        let media_tag_bytes = vision_start.len() + 1 + vision_end.len();
+        let mut rendered = Vec::with_capacity(
+            prefix.len()
+                + media_slots * media_tag_bytes
+                + user_bytes.len()
+                + suffix.len()
+                + close_think.len(),
+        );
+        rendered.extend_from_slice(prefix);
+        for _ in 0..media_slots {
+            rendered.extend_from_slice(vision_start);
             rendered.push(MEDIA_MARK_BYTE);
-            rendered.extend_from_slice(b"<|vision_end|>");
+            rendered.extend_from_slice(vision_end);
         }
         rendered.extend_from_slice(user_bytes);
-        rendered.extend_from_slice(b"<|im_end|>\n<|im_start|>assistant\n<think>");
+        rendered.extend_from_slice(suffix);
         if think == 0 {
-            rendered.extend_from_slice(b"</think>");
+            rendered.extend_from_slice(close_think);
         }
         let copy_len = rendered.len().min(cap - 1);
         ptr::copy_nonoverlapping(rendered.as_ptr(), text.cast::<u8>(), copy_len);

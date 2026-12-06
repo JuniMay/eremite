@@ -350,6 +350,9 @@ fn infer_default_model_id(
     if lower.contains("inkling") {
         return "inkling-2-mini".to_string();
     }
+    if lower.contains("qwen4") {
+        return "qwen4-35b-a3b".to_string();
+    }
     let trimmed = folder.trim_end_matches('/');
     trimmed
         .rsplit('/')
@@ -427,6 +430,7 @@ pub(super) fn resolve_model_default(
             let is_decision = served.is_some_and(|s| s.kind == Kind::Decision)
                 || (!lower.contains("deepseek")
                     && !lower.contains("inkling")
+                    && !lower.contains("qwen4")
                     && lower.contains("d1"));
             if is_decision {
                 return read_checkpoint_context(folder)
@@ -445,6 +449,8 @@ const MAX_DEEPSEEK_DRAFTS: usize = 5;
 const MAX_INKLING2_DRAFTS: usize = 7;
 /// Maximum draft-head proposals per pass for Nemotron-3.5-Transcribe checkpoints.
 const MAX_NEMOTRON_DRAFTS: usize = 8;
+/// Maximum draft-head proposals per pass for Qwen4-35B-A3B checkpoints.
+const MAX_QWEN4_DRAFTS: usize = 8;
 
 /// Returns the maximum draft-head proposals per pass for the model at `folder`,
 /// preferring live server metadata and falling back to family naming when the
@@ -459,6 +465,9 @@ pub(super) fn resolve_model_max_drafts(folder: &str, served: Option<&ServedModel
     }
     if lower.contains("inkling") {
         return MAX_INKLING2_DRAFTS;
+    }
+    if lower.contains("qwen4") {
+        return MAX_QWEN4_DRAFTS;
     }
     if lower.contains("deepseek") {
         return MAX_DEEPSEEK_DRAFTS;
@@ -610,6 +619,14 @@ mod tests {
         assert_eq!(
             resolve_model_max_drafts("/m/Inkling-2-Mini", None),
             MAX_INKLING2_DRAFTS
+        );
+        assert_eq!(
+            resolve_model_max_drafts("/m/Qwen4-35B-A3B-FP8", None),
+            MAX_QWEN4_DRAFTS
+        );
+        assert_eq!(
+            infer_default_model_id("/m/Qwen4-35B-A3B-FP8", &Map::new(), None),
+            "qwen4-35b-a3b"
         );
         assert_eq!(
             resolve_model_max_drafts("/m/Nemotron-3.5-Transcribe", None),
