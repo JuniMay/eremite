@@ -195,6 +195,8 @@ pub enum Architecture {
     /// Thinking Machines Inkling-2-Mini, model_type inkling2_loop or
     /// inkling2_loop_text.
     Inkling2,
+    /// Qwen4-35B-A3B multimodal hybrid MoE model, model_type qwen4_moe.
+    Qwen4,
     /// LiquidAI's d1 decision models: model_type lfm3_vl, with d1's question
     /// layout (d1_attention "set").
     D1,
@@ -234,6 +236,7 @@ impl Architecture {
         match config.get(key).and_then(serde_json::Value::as_str) {
             Some("deepseek_v41") => Ok(Architecture::DeepSeek),
             Some("inkling2_loop" | "inkling2_loop_text") => Ok(Architecture::Inkling2),
+            Some("qwen4_moe") => Ok(Architecture::Qwen4),
             Some("lfm3_vl") if config["d1_attention"] == "set" => Ok(Architecture::D1),
             Some("MiniMaxH3ImagePipeline" | "minimax_h3_image") => Ok(Architecture::MinimaxH3Image),
             Some("MiniMaxH3ModularPipeline" | "MiniMaxH3Pipeline" | "minimax_h3_video") => {
@@ -541,6 +544,25 @@ impl Options {
             (BackendOptions::MinimaxH3(_), Architecture::NemotronTranscribe) => {
                 return Err(format!(
                     "{}: MiniMax-H3 checkpoint paths do not apply to Nemotron-3.5-Transcribe",
+                    self.model
+                ));
+            }
+            (BackendOptions::Unspecified, Architecture::Qwen4) => BackendOptions::Unspecified,
+            (BackendOptions::DeepSeek(_), Architecture::Qwen4) => {
+                return Err(format!(
+                    "{}: DeepSeek's settings do not apply to Qwen4-35B-A3B",
+                    self.model
+                ));
+            }
+            (BackendOptions::Inkling2(_), Architecture::Qwen4) => {
+                return Err(format!(
+                    "{}: Inkling-2-Mini's settings do not apply to Qwen4-35B-A3B",
+                    self.model
+                ));
+            }
+            (BackendOptions::MinimaxH3(_), Architecture::Qwen4) => {
+                return Err(format!(
+                    "{}: MiniMax-H3 checkpoint paths do not apply to Qwen4-35B-A3B",
                     self.model
                 ));
             }
@@ -2261,6 +2283,8 @@ mod tests {
             std::fs::write(&config, format!(r#"{{"model_type": "{kind}"}}"#)).unwrap();
             assert_eq!(Architecture::of(dir.path()), Ok(Architecture::Inkling2));
         }
+        std::fs::write(&config, r#"{"model_type": "qwen4_moe"}"#).unwrap();
+        assert_eq!(Architecture::of(dir.path()), Ok(Architecture::Qwen4));
         std::fs::write(&config, r#"{"model_type": "nemo_speechlm"}"#).unwrap();
         assert_eq!(
             Architecture::of(dir.path()),
@@ -2401,6 +2425,7 @@ mod tests {
         assert_eq!(fp8.inkling2().map(|ik| ik.fp8_kv), Some(true));
         for arch in [
             Architecture::DeepSeek,
+            Architecture::Qwen4,
             Architecture::D1,
             Architecture::MinimaxH3Image,
             Architecture::MinimaxH3Video,
@@ -2439,6 +2464,29 @@ mod tests {
         let mut h3 = Options::default();
         h3.minimax_h3_mut().unwrap().dit = Some("/m/dit.safetensors".into());
         assert!(h3.configure(Architecture::NemotronTranscribe).is_err());
+    }
+
+    #[test]
+    fn qwen4_allows_drafts_and_lookup_and_rejects_other_family_settings() {
+        let mut options = Options {
+            draft: 8,
+            lookup: 15,
+            ..Default::default()
+        };
+        options.configure(Architecture::Qwen4).unwrap();
+        assert_eq!(options.backend, BackendOptions::Unspecified);
+
+        let mut ds = Options::default();
+        ds.deepseek_mut().unwrap().ced = 512;
+        assert!(ds.configure(Architecture::Qwen4).is_err());
+
+        let mut ik = Options::default();
+        ik.inkling2_mut().unwrap().fp8_kv = true;
+        assert!(ik.configure(Architecture::Qwen4).is_err());
+
+        let mut h3 = Options::default();
+        h3.minimax_h3_mut().unwrap().dit = Some("/m/dit.safetensors".into());
+        assert!(h3.configure(Architecture::Qwen4).is_err());
     }
 
     #[test]

@@ -9,11 +9,13 @@
 //! deepseek.rs holds the DeepSeek V4.1 format.
 //! That format uses the deepseek-recipe crate.
 //! inkling2.rs holds the Inkling-2-Mini format.
+//! qwen4.rs holds the Qwen4-35B-A3B format.
 //! This file holds what every format shares: request checks, errors and
 //! response ids.
 
 pub mod deepseek;
 pub mod inkling2;
+pub mod qwen4;
 
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};

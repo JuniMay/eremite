@@ -425,7 +425,7 @@ model's entry only while the entry at that place names the same folder;
 else the page says that the file no longer lists it there. The draft dropdown
 runs from `0 (off)` to the model's `max_drafts` from `/v1/status` (falling back
 to the family limit when the server is stopped: 5 for DeepSeek, 7 for
-Inkling-2-Mini, 8 for Nemotron-3.5-Transcribe, or 15 when unknown); choosing
+Inkling-2-Mini, 8 for Qwen4-35B-A3B, 8 for Nemotron-3.5-Transcribe, or 15 when unknown); choosing
 `0 (off)` removes `draft` from the entry, and an existing out-of-range or
 invalid file value stays shown until replaced.
 

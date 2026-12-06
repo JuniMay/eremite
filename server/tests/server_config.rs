@@ -182,6 +182,26 @@ fn the_search_ranking_model_must_be_a_served_decision_model() {
     );
     std::fs::remove_dir_all(&inkling).unwrap();
 
+    // Qwen4-35B-A3B also generates text and cannot rank search results.
+    let qwen4 = std::env::temp_dir().join(format!("eremite-ranking-qwen4-{}", std::process::id()));
+    std::fs::create_dir_all(&qwen4).unwrap();
+    std::fs::write(
+        qwen4.join("config.json"),
+        json!({"model_type": "qwen4_moe"}).to_string(),
+    )
+    .unwrap();
+    let config = (
+        json!({"port": 0, "host": "127.0.0.1",
+                        "search_ranking_model": "qwen4-35b-a3b"}),
+        json!({"models": [{"model": qwen4}]}),
+    );
+    let error = run("ranking-qwen4", &[], Some(config));
+    assert!(
+        error.contains("search_ranking_model: qwen4-35b-a3b generates text: it makes no decisions"),
+        "{error}"
+    );
+    std::fs::remove_dir_all(&qwen4).unwrap();
+
     // Nemotron-3.5-Transcribe is an audio transcription model and cannot rank
     // search results.
     let nemotron =

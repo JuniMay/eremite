@@ -52,7 +52,7 @@ Adjust `model` and `base_url` to match the served model's `id` and the server's
 
 ## Responses API and tools
 
-DeepSeek and Inkling-2-Mini models answer `POST /v1/responses`:
+DeepSeek, Inkling-2-Mini, and Qwen4-35B-A3B models answer `POST /v1/responses`:
 
 - Send the full conversation in `input`. The server keeps no stored responses,
   so `previous_response_id`, `conversation`, and `item_reference` return HTTP
@@ -67,7 +67,10 @@ DeepSeek and Inkling-2-Mini models answer `POST /v1/responses`:
     `"low"` gives 0.2, `"medium"` gives 0.7, `"high"` gives 0.9, `"xhigh"` and
     `"max"` give 0.99, and a number from 0.0 to 0.99 sets that effort directly.
     Without an effort, the model thinks at high effort (0.9).
-  - Both families return reasoning as `reasoning_text` rather than summaries.
+  - Qwen4-35B-A3B: `"none"` or `"off"` turns thinking off (`<think></think>`),
+    `"low"` sets low effort, `"high"` sets high effort (default), and `"xhigh"`
+    sets extra-high effort. Any other value returns HTTP 400.
+  - All three families return reasoning as `reasoning_text` rather than summaries.
 - Declared tools of types `function`, `namespace`, and `custom` stay in the
   request (plus `tool_search` on DeepSeek). The server exposes Codex's freeform
   `apply_patch` custom tool as a function the model knows and returns its calls
@@ -77,7 +80,7 @@ DeepSeek and Inkling-2-Mini models answer `POST /v1/responses`:
 ## Model catalog
 
 `GET /v1/codex/models` returns Codex's model catalog (`{"models": [...]}`) for
-the served DeepSeek and Inkling-2-Mini models. Decision models (d1), image
+the served DeepSeek, Inkling-2-Mini, and Qwen4-35B-A3B models. Decision models (d1), image
 models (MiniMax-H3-Image) and video models (MiniMax-H3 Video) are left out.
 
 Without catalog metadata, Codex assumes a 272,000-token context window, caps
@@ -87,7 +90,8 @@ eremite's catalog carries:
 - `slug` (the model's `id`), `display_name`, and `context_window` /
   `max_context_window` set to the model's served `ctx`.
 - `supported_reasoning_levels` (`none`, `low`, `high`, `max` for DeepSeek;
-  `none`, `minimal`, `low`, `medium`, `high`, `xhigh` for Inkling-2-Mini) and
+  `none`, `minimal`, `low`, `medium`, `high`, `xhigh` for Inkling-2-Mini;
+  `none`, `low`, `high`, `xhigh` for Qwen4-35B-A3B) and
   `default_reasoning_level` from the model's default effort.
 - `apply_patch_tool_type` set to `"freeform"`, `web_search_tool_type` set to
   `"text"`, `input_modalities` set to `["text", "image"]`, and

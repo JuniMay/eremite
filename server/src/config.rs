@@ -40,6 +40,8 @@ const MAX_DEEPSEEK_DRAFTS: usize = 5;
 const MAX_INKLING2_DRAFTS: usize = 7;
 /// The most draft-head proposals per pass that Nemotron-3.5-Transcribe supports.
 const MAX_NEMOTRON_DRAFTS: usize = 8;
+/// The most draft-head proposals per pass that Qwen4-35B-A3B supports.
+const MAX_QWEN4_DRAFTS: usize = 8;
 /// Default context capacity in tokens for Nemotron-3.5-Transcribe when `ctx`
 /// is omitted (matches the checkpoint's trained context size, fitting 1-hour
 /// recordings plus transcripts).
@@ -133,7 +135,7 @@ pub fn list_model_keys(family: engine::Architecture) -> Vec<&'static str> {
     let own = match family {
         Family::DeepSeek => generating_without(&INKLING2_ONLY_KEYS),
         Family::Inkling2 => generating_without(&DEEPSEEK_ONLY_KEYS),
-        Family::NemotronTranscribe => {
+        Family::Qwen4 | Family::NemotronTranscribe => {
             generating_without(&[DEEPSEEK_ONLY_KEYS.as_slice(), &INKLING2_ONLY_KEYS].concat())
         }
         Family::D1 => Vec::new(),
@@ -154,6 +156,7 @@ pub fn max_drafts_for_family(family: engine::Architecture) -> usize {
     match family {
         engine::Architecture::DeepSeek => MAX_DEEPSEEK_DRAFTS,
         engine::Architecture::Inkling2 => MAX_INKLING2_DRAFTS,
+        engine::Architecture::Qwen4 => MAX_QWEN4_DRAFTS,
         engine::Architecture::NemotronTranscribe => MAX_NEMOTRON_DRAFTS,
         engine::Architecture::D1
         | engine::Architecture::MinimaxH3Image
@@ -177,7 +180,7 @@ impl ModelConfig {
             Family::MinimaxH3Image => self.fit_image_model(),
             Family::MinimaxH3Video => self.fit_video_model(),
             Family::NemotronTranscribe => self.fit_nemotron_model(),
-            Family::DeepSeek | Family::Inkling2 => match self
+            Family::DeepSeek | Family::Inkling2 | Family::Qwen4 => match self
                 .keys
                 .iter()
                 .find(|key| MEDIA_MODEL_KEYS.contains(&key.as_str()))
@@ -1587,6 +1590,7 @@ mod tests {
         let families = [
             Family::DeepSeek,
             Family::Inkling2,
+            Family::Qwen4,
             Family::D1,
             Family::MinimaxH3Image,
             Family::MinimaxH3Video,
@@ -1859,6 +1863,7 @@ mod tests {
     fn family_max_drafts_matches_model_limits() {
         assert_eq!(max_drafts_for_family(engine::Architecture::DeepSeek), 5);
         assert_eq!(max_drafts_for_family(engine::Architecture::Inkling2), 7);
+        assert_eq!(max_drafts_for_family(engine::Architecture::Qwen4), 8);
         assert_eq!(
             max_drafts_for_family(engine::Architecture::NemotronTranscribe),
             8

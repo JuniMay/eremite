@@ -319,6 +319,39 @@
       ]
     },
     {
+      "name": "Qwen4-35B-A3B",
+      "use": "chat and code, with images and video in",
+      "parts": [
+        {
+          "id": "checkpoint",
+          "name": "Checkpoint, FP8",
+          "note": "with its vision encoder and MTP draft head",
+          "folder": "Qwen/Qwen4-35B-A3B-FP8",
+          "files": [
+            "Qwen/Qwen4-35B-A3B-FP8/config.json",
+            "Qwen/Qwen4-35B-A3B-FP8/model.safetensors.index.json"
+          ],
+          "download": [
+            {
+              "repository": "Qwen/Qwen4-35B-A3B-FP8"
+            }
+          ],
+          "bytes": 60200000000
+        }
+      ],
+      "models": [
+        {
+          "name": "Qwen4-35B-A3B",
+          "needs": [
+            "checkpoint"
+          ],
+          "entry": {
+            "model": "Qwen/Qwen4-35B-A3B-FP8"
+          }
+        }
+      ]
+    },
+    {
       "name": "d1-2B",
       "use": "decisions, such as ranking search results",
       "parts": [
