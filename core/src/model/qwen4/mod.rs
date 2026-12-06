@@ -2929,10 +2929,7 @@ unsafe fn gather_ple_codes(
 
 /// Chooses the split-K attention partition count for effective KV length `kv_len`.
 #[inline]
-fn choose_attn_parts(kv_len: usize, m: usize) -> u32 {
-    if m > 4 {
-        return 4.min(kv_len.div_ceil(ATTN_MIN_TOKENS_PER_PART).max(1)) as u32;
-    }
+fn choose_attn_parts(kv_len: usize, _m: usize) -> u32 {
     kv_len
         .div_ceil(ATTN_MIN_TOKENS_PER_PART)
         .clamp(1, Q4_MAX_ATTN_PARTS) as u32
@@ -6226,6 +6223,20 @@ mod tests {
         unsafe {
             assert_eq!((qwen4_ops.rewind_margin.unwrap())(), 0);
             assert_eq!((qwen4_ops.replay_rows.unwrap())(1), -1);
+        }
+    }
+
+    /// Verifies that split-K attention partition counts stay identical across decode and verify row counts.
+    #[test]
+    fn choose_attn_parts_matches_across_decode_and_verify_rows() {
+        let sparse_kv = Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP + 3;
+        let expected = choose_attn_parts(sparse_kv, 1);
+        for rows in 2..=Q4_MAX_VERIFY {
+            assert_eq!(
+                choose_attn_parts(sparse_kv, rows),
+                expected,
+                "partition count changed for rows={rows}"
+            );
         }
     }
 }
