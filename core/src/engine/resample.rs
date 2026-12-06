@@ -431,60 +431,6 @@ pub unsafe extern "C" fn image_resize_rgb_lanczos(
     }
 }
 
-/// Returns `width x height` RGB pixels resized to `out_width x out_height` with Pillow's
-/// bilinear filter in a newly allocated C-heap buffer.
-///
-/// # Safety
-/// `pixels` must be readable for `width * height * 3` bytes when dimensions are positive. The
-/// caller owns the returned buffer and must release it with `free`.
-pub unsafe extern "C" fn image_resize_rgb_bilinear(
-    pixels: *const u8,
-    width: c_int,
-    height: c_int,
-    out_width: c_int,
-    out_height: c_int,
-) -> *mut u8 {
-    // SAFETY: Preconditions forwarded directly from caller.
-    unsafe {
-        c_resize_bridge(
-            pixels,
-            width,
-            height,
-            out_width,
-            out_height,
-            ResampleFilter::Bilinear,
-            WeightMode::Pillow,
-        )
-    }
-}
-
-/// Returns `width x height` RGB pixels resized to `out_width x out_height` with torchvision's
-/// antialiased uint8 bicubic filter in a newly allocated C-heap buffer.
-///
-/// # Safety
-/// `pixels` must be readable for `width * height * 3` bytes when dimensions are positive. The
-/// caller owns the returned buffer and must release it with `free`.
-pub unsafe extern "C" fn image_resize_rgb_torchvision(
-    pixels: *const u8,
-    width: c_int,
-    height: c_int,
-    out_width: c_int,
-    out_height: c_int,
-) -> *mut u8 {
-    // SAFETY: Preconditions forwarded directly from caller.
-    unsafe {
-        c_resize_bridge(
-            pixels,
-            width,
-            height,
-            out_width,
-            out_height,
-            ResampleFilter::Bicubic,
-            WeightMode::Torch,
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +474,38 @@ mod tests {
         for (i, byte) in mixed.iter_mut().enumerate() {
             *byte = i.wrapping_mul(37).wrapping_add(11) as u8;
         }
+        let same_tv = resample_rgb(
+            &mixed,
+            MIXED_W,
+            MIXED_H,
+            MIXED_W,
+            MIXED_H,
+            ResampleFilter::Bicubic,
+            WeightMode::Torch,
+        );
+        assert_eq!(same_tv.as_slice(), &mixed);
+
+        let small_tv = resample_rgb(
+            &mixed,
+            MIXED_W,
+            MIXED_H,
+            SMALL_W,
+            SMALL_H,
+            ResampleFilter::Bicubic,
+            WeightMode::Torch,
+        );
+        assert_eq!(small_tv.as_slice(), &TORCHVISION_SMALL);
+
+        let b_same = resize_rgb_pillow(
+            &mixed,
+            MIXED_W,
+            MIXED_H,
+            MIXED_W,
+            MIXED_H,
+            ResampleFilter::Bilinear,
+        );
+        assert_eq!(b_same.as_slice(), &mixed);
+
         // SAFETY: All pointers reference valid stack or freshly returned C-heap buffers.
         unsafe {
             let same = image_resize_rgb(
@@ -537,28 +515,11 @@ mod tests {
                 MIXED_W as c_int,
                 MIXED_H as c_int,
             );
-            let same_tv = image_resize_rgb_torchvision(
-                mixed.as_ptr(),
-                MIXED_W as c_int,
-                MIXED_H as c_int,
-                MIXED_W as c_int,
-                MIXED_H as c_int,
-            );
             assert!(!ptr::eq(same, mixed.as_ptr()));
-            assert!(!ptr::eq(same_tv, mixed.as_ptr()));
             assert_eq!(core::slice::from_raw_parts(same, mixed.len()), &mixed);
-            assert_eq!(core::slice::from_raw_parts(same_tv, mixed.len()), &mixed);
             libc::free(same.cast::<c_void>());
-            libc::free(same_tv.cast::<c_void>());
 
             let small = image_resize_rgb(
-                mixed.as_ptr(),
-                MIXED_W as c_int,
-                MIXED_H as c_int,
-                SMALL_W as c_int,
-                SMALL_H as c_int,
-            );
-            let small_tv = image_resize_rgb_torchvision(
                 mixed.as_ptr(),
                 MIXED_W as c_int,
                 MIXED_H as c_int,
@@ -569,12 +530,7 @@ mod tests {
                 core::slice::from_raw_parts(small, PILLOW_SMALL.len()),
                 &PILLOW_SMALL
             );
-            assert_eq!(
-                core::slice::from_raw_parts(small_tv, TORCHVISION_SMALL.len()),
-                &TORCHVISION_SMALL
-            );
             libc::free(small.cast::<c_void>());
-            libc::free(small_tv.cast::<c_void>());
 
             let l_same = image_resize_rgb_lanczos(
                 mixed.as_ptr(),
@@ -583,19 +539,9 @@ mod tests {
                 MIXED_W as c_int,
                 MIXED_H as c_int,
             );
-            let b_same = image_resize_rgb_bilinear(
-                mixed.as_ptr(),
-                MIXED_W as c_int,
-                MIXED_H as c_int,
-                MIXED_W as c_int,
-                MIXED_H as c_int,
-            );
             assert!(!ptr::eq(l_same, mixed.as_ptr()));
-            assert!(!ptr::eq(b_same, mixed.as_ptr()));
             assert_eq!(core::slice::from_raw_parts(l_same, mixed.len()), &mixed);
-            assert_eq!(core::slice::from_raw_parts(b_same, mixed.len()), &mixed);
             libc::free(l_same.cast::<c_void>());
-            libc::free(b_same.cast::<c_void>());
         }
     }
 

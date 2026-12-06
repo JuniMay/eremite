@@ -623,6 +623,33 @@ pub unsafe extern "C" fn sample_greedy(logits: *const f32, count: c_int) -> c_in
     greedy_token(slice)
 }
 
+/// Samples one token from `logits` using `sampler` and the thread-local workspace.
+pub fn sample_from_logits(logits: &[f32], sampler: &mut Sampler) -> c_int {
+    if logits.is_empty() {
+        return 0;
+    }
+    if sampler.temperature == 0.0 {
+        return greedy_token(logits);
+    }
+    WORKSPACE.with_borrow_mut(|ws| ws.sample(logits, sampler))
+}
+
+/// Samples one token from `logits` and writes the sampling distribution into `out` when
+/// `sampler.temperature` is non-zero.
+pub fn sample_proposal_from_logits(
+    logits: &[f32],
+    sampler: &mut Sampler,
+    out: &mut [f64],
+) -> c_int {
+    if logits.is_empty() {
+        return 0;
+    }
+    if sampler.temperature == 0.0 {
+        return greedy_token(logits);
+    }
+    WORKSPACE.with_borrow_mut(|ws| ws.sample_proposal(logits, sampler, out))
+}
+
 /// Samples one token from `count` logits using `s`.
 ///
 /// # Safety
@@ -633,39 +660,9 @@ pub unsafe extern "C" fn sample_token(logits: *const f32, count: c_int, s: *mut 
         return 0;
     }
     // SAFETY: Caller provides readable `logits` and exclusive `s`.
-    unsafe {
-        let slice = core::slice::from_raw_parts(logits, count as usize);
-        if (*s).temperature == 0.0 {
-            return greedy_token(slice);
-        }
-        WORKSPACE.with_borrow_mut(|ws| ws.sample(slice, &mut *s))
-    }
-}
-
-/// Samples one token from `count` logits and writes the normalized sampling distribution to `out`
-/// when `temperature > 0`.
-///
-/// # Safety
-/// `s` must point to a live `Sampler`. When `count > 0`, `logits` must be readable for `count`
-/// `f32` values, and when `s.temperature != 0.0`, `out` must be writable for `count` `f64` values.
-pub unsafe extern "C" fn sample_proposal(
-    logits: *const f32,
-    count: c_int,
-    s: *mut Sampler,
-    out: *mut c_double,
-) -> c_int {
-    if count <= 0 {
-        return 0;
-    }
-    // SAFETY: Caller provides readable `logits`, exclusive `s`, and writable `out` when sampling.
-    unsafe {
-        let slice = core::slice::from_raw_parts(logits, count as usize);
-        if (*s).temperature == 0.0 {
-            return greedy_token(slice);
-        }
-        let dst = core::slice::from_raw_parts_mut(out, count as usize);
-        WORKSPACE.with_borrow_mut(|ws| ws.sample_proposal(slice, &mut *s, dst))
-    }
+    let (slice, sampler) =
+        unsafe { (core::slice::from_raw_parts(logits, count as usize), &mut *s) };
+    sample_from_logits(slice, sampler)
 }
 
 /// Verifies `ndraft` deterministic drafts against `ndraft + 1` rows of `count` logits, storing
@@ -1160,10 +1157,10 @@ mod tests {
         for _ in 0..100_000 {
             let mut q = [0.0_f64; 3];
             let mut kept: c_int = 0;
+            let prop = sample_proposal_from_logits(&q_logits, &mut sampled, &mut q);
             // SAFETY: Valid stack buffers sized for 1 draft over a 3-token vocab.
-            let (proposed, next) = unsafe {
-                let prop = sample_proposal(q_logits.as_ptr(), 3, &raw mut sampled, q.as_mut_ptr());
-                let nxt = sample_verify_sampled_drafts(
+            let next = unsafe {
+                sample_verify_sampled_drafts(
                     p_logits.as_ptr(),
                     3,
                     &raw const prop,
@@ -1172,9 +1169,9 @@ mod tests {
                     None,
                     &raw mut sampled,
                     &raw mut kept,
-                );
-                (prop, nxt)
+                )
             };
+            let proposed = prop;
             let emitted = if kept != 0 { proposed } else { next };
             freq[emitted as usize] += 1;
             accepts += kept as usize;
@@ -1187,9 +1184,9 @@ mod tests {
         for i in 0..1000u64 {
             let mut q = [0.0_f64; 3];
             let mut kept: c_int = 0;
+            let prop = sample_proposal_from_logits(&p_logits[..3], &mut sampled, &mut q);
             // SAFETY: Valid stack buffers.
             unsafe {
-                let prop = sample_proposal(p_logits.as_ptr(), 3, &raw mut sampled, q.as_mut_ptr());
                 sample_verify_sampled_drafts(
                     p_logits.as_ptr(),
                     3,
@@ -1200,18 +1197,20 @@ mod tests {
                     &raw mut sampled,
                     &raw mut kept,
                 );
-                assert_eq!(kept, 1);
+            }
+            assert_eq!(kept, 1);
 
-                let mut restricted = Sampler {
-                    temperature: 1.0,
-                    top_p: 1.0,
-                    seed: [0; SEED_WORDS],
-                    top_k: 1,
-                };
-                restricted.set_seed(1234 + i);
-                let prop2 =
-                    sample_proposal(q_logits.as_ptr(), 3, &raw mut restricted, q.as_mut_ptr());
-                let next2 = sample_verify_sampled_drafts(
+            let mut restricted = Sampler {
+                temperature: 1.0,
+                top_p: 1.0,
+                seed: [0; SEED_WORDS],
+                top_k: 1,
+            };
+            restricted.set_seed(1234 + i);
+            let prop2 = sample_proposal_from_logits(&q_logits, &mut restricted, &mut q);
+            // SAFETY: Valid stack buffers.
+            let next2 = unsafe {
+                sample_verify_sampled_drafts(
                     p_logits.as_ptr(),
                     3,
                     &raw const prop2,
@@ -1220,9 +1219,9 @@ mod tests {
                     None,
                     &raw mut restricted,
                     &raw mut kept,
-                );
-                assert_eq!((prop2, kept, next2), (1, 0, 0));
-            }
+                )
+            };
+            assert_eq!((prop2, kept, next2), (1, 0, 0));
         }
 
         let mut kept_null_q: c_int = -1;
@@ -1276,10 +1275,7 @@ mod tests {
             };
             s.set_seed(4242 + trial as u64);
             let mut ref_seed = s.seed;
-            // SAFETY: Valid heap vectors of length `VOCAB`.
-            let drawn = unsafe {
-                sample_proposal(big.as_ptr(), VOCAB as c_int, &raw mut s, got.as_mut_ptr())
-            };
+            let drawn = sample_proposal_from_logits(&big, &mut s, &mut got);
             let expected = full_sort_top_p(&big, temp, top_p, &mut ref_seed, &mut want);
             assert_eq!(drawn, expected, "trial {trial} token mismatch");
             assert_eq!(s.seed, ref_seed, "trial {trial} seed mismatch");

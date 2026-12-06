@@ -147,23 +147,6 @@ pub unsafe extern "C" fn media_span_length(im: *const Media) -> c_int {
     unsafe { (*im).span_length() }
 }
 
-/// Writes `im`'s negative prompt-span keys into `keys`.
-///
-/// # Safety
-/// `im` must point to a live `Media`, and when `im.ntokens > 0`, `keys` must be writable for
-/// `im.ntokens` contiguous `c_int` values.
-pub unsafe extern "C" fn media_write_keys(im: *const Media, keys: *mut c_int) {
-    // SAFETY: Caller guarantees `im` is readable and `keys` holds `im.ntokens` elements.
-    unsafe {
-        let count = (*im).span_length();
-        if count <= 0 {
-            return;
-        }
-        let dst = core::slice::from_raw_parts_mut(keys, count as usize);
-        (*im).write_keys(dst);
-    }
-}
-
 /// Expands `n` prompt tokens from `input` into `out` (up to `max` tokens), replacing each
 /// `media_token` with the span of `im[i]` and setting `im[i].start`.
 ///
@@ -261,14 +244,14 @@ mod tests {
             let mut first = [0 as c_int; 3];
             let mut again = [0 as c_int; 3];
             let mut other = [0 as c_int; 3];
-            media_write_keys(&raw const images[0], first.as_mut_ptr());
-            media_write_keys(&raw const images[0], again.as_mut_ptr());
+            images[0].write_keys(&mut first);
+            images[0].write_keys(&mut again);
             let same_count = Media {
                 ntokens: 3,
                 hash: 4321,
                 ..Media::default()
             };
-            media_write_keys(&raw const same_count, other.as_mut_ptr());
+            same_count.write_keys(&mut other);
             assert!(first.iter().all(|&k| k < 0));
             assert!(first[0] != first[1] && first[1] != first[2] && first[0] != first[2]);
             assert_eq!(first, again);
@@ -287,8 +270,8 @@ mod tests {
                 16,
                 PLACEHOLDER,
             );
-            media_write_keys(&raw const images[0], keys0.as_mut_ptr());
-            media_write_keys(&raw const images[1], keys1.as_mut_ptr());
+            images[0].write_keys(&mut keys0);
+            images[1].write_keys(&mut keys1);
             assert_eq!(count, 8);
             assert_eq!(out[0], BEFORE);
             assert_eq!(&out[1..4], &keys0);

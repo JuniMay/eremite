@@ -161,12 +161,27 @@ pub struct GgufFiles {
     entries: Vec<GgEntry>,
 }
 
+impl GgufTensor {
+    /// Returns whether `bytes` starting at `self.off` fit within `self.file_size`.
+    pub fn fits(&self, bytes: u64) -> bool {
+        self.off <= self.file_size && bytes <= self.file_size - self.off
+    }
+}
+
 impl GgufFiles {
     /// Returns an empty GGUF tensor set.
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
         }
+    }
+
+    /// Returns the first added tensor whose NUL-delimited name equals `wanted`.
+    pub fn find(&self, wanted: &[u8]) -> Option<GgufTensor> {
+        self.entries
+            .iter()
+            .find(|entry| c_prefix(&entry.name) == wanted)
+            .map(|entry| entry.tensor)
     }
 }
 
@@ -539,14 +554,12 @@ pub unsafe extern "C" fn gguf_files_find(
 ) -> c_int {
     // SAFETY: Caller passes valid `files` and NUL-terminated `name`.
     let (files, wanted) = unsafe { (&*files, CStr::from_ptr(name).to_bytes()) };
-    for entry in &files.entries {
-        if c_prefix(&entry.name) == wanted {
-            // SAFETY: Caller provides a writable output descriptor `t`.
-            unsafe {
-                *t = entry.tensor;
-            }
-            return 1;
+    if let Some(found) = files.find(wanted) {
+        // SAFETY: Caller provides a writable output descriptor `t`.
+        unsafe {
+            *t = found;
         }
+        return 1;
     }
     0
 }
@@ -560,8 +573,7 @@ pub unsafe extern "C" fn gguf_tensor_fits(t: *const GgufTensor, bytes: u64) -> c
         return 0;
     }
     // SAFETY: Non-null pointer validated above; caller guarantees it points to a `GgufTensor`.
-    let tensor = unsafe { &*t };
-    c_int::from(tensor.off <= tensor.file_size && bytes <= tensor.file_size - tensor.off)
+    c_int::from(unsafe { (&*t).fits(bytes) })
 }
 
 /// Frees `files` while leaving its opened shard file descriptors open.

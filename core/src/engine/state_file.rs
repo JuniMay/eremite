@@ -369,19 +369,6 @@ fn crc32c_slice(crc: u32, bytes: &[u8]) -> u32 {
     !out
 }
 
-/// Continues CRC32C (Castagnoli) over `n` bytes starting at `data`.
-///
-/// # Safety
-/// When `n > 0`, `data` must point to at least `n` readable bytes.
-pub unsafe extern "C" fn crc32c(crc: u32, data: *const c_void, n: usize) -> u32 {
-    if n == 0 {
-        return crc;
-    }
-    // SAFETY: Caller guarantees `data` holds `n` readable bytes.
-    let bytes = unsafe { core::slice::from_raw_parts(data.cast::<u8>(), n) };
-    crc32c_slice(crc, bytes)
-}
-
 /// Writes exact `n` bytes from `ptr` to `fd` at offset `at`, retrying `EINTR`.
 ///
 /// # Safety
@@ -2338,19 +2325,10 @@ mod tests {
 
     #[test]
     fn crc32c_matches_standard_check_value() {
-        // SAFETY: Byte literals are valid for their lengths; null with length 0 is untouched.
-        unsafe {
-            assert_eq!(
-                crc32c(0, b"123456789".as_ptr().cast::<c_void>(), 9),
-                CRC32C_CHECK_VALUE
-            );
-            let first = crc32c(0, b"1234".as_ptr().cast::<c_void>(), 4);
-            assert_eq!(
-                crc32c(first, b"56789".as_ptr().cast::<c_void>(), 5),
-                CRC32C_CHECK_VALUE
-            );
-            assert_eq!(crc32c(0x1234_5678, ptr::null(), 0), 0x1234_5678);
-        }
+        assert_eq!(crc32c_slice(0, b"123456789"), CRC32C_CHECK_VALUE);
+        let first = crc32c_slice(0, b"1234");
+        assert_eq!(crc32c_slice(first, b"56789"), CRC32C_CHECK_VALUE);
+        assert_eq!(crc32c_slice(0x1234_5678, &[]), 0x1234_5678);
         assert_eq!(!crc32c_soft(!0, b"123456789"), CRC32C_CHECK_VALUE);
     }
 
