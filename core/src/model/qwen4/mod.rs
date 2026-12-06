@@ -24,7 +24,7 @@ use crate::engine::expert_store::{
 use crate::engine::media::Media;
 use crate::engine::pass::{Pass, PassVariable, PassWait, pass_new, pass_set_variables, pass_wait};
 use crate::engine::safetensors::{Tensor, TensorIndex, tensor_index_open};
-use crate::engine::sampling::Sampler;
+use crate::engine::sampling::{Sampler, sample_greedy};
 use crate::engine::weights::{
     OwnedWeightGroup, WeightGroup, weight_group_add_generated, weight_group_add_tensor,
     weight_group_load, weight_group_new, weight_group_required_bytes, weight_group_resident_bytes,
@@ -33,8 +33,8 @@ use crate::engine::weights::{
 use crate::gpu::{
     Buf, Gpu, GpuCommandBuffer, MetalConcurrentBackend, gpu_alloc, gpu_bind_buffer,
     gpu_commit_residency, gpu_copy_bytes, gpu_find_kernel, gpu_free, gpu_last_committed,
-    gpu_mark_to_free, gpu_round_up_to_pages, gpu_run_kernel, gpu_select_kernel, gpu_times,
-    gpu_try_alloc_required, gpu_wait_until_finished,
+    gpu_mark_to_free, gpu_round_up_to_pages, gpu_run_kernel, gpu_select_kernel, gpu_set_resident,
+    gpu_times, gpu_try_alloc_required, gpu_wait_until_finished,
 };
 use crate::memory::{
     MemoryKind, MemoryRole, MemorySlot, memory_pin, memory_ready, memory_room, memory_slot_init,
@@ -72,8 +72,8 @@ use params::{
     Q4AttendDecodeParam, Q4AttendPrefillParam, Q4EmbedParam, Q4ExpertAddr, Q4GdnChunkParam,
     Q4GdnConvParam, Q4GdnDecodeParam, Q4GdnNormParam, Q4GdnVerifyParam, Q4HcMixParam,
     Q4HcScaleParam, Q4IdxPrepParam, Q4IdxScoreParam, Q4IdxTopkParam, Q4MoeCombineParam,
-    Q4MoeMmParam, Q4MoeMvParam, Q4MoeTile, Q4NormParam, Q4PleConvParam, Q4PleDequantParam,
-    Q4PleGateParam, Q4QsaStoreParam, Q4RouteParam, Qwen4Config,
+    Q4MoeMmParam, Q4MoeMvParam, Q4MoeTile, Q4MtpCombineParam, Q4NormParam, Q4PleConvParam,
+    Q4PleDequantParam, Q4PleGateParam, Q4QsaStoreParam, Q4RouteParam, Qwen4Config,
 };
 use ple::{PleCache, PleMetadata};
 use state::{
@@ -81,7 +81,7 @@ use state::{
     LAST_HIDDEN_BYTES, LOGITS_BYTES, Qwen4Snapshot, Qwen4State, alloc_empty_snapshot, alloc_state,
     copy_state, free_snapshot, free_state, reset_rolling_state, restore_snapshot,
     rolling_gpu_bytes, snapshot_total_bytes, state_bytes, state_copy_bytes, state_needs_kv_sync,
-    state_prepare_kv_write, take_snapshot,
+    state_prepare_kv_write, state_prepare_mtp_kv_write, take_snapshot,
 };
 
 /// Minimum dense tensor byte size eligible for sector-aligned direct I/O reads (1 MiB).
@@ -232,6 +232,8 @@ struct Q4Kernels {
     moe_fp8_down_mm: c_int,
     /// Prefill MoE gather-reduce + shared expert + HC residual inject.
     moe_combine_inject: c_int,
+    /// MTP embedding and per-stream hidden feature combination.
+    mtp_combine: c_int,
 }
 
 impl Q4Kernels {
@@ -276,6 +278,7 @@ impl Q4Kernels {
             moe_fp8_up_swiglu_mm: -1,
             moe_fp8_down_mm: -1,
             moe_combine_inject: -1,
+            mtp_combine: -1,
         }
     }
 
@@ -323,6 +326,7 @@ impl Q4Kernels {
                 moe_fp8_up_swiglu_mm: find(c"q4_moe_fp8_up_swiglu_mm"),
                 moe_fp8_down_mm: find(c"q4_moe_fp8_down_mm"),
                 moe_combine_inject: find(c"q4_moe_combine_inject"),
+                mtp_combine: find(c"q4_mtp_combine"),
             }
         }
     }
@@ -430,6 +434,33 @@ struct LayerWeights {
     moe: MoeDenseWeights,
 }
 
+/// Dense and resident FP8 expert weights for the native 1-layer MTP drafter.
+#[derive(Clone, Copy, Default)]
+struct MtpWeights {
+    /// Zero-centered RMSNorm applied to next-token embedding `[2048]` BF16.
+    pre_fc_norm_emb: Buf,
+    /// Grouped zero-centered RMSNorm applied to 4-stream hidden state `[8192]` BF16.
+    pre_fc_norm_hid: Buf,
+    /// Embedding projection `[2048, 2048]` BF16.
+    fc_emb: Buf,
+    /// Shared per-stream hidden state projection `[2048, 2048]` BF16.
+    fc_hid: Buf,
+    /// Attention sub-block hyper-connection weights for `mtp.layers.0`.
+    attn_hc: HcWeights,
+    /// MLP sub-block hyper-connection weights for `mtp.layers.0`.
+    mlp_hc: HcWeights,
+    /// QSA sparse attention weights for `mtp.layers.0`.
+    qsa: QsaWeights,
+    /// MoE router and shared-expert dense weights for `mtp.layers.0`.
+    moe: MoeDenseWeights,
+    /// Final 4-stream hyper-connection mixer before shared `lm_head`.
+    final_mixer: HcWeights,
+    /// Consolidated contiguous FP8 weights for all `256 * 3` MTP experts (`768 MiB`).
+    expert_weights: Buf,
+    /// Consolidated contiguous FP32 block scales for all `256 * 3` MTP experts (`192 KiB`).
+    expert_scales: Buf,
+}
+
 /// All always-resident backbone dense GPU weight buffers.
 struct BackboneWeights {
     /// Token embedding table `[248320, 2048]` BF16.
@@ -450,6 +481,8 @@ struct BackboneWeights {
     gdn: [GdnWeights; Q4_GDN_LAYERS],
     /// QSA sparse attention weights (`10`).
     qsa: [QsaWeights; Q4_QSA_LAYERS],
+    /// Native 1-layer MTP speculative draft weights (populated when `ACTIVE_DRAFTS > 0`).
+    mtp: MtpWeights,
 }
 
 impl BackboneWeights {
@@ -465,6 +498,7 @@ impl BackboneWeights {
             layers: [LayerWeights::default(); Q4_LAYERS],
             gdn: [GdnWeights::default(); Q4_GDN_LAYERS],
             qsa: [QsaWeights::default(); Q4_QSA_LAYERS],
+            mtp: MtpWeights::default(),
         })
     }
 }
@@ -485,14 +519,16 @@ struct ExpertLoc {
     mat: [ExpertPartLoc; Q4_EXPERT_MATRICES],
 }
 
-/// Parameter pointer passed to `fill_expert_scales` callback during backbone load.
+/// Parameter pointer passed to `fill_expert_scales` during backbone load.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ScaleFillParam {
-    /// Pointer to boxed immutable list of `40 * 256 * 3` scale tensor descriptors.
+    /// Pointer to boxed immutable list of equal-sized tensor descriptors.
     tensors: *const Tensor,
-    /// Total tensor count (`40 * 256 * 3`).
+    /// Total tensor count.
     count: usize,
+    /// Byte length of each tensor descriptor.
+    elem_bytes: usize,
 }
 
 /// Parameter passed to `fill_inv_freq` callback during backbone load.
@@ -820,6 +856,43 @@ static mut EXPERT_SPAN_COUNTS: [c_int; Q4_LAYERS] = [Q4_EXPERT_MATRICES as c_int
 static mut EXPERT_LOCS: Option<Box<[ExpertLoc]>> = None;
 /// Immutable scale tensor descriptors read by `fill_expert_scales`.
 static mut SCALE_TENSORS: Option<Box<[Tensor]>> = None;
+/// Immutable MTP FP8 expert weight tensor descriptors (`256 * 3`).
+static mut MTP_WEIGHT_TENSORS: Option<Box<[Tensor]>> = None;
+/// Immutable MTP FP32 expert scale tensor descriptors (`256 * 3`).
+static mut MTP_SCALE_TENSORS: Option<Box<[Tensor]>> = None;
+/// Resident indirect `Q4ExpertAddr[256]` table for `mtp.layers.0`.
+static mut MTP_ADDR_BUF: Buf = Buf {
+    gpu: ptr::null_mut(),
+    obj: ptr::null_mut(),
+    ptr: ptr::null_mut(),
+    size: 0,
+    off: 0,
+    address: 0,
+    memory: ptr::null_mut(),
+    allocated: 0,
+};
+/// Scratch resident copy of MTP unfinished block-4 indexer key tail (`[4, 128]` BF16).
+static mut MTP_TMP_TK: Buf = Buf {
+    gpu: ptr::null_mut(),
+    obj: ptr::null_mut(),
+    ptr: ptr::null_mut(),
+    size: 0,
+    off: 0,
+    address: 0,
+    memory: ptr::null_mut(),
+    allocated: 0,
+};
+/// Scratch resident copy of MTP unfinished block-4 indexer group-start position (`int4`).
+static mut MTP_TMP_TP: Buf = Buf {
+    gpu: ptr::null_mut(),
+    obj: ptr::null_mut(),
+    ptr: ptr::null_mut(),
+    size: 0,
+    off: 0,
+    address: 0,
+    memory: ptr::null_mut(),
+    allocated: 0,
+};
 /// Heap-pinned resident GPU indirect `Q4ExpertAddr` tables (`40` layers × `256` experts).
 static mut LAYER_ADDR_BUFS: [Buf; Q4_LAYERS] = [Buf {
     gpu: ptr::null_mut(),
@@ -1020,16 +1093,16 @@ unsafe extern "C" fn fill_inv_freq(buf: *mut Buf, params: *const c_void) {
     }
 }
 
-/// Reads all `40 * 256 * 3` routed expert FP32 block scale tensors into one resident GPU buffer.
+/// Reads `count` equal-sized checkpoint tensors sequentially into one resident GPU buffer.
 unsafe extern "C" fn fill_expert_scales(buf: *mut Buf, params: *const c_void) {
-    // SAFETY: `buf` holds `count * Q4_EXPERT_SCALE_BYTES` bytes and `params` points to `ScaleFillParam`.
+    // SAFETY: `buf` holds `count * elem_bytes` bytes and `params` points to `ScaleFillParam`.
     unsafe {
         let p = &*params.cast::<ScaleFillParam>();
         let tensors = core::slice::from_raw_parts(p.tensors, p.count);
-        let dst = core::slice::from_raw_parts_mut((*buf).ptr, p.count * Q4_EXPERT_SCALE_BYTES);
+        let dst = core::slice::from_raw_parts_mut((*buf).ptr, p.count * p.elem_bytes);
         for (i, t) in tensors.iter().enumerate() {
-            let off = i * Q4_EXPERT_SCALE_BYTES;
-            t.read_exact(&mut dst[off..off + Q4_EXPERT_SCALE_BYTES]);
+            let off = i * p.elem_bytes;
+            t.read_exact(&mut dst[off..off + p.elem_bytes]);
         }
     }
 }
@@ -1160,7 +1233,11 @@ pub(super) unsafe fn init_model_metadata(
         } else {
             Q4_DEFAULT_CTX.min(cfg.max_position_embeddings)
         };
-        ACTIVE_DRAFTS = 0;
+        ACTIVE_DRAFTS = if opts.draft > 0 && cfg.mtp_layers >= 1 {
+            opts.draft.min(Q4_MAX_DRAFTS as c_int) as usize
+        } else {
+            0
+        };
 
         let account = (*work_slot).account;
         memory_slot_init(
@@ -1435,6 +1512,7 @@ pub(super) unsafe fn init_model_metadata(
         let scale_param = ScaleFillParam {
             tensors: scale_box.as_ptr(),
             count: scale_box.len(),
+            elem_bytes: Q4_EXPERT_SCALE_BYTES,
         };
         weight_group_add_generated(
             wg,
@@ -1444,6 +1522,176 @@ pub(super) unsafe fn init_model_metadata(
             (&raw const scale_param).cast::<c_void>(),
             size_of::<ScaleFillParam>(),
         );
+
+        let mut mtp_w_box: Option<Box<[Tensor]>> = None;
+        let mut mtp_s_box: Option<Box<[Tensor]>> = None;
+        if ACTIVE_DRAFTS > 0 {
+            let mw = &raw mut (*wb).mtp;
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).pre_fc_norm_emb,
+                "mtp.pre_fc_norm_embedding.weight",
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).pre_fc_norm_hid,
+                "mtp.pre_fc_norm_hidden.weight",
+            );
+            add_dense(wg, index, &raw mut (*mw).fc_emb, "mtp.fc_embedding.weight");
+            add_dense(wg, index, &raw mut (*mw).fc_hid, "mtp.fc_hidden.weight");
+            add_hc(
+                wg,
+                index,
+                &raw mut (*mw).final_mixer,
+                "mtp.hyper_connection_mixer",
+                false,
+            );
+            add_hc(
+                wg,
+                index,
+                &raw mut (*mw).attn_hc,
+                "mtp.layers.0.attn_hyper_connection",
+                true,
+            );
+            add_hc(
+                wg,
+                index,
+                &raw mut (*mw).mlp_hc,
+                "mtp.layers.0.mlp_hyper_connection",
+                true,
+            );
+            let ap = "mtp.layers.0.self_attn";
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).qsa.q_proj,
+                &format!("{ap}.q_proj.weight"),
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).qsa.k_proj,
+                &format!("{ap}.k_proj.weight"),
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).qsa.v_proj,
+                &format!("{ap}.v_proj.weight"),
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).qsa.o_proj,
+                &format!("{ap}.o_proj.weight"),
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).qsa.q_norm,
+                &format!("{ap}.q_norm.weight"),
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).qsa.k_norm,
+                &format!("{ap}.k_norm.weight"),
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).qsa.index_qk_proj,
+                &format!("{ap}.indexer.index_qk_proj.weight"),
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).qsa.index_q_norm,
+                &format!("{ap}.indexer.q_layernorm.weight"),
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).qsa.index_k_norm,
+                &format!("{ap}.indexer.k_layernorm.weight"),
+            );
+            let mp = "mtp.layers.0.mlp";
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).moe.gate,
+                &format!("{mp}.gate.weight"),
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).moe.sh_gate_proj,
+                &format!("{mp}.shared_expert.gate_proj.weight"),
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).moe.sh_up_proj,
+                &format!("{mp}.shared_expert.up_proj.weight"),
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).moe.sh_down_proj,
+                &format!("{mp}.shared_expert.down_proj.weight"),
+            );
+            add_dense(
+                wg,
+                index,
+                &raw mut (*mw).moe.sh_gate,
+                &format!("{mp}.shared_expert_gate.weight"),
+            );
+            let mut mw_list = Vec::with_capacity(Q4_EXPERTS * Q4_EXPERT_MATRICES);
+            let mut ms_list = Vec::with_capacity(Q4_EXPERTS * Q4_EXPERT_MATRICES);
+            for e in 0..Q4_EXPERTS {
+                let ep = format!("{mp}.experts.{e}");
+                let tg = index.get(format!("{ep}.gate_proj.weight").as_bytes());
+                let tu = index.get(format!("{ep}.up_proj.weight").as_bytes());
+                let td = index.get(format!("{ep}.down_proj.weight").as_bytes());
+                let sg = index.get(format!("{ep}.gate_proj.weight_scale_inv").as_bytes());
+                let su = index.get(format!("{ep}.up_proj.weight_scale_inv").as_bytes());
+                let sd = index.get(format!("{ep}.down_proj.weight_scale_inv").as_bytes());
+                mw_list.extend_from_slice(&[tg, tu, td]);
+                ms_list.extend_from_slice(&[sg, su, sd]);
+            }
+            let mwb = mw_list.into_boxed_slice();
+            let msb = ms_list.into_boxed_slice();
+            let mwp = ScaleFillParam {
+                tensors: mwb.as_ptr(),
+                count: mwb.len(),
+                elem_bytes: Q4_EXPERT_WEIGHT_BYTES,
+            };
+            let msp = ScaleFillParam {
+                tensors: msb.as_ptr(),
+                count: msb.len(),
+                elem_bytes: Q4_EXPERT_SCALE_BYTES,
+            };
+            weight_group_add_generated(
+                wg,
+                &raw mut (*mw).expert_weights,
+                mwb.len() * Q4_EXPERT_WEIGHT_BYTES,
+                fill_expert_scales,
+                (&raw const mwp).cast::<c_void>(),
+                size_of::<ScaleFillParam>(),
+            );
+            weight_group_add_generated(
+                wg,
+                &raw mut (*mw).expert_scales,
+                msb.len() * Q4_EXPERT_SCALE_BYTES,
+                fill_expert_scales,
+                (&raw const msp).cast::<c_void>(),
+                size_of::<ScaleFillParam>(),
+            );
+            mtp_w_box = Some(mwb);
+            mtp_s_box = Some(msb);
+        }
 
         let layout = ExpertLayout {
             layers: Q4_LAYERS as c_int,
@@ -1470,6 +1718,8 @@ pub(super) unsafe fn init_model_metadata(
 
         WEIGHTS = Some(weights_box);
         SCALE_TENSORS = Some(scale_box);
+        MTP_WEIGHT_TENSORS = mtp_w_box;
+        MTP_SCALE_TENSORS = mtp_s_box;
         EXPERT_SPANS = Some(spans);
         EXPERT_LOCS = Some(locs);
         TEXT_WEIGHTS_HANDLE = Some(owned_wg.into_handle());
@@ -1522,6 +1772,23 @@ pub(super) unsafe fn allocate_expert_tables() {
                 *buf = gpu_alloc(GPU, WORK_SLOT, bytes);
                 ptr::write_bytes((*buf).ptr, 0, bytes);
             }
+        }
+        if ACTIVE_DRAFTS > 0 {
+            if MTP_ADDR_BUF.obj.is_null() {
+                MTP_ADDR_BUF = gpu_alloc(GPU, WORK_SLOT, bytes);
+                ptr::write_bytes(MTP_ADDR_BUF.ptr, 0, bytes);
+            }
+            if MTP_TMP_TK.obj.is_null() {
+                MTP_TMP_TK = gpu_alloc(GPU, WORK_SLOT, IDX_TAIL_K_LAYER_BYTES);
+                ptr::write_bytes(MTP_TMP_TK.ptr, 0, IDX_TAIL_K_LAYER_BYTES);
+                gpu_set_resident(&raw const MTP_TMP_TK, 1);
+            }
+            if MTP_TMP_TP.obj.is_null() {
+                MTP_TMP_TP = gpu_alloc(GPU, WORK_SLOT, IDX_TAIL_POS_LAYER_BYTES);
+                ptr::write_bytes(MTP_TMP_TP.ptr, 0, IDX_TAIL_POS_LAYER_BYTES);
+                gpu_set_resident(&raw const MTP_TMP_TP, 1);
+            }
+            gpu_commit_residency(GPU);
         }
     }
 }
@@ -1611,6 +1878,30 @@ pub(super) unsafe fn refresh_after_load(all_resident_hint: bool) {
         }
         ALL_RESIDENT = all_ok;
 
+        if ACTIVE_DRAFTS > 0 && !MTP_ADDR_BUF.obj.is_null() {
+            let wb = static_ref(&raw const WEIGHTS)
+                .as_ref()
+                .expect("weights loaded");
+            let w_base = buf_addr(&wb.mtp.expert_weights);
+            let s_base = buf_addr(&wb.mtp.expert_scales);
+            let dst = core::slice::from_raw_parts_mut(
+                MTP_ADDR_BUF.ptr.cast::<Q4ExpertAddr>(),
+                Q4_EXPERTS,
+            );
+            for (e, slot) in dst.iter_mut().enumerate() {
+                let wb_e = w_base + ((e * Q4_EXPERT_MATRICES * Q4_EXPERT_WEIGHT_BYTES) as u64);
+                let sb_e = s_base + ((e * Q4_EXPERT_MATRICES * Q4_EXPERT_SCALE_BYTES) as u64);
+                *slot = Q4ExpertAddr {
+                    w_gate: wb_e,
+                    s_gate: sb_e,
+                    w_up: wb_e + (Q4_EXPERT_WEIGHT_BYTES as u64),
+                    s_up: sb_e + (Q4_EXPERT_SCALE_BYTES as u64),
+                    w_down: wb_e + ((2 * Q4_EXPERT_WEIGHT_BYTES) as u64),
+                    s_down: sb_e + ((2 * Q4_EXPERT_SCALE_BYTES) as u64),
+                };
+            }
+        }
+
         // Preload PLE shards via guard-pool-accounted `ClaimedHostBuf` only when
         // every routed expert is already resident. In streaming mode, leave the
         // entire remaining budget for `ExpertStore` and stream 2 KiB/token PLE
@@ -1682,7 +1973,7 @@ pub(super) fn estimate_work_bytes_pub(rows: usize) -> u64 {
     sum += round_gpu(Q4_MAX_VERIFY * size_of::<u64>()); // seq_ptrs2
     sum += round_gpu(r * Q4_HC_HIDDEN * f) * 2; // h, h_norm
     sum += round_gpu(r * Q4_HC_RANK * f); // hc_down
-    if r > Q4_MAX_BATCH_ROWS {
+    if r > Q4_MAX_VERIFY {
         sum += round_gpu(r * Q4_HC_HIDDEN * f); // hc_up
     }
     sum += round_gpu(r * Q4_HC * f); // hc_inj
@@ -1907,7 +2198,7 @@ unsafe fn ensure_work(rows: usize, logits_rows: usize) -> bool {
         if WORK.cap_rows >= need_rows
             && WORK.logits_rows >= need_logits
             && WORK.gdn_chunk_cap >= need_chunks
-            && (need_rows <= Q4_MAX_BATCH_ROWS || !WORK.hc_up.obj.is_null())
+            && (need_rows <= Q4_MAX_VERIFY || !WORK.hc_up.obj.is_null())
             && (need_rows < MOE_MM_MIN_ROWS || !WORK.pair_out.obj.is_null())
         {
             return true;
@@ -1930,7 +2221,7 @@ unsafe fn ensure_work(rows: usize, logits_rows: usize) -> bool {
         WORK.h = try_alloc_work(cap * Q4_HC_HIDDEN * f, &mut ok);
         WORK.h_norm = try_alloc_work(cap * Q4_HC_HIDDEN * f, &mut ok);
         WORK.hc_down = try_alloc_work(cap * Q4_HC_RANK * f, &mut ok);
-        if cap > Q4_MAX_BATCH_ROWS {
+        if cap > Q4_MAX_VERIFY {
             WORK.hc_up = try_alloc_work(cap * Q4_HC_HIDDEN * f, &mut ok);
         }
         WORK.hc_inj = try_alloc_work(cap * Q4_HC * f, &mut ok);
@@ -2200,29 +2491,34 @@ unsafe fn dispatch_linear(
             gpu_bind_buffer(c, 3, y, y_off);
             bind_val(c, 4, &p);
             gpu_run_kernel(c, gx, 1, 1, MV_THREADS, 1, 1);
-        } else if m <= Q4_MAX_BATCH_ROWS {
+        } else if m <= Q4_MAX_VERIFY || n < MM_TILE as usize {
             let split = choose_mv_split(n_u, k_u);
             let rows_per_tg = (8 / split) * 4;
             let gx = n_u.div_ceil(rows_per_tg);
-            let p = MvmParam {
-                mv: MvParam {
-                    n: n_u,
-                    k: k_u,
-                    group_rows: n_u,
-                    group_k: 0,
-                    round: r_u,
-                    split,
-                },
-                m: m_u,
-                lda: k_u,
-                ldy: n_u,
-            };
-            gpu_select_kernel(c, KERNELS.mvm_bf16);
-            gpu_bind_buffer(c, 0, w, 0);
-            gpu_bind_buffer(c, 2, x, x_off);
-            gpu_bind_buffer(c, 3, y, y_off);
-            bind_val(c, 4, &p);
-            gpu_run_kernel(c, gx, 1, 1, MV_THREADS, 1, 1);
+            let mut r0 = 0usize;
+            while r0 < m {
+                let chunk = (m - r0).min(Q4_MAX_BATCH_ROWS);
+                let p = MvmParam {
+                    mv: MvParam {
+                        n: n_u,
+                        k: k_u,
+                        group_rows: n_u,
+                        group_k: 0,
+                        round: r_u,
+                        split,
+                    },
+                    m: chunk as u32,
+                    lda: k_u,
+                    ldy: n_u,
+                };
+                gpu_select_kernel(c, KERNELS.mvm_bf16);
+                gpu_bind_buffer(c, 0, w, 0);
+                gpu_bind_buffer(c, 2, x, x_off + r0 * k * size_of::<f32>());
+                gpu_bind_buffer(c, 3, y, y_off + r0 * n * size_of::<f32>());
+                bind_val(c, 4, &p);
+                gpu_run_kernel(c, gx, 1, 1, MV_THREADS, 1, 1);
+                r0 += chunk;
+            }
         } else {
             let tiles_m = m_u.div_ceil(MM_TILE);
             let tiles_n = n_u.div_ceil(MM_TILE);
@@ -2244,7 +2540,7 @@ unsafe fn dispatch_linear(
     }
 }
 
-/// Encodes two BF16 projections sharing input `x` (fused via `mv_bf16_2`/`mvm_bf16_2` for `m <= 8`).
+/// Encodes two BF16 projections sharing input `x` (fused in chunks of `<= 8` for `m <= 16`).
 #[allow(clippy::too_many_arguments)]
 unsafe fn dispatch_linear_2(
     c: *mut GpuCommandBuffer,
@@ -2261,7 +2557,7 @@ unsafe fn dispatch_linear_2(
 ) {
     // SAFETY: Caller provides an open concurrent encoder and valid buffers.
     unsafe {
-        if m <= Q4_MAX_BATCH_ROWS {
+        if m <= Q4_MAX_VERIFY {
             let max_n = n0.max(n1) as u32;
             let k_u = k as u32;
             let split = choose_mv_split(max_n, k_u);
@@ -2285,26 +2581,31 @@ unsafe fn dispatch_linear_2(
                 round: u32::from(round),
                 split,
             };
-            if m == 1 {
-                gpu_select_kernel(c, KERNELS.mv_bf16_2);
-                bind_val(c, 4, &mv);
-            } else {
-                let p = MvmParam {
-                    mv,
-                    m: m as u32,
-                    lda: k_u,
-                    ldy: max_n,
-                };
-                gpu_select_kernel(c, KERNELS.mvm_bf16_2);
-                bind_val(c, 4, &p);
+            let mut r0 = 0usize;
+            while r0 < m {
+                let chunk = (m - r0).min(Q4_MAX_BATCH_ROWS);
+                if chunk == 1 {
+                    gpu_select_kernel(c, KERNELS.mv_bf16_2);
+                    bind_val(c, 4, &mv);
+                } else {
+                    let p = MvmParam {
+                        mv,
+                        m: chunk as u32,
+                        lda: k_u,
+                        ldy: max_n,
+                    };
+                    gpu_select_kernel(c, KERNELS.mvm_bf16_2);
+                    bind_val(c, 4, &p);
+                }
+                gpu_bind_buffer(c, 0, w0, 0);
+                gpu_bind_buffer(c, 2, x, r0 * k * size_of::<f32>());
+                gpu_bind_buffer(c, 3, y0, r0 * n0 * size_of::<f32>());
+                gpu_bind_buffer(c, 5, w1, 0);
+                gpu_bind_buffer(c, 7, y1, r0 * n1 * size_of::<f32>());
+                bind_val(c, 11, &descs);
+                gpu_run_kernel(c, gx, FUSED_TWO as u32, 1, MV_THREADS, 1, 1);
+                r0 += chunk;
             }
-            gpu_bind_buffer(c, 0, w0, 0);
-            gpu_bind_buffer(c, 2, x, 0);
-            gpu_bind_buffer(c, 3, y0, 0);
-            gpu_bind_buffer(c, 5, w1, 0);
-            gpu_bind_buffer(c, 7, y1, 0);
-            bind_val(c, 11, &descs);
-            gpu_run_kernel(c, gx, FUSED_TWO as u32, 1, MV_THREADS, 1, 1);
         } else {
             dispatch_linear(c, w0, x, 0, y0, 0, m, n0, k, round);
             dispatch_linear(c, w1, x, 0, y1, 0, m, n1, k, round);
@@ -2312,7 +2613,7 @@ unsafe fn dispatch_linear_2(
     }
 }
 
-/// Encodes three BF16 projections sharing input `x` (fused for `m <= 8`).
+/// Encodes three BF16 projections sharing input `x` (fused in chunks of `<= 8` for `m <= 16`).
 #[allow(clippy::too_many_arguments)]
 unsafe fn dispatch_linear_3(
     c: *mut GpuCommandBuffer,
@@ -2332,7 +2633,7 @@ unsafe fn dispatch_linear_3(
 ) {
     // SAFETY: Caller provides an open concurrent encoder and valid buffers.
     unsafe {
-        if m <= Q4_MAX_BATCH_ROWS {
+        if m <= Q4_MAX_VERIFY {
             let max_n = n0.max(n1).max(n2) as u32;
             let k_u = k as u32;
             let split = choose_mv_split(max_n, k_u);
@@ -2360,28 +2661,33 @@ unsafe fn dispatch_linear_3(
                 round: u32::from(round),
                 split,
             };
-            if m == 1 {
-                gpu_select_kernel(c, KERNELS.mv_bf16_3);
-                bind_val(c, 4, &mv);
-            } else {
-                let p = MvmParam {
-                    mv,
-                    m: m as u32,
-                    lda: k_u,
-                    ldy: max_n,
-                };
-                gpu_select_kernel(c, KERNELS.mvm_bf16_3);
-                bind_val(c, 4, &p);
+            let mut r0 = 0usize;
+            while r0 < m {
+                let chunk = (m - r0).min(Q4_MAX_BATCH_ROWS);
+                if chunk == 1 {
+                    gpu_select_kernel(c, KERNELS.mv_bf16_3);
+                    bind_val(c, 4, &mv);
+                } else {
+                    let p = MvmParam {
+                        mv,
+                        m: chunk as u32,
+                        lda: k_u,
+                        ldy: max_n,
+                    };
+                    gpu_select_kernel(c, KERNELS.mvm_bf16_3);
+                    bind_val(c, 4, &p);
+                }
+                gpu_bind_buffer(c, 0, w0, 0);
+                gpu_bind_buffer(c, 2, x, r0 * k * size_of::<f32>());
+                gpu_bind_buffer(c, 3, y0, r0 * n0 * size_of::<f32>());
+                gpu_bind_buffer(c, 5, w1, 0);
+                gpu_bind_buffer(c, 7, y1, r0 * n1 * size_of::<f32>());
+                gpu_bind_buffer(c, 8, w2, 0);
+                gpu_bind_buffer(c, 10, y2, r0 * n2 * size_of::<f32>());
+                bind_val(c, 11, &descs);
+                gpu_run_kernel(c, gx, FUSED_THREE as u32, 1, MV_THREADS, 1, 1);
+                r0 += chunk;
             }
-            gpu_bind_buffer(c, 0, w0, 0);
-            gpu_bind_buffer(c, 2, x, 0);
-            gpu_bind_buffer(c, 3, y0, 0);
-            gpu_bind_buffer(c, 5, w1, 0);
-            gpu_bind_buffer(c, 7, y1, 0);
-            gpu_bind_buffer(c, 8, w2, 0);
-            gpu_bind_buffer(c, 10, y2, 0);
-            bind_val(c, 11, &descs);
-            gpu_run_kernel(c, gx, FUSED_THREE as u32, 1, MV_THREADS, 1, 1);
         } else {
             dispatch_linear(c, w0, x, 0, y0, 0, m, n0, k, round);
             dispatch_linear(c, w1, x, 0, y1, 0, m, n1, k, round);
@@ -2495,7 +2801,7 @@ unsafe fn encode_hc_mix(
             dim: Q4_HIDDEN as u32,
             hc: Q4_HC as u32,
         };
-        if m <= Q4_MAX_BATCH_ROWS {
+        if m <= Q4_MAX_VERIFY {
             let c = enc.cmd_ptr();
             gpu_select_kernel(c, KERNELS.hc_up_mix_mv);
             gpu_bind_buffer(c, 0, &raw const hc.up, 0);
@@ -3139,87 +3445,58 @@ unsafe fn run_forward(
                     (&raw const WORK.gdn_b, 0usize)
                 };
 
+                // Dispatch matching single-matrix kernels across decode and verify so
+                // `split` reduction order is bit-exact and no empty fused threadgroups launch.
                 e.parallel(|scope| {
                     let c = scope.encoder_mut().raw_mut();
-                    if !save_verify_stash {
-                        dispatch_linear_3(
-                            c,
-                            &raw const WORK.mixed,
-                            &raw const gw.in_proj_qkv,
-                            &raw const WORK.qkv_raw,
-                            Q4_GDN_CONV_DIM,
-                            &raw const gw.in_proj_z,
-                            &raw const WORK.z_or_attn,
-                            Q4_GDN_V_DIM,
-                            &raw const gw.in_proj_a,
-                            &raw const WORK.gdn_a,
-                            Q4_GDN_VH,
-                            m,
-                            Q4_HIDDEN,
-                            true,
-                        );
-                        dispatch_linear(
-                            c,
-                            &raw const gw.in_proj_b,
-                            &raw const WORK.mixed,
-                            0,
-                            &raw const WORK.gdn_b,
-                            0,
-                            m,
-                            Q4_GDN_VH,
-                            Q4_HIDDEN,
-                            true,
-                        );
-                    } else {
-                        dispatch_linear(
-                            c,
-                            &raw const gw.in_proj_qkv,
-                            &raw const WORK.mixed,
-                            0,
-                            qkv_dst.0,
-                            qkv_dst.1,
-                            m,
-                            Q4_GDN_CONV_DIM,
-                            Q4_HIDDEN,
-                            true,
-                        );
-                        dispatch_linear(
-                            c,
-                            &raw const gw.in_proj_z,
-                            &raw const WORK.mixed,
-                            0,
-                            &raw const WORK.z_or_attn,
-                            0,
-                            m,
-                            Q4_GDN_V_DIM,
-                            Q4_HIDDEN,
-                            true,
-                        );
-                        dispatch_linear(
-                            c,
-                            &raw const gw.in_proj_a,
-                            &raw const WORK.mixed,
-                            0,
-                            a_dst.0,
-                            a_dst.1,
-                            m,
-                            Q4_GDN_VH,
-                            Q4_HIDDEN,
-                            true,
-                        );
-                        dispatch_linear(
-                            c,
-                            &raw const gw.in_proj_b,
-                            &raw const WORK.mixed,
-                            0,
-                            b_dst.0,
-                            b_dst.1,
-                            m,
-                            Q4_GDN_VH,
-                            Q4_HIDDEN,
-                            true,
-                        );
-                    }
+                    dispatch_linear(
+                        c,
+                        &raw const gw.in_proj_qkv,
+                        &raw const WORK.mixed,
+                        0,
+                        qkv_dst.0,
+                        qkv_dst.1,
+                        m,
+                        Q4_GDN_CONV_DIM,
+                        Q4_HIDDEN,
+                        true,
+                    );
+                    dispatch_linear(
+                        c,
+                        &raw const gw.in_proj_z,
+                        &raw const WORK.mixed,
+                        0,
+                        &raw const WORK.z_or_attn,
+                        0,
+                        m,
+                        Q4_GDN_V_DIM,
+                        Q4_HIDDEN,
+                        true,
+                    );
+                    dispatch_linear(
+                        c,
+                        &raw const gw.in_proj_a,
+                        &raw const WORK.mixed,
+                        0,
+                        a_dst.0,
+                        a_dst.1,
+                        m,
+                        Q4_GDN_VH,
+                        Q4_HIDDEN,
+                        true,
+                    );
+                    dispatch_linear(
+                        c,
+                        &raw const gw.in_proj_b,
+                        &raw const WORK.mixed,
+                        0,
+                        b_dst.0,
+                        b_dst.1,
+                        m,
+                        Q4_GDN_VH,
+                        Q4_HIDDEN,
+                        true,
+                    );
                 });
 
                 for i in 0..n_seq {
@@ -4253,7 +4530,7 @@ pub(super) unsafe extern "C" fn q4_prefill(
     _replay: c_int,
     capture_at: c_int,
     snap_out: *mut *mut ModelSnapshot,
-    snap_logits_out: *mut c_float,
+    all_logits_out: *mut c_float,
     wait: *const PassWait,
 ) -> *const c_float {
     if ms.is_null() || tokens.is_null() || n <= 0 || from < 0 || from >= n {
@@ -4298,6 +4575,10 @@ pub(super) unsafe extern "C" fn q4_prefill(
                 pass_wait(wait);
             }
             let mut limit = end_all - cursor;
+            if !all_logits_out.is_null() {
+                // Keep per-chunk full-vocab logits buffer bounded (<= 16 MiB).
+                limit = limit.min(Q4_MAX_VERIFY);
+            }
             let want_capture = capture_at >= cursor as c_int && (capture_at as usize) < end_all;
             if want_capture {
                 let cap_end = (capture_at as usize) + 1;
@@ -4311,7 +4592,9 @@ pub(super) unsafe extern "C" fn q4_prefill(
                 let chunk_end = cursor + step;
                 let is_last = chunk_end == end_all;
                 let is_cap = want_capture && chunk_end == (capture_at as usize) + 1;
-                let mode = if is_last || (is_cap && !snap_logits_out.is_null()) {
+                let mode = if !all_logits_out.is_null() {
+                    LOGITS_ALL
+                } else if is_last || is_cap {
                     LOGITS_LAST
                 } else {
                     LOGITS_NONE
@@ -4334,22 +4617,41 @@ pub(super) unsafe extern "C" fn q4_prefill(
                     mode,
                     false,
                 ) {
-                    if is_cap {
-                        let lg_ptr = if snap_logits_out.is_null() {
-                            ptr::null()
-                        } else {
-                            ptr::copy_nonoverlapping(
-                                WORK.logits.ptr.cast::<f32>(),
-                                snap_logits_out,
-                                Q4_VOCAB,
+                    if !all_logits_out.is_null() {
+                        ptr::copy_nonoverlapping(
+                            WORK.logits.ptr.cast::<f32>(),
+                            all_logits_out.add((cursor - (from as usize)) * Q4_VOCAB),
+                            step * Q4_VOCAB,
+                        );
+                    }
+                    if ACTIVE_DRAFTS > 0 && (*s).has_mtp != 0 {
+                        let mtp_end = chunk_end.min(end_all.saturating_sub(1));
+                        if mtp_end > cursor {
+                            let mtp_rows = mtp_end - cursor;
+                            if !state_prepare_mtp_kv_write(s, cursor as c_int, mtp_rows as c_int) {
+                                PREFILL_ROWS_NOW = 0;
+                                return ptr::null();
+                            }
+                            mtp_store_kv_from_work_h(
+                                s,
+                                &tok_slice[cursor + 1..mtp_end + 1],
+                                cursor as c_int,
                             );
-                            WORK.logits.ptr.cast::<f32>().cast_const()
-                        };
-                        if !snap_out.is_null() {
-                            *snap_out =
-                                take_snapshot(&raw mut STATE_SLOT, s, chunk_end as c_int, lg_ptr)
-                                    .cast::<ModelSnapshot>();
                         }
+                    }
+                    if is_cap && !snap_out.is_null() {
+                        let lg_off = if mode == LOGITS_ALL {
+                            (step - 1) * Q4_VOCAB
+                        } else {
+                            0
+                        };
+                        *snap_out = take_snapshot(
+                            &raw mut STATE_SLOT,
+                            s,
+                            chunk_end as c_int,
+                            WORK.logits.ptr.cast::<f32>().add(lg_off).cast_const(),
+                        )
+                        .cast::<ModelSnapshot>();
                     }
                     cursor = chunk_end;
                     chunks_run += 1;
@@ -4377,7 +4679,11 @@ pub(super) unsafe extern "C" fn q4_prefill(
             prune_applied: 0,
             prefix_tokens: from,
         };
-        WORK.logits.ptr.cast::<c_float>().cast_const()
+        if !all_logits_out.is_null() {
+            all_logits_out.add((total_rows - 1) * Q4_VOCAB).cast_const()
+        } else {
+            WORK.logits.ptr.cast::<c_float>().cast_const()
+        }
     }
 }
 
@@ -4417,6 +4723,29 @@ pub(super) unsafe extern "C" fn q4_decode_rows(
             if !state_prepare_kv_write(states[i], positions[i], 1) {
                 return ptr::null();
             }
+            if ACTIVE_DRAFTS > 0
+                && (*states[i]).has_mtp != 0
+                && positions[i] >= 1
+                && !state_prepare_mtp_kv_write(states[i], positions[i] - 1, 1)
+            {
+                return ptr::null();
+            }
+        }
+        if ACTIVE_DRAFTS > 0 {
+            if !ensure_work(m_u, m_u) {
+                return ptr::null();
+            }
+            model_sync();
+            for i in 0..m_u {
+                if (*states[i]).has_mtp != 0 && positions[i] >= 1 {
+                    ptr::copy_nonoverlapping(
+                        (*states[i]).last_hidden.ptr,
+                        WORK.h.ptr,
+                        LAST_HIDDEN_BYTES,
+                    );
+                    mtp_store_kv_from_work_h(states[i], &tokens[i..i + 1], positions[i] - 1);
+                }
+            }
         }
         if !EXPERT_STORE_RAW.is_null() {
             expert_store_set_pass_rows(EXPERT_STORE_RAW, m);
@@ -4439,6 +4768,17 @@ pub(super) unsafe extern "C" fn q4_decode_rows(
         let dg = (gpu_times(GPU).busy_seconds - g0).max(0.0);
         if !ok {
             return ptr::null();
+        }
+        if ACTIVE_DRAFTS > 0 {
+            for (i, &st) in states.iter().enumerate().take(m_u) {
+                if (*st).has_mtp != 0 {
+                    ptr::copy_nonoverlapping(
+                        WORK.h.ptr.add(i * LAST_HIDDEN_BYTES),
+                        (*st).last_hidden.ptr,
+                        LAST_HIDDEN_BYTES,
+                    );
+                }
+            }
         }
         DECODE_ROWS += m_u as u64;
         DECODE_SECONDS += dt;
@@ -4691,7 +5031,19 @@ pub(super) unsafe extern "C" fn q4_accept(
         gpu_wait_until_finished(GPU, seq);
         LAST_COMMITTED = 0;
 
-        if (*s).has_mtp != 0 && !(*s).last_hidden.obj.is_null() {
+        if ACTIVE_DRAFTS > 0 && (*s).has_mtp != 0 && !(*s).last_hidden.obj.is_null() {
+            if pos >= 1 && state_prepare_mtp_kv_write(s, pos - 1, accepted) {
+                // Pair row 0 with prior `last_hidden` (`pos - 1`), rows `1..n_u` with `verify_hidden[0..n_u-1]`.
+                ptr::copy_nonoverlapping((*s).last_hidden.ptr, WORK.h.ptr, LAST_HIDDEN_BYTES);
+                if n_u > 1 {
+                    ptr::copy_nonoverlapping(
+                        WORK.verify_hidden.ptr,
+                        WORK.h.ptr.add(LAST_HIDDEN_BYTES),
+                        (n_u - 1) * LAST_HIDDEN_BYTES,
+                    );
+                }
+                mtp_store_kv_from_work_h(s, tokens, pos - 1);
+            }
             ptr::copy_nonoverlapping(
                 WORK.verify_hidden.ptr.add((n_u - 1) * LAST_HIDDEN_BYTES),
                 (*s).last_hidden.ptr,
@@ -4709,16 +5061,599 @@ pub(super) unsafe extern "C" fn q4_accept(
     }
 }
 
-/// Placeholder draft proposer until the native 1-layer MTP head is loaded.
+/// Encodes MTP input fusion: `WORK.h[0..m] <- fc_emb(norm(embed(next_tok))) + fc_hid(norm(WORK.h[0..m]))`.
+unsafe fn encode_mtp_input_fuse(
+    enc: &mut ConcurrentCommandEncoder<MetalConcurrentBackend>,
+    wb: &BackboneWeights,
+    m: usize,
+    eps: f32,
+) {
+    // SAFETY: `WORK` buffers hold at least `m` rows; `WORK.ids[0..m]` holds `next_tok`.
+    unsafe {
+        let mw = &wb.mtp;
+        enc.parallel(|scope| {
+            let c = scope.encoder_mut().raw_mut();
+            let ep = Q4EmbedParam {
+                rows: m as u32,
+                dim: Q4_HIDDEN as u32,
+                hc: 1,
+            };
+            gpu_select_kernel(c, KERNELS.embed_repeat);
+            gpu_bind_buffer(c, 0, &raw const wb.embed_tokens, 0);
+            gpu_bind_buffer(c, 1, &raw const WORK.ids, 0);
+            gpu_bind_buffer(c, 2, &raw const WORK.ple_v, 0);
+            bind_val(c, 3, &ep);
+            gpu_run_kernel(
+                c,
+                (Q4_HIDDEN as u32).div_ceil(ELEM_THREADS),
+                m as u32,
+                1,
+                ELEM_THREADS,
+                1,
+                1,
+            );
+            dispatch_rmsnorm(
+                c,
+                &raw const WORK.h,
+                &raw const mw.pre_fc_norm_hid,
+                &raw const WORK.h_norm,
+                m,
+                Q4_HC,
+                Q4_HIDDEN,
+                eps,
+            );
+        });
+        dispatch_rmsnorm(
+            enc.cmd_ptr(),
+            &raw const WORK.ple_v,
+            &raw const mw.pre_fc_norm_emb,
+            &raw const WORK.ple_v,
+            m,
+            1,
+            Q4_HIDDEN,
+            eps,
+        );
+        enc.parallel(|scope| {
+            let c = scope.encoder_mut().raw_mut();
+            dispatch_linear(
+                c,
+                &raw const mw.fc_emb,
+                &raw const WORK.ple_v,
+                0,
+                &raw const WORK.ple_emb,
+                0,
+                m,
+                Q4_HIDDEN,
+                Q4_HIDDEN,
+                true,
+            );
+            dispatch_linear(
+                c,
+                &raw const mw.fc_hid,
+                &raw const WORK.h_norm,
+                0,
+                &raw const WORK.ple_a,
+                0,
+                m * Q4_HC,
+                Q4_HIDDEN,
+                Q4_HIDDEN,
+                true,
+            );
+        });
+        let cp = Q4MtpCombineParam {
+            rows: m as u32,
+            dim: Q4_HIDDEN as u32,
+            hc: Q4_HC as u32,
+        };
+        let c = enc.cmd_ptr();
+        gpu_select_kernel(c, KERNELS.mtp_combine);
+        gpu_bind_buffer(c, 0, &raw const WORK.ple_emb, 0);
+        gpu_bind_buffer(c, 1, &raw const WORK.ple_a, 0);
+        gpu_bind_buffer(c, 2, &raw const WORK.h, 0);
+        bind_val(c, 3, &cp);
+        gpu_run_kernel(
+            c,
+            (Q4_HIDDEN as u32).div_ceil(ELEM_THREADS),
+            m as u32,
+            1,
+            ELEM_THREADS,
+            1,
+            1,
+        );
+    }
+}
+
+/// Populates `s.mtp_kv` and `s.mtp_tail_*` for `start_pos..start_pos + next_tokens.len()`
+/// using pre-final-mixer 4-stream hidden states currently stored in `WORK.h`.
+unsafe fn mtp_store_kv_from_work_h(s: *mut Qwen4State, next_tokens: &[c_int], start_pos: c_int) {
+    let m = next_tokens.len();
+    if m == 0 {
+        return;
+    }
+    // SAFETY: Caller synced GPU and prepared `s.mtp_kv` for `[start_pos, start_pos + m)`.
+    unsafe {
+        let cfg = static_ref(&raw const CONFIG)
+            .as_ref()
+            .expect("config loaded");
+        let wb = static_ref(&raw const WEIGHTS)
+            .as_ref()
+            .expect("weights loaded");
+        let eps = cfg.rms_norm_eps;
+        let mw = &wb.mtp;
+        let delta = (*s).mrope_delta;
+
+        ptr::copy_nonoverlapping(next_tokens.as_ptr(), WORK.ids.ptr.cast::<c_int>(), m);
+        let pos_dst = core::slice::from_raw_parts_mut(WORK.positions.ptr.cast::<c_int>(), m);
+        let mp_dst =
+            core::slice::from_raw_parts_mut(WORK.mrope_pos.ptr.cast::<i32>(), m * MROPE_STRIDE);
+        for (i, pos_slot) in pos_dst.iter_mut().enumerate() {
+            let p = start_pos + (i as c_int);
+            let rp = p + delta;
+            *pos_slot = p;
+            mp_dst[i * MROPE_STRIDE] = rp;
+            mp_dst[i * MROPE_STRIDE + 1] = rp;
+            mp_dst[i * MROPE_STRIDE + 2] = rp;
+            mp_dst[i * MROPE_STRIDE + 3] = 0;
+        }
+
+        let mut enc = MetalConcurrentBackend::begin(GPU);
+        encode_mtp_input_fuse(&mut enc, wb, m, eps);
+        encode_hc_mix(&mut enc, &mw.attn_hc, m, eps, false);
+        enc.parallel(|scope| {
+            let c = scope.encoder_mut().raw_mut();
+            dispatch_linear_3(
+                c,
+                &raw const WORK.mixed,
+                &raw const mw.qsa.k_proj,
+                &raw const WORK.k_raw,
+                Q4_ATTN_KV_DIM,
+                &raw const mw.qsa.v_proj,
+                &raw const WORK.v_raw,
+                Q4_ATTN_KV_DIM,
+                &raw const mw.qsa.index_qk_proj,
+                &raw const WORK.iqk_raw,
+                Q4_IDX_QK_DIM,
+                m,
+                Q4_HIDDEN,
+                true,
+            );
+        });
+
+        let pt_addr = buf_addr(&(*s).mtp_kv.gpu_addrs);
+        let tk_addr = buf_addr(&(*s).mtp_tail_k);
+        let tp_addr = buf_addr(&(*s).mtp_tail_pos);
+        let sp = Q4QsaStoreParam {
+            rows: m as u32,
+            is_batch: 0,
+            eps,
+            write_kv: 1,
+        };
+        let ip = Q4IdxPrepParam {
+            rows: m as u32,
+            is_batch: 0,
+            eps,
+            write_tail: 1,
+        };
+        enc.parallel(|scope| {
+            let c = scope.encoder_mut().raw_mut();
+            gpu_select_kernel(c, KERNELS.qsa_qk_store);
+            gpu_bind_buffer(c, 0, &raw const WORK.qkv_raw, 0);
+            gpu_bind_buffer(c, 1, &raw const WORK.k_raw, 0);
+            gpu_bind_buffer(c, 2, &raw const WORK.v_raw, 0);
+            gpu_bind_buffer(c, 3, &raw const mw.qsa.q_norm, 0);
+            gpu_bind_buffer(c, 4, &raw const mw.qsa.k_norm, 0);
+            gpu_bind_buffer(c, 5, &raw const wb.inv_freq, 0);
+            gpu_bind_buffer(c, 6, &raw const WORK.mrope_pos, 0);
+            gpu_bind_buffer(c, 7, &raw const WORK.positions, 0);
+            bind_val(c, 8, &pt_addr);
+            gpu_bind_buffer(c, 9, &raw const WORK.q_bf, 0);
+            gpu_bind_buffer(c, 10, &raw const WORK.g_bf, 0);
+            bind_val(c, 11, &sp);
+            gpu_run_kernel(
+                c,
+                (Q4_ATTN_QH + Q4_ATTN_KVH) as u32,
+                m as u32,
+                1,
+                Q4_ATTN_HD as u32,
+                1,
+                1,
+            );
+
+            gpu_select_kernel(c, KERNELS.idx_k_compress);
+            gpu_bind_buffer(c, 0, &raw const WORK.iqk_raw, 0);
+            gpu_bind_buffer(c, 1, &raw const mw.qsa.index_k_norm, 0);
+            gpu_bind_buffer(c, 2, &raw const wb.inv_freq, 0);
+            gpu_bind_buffer(c, 3, &raw const WORK.mrope_pos, 0);
+            gpu_bind_buffer(c, 4, &raw const WORK.positions, 0);
+            bind_val(c, 5, &pt_addr);
+            bind_val(c, 6, &tk_addr);
+            bind_val(c, 7, &tp_addr);
+            bind_val(c, 8, &ip);
+            gpu_run_kernel(c, 1, 1, 1, IDX_THREADS, 1, 1);
+        });
+        let seq = commit_enc(enc);
+        gpu_wait_until_finished(GPU, seq);
+        LAST_COMMITTED = 0;
+    }
+}
+
+/// Proposes `n` greedy draft tokens after `token` at `pos` using the native 1-layer MTP head.
 pub(super) unsafe extern "C" fn q4_propose_drafts(
-    _ms: *mut ModelState,
-    _token: c_int,
-    _pos: c_int,
-    _out: *mut c_int,
-    _n: c_int,
+    ms: *mut ModelState,
+    token: c_int,
+    pos: c_int,
+    out: *mut c_int,
+    n: c_int,
     _sampler: *mut Sampler,
 ) -> *const c_double {
-    ptr::null()
+    // SAFETY: Caller passes live state at `pos >= 1` and writable `out[..n]`.
+    unsafe {
+        if ACTIVE_DRAFTS == 0 || ms.is_null() || out.is_null() || n < 1 || pos < 1 {
+            return ptr::null();
+        }
+        let s = ms.cast::<Qwen4State>();
+        if (*s).has_mtp == 0 {
+            return ptr::null();
+        }
+        let n_u = (n as usize).min(ACTIVE_DRAFTS);
+        if !ensure_work(1, 1) {
+            return ptr::null();
+        }
+        model_sync();
+        if !state_prepare_mtp_kv_write(s, pos - 1, n_u as c_int) {
+            return ptr::null();
+        }
+
+        let cfg = static_ref(&raw const CONFIG)
+            .as_ref()
+            .expect("config loaded");
+        let wb = static_ref(&raw const WEIGHTS)
+            .as_ref()
+            .expect("weights loaded");
+        let mw = &wb.mtp;
+        let eps = cfg.rms_norm_eps;
+        let delta = (*s).mrope_delta;
+
+        let max_kv_pos = (pos - 1 + (n_u as c_int) - 1).max(0) as usize;
+        let max_g_need = (max_kv_pos + 1) / Q4_IDX_GROUP;
+        if max_g_need > Q4_IDX_BUDGET_GROUPS && !ensure_idx_scores(max_g_need) {
+            return ptr::null();
+        }
+
+        // Copy `last_hidden` and unfinished indexer tails into scratch so `s.mtp_tail_*` stays clean.
+        ptr::copy_nonoverlapping((*s).last_hidden.ptr, WORK.h.ptr, LAST_HIDDEN_BYTES);
+        ptr::copy_nonoverlapping((*s).mtp_tail_k.ptr, MTP_TMP_TK.ptr, IDX_TAIL_K_LAYER_BYTES);
+        ptr::copy_nonoverlapping(
+            (*s).mtp_tail_pos.ptr,
+            MTP_TMP_TP.ptr,
+            IDX_TAIL_POS_LAYER_BYTES,
+        );
+
+        let pt_addr = buf_addr(&(*s).mtp_kv.gpu_addrs);
+        let tk_addr = buf_addr(static_ref(&raw const MTP_TMP_TK));
+        let tp_addr = buf_addr(static_ref(&raw const MTP_TMP_TP));
+        let mut cur_tok = token;
+
+        for step in 0..n_u {
+            let kv_pos = pos - 1 + (step as c_int);
+            let rp = kv_pos + delta;
+            let ngroups = ((kv_pos.max(0) as usize) + 1) / Q4_IDX_GROUP;
+            let use_sparse = ngroups > Q4_IDX_BUDGET_GROUPS;
+
+            *WORK.ids.ptr.cast::<c_int>() = cur_tok;
+            *WORK.positions.ptr.cast::<c_int>() = kv_pos;
+            let mp =
+                core::slice::from_raw_parts_mut(WORK.mrope_pos.ptr.cast::<i32>(), MROPE_STRIDE);
+            mp[0] = rp;
+            mp[1] = rp;
+            mp[2] = rp;
+            mp[3] = 0;
+
+            let mut enc = MetalConcurrentBackend::begin(GPU);
+            encode_mtp_input_fuse(&mut enc, wb, 1, eps);
+            encode_hc_mix(&mut enc, &mw.attn_hc, 1, eps, true);
+
+            enc.parallel(|scope| {
+                let c = scope.encoder_mut().raw_mut();
+                dispatch_linear_3(
+                    c,
+                    &raw const WORK.mixed,
+                    &raw const mw.qsa.q_proj,
+                    &raw const WORK.qkv_raw,
+                    Q4_ATTN_QG_DIM,
+                    &raw const mw.qsa.k_proj,
+                    &raw const WORK.k_raw,
+                    Q4_ATTN_KV_DIM,
+                    &raw const mw.qsa.v_proj,
+                    &raw const WORK.v_raw,
+                    Q4_ATTN_KV_DIM,
+                    1,
+                    Q4_HIDDEN,
+                    true,
+                );
+                dispatch_linear(
+                    c,
+                    &raw const mw.qsa.index_qk_proj,
+                    &raw const WORK.mixed,
+                    0,
+                    &raw const WORK.iqk_raw,
+                    0,
+                    1,
+                    Q4_IDX_QK_DIM,
+                    Q4_HIDDEN,
+                    true,
+                );
+            });
+
+            let sp = Q4QsaStoreParam {
+                rows: 1,
+                is_batch: 0,
+                eps,
+                write_kv: 1,
+            };
+            let ip = Q4IdxPrepParam {
+                rows: 1,
+                is_batch: 0,
+                eps,
+                write_tail: 1,
+            };
+            enc.parallel(|scope| {
+                let c = scope.encoder_mut().raw_mut();
+                gpu_select_kernel(c, KERNELS.qsa_qk_store);
+                gpu_bind_buffer(c, 0, &raw const WORK.qkv_raw, 0);
+                gpu_bind_buffer(c, 1, &raw const WORK.k_raw, 0);
+                gpu_bind_buffer(c, 2, &raw const WORK.v_raw, 0);
+                gpu_bind_buffer(c, 3, &raw const mw.qsa.q_norm, 0);
+                gpu_bind_buffer(c, 4, &raw const mw.qsa.k_norm, 0);
+                gpu_bind_buffer(c, 5, &raw const wb.inv_freq, 0);
+                gpu_bind_buffer(c, 6, &raw const WORK.mrope_pos, 0);
+                gpu_bind_buffer(c, 7, &raw const WORK.positions, 0);
+                bind_val(c, 8, &pt_addr);
+                gpu_bind_buffer(c, 9, &raw const WORK.q_bf, 0);
+                gpu_bind_buffer(c, 10, &raw const WORK.g_bf, 0);
+                bind_val(c, 11, &sp);
+                gpu_run_kernel(
+                    c,
+                    (Q4_ATTN_QH + Q4_ATTN_KVH) as u32,
+                    1,
+                    1,
+                    Q4_ATTN_HD as u32,
+                    1,
+                    1,
+                );
+
+                if use_sparse {
+                    gpu_select_kernel(c, KERNELS.idx_q_prep);
+                    gpu_bind_buffer(c, 0, &raw const WORK.iqk_raw, 0);
+                    gpu_bind_buffer(c, 1, &raw const mw.qsa.index_q_norm, 0);
+                    gpu_bind_buffer(c, 2, &raw const wb.inv_freq, 0);
+                    gpu_bind_buffer(c, 3, &raw const WORK.mrope_pos, 0);
+                    gpu_bind_buffer(c, 4, &raw const WORK.iq_bf, 0);
+                    bind_val(c, 5, &ip);
+                    gpu_run_kernel(c, Q4_IDX_QH as u32, 1, 1, IDX_THREADS, 1, 1);
+                }
+
+                gpu_select_kernel(c, KERNELS.idx_k_compress);
+                gpu_bind_buffer(c, 0, &raw const WORK.iqk_raw, 0);
+                gpu_bind_buffer(c, 1, &raw const mw.qsa.index_k_norm, 0);
+                gpu_bind_buffer(c, 2, &raw const wb.inv_freq, 0);
+                gpu_bind_buffer(c, 3, &raw const WORK.mrope_pos, 0);
+                gpu_bind_buffer(c, 4, &raw const WORK.positions, 0);
+                bind_val(c, 5, &pt_addr);
+                bind_val(c, 6, &tk_addr);
+                bind_val(c, 7, &tp_addr);
+                bind_val(c, 8, &ip);
+                gpu_run_kernel(c, 1, 1, 1, IDX_THREADS, 1, 1);
+            });
+
+            if use_sparse {
+                let scp = Q4IdxScoreParam {
+                    rows: 1,
+                    max_groups: ngroups as u32,
+                    is_batch: 0,
+                };
+                let c = enc.cmd_ptr();
+                gpu_select_kernel(c, KERNELS.idx_score);
+                gpu_bind_buffer(c, 0, &raw const WORK.iq_bf, 0);
+                gpu_bind_buffer(c, 1, &raw const WORK.positions, 0);
+                bind_val(c, 2, &pt_addr);
+                gpu_bind_buffer(c, 3, &raw const WORK.idx_scores, 0);
+                bind_val(c, 4, &scp);
+                gpu_run_kernel(
+                    c,
+                    ngroups.div_ceil(IDX_SCORE_GROUPS_PER_TG) as u32,
+                    1,
+                    1,
+                    ELEM_THREADS,
+                    1,
+                    1,
+                );
+
+                let tkp = Q4IdxTopkParam {
+                    rows: 1,
+                    score_stride: ngroups as u32,
+                    is_batch: 0,
+                };
+                let c = enc.cmd_ptr();
+                gpu_select_kernel(c, KERNELS.idx_topk_512);
+                gpu_bind_buffer(c, 0, &raw const WORK.idx_scores, 0);
+                gpu_bind_buffer(c, 1, &raw const WORK.positions, 0);
+                gpu_bind_buffer(c, 2, &raw const WORK.idx_sel, 0);
+                bind_val(c, 3, &tkp);
+                gpu_run_kernel(c, 1, 1, 1, ELEM_THREADS, 1, 1);
+            }
+
+            let eff_kv = if use_sparse {
+                Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP + 3
+            } else {
+                (kv_pos.max(0) as usize) + 1
+            };
+            let nparts = choose_attn_parts(eff_kv, 1);
+            let adp = Q4AttendDecodeParam {
+                rows: 1,
+                nparts,
+                is_batch: 0,
+                has_sel: u32::from(use_sparse),
+            };
+            let c = enc.cmd_ptr();
+            gpu_select_kernel(c, KERNELS.qsa_attend_part);
+            gpu_bind_buffer(c, 0, &raw const WORK.q_bf, 0);
+            gpu_bind_buffer(c, 1, &raw const WORK.positions, 0);
+            bind_val(c, 2, &pt_addr);
+            gpu_bind_buffer(c, 3, &raw const WORK.idx_sel, 0);
+            gpu_bind_buffer(c, 4, &raw const WORK.attn_part_o, 0);
+            gpu_bind_buffer(c, 5, &raw const WORK.attn_part_ml, 0);
+            bind_val(c, 6, &adp);
+            gpu_run_kernel(
+                c,
+                nparts * (Q4_ATTN_KVH as u32),
+                1,
+                1,
+                Q4_ATTN_HD as u32,
+                1,
+                1,
+            );
+
+            let c = enc.cmd_ptr();
+            gpu_select_kernel(c, KERNELS.qsa_attend_combine);
+            gpu_bind_buffer(c, 0, &raw const WORK.attn_part_o, 0);
+            gpu_bind_buffer(c, 1, &raw const WORK.attn_part_ml, 0);
+            gpu_bind_buffer(c, 2, &raw const WORK.g_bf, 0);
+            gpu_bind_buffer(c, 3, &raw const WORK.z_or_attn, 0);
+            bind_val(c, 4, &adp);
+            gpu_run_kernel(c, Q4_ATTN_QH as u32, 1, 1, Q4_ATTN_HD as u32, 1, 1);
+
+            dispatch_linear(
+                enc.cmd_ptr(),
+                &raw const mw.qsa.o_proj,
+                &raw const WORK.z_or_attn,
+                0,
+                &raw const WORK.block_out,
+                0,
+                1,
+                Q4_HIDDEN,
+                Q4_ATTN_Q_DIM,
+                true,
+            );
+            encode_hc_inject(&mut enc, 1);
+
+            encode_hc_mix(&mut enc, &mw.mlp_hc, 1, eps, true);
+            let rp_p = Q4RouteParam { rows: 1 };
+            enc.parallel(|scope| {
+                let c = scope.encoder_mut().raw_mut();
+                dispatch_linear_3(
+                    c,
+                    &raw const WORK.mixed,
+                    &raw const mw.moe.gate,
+                    &raw const WORK.route_logits,
+                    Q4_EXPERTS,
+                    &raw const mw.moe.sh_gate_proj,
+                    &raw const WORK.sh_g,
+                    Q4_SHARED_INTER,
+                    &raw const mw.moe.sh_up_proj,
+                    &raw const WORK.sh_u,
+                    Q4_SHARED_INTER,
+                    1,
+                    Q4_HIDDEN,
+                    true,
+                );
+                gpu_select_kernel(c, KERNELS.shared_gate_dot);
+                gpu_bind_buffer(c, 0, &raw const mw.moe.sh_gate, 0);
+                gpu_bind_buffer(c, 1, &raw const WORK.mixed, 0);
+                gpu_bind_buffer(c, 2, &raw const WORK.sh_gate, 0);
+                bind_val(c, 3, &rp_p);
+                gpu_run_kernel(c, 1, 1, 1, ELEM_THREADS, 1, 1);
+            });
+
+            let sw_count = Q4_SHARED_INTER as u32;
+            enc.parallel(|scope| {
+                let c = scope.encoder_mut().raw_mut();
+                gpu_select_kernel(c, KERNELS.route_topk);
+                gpu_bind_buffer(c, 0, &raw const WORK.route_logits, 0);
+                gpu_bind_buffer(c, 1, &raw const WORK.route_ids, 0);
+                gpu_bind_buffer(c, 2, &raw const WORK.route_wts, 0);
+                bind_val(c, 3, &rp_p);
+                gpu_run_kernel(c, 1, 1, 1, Q4_EXPERTS as u32, 1, 1);
+
+                gpu_select_kernel(c, KERNELS.swiglu_bf);
+                gpu_bind_buffer(c, 0, &raw const WORK.sh_g, 0);
+                gpu_bind_buffer(c, 1, &raw const WORK.sh_u, 0);
+                gpu_bind_buffer(c, 2, &raw const WORK.sh_g, 0);
+                bind_val(c, 3, &sw_count);
+                gpu_run_kernel(c, sw_count.div_ceil(ELEM_THREADS), 1, 1, ELEM_THREADS, 1, 1);
+            });
+
+            let mvp = Q4MoeMvParam {
+                rows: 1,
+                has_shared: 1,
+                has_inject: 1,
+            };
+            enc.parallel(|scope| {
+                let c = scope.encoder_mut().raw_mut();
+                dispatch_linear(
+                    c,
+                    &raw const mw.moe.sh_down_proj,
+                    &raw const WORK.sh_g,
+                    0,
+                    &raw const WORK.sh_out,
+                    0,
+                    1,
+                    Q4_HIDDEN,
+                    Q4_SHARED_INTER,
+                    true,
+                );
+                gpu_select_kernel(c, KERNELS.moe_fp8_up_swiglu_mv);
+                gpu_bind_buffer(c, 0, &raw const MTP_ADDR_BUF, 0);
+                gpu_bind_buffer(c, 1, &raw const WORK.mixed, 0);
+                gpu_bind_buffer(c, 2, &raw const WORK.route_ids, 0);
+                gpu_bind_buffer(c, 3, &raw const WORK.moe_inter, 0);
+                bind_val(c, 4, &mvp);
+                gpu_run_kernel(
+                    c,
+                    (Q4_MOE_INTER / 32) as u32,
+                    Q4_TOPK as u32,
+                    1,
+                    ELEM_THREADS,
+                    1,
+                    1,
+                );
+            });
+            let c = enc.cmd_ptr();
+            gpu_select_kernel(c, KERNELS.moe_fp8_down_reduce_mv);
+            gpu_bind_buffer(c, 0, &raw const MTP_ADDR_BUF, 0);
+            gpu_bind_buffer(c, 1, &raw const WORK.moe_inter, 0);
+            gpu_bind_buffer(c, 2, &raw const WORK.route_ids, 0);
+            gpu_bind_buffer(c, 3, &raw const WORK.route_wts, 0);
+            gpu_bind_buffer(c, 4, &raw const WORK.sh_out, 0);
+            gpu_bind_buffer(c, 5, &raw const WORK.sh_gate, 0);
+            gpu_bind_buffer(c, 6, &raw const WORK.hc_inj, 0);
+            gpu_bind_buffer(c, 7, &raw const WORK.h, 0);
+            bind_val(c, 8, &mvp);
+            gpu_run_kernel(c, (Q4_HIDDEN / 16) as u32, 1, 1, MM_THREADS, 1, 1);
+
+            encode_hc_mix(&mut enc, &mw.final_mixer, 1, eps, false);
+            dispatch_linear(
+                enc.cmd_ptr(),
+                &raw const wb.lm_head,
+                &raw const WORK.mixed,
+                0,
+                &raw const WORK.logits,
+                0,
+                1,
+                Q4_VOCAB,
+                Q4_HIDDEN,
+                false,
+            );
+
+            let seq = commit_enc(enc);
+            gpu_wait_until_finished(GPU, seq);
+            LAST_COMMITTED = 0;
+
+            cur_tok = sample_greedy(WORK.logits.ptr.cast::<f32>(), Q4_VOCAB as c_int);
+            *out.add(step) = cur_tok;
+        }
+        ptr::null()
+    }
 }
 
 /// Runs periodic idle cache maintenance and returns resident expert slot count.
