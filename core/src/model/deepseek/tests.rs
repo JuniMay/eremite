@@ -2449,3 +2449,23 @@ fn ops_metadata_chat_and_traits() {
         ds_chat(ptr::null_mut(), 0, c"x".as_ptr(), 1, 0);
     }
 }
+
+#[test]
+fn top_near_misses_ranks_ties_and_ignores_used_and_nan() {
+    let mut gate_logits = [-100.0f32; EXPERTS as usize];
+    let mut used = [0u8; EXPERTS as usize];
+    used[5] = 1;
+    gate_logits[5] = 999.0;
+    gate_logits[10] = 7.0;
+    gate_logits[20] = 7.0;
+    gate_logits[30] = 9.0;
+    gate_logits[40] = f32::NAN;
+    let mut out = [0usize; super::types::NEAR_MISSES as usize];
+    let nt = super::kernels::top_near_misses(&gate_logits, &used, &mut out);
+    assert_eq!(nt, super::types::NEAR_MISSES as usize);
+    assert_eq!(out[0], 30);
+    assert_eq!(out[1], 10);
+    assert_eq!(out[2], 20);
+    assert!(!out[..nt].contains(&5));
+    assert!(!out[..nt].contains(&40));
+}
