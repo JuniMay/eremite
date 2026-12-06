@@ -657,9 +657,7 @@ unsafe extern "C" fn padded_fill(buffer: *mut Buf, context: *const c_void) {
         let rows = padded.tensor.shape[0] as usize;
         let row_bytes = (padded.tensor.size as usize) / rows;
         let stride_bytes = (padded.stride as usize) * HALF_BYTES;
-        if (*buffer).size > 0 {
-            ptr::write_bytes((*buffer).ptr, 0, (*buffer).size);
-        }
+        (*buffer).zero_fill();
         for row in 0..rows {
             read_bytes(
                 padded.tensor,
@@ -726,9 +724,7 @@ unsafe extern "C" fn expanded_fill(buffer: *mut Buf, context: *const c_void) {
             read_bytes(params.scales, 0, scales_ptr, params.scales.size as usize);
         }
         if (*group).read_error == 0 {
-            if (*buffer).size > 0 {
-                ptr::write_bytes((*buffer).ptr, 0, (*buffer).size);
-            }
+            (*buffer).zero_fill();
             let rows = params.weight.shape[0].max(0) as usize;
             let cols = params.cols.max(0) as usize;
             let stride = params.stride as usize;
@@ -1734,7 +1730,7 @@ mod tests {
         // SAFETY: Caller provides a valid buffer and a 1-byte parameter copy.
         unsafe {
             let byte = *parameters.cast::<u8>();
-            ptr::write_bytes((*buffer).ptr, byte, (*buffer).size);
+            (*buffer).fill_bytes(byte);
         }
     }
 

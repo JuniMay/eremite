@@ -917,11 +917,15 @@ fn deepseek_decode_path() {
         check_eq(DEC.kernel_hits[K_hc_post as usize], 1);
 
         // Ready-expert early commit order in routed_rows.
-        assert!(RT.size >= super::types::RT_ROW_INTS * size_of::<c_int>());
-        core::slice::from_raw_parts_mut(RT.ptr, RT.size).fill(0);
-        let rt_ints =
-            core::slice::from_raw_parts_mut(RT.ptr.cast::<c_int>(), RT.size / size_of::<c_int>());
-        for (k, slot) in rt_ints.iter_mut().take(TOPK as usize).enumerate() {
+        let mut rt_buf = ptr::read(&raw const RT);
+        assert!(rt_buf.size >= super::types::RT_ROW_INTS * size_of::<c_int>());
+        rt_buf.zero_fill();
+        for (k, slot) in rt_buf
+            .as_slice_mut::<c_int>()
+            .iter_mut()
+            .take(TOPK as usize)
+            .enumerate()
+        {
             *slot = k as c_int;
         }
         let r_args = RoutedRowsArgs {
@@ -1569,12 +1573,12 @@ unsafe fn fill_rolling(src: *mut State, value: u8) {
     // SAFETY: Caller supplies an initialized `State` with layer 2 as KV source.
     unsafe {
         for l in 0..LAYERS as usize {
-            ptr::write_bytes((*src).ring[l].ptr, value, (*src).ring[l].size);
+            (*src).ring[l].fill_bytes(value);
         }
-        ptr::write_bytes((*src).cstate[2].ptr, value, (*src).cstate[2].size);
+        (*src).cstate[2].fill_bytes(value);
         if opt.draft != 0 {
             for d in 0..DRAFTS as usize {
-                ptr::write_bytes((*src).dring[d].ptr, value, (*src).dring[d].size);
+                (*src).dring[d].fill_bytes(value);
             }
         }
     }
@@ -2267,7 +2271,8 @@ fn workspace() {
         let prompt_bytes = WS_LIVE;
         assert!(request_rows >= 64);
         assert!(HS.size >= 64 * (HC as usize) * (DIM as usize) * (STREAM_BYTES as usize));
-        ptr::write_bytes(HS.ptr, 0x19, HS.size);
+        let mut hs_buf = ptr::read(&raw const HS);
+        hs_buf.fill_bytes(0x19);
 
         WS_PENDING = 1;
         request_capacity(1);
