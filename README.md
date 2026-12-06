@@ -32,6 +32,22 @@ Inkling-2-Mini on the same Apple M5 Max with 128 GiB, all weights resident
 
 `docs/performance/inkling-2-mini.md` gives the setup and the measured runs.
 
+Qwen4-35B-A3B (`Qwen4-35B-A3B-FP8`) on the same Apple M5 Max with 128 GiB,
+`reserve` 2 GiB, greedy decoding, and one request at a time. Long-context runs
+read 12,009 tokens of Rust source code (`core/src/engine/kv_pages.rs`) with the
+QSA sparse indexer active and decode 256 tokens; streaming runs decode 256
+tokens from a 33-token prompt from a cold cache.
+
+| Mode | Prefill | Decoding (256 tokens) | Footprint |
+|---|---|---|---|
+| Resident 72 GiB (`draft` 0, `lookup` off, 12,009 ctx) | 1,354.6 token/s | 66.4 token/s | 55.8 GiB |
+| Resident 72 GiB (`draft` 5, `lookup` off, 12,009 ctx) | 1,350.7 token/s | 85.8 token/s | 56.9 GiB |
+| Resident 72 GiB (`draft` 5, `lookup` 15, 12,009 ctx) | 1,345.3 token/s | 86.3 token/s | 57.1 GiB |
+| Resident 72 GiB (`draft` 3, `lookup` off, 33 ctx) | 91.4 token/s | 92.6 token/s | 56.3 GiB |
+| Streaming 24 GiB (`draft` 0, `lookup` off, 33 ctx) | 30.7 token/s | 37.8 token/s | 24.3 GiB |
+
+`docs/performance/qwen4-35b-a3b.md` gives the setup and the measured runs.
+
 ## Build
 
 Requirements: macOS 27 with Xcode 27; Rust's stable toolchain from rustup, for
@@ -126,6 +142,8 @@ folder under the models folder, FOLDER:
   `FOLDER/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/QUANT`;
 - Thinking Machines Lab's Inkling-2-Mini checkpoint (20.2 GB, including
   `mtp.safetensors`) into `FOLDER/thinkingmachines/Inkling-2-Mini`;
+- Qwen's Qwen4-35B-A3B FP8 checkpoint (60.2 GB, including its vision encoder
+  and MTP draft head) into `FOLDER/Qwen/Qwen4-35B-A3B-FP8`;
 - LiquidAI's d1-2B decision model (3.9 GB) into `FOLDER/LiquidAI/d1-2B`;
 - MiniMax-H3's image and video metadata and tokenizers into
   `FOLDER/MiniMaxAI/MiniMax-H3-Image` and `FOLDER/MiniMaxAI/MiniMax-H3`, and
@@ -173,7 +191,8 @@ local inference engine for DeepSeek 4 Flash and Pro. It also builds on:
 
 - [DeepSeek](https://huggingface.co/deepseek-ai)'s V4.1 Flash,
   [Thinking Machines Lab](https://huggingface.co/thinkingmachines)'s
-  Inkling-2-Mini, [Liquid AI](https://www.liquid.ai)'s d1 decision models
+  Inkling-2-Mini, [Qwen](https://huggingface.co/Qwen)'s Qwen4-35B-A3B,
+  [Liquid AI](https://www.liquid.ai)'s d1 decision models
   (with Liquid AI's prompt for reranking),
   [MiniMax](https://huggingface.co/MiniMaxAI)'s MiniMax-H3-Image and
   MiniMax-H3 Video with [Comfy-Org](https://huggingface.co/Comfy-Org)'s
