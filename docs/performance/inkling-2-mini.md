@@ -1,7 +1,8 @@
 # Inkling-2-Mini: speed
 
 Measured on 2026-11-29 on an Apple M5 Max with 128 GiB of unified memory,
-under macOS 27.2.1.
+under macOS 27.2.1 (prior measurement; not re-measured on 2026-12-05 because
+the checkpoint is not installed locally).
 
 ## Setup
 
@@ -14,9 +15,12 @@ under macOS 27.2.1.
 - Command-line runs use `build/eremite` with `ctx` 16,384, `reserve` 2,
   greedy decoding (temperature 0), and a 41 KiB C source-code prompt (13,299
   tokens) generating 128 tokens.
-- Model-test runs use `build/tests/model-inkling2` with `draft` 7, `lookup` 0,
-  and greedy decoding on a 512-token prefill, 32-token plain decode, and
-  256-token adaptive MTP decode (`DraftChoice`).
+- Model-test runs correspond to the ignored Cargo integration test
+  `engine_llm::model_inkling2` (`cargo test --release --locked -p eremite-core
+  --features engine --test model engine_llm::model_inkling2 -- --exact
+  --ignored --nocapture --test-threads=1`) with `draft` 7, `lookup` 0, and
+  greedy decoding on a 512-token prefill, 32-token plain decode, and 256-token
+  adaptive MTP decode (`DraftChoice`).
 
 ## Results
 
@@ -32,7 +36,7 @@ under macOS 27.2.1.
   2.88 of up to 15 drafts per pass (32 speculative passes, including 17
   tokens accepted from 3 context-lookup passes).
 
-### Model test (`build/tests/model-inkling2`, `draft` 7, `lookup` 0)
+### Model test (`engine_llm::model_inkling2`, `draft` 7, `lookup` 0)
 
 | KV cache | 512-token prefill | 32-token plain decode | 256-token MTP (`DraftChoice`) | MTP propose / verify | State at 4,096 tokens |
 |---|---|---|---|---|---|
