@@ -917,9 +917,12 @@ fn deepseek_decode_path() {
         check_eq(DEC.kernel_hits[K_hc_post as usize], 1);
 
         // Ready-expert early commit order in routed_rows.
-        ptr::write_bytes(RT.ptr, 0, (FEW as usize) * 16 * size_of::<c_int>());
-        for k in 0..TOPK {
-            *RT.ptr.cast::<c_int>().add(k as usize) = k;
+        assert!(RT.size >= super::types::RT_ROW_INTS * size_of::<c_int>());
+        core::slice::from_raw_parts_mut(RT.ptr, RT.size).fill(0);
+        let rt_ints =
+            core::slice::from_raw_parts_mut(RT.ptr.cast::<c_int>(), RT.size / size_of::<c_int>());
+        for (k, slot) in rt_ints.iter_mut().take(TOPK as usize).enumerate() {
+            *slot = k as c_int;
         }
         let r_args = RoutedRowsArgs {
             ahead: AHEAD,
