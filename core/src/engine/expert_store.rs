@@ -109,6 +109,8 @@ const NEAR_CREDIT: f64 = 0.5;
 const SCORE_RESCALE_LIMIT: f64 = f64::from_bits(0x5f30_0000_0000_0000);
 /// Maximum rank below which a fitting buffer is reused instead of converted.
 const FIT_RANK: c_int = 64;
+/// Active read-ahead list length above which stale entries are pruned before insert.
+const PREFETCH_PRUNE_THRESHOLD: usize = 32;
 /// Sentinel slot index reporting another pass loaded the expert while waiting.
 const TAKE_RESIDENT: c_int = -2;
 /// Maximum buffers an optional read-ahead returns during size conversion.
@@ -972,6 +974,24 @@ fn to_c_int(value: usize, label: &str) -> c_int {
 // ---- Core `Slot` and `ExpertStore` structures ----
 
 /// One buffer slot holding an expert's concatenated direct-I/O spans.
+/// Compact hot slot fields scanned during recency updates, score aging, and eviction.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SlotMeta {
+    /// Previous (more recent) slot index in the recency list, or `-1`.
+    prev: c_int,
+    /// Next (less recent) slot index in the recency list, or `-1`.
+    next: c_int,
+    /// Layer index currently assigned to this slot.
+    layer: i16,
+    /// Expert index currently assigned to this slot, or `-1` when empty.
+    expert: i16,
+    /// Active GPU-work hold count preventing eviction or unmapping.
+    holds: c_uint,
+    /// Byte size of the slot's current buffer, or zero when unallocated.
+    buf_size: u64,
+}
+
 #[repr(C)]
 struct Slot {
     /// Underlying GPU (or test host) buffer descriptor.
@@ -982,10 +1002,6 @@ struct Slot {
     layer: i16,
     /// Expert index currently assigned to this slot, or `-1` when empty.
     expert: i16,
-    /// Previous (more recent) slot index in the recency list, or `-1`.
-    prev: c_int,
-    /// Next (less recent) slot index in the recency list, or `-1`.
-    next: c_int,
     /// Non-zero while protected as an unread predicted expert.
     prefetched: c_int,
     /// Pass that predicted this slot; only that pass may cancel or demote it.
@@ -994,6 +1010,8 @@ struct Slot {
     pinned: c_int,
     /// Non-zero when mapped after the last residency-set commit.
     fresh: c_int,
+    /// Non-zero while this slot index is queued for residency-commit flag clearing.
+    fresh_listed: u8,
     /// Non-zero while registered in the GPU queue's residency sets.
     mapped: c_int,
     /// Non-zero after this buffer has been mapped at least once.
@@ -1079,6 +1097,8 @@ pub struct ExpertStore {
     token: u64,
     /// Heap array of `max_slots + npinned` slots, or null before startup.
     slots: *mut Slot,
+    /// Compact parallel metadata array of `max_slots + npinned` entries.
+    meta: *mut SlotMeta,
     /// Current prompt layer (`-1` while decoding); swapped per cooperative pass.
     pass_layer: c_int,
     /// Parent backbone `MemorySlot` that expert slots depend on, or null.
@@ -1101,6 +1121,14 @@ pub struct ExpertStore {
     unmaps: u64,
     /// Non-zero when at least one mapped slot has not yet been committed.
     any_fresh: c_int,
+    /// Slot indices marked fresh since the last residency-set commit.
+    fresh_list: *mut c_int,
+    /// Number of valid entries queued in `fresh_list`.
+    nfresh: c_int,
+    /// Number of linked scored slots currently holding cancelled empty entries.
+    cancelled_empty: c_int,
+    /// Per-layer `[layers]` lists of slot indices with active read-ahead protection.
+    prefetch_lists: *mut Vec<c_int>,
     /// Count of currently allocated scored slots.
     nslots: c_int,
     /// Current slot limit (or byte limit in `slot_size` units when sized).
@@ -1399,15 +1427,17 @@ unsafe fn advance_score_clock(st: *mut ExpertStore) {
             }
             (*st).near_weight = 1.0;
         }
-        for i in 0..((*st).max_slots as usize) {
-            let s = (*st).slots.add(i);
-            let sc = (*st).score.add(i);
-            if (*sc).is_finite()
-                && (*s).expert >= 0
-                && (*s).layer >= 0
-                && c_int::from((*s).layer) < (*st).scored_layers
+        let max_slots = (*st).max_slots as usize;
+        let scored_layers = (*st).scored_layers;
+        let scores = core::slice::from_raw_parts_mut((*st).score, max_slots);
+        let metas = core::slice::from_raw_parts((*st).meta, max_slots);
+        for (sc, m) in scores.iter_mut().zip(metas.iter()) {
+            if sc.is_finite()
+                && m.expert >= 0
+                && m.layer >= 0
+                && c_int::from(m.layer) < scored_layers
             {
-                let key = expert_key(st, c_int::from((*s).layer), c_int::from((*s).expert));
+                let key = expert_key(st, c_int::from(m.layer), c_int::from(m.expert));
                 *sc = expert_priority(st, key);
             }
         }
@@ -1418,16 +1448,16 @@ unsafe fn advance_score_clock(st: *mut ExpertStore) {
 unsafe fn unlink_slot(st: *mut ExpertStore, i: c_int) {
     // SAFETY: Caller confirms slot `i` is currently linked in `head..tail`.
     unsafe {
-        let s = (*st).slots.add(i as usize);
-        let prev = (*s).prev;
-        let next = (*s).next;
+        let m = (*st).meta.add(i as usize);
+        let prev = (*m).prev;
+        let next = (*m).next;
         if prev >= 0 {
-            (*(*st).slots.add(prev as usize)).next = next;
+            (*(*st).meta.add(prev as usize)).next = next;
         } else {
             (*st).head = next;
         }
         if next >= 0 {
-            (*(*st).slots.add(next as usize)).prev = prev;
+            (*(*st).meta.add(next as usize)).prev = prev;
         } else {
             (*st).tail = prev;
         }
@@ -1438,11 +1468,11 @@ unsafe fn unlink_slot(st: *mut ExpertStore, i: c_int) {
 unsafe fn push_back(st: *mut ExpertStore, i: c_int) {
     // SAFETY: Caller confirms slot `i` is currently unlinked.
     unsafe {
-        let s = (*st).slots.add(i as usize);
-        (*s).next = -1;
-        (*s).prev = (*st).tail;
+        let m = (*st).meta.add(i as usize);
+        (*m).next = -1;
+        (*m).prev = (*st).tail;
         if (*st).tail >= 0 {
-            (*(*st).slots.add((*st).tail as usize)).next = i;
+            (*(*st).meta.add((*st).tail as usize)).next = i;
         }
         (*st).tail = i;
         if (*st).head < 0 {
@@ -1455,11 +1485,11 @@ unsafe fn push_back(st: *mut ExpertStore, i: c_int) {
 unsafe fn push_front(st: *mut ExpertStore, i: c_int) {
     // SAFETY: Caller confirms slot `i` is currently unlinked.
     unsafe {
-        let s = (*st).slots.add(i as usize);
-        (*s).prev = -1;
-        (*s).next = (*st).head;
+        let m = (*st).meta.add(i as usize);
+        (*m).prev = -1;
+        (*m).next = (*st).head;
         if (*st).head >= 0 {
-            (*(*st).slots.add((*st).head as usize)).prev = i;
+            (*(*st).meta.add((*st).head as usize)).prev = i;
         }
         (*st).head = i;
         if (*st).tail < 0 {
@@ -1479,6 +1509,12 @@ unsafe fn map_slot(st: *mut ExpertStore, i: c_int) {
         sys::set_resident(&raw const (*s).b, 1);
         (*s).mapped = 1;
         (*s).fresh = 1;
+        if (*s).fresh_listed == 0 {
+            (*s).fresh_listed = 1;
+            let pos = (*st).nfresh as usize;
+            *(*st).fresh_list.add(pos) = i;
+            (*st).nfresh += 1;
+        }
         (*st).any_fresh = 1;
         (*st).nmapped += 1;
         (*st).mapped_bytes += (*s).b.size as u64;
@@ -1501,6 +1537,9 @@ unsafe fn release(st: *mut ExpertStore, i: c_int) {
         unlink_slot(st, i);
         if (*s).expert >= 0 {
             place(st, c_int::from((*s).layer), c_int::from((*s).expert), -1);
+        } else {
+            debug_assert!((*st).cancelled_empty > 0);
+            (*st).cancelled_empty -= 1;
         }
         let buf_size = (*s).b.size as u64;
         if (*s).mapped != 0 {
@@ -1510,6 +1549,9 @@ unsafe fn release(st: *mut ExpertStore, i: c_int) {
         }
         (*st).bytes -= buf_size;
         sys::free_buf(&raw mut (*s).b);
+        let m = (*st).meta.add(i as usize);
+        (*m).expert = -1;
+        (*m).buf_size = 0;
         *(*st).score.add(i as usize) = f64::INFINITY;
         let top = (*st).nfree as usize;
         *(*st).free_list.add(top) = i;
@@ -1564,6 +1606,9 @@ unsafe extern "C" fn pool_evict(context: *mut c_void) {
                 );
             }
             (*slot).expert = -1;
+            let m = (*st).meta.add(index as usize);
+            (*m).expert = -1;
+            (*m).buf_size = 0;
             sys::free_buf(&raw mut (*slot).b);
         } else {
             release(st, index);
@@ -1848,33 +1893,32 @@ unsafe extern "C" fn cache_unwritten() -> u64 {
 
 // ---- Victim selection, size conversion, slot acquisition, and load submission ----
 
-/// Returns prompt-pass eviction priority for slot `i` (decoding use, empty slots first).
-unsafe fn decoding_priority(st: *const ExpertStore, i: c_int) -> f64 {
-    // SAFETY: Caller supplies an in-bounds slot index `i`.
+/// Returns whether compact slot metadata indicates an active slot or whole-layer hold.
+#[inline]
+unsafe fn meta_held(st: *const ExpertStore, m: &SlotMeta) -> bool {
+    // SAFETY: Checks `m.expert >= 0` before indexing `layer_holds[m.layer]`.
+    unsafe { m.holds != 0 || (m.expert >= 0 && *(*st).layer_holds.add(m.layer as usize) != 0) }
+}
+
+/// Returns prompt-pass eviction priority from compact slot metadata (empty slots first).
+#[inline]
+unsafe fn decoding_priority_meta(st: *const ExpertStore, sc: f64, m: &SlotMeta) -> f64 {
+    // SAFETY: Caller ensures `m` comes from `st.meta` and `layer`/`expert` are valid when non-negative.
     unsafe {
-        let sc = *(*st).score.add(i as usize);
-        let s = (*st).slots.add(i as usize);
-        if !sc.is_finite()
-            || (*s).expert < 0
-            || (*s).layer < 0
-            || c_int::from((*s).layer) >= (*st).layers
-        {
+        if !sc.is_finite() || m.expert < 0 || m.layer < 0 || c_int::from(m.layer) >= (*st).layers {
             return sc;
         }
-        let key = expert_key(st, c_int::from((*s).layer), c_int::from((*s).expert));
+        let key = expert_key(st, c_int::from(m.layer), c_int::from(m.expert));
         *(*st).dscore.add(key)
     }
 }
 
-/// Returns whether slot `j` is eligible as a decoding victim.
+/// Returns whether an already score-filtered slot `j` is unprotected as a decoding victim.
 #[inline]
-unsafe fn decode_victim_eligible(st: *const ExpertStore, j: c_int) -> bool {
-    // SAFETY: Short-circuits `score[j] < INFINITY` before calling `slot_held`.
+unsafe fn decode_slot_unprotected(st: *const ExpertStore, j: usize) -> bool {
+    // SAFETY: Caller supplies an in-bounds slot index `j` with finite or negative-infinite score.
     unsafe {
-        if *(*st).score.add(j as usize) >= f64::INFINITY {
-            return false;
-        }
-        let s = (*st).slots.add(j as usize);
+        let s = (*st).slots.add(j);
         (*s).prefetched == 0
             && !slot_held(st, s)
             && !((*s).expert >= 0
@@ -1885,43 +1929,52 @@ unsafe fn decode_victim_eligible(st: *const ExpertStore, j: c_int) -> bool {
 
 /// Selects the best eviction victim slot for uniform-sized caches, or `-1` if none.
 unsafe fn victim(st: *const ExpertStore) -> c_int {
-    // SAFETY: Scans `slots` and recency list via raw pointers.
+    // SAFETY: Scans contiguous `score` and compact `meta` slices via raw pointers.
     unsafe {
+        let max_slots = (*st).max_slots as usize;
+        let scores = core::slice::from_raw_parts((*st).score, max_slots);
         let mut best = -1;
         let mut lowest = f64::INFINITY;
         if (*st).pass_layer < 0 {
-            for j in 0..(*st).max_slots {
-                if decode_victim_eligible(st, j) {
-                    let priority = *(*st).score.add(j as usize);
-                    if priority < lowest {
-                        best = j;
-                        lowest = priority;
-                    }
+            for (idx, &priority) in scores.iter().enumerate() {
+                if priority < lowest && decode_slot_unprotected(st, idx) {
+                    best = idx as c_int;
+                    lowest = priority;
                 }
             }
             return best;
         }
+        let metas = core::slice::from_raw_parts((*st).meta, max_slots);
+        let no_empty = (*st).cancelled_empty == 0;
+        let pass_layer = (*st).pass_layer;
         for later in 0..2 {
             if best >= 0 {
                 break;
             }
             let mut j = (*st).tail;
             while j >= 0 {
-                let s = (*st).slots.add(j as usize);
-                let l = c_int::from((*s).layer);
+                let idx = j as usize;
+                let m = &metas[idx];
+                let l = c_int::from(m.layer);
                 let skip = if later != 0 {
-                    l <= (*st).pass_layer + 1
+                    l <= pass_layer + 1
                 } else {
-                    l >= (*st).pass_layer
+                    l >= pass_layer
                 };
-                if !skip && *(*st).score.add(j as usize) != f64::INFINITY && !slot_held(st, s) {
-                    let priority = decoding_priority(st, j);
-                    if best < 0 || priority < lowest {
-                        best = j;
-                        lowest = priority;
+                if !skip {
+                    let sc = scores[idx];
+                    if sc != f64::INFINITY && !meta_held(st, m) {
+                        let priority = decoding_priority_meta(st, sc, m);
+                        if best < 0 || priority < lowest {
+                            best = j;
+                            lowest = priority;
+                            if no_empty && lowest == 0.0 {
+                                break;
+                            }
+                        }
                     }
                 }
-                j = (*s).prev;
+                j = m.prev;
             }
         }
         best
@@ -1930,39 +1983,46 @@ unsafe fn victim(st: *const ExpertStore) -> c_int {
 
 /// Selects the victim slot in a per-layer-sized cache, setting `need_convert` on mismatch.
 unsafe fn victim_sized(st: *const ExpertStore, need: u64, need_convert: &mut bool) -> c_int {
-    // SAFETY: Scans `slots` and recency list via raw pointers.
+    // SAFETY: Scans contiguous `score` and compact `meta` slices via raw pointers.
     unsafe {
+        let max_slots = (*st).max_slots as usize;
+        let scores = core::slice::from_raw_parts((*st).score, max_slots);
+        let metas = core::slice::from_raw_parts((*st).meta, max_slots);
         let mut best = -1;
         let mut fit = -1;
         let mut lowest = f64::INFINITY;
         let mut fit_lowest = f64::INFINITY;
         *need_convert = false;
         if (*st).pass_layer < 0 {
-            for j in 0..(*st).max_slots {
-                if decode_victim_eligible(st, j) {
-                    let priority = *(*st).score.add(j as usize);
+            let mut cutoff = f64::INFINITY;
+            for (idx, &priority) in scores.iter().enumerate() {
+                if priority < cutoff && decode_slot_unprotected(st, idx) {
+                    let j = idx as c_int;
                     if priority < lowest {
                         best = j;
                         lowest = priority;
                     }
-                    let buf_size = (*(*st).slots.add(j as usize)).b.size as u64;
-                    if priority < fit_lowest && slot_fits(buf_size, need) {
+                    if priority < fit_lowest && slot_fits(metas[idx].buf_size, need) {
                         fit = j;
                         fit_lowest = priority;
                     }
+                    cutoff = lowest.max(fit_lowest);
                 }
             }
             if best < 0 || fit == best {
                 return best;
             }
             if fit >= 0 {
+                if fit_lowest == lowest {
+                    return fit;
+                }
                 let mut below = 0;
-                for j in 0..(*st).max_slots {
-                    if below >= FIT_RANK {
-                        break;
-                    }
-                    if decode_victim_eligible(st, j) && *(*st).score.add(j as usize) < fit_lowest {
+                for (idx, &priority) in scores.iter().enumerate() {
+                    if priority < fit_lowest && decode_slot_unprotected(st, idx) {
                         below += 1;
+                        if below >= FIT_RANK {
+                            break;
+                        }
                     }
                 }
                 if below < FIT_RANK {
@@ -1972,34 +2032,47 @@ unsafe fn victim_sized(st: *const ExpertStore, need: u64, need_convert: &mut boo
             *need_convert = true;
             return best;
         }
+        let no_empty = (*st).cancelled_empty == 0;
+        let pass_layer = (*st).pass_layer;
         for later in 0..2 {
             if best >= 0 {
                 break;
             }
             let mut j = (*st).tail;
             while j >= 0 {
-                let s = (*st).slots.add(j as usize);
-                let l = c_int::from((*s).layer);
+                let idx = j as usize;
+                let m = &metas[idx];
+                let l = c_int::from(m.layer);
                 let skip = if later != 0 {
-                    l <= (*st).pass_layer + 1
+                    l <= pass_layer + 1
                 } else {
-                    l >= (*st).pass_layer
+                    l >= pass_layer
                 };
-                if !skip && *(*st).score.add(j as usize) != f64::INFINITY && !slot_held(st, s) {
-                    let priority = decoding_priority(st, j);
-                    if best < 0 || priority < lowest {
-                        best = j;
-                        lowest = priority;
-                    }
-                    if ((*s).b.size as u64) >= need && (fit < 0 || priority < fit_lowest) {
-                        fit = j;
-                        fit_lowest = priority;
+                if !skip {
+                    let sc = scores[idx];
+                    let need_only_fit = no_empty && best >= 0 && lowest == 0.0;
+                    if sc != f64::INFINITY
+                        && (!need_only_fit || m.buf_size >= need)
+                        && !meta_held(st, m)
+                    {
+                        let priority = decoding_priority_meta(st, sc, m);
+                        if best < 0 || priority < lowest {
+                            best = j;
+                            lowest = priority;
+                        }
+                        if m.buf_size >= need && (fit < 0 || priority < fit_lowest) {
+                            fit = j;
+                            fit_lowest = priority;
+                        }
+                        if no_empty && fit >= 0 && lowest == 0.0 && fit_lowest == 0.0 {
+                            break;
+                        }
                     }
                 }
-                j = (*s).prev;
+                j = m.prev;
             }
         }
-        if best < 0 || ((*(*st).slots.add(best as usize)).b.size as u64) >= need {
+        if best < 0 || metas[best as usize].buf_size >= need {
             return best;
         }
         if fit >= 0 && fit_lowest == lowest {
@@ -2012,13 +2085,14 @@ unsafe fn victim_sized(st: *const ExpertStore, need: u64, need_convert: &mut boo
 
 /// Returns the first allocated unheld slot index, or `-1` when every slot is held.
 unsafe fn slot_unheld(st: *const ExpertStore) -> c_int {
-    // SAFETY: Checks `score[j] < INFINITY` before `slot_held`.
+    // SAFETY: Checks `score[j] < INFINITY` before inspecting compact `meta[j]`.
     unsafe {
-        for j in 0..(*st).max_slots {
-            if *(*st).score.add(j as usize) < f64::INFINITY
-                && !slot_held(st, (*st).slots.add(j as usize))
-            {
-                return j;
+        let max_slots = (*st).max_slots as usize;
+        let scores = core::slice::from_raw_parts((*st).score, max_slots);
+        let metas = core::slice::from_raw_parts((*st).meta, max_slots);
+        for (idx, (&sc, m)) in scores.iter().zip(metas.iter()).enumerate() {
+            if sc < f64::INFINITY && !meta_held(st, m) {
+                return idx as c_int;
             }
         }
         -1
@@ -2043,46 +2117,55 @@ unsafe extern "C" fn slot_released_block(store: *mut c_void) {
 
 /// Selects the next slot whose buffer a size conversion may return, or `-1` if none.
 unsafe fn victim_freeable(st: *const ExpertStore) -> c_int {
-    // SAFETY: Scans `slots` and recency list via raw pointers.
+    // SAFETY: Scans contiguous `score` and compact `meta` slices via raw pointers.
     unsafe {
+        let max_slots = (*st).max_slots as usize;
+        let scores = core::slice::from_raw_parts((*st).score, max_slots);
         let mut best = -1;
         let mut lowest = f64::INFINITY;
         if (*st).pass_layer < 0 {
-            for j in 0..(*st).max_slots {
-                if *(*st).score.add(j as usize) < f64::INFINITY {
-                    let s = (*st).slots.add(j as usize);
+            for (idx, &priority) in scores.iter().enumerate() {
+                if priority < lowest {
+                    let s = (*st).slots.add(idx);
                     if (*s).prefetched == 0 && !slot_held(st, s) && (*s).used != (*st).token {
-                        let priority = *(*st).score.add(j as usize);
-                        if priority < lowest {
-                            best = j;
-                            lowest = priority;
-                        }
+                        best = idx as c_int;
+                        lowest = priority;
                     }
                 }
             }
             return best;
         }
+        let metas = core::slice::from_raw_parts((*st).meta, max_slots);
+        let no_empty = (*st).cancelled_empty == 0;
+        let pass_layer = (*st).pass_layer;
         for later in 0..2 {
             if best >= 0 {
                 break;
             }
             let mut j = (*st).tail;
             while j >= 0 {
-                let s = (*st).slots.add(j as usize);
-                let l = c_int::from((*s).layer);
+                let idx = j as usize;
+                let m = &metas[idx];
+                let l = c_int::from(m.layer);
                 let skip = if later != 0 {
-                    l <= (*st).pass_layer + 1
+                    l <= pass_layer + 1
                 } else {
-                    l >= (*st).pass_layer - 1
+                    l >= pass_layer - 1
                 };
-                if !skip && *(*st).score.add(j as usize) != f64::INFINITY && !slot_held(st, s) {
-                    let priority = decoding_priority(st, j);
-                    if best < 0 || priority < lowest {
-                        best = j;
-                        lowest = priority;
+                if !skip {
+                    let sc = scores[idx];
+                    if sc != f64::INFINITY && !meta_held(st, m) {
+                        let priority = decoding_priority_meta(st, sc, m);
+                        if best < 0 || priority < lowest {
+                            best = j;
+                            lowest = priority;
+                            if no_empty && lowest == 0.0 {
+                                break;
+                            }
+                        }
                     }
                 }
-                j = (*s).prev;
+                j = m.prev;
             }
         }
         best
@@ -2091,23 +2174,28 @@ unsafe fn victim_freeable(st: *const ExpertStore) -> c_int {
 
 /// Selects the best unheld slot whose buffer is at least `need` bytes, or `-1` if none.
 unsafe fn victim_large_enough(st: *const ExpertStore, need: u64) -> c_int {
-    // SAFETY: Walks the recency list from least to most recently used.
+    // SAFETY: Walks the compact recency list from least to most recently used.
     unsafe {
+        let max_slots = (*st).max_slots as usize;
+        let scores = core::slice::from_raw_parts((*st).score, max_slots);
+        let metas = core::slice::from_raw_parts((*st).meta, max_slots);
         let mut best = [-1 as c_int; 3];
         let mut lowest = [f64::INFINITY; 3];
         let mut j = (*st).tail;
         while j >= 0 {
-            let s = (*st).slots.add(j as usize);
-            let sc = *(*st).score.add(j as usize);
-            if sc != f64::INFINITY && !slot_held(st, s) && ((*s).b.size as u64) >= need {
+            let idx = j as usize;
+            let m = &metas[idx];
+            let sc = scores[idx];
+            if sc != f64::INFINITY && m.buf_size >= need && !meta_held(st, m) {
                 let (group, priority) = if (*st).pass_layer < 0 {
+                    let s = (*st).slots.add(idx);
                     let protected = (*s).prefetched != 0
-                        || ((*s).expert >= 0
-                            && c_int::from((*s).layer) == (*st).serving
+                        || (m.expert >= 0
+                            && c_int::from(m.layer) == (*st).serving
                             && (*s).used == (*st).token);
                     (if protected { 2 } else { 0 }, sc)
                 } else {
-                    let l = c_int::from((*s).layer);
+                    let l = c_int::from(m.layer);
                     let g = if l < (*st).pass_layer {
                         0
                     } else if l > (*st).pass_layer + 1 {
@@ -2115,14 +2203,14 @@ unsafe fn victim_large_enough(st: *const ExpertStore, need: u64) -> c_int {
                     } else {
                         2
                     };
-                    (g, decoding_priority(st, j))
+                    (g, decoding_priority_meta(st, sc, m))
                 };
                 if best[group] < 0 || priority < lowest[group] {
                     best[group] = j;
                     lowest[group] = priority;
                 }
             }
-            j = (*s).prev;
+            j = m.prev;
         }
         if best[0] >= 0 {
             best[0]
@@ -2276,6 +2364,9 @@ unsafe fn take(st: *mut ExpertStore, layer: c_int, expert: c_int, optional: bool
             let s = (*st).slots.add(i as usize);
             if (*s).expert >= 0 {
                 place(st, c_int::from((*s).layer), c_int::from((*s).expert), -1);
+            } else {
+                debug_assert!((*st).cancelled_empty > 0);
+                (*st).cancelled_empty -= 1;
             }
             (*st).stats.evictions += 1;
             if (*s).mapped != 0 {
@@ -2290,6 +2381,7 @@ unsafe fn take(st: *mut ExpertStore, layer: c_int, expert: c_int, optional: bool
             i = *(*st).free_list.add((*st).nfree as usize);
             let s = (*st).slots.add(i as usize);
             (*s).b = buffer;
+            (*(*st).meta.add(i as usize)).buf_size = buffer.size as u64;
             (*s).written = 0;
             (*s).mapped = 0;
             (*s).fresh = 0;
@@ -2304,6 +2396,9 @@ unsafe fn take(st: *mut ExpertStore, layer: c_int, expert: c_int, optional: bool
         (*s).prefetched = 0;
         (*s).layer = layer as i16;
         (*s).expert = expert as i16;
+        let m = (*st).meta.add(i as usize);
+        (*m).layer = layer as i16;
+        (*m).expert = expert as i16;
         place(st, layer, expert, i);
         let key = expert_key(st, layer, expert);
         *(*st).score.add(i as usize) = if layer < (*st).scored_layers {
@@ -2484,6 +2579,24 @@ unsafe extern "C" fn reads_notify(context: *mut c_void, event: *mut ThreadsEvent
 
 // ---- Read-ahead cancellation, residency cleanup, and dynamic resizing ----
 
+/// Records slot `i` in `layer`'s active read-ahead list without duplicates.
+unsafe fn record_prefetch(st: *mut ExpertStore, layer: c_int, i: c_int) {
+    // SAFETY: Engine thread holds exclusive access to `prefetch_lists`.
+    unsafe {
+        let slots = (*st).slots;
+        let list = &mut *(*st).prefetch_lists.add(layer as usize);
+        if list.len() >= PREFETCH_PRUNE_THRESHOLD {
+            list.retain(|&idx| {
+                let s = slots.add(idx as usize);
+                (*s).prefetched != 0 && c_int::from((*s).layer) == layer && (*s).expert >= 0
+            });
+        }
+        if !list.contains(&i) {
+            list.push(i);
+        }
+    }
+}
+
 /// Cancels the active pass's unstarted read-aheads for `layer` not listed in `keep[..n]`.
 unsafe fn discard_unstarted(
     st: *mut ExpertStore,
@@ -2497,46 +2610,49 @@ unsafe fn discard_unstarted(
             return 0;
         }
         let current_pass = pass_current().cast_const();
+        let keep_slice = if n > 0 {
+            core::slice::from_raw_parts(keep, n as usize)
+        } else {
+            &[]
+        };
         let mut retired = [0 as c_int; EXPERT_STORE_EXPERTS_MAX];
         let mut nc: usize = 0;
-        for e in 0..(*st).experts {
-            let i = where_get(st, layer, e);
-            if i < 0 {
-                continue;
+        {
+            let slots = (*st).slots;
+            let list = &mut *(*st).prefetch_lists.add(layer as usize);
+            if list.is_empty() {
+                return 0;
             }
-            let s = (*st).slots.add(i as usize);
-            if (*s).prefetched == 0 || (*s).loading.is_null() || (*s).npiece == 0 {
-                continue;
-            }
-            if !ptr::eq((*s).issuer, current_pass) {
-                continue;
-            }
-            let mut kept = false;
-            for k in 0..n {
-                if *keep.add(k as usize) == e {
-                    kept = true;
-                    break;
+            list.retain(|&i| {
+                let s = slots.add(i as usize);
+                let active =
+                    (*s).prefetched != 0 && c_int::from((*s).layer) == layer && (*s).expert >= 0;
+                if !active {
+                    return false;
                 }
-            }
-            if kept || slot_held(st, s) {
-                continue;
-            }
-            let npiece = (*s).npiece as usize;
-            let mut started = false;
-            for p in 0..npiece {
-                if (*s).taken[p].load(Ordering::SeqCst) != 0 {
-                    started = true;
-                    break;
+                if (*s).loading.is_null() || (*s).npiece == 0 || !ptr::eq((*s).issuer, current_pass)
+                {
+                    return true;
                 }
-            }
-            if !started {
-                retired[nc] = i;
-                nc += 1;
-            }
+                let e = c_int::from((*s).expert);
+                if keep_slice.contains(&e) || slot_held(st, s) {
+                    return true;
+                }
+                let npiece = (*s).npiece as usize;
+                let taken =
+                    core::slice::from_raw_parts((&raw const (*s).taken).cast::<AtomicU8>(), npiece);
+                let unstarted = taken.iter().all(|flag| flag.load(Ordering::SeqCst) == 0);
+                if unstarted {
+                    retired[nc] = i;
+                    nc += 1;
+                }
+                true
+            });
         }
         if nc == 0 {
             return 0;
         }
+        retired[..nc].sort_unstable_by_key(|&i| (*(*st).slots.add(i as usize)).expert);
         let mut discard = [0u8; EXPERT_STORE_EXPERTS_MAX];
         let mut nr: usize = 0;
         libc::pthread_mutex_lock(&raw mut (*st).qlock);
@@ -2596,6 +2712,8 @@ unsafe fn discard_unstarted(
             finish(st, i);
             place(st, layer, expert, -1);
             (*s).expert = -1;
+            (*(*st).meta.add(i as usize)).expert = -1;
+            (*st).cancelled_empty += 1;
             (*s).prefetched = 0;
             (*s).used = (*st).token.wrapping_sub(1);
             *(*st).score.add(i as usize) = f64::NEG_INFINITY;
@@ -2603,23 +2721,32 @@ unsafe fn discard_unstarted(
             push_back(st, i);
             (*st).stats.cancelled += 1;
         }
+        if nr > 0 {
+            let slots = (*st).slots;
+            let list = &mut *(*st).prefetch_lists.add(layer as usize);
+            list.retain(|&idx| {
+                let s = slots.add(idx as usize);
+                (*s).prefetched != 0 && c_int::from((*s).layer) == layer && (*s).expert >= 0
+            });
+        }
         nr as c_int
     }
 }
 
 /// Clears every fresh-slot flag after GPU residency sets have been committed.
 unsafe fn clear_fresh_slots(st: *mut ExpertStore) {
-    // SAFETY: Walks the engine-thread recency list.
+    // SAFETY: Visits only the engine-thread slots marked fresh since the previous commit.
     unsafe {
         if (*st).any_fresh == 0 {
             return;
         }
-        let mut i = (*st).head;
-        while i >= 0 {
+        let fresh = core::slice::from_raw_parts((*st).fresh_list, (*st).nfresh as usize);
+        for &i in fresh {
             let s = (*st).slots.add(i as usize);
             (*s).fresh = 0;
-            i = (*s).next;
+            (*s).fresh_listed = 0;
         }
+        (*st).nfresh = 0;
         (*st).any_fresh = 0;
     }
 }
@@ -2726,28 +2853,31 @@ unsafe fn resize(st: *mut ExpertStore, below: c_int) {
 
         let mut i = (*st).tail;
         while over_cap(st) && i >= 0 {
-            let s = (*st).slots.add(i as usize);
-            let prev = (*s).prev;
-            if c_int::from((*s).layer) < below && !slot_held(st, s) {
+            let m = *(*st).meta.add(i as usize);
+            if c_int::from(m.layer) < below && !meta_held(st, &m) {
                 release(st, i);
                 (*st).stats.given_back += 1;
             }
-            i = prev;
+            i = m.prev;
         }
 
         while over_mcap(st) {
+            let scores = core::slice::from_raw_parts((*st).score, (*st).max_slots as usize);
             let mut best = -1;
-            for j in 0..(*st).max_slots {
-                let s = (*st).slots.add(j as usize);
-                if !(*s).b.obj.is_null()
-                    && (*s).mapped != 0
-                    && c_int::from((*s).layer) < below
-                    && !slot_held(st, s)
-                    && (*s).loading.is_null()
-                    && (*s).prefetched == 0
-                    && (best < 0 || *(*st).score.add(j as usize) < *(*st).score.add(best as usize))
-                {
-                    best = j;
+            let mut lowest = f64::INFINITY;
+            for (idx, &priority) in scores.iter().enumerate() {
+                if best < 0 || priority < lowest {
+                    let s = (*st).slots.add(idx);
+                    if !(*s).b.obj.is_null()
+                        && (*s).mapped != 0
+                        && c_int::from((*s).layer) < below
+                        && !slot_held(st, s)
+                        && (*s).loading.is_null()
+                        && (*s).prefetched == 0
+                    {
+                        best = idx as c_int;
+                        lowest = priority;
+                    }
                 }
             }
             if best < 0 {
@@ -2884,6 +3014,8 @@ pub unsafe extern "C" fn expert_store_new(
         (*st).nscore = alloc_zeroed_array(total_experts);
         (*st).near_weight = 1.0;
         (*st).layer_bytes = alloc_zeroed_array(scored_layers);
+        let lists: Box<[Vec<c_int>]> = vec![Vec::new(); layers].into_boxed_slice();
+        (*st).prefetch_lists = Box::into_raw(lists).cast::<Vec<c_int>>();
         (*st).minimum_slots = MIN_PASS_LAYERS * l.experts;
     }
 
@@ -3211,8 +3343,17 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
 
         let total_slots = ((*st).max_slots + (*st).npinned) as usize;
         (*st).slots = alloc_zeroed_array(total_slots);
+        (*st).meta = alloc_zeroed_array(total_slots);
         for i in 0..total_slots {
             (*(*st).slots.add(i)).store = st;
+            *(*st).meta.add(i) = SlotMeta {
+                prev: -1,
+                next: -1,
+                layer: 0,
+                expert: -1,
+                holds: 0,
+                buf_size: 0,
+            };
         }
         if !(*st).cache_backbone.is_null() {
             let account = (*(*st).cache_backbone).account;
@@ -3240,6 +3381,7 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
 
         start_readers(st);
         (*st).free_list = alloc_zeroed_array((*st).max_slots as usize);
+        (*st).fresh_list = alloc_zeroed_array(total_slots);
         for i in (0..(*st).max_slots).rev() {
             let pos = (*st).nfree as usize;
             *(*st).free_list.add(pos) = i;
@@ -3260,6 +3402,10 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
             (*s).layer = layer as i16;
             (*s).expert = expert as i16;
             (*s).pinned = 1;
+            let m = (*st).meta.add(i as usize);
+            (*m).layer = layer as i16;
+            (*m).expert = expert as i16;
+            (*m).buf_size = (*s).b.size as u64;
             place(st, layer, expert, i);
             start(st, i, true);
         }
@@ -3436,6 +3582,11 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
                     (*s).holds = 0;
                     (*s).layer = l as i16;
                     (*s).expert = e as i16;
+                    let m = (*st).meta.add(i as usize);
+                    (*m).holds = 0;
+                    (*m).layer = l as i16;
+                    (*m).expert = e as i16;
+                    (*m).buf_size = buffer.size as u64;
                     (*s).used = (*st).token.wrapping_sub(1);
                     (*st).nslots += 1;
                     (*st).bytes += buffer.size as u64;
@@ -3667,6 +3818,7 @@ pub unsafe extern "C" fn expert_store_hold(
             *was_resident = i >= 0;
             if i >= 0 {
                 (*(*st).slots.add(i as usize)).holds += 1;
+                (*(*st).meta.add(i as usize)).holds += 1;
             }
         }
         let mut pending = 0;
@@ -3676,6 +3828,7 @@ pub unsafe extern "C" fn expert_store_hold(
             if !was_resident {
                 let i = where_get(st, layer, *e_ptr);
                 (*(*st).slots.add(i as usize)).holds += 1;
+                (*(*st).meta.add(i as usize)).holds += 1;
             }
         }
         (*st).held_references += n as c_uint;
@@ -3702,6 +3855,7 @@ pub unsafe extern "C" fn expert_store_release(
                 die_msg("a held expert lost its slot");
             }
             (*(*st).slots.add(i as usize)).holds -= 1;
+            (*(*st).meta.add(i as usize)).holds -= 1;
         }
         if (*st).held_references < n as c_uint {
             die_msg("more experts released than held");
@@ -3889,6 +4043,7 @@ pub unsafe extern "C" fn expert_store_read_ahead(
             }
             let s = (*st).slots.add(i as usize);
             (*s).prefetched = 1;
+            record_prefetch(st, layer, i);
             (*s).issuer = pass_current().cast_const();
             (*s).used = (*st).token;
             if !(*st).cache_backbone.is_null() {
@@ -3924,15 +4079,22 @@ pub unsafe extern "C" fn expert_store_unprotect_read_aheads(st: *mut ExpertStore
     // SAFETY: Engine thread clears `prefetched` only on slots issued by the current pass.
     unsafe {
         let current_pass = pass_current().cast_const();
-        for e in 0..(*st).experts {
-            let i = where_get(st, layer, e);
-            if i >= 0 {
-                let s = (*st).slots.add(i as usize);
-                if ptr::eq((*s).issuer, current_pass) {
-                    (*s).prefetched = 0;
-                }
-            }
+        let slots = (*st).slots;
+        let list = &mut *(*st).prefetch_lists.add(layer as usize);
+        if list.is_empty() {
+            return;
         }
+        list.retain(|&i| {
+            let s = slots.add(i as usize);
+            if (*s).prefetched == 0 || c_int::from((*s).layer) != layer || (*s).expert < 0 {
+                return false;
+            }
+            if ptr::eq((*s).issuer, current_pass) {
+                (*s).prefetched = 0;
+                return false;
+            }
+            true
+        });
     }
 }
 
@@ -4853,8 +5015,17 @@ mod tests {
                             }
                         }
                         libc::free((*st).slots.cast::<c_void>());
+                        libc::free((*st).meta.cast::<c_void>());
                         libc::free((*st).score.cast::<c_void>());
                         libc::free((*st).free_list.cast::<c_void>());
+                        libc::free((*st).fresh_list.cast::<c_void>());
+                    }
+                    if !(*st).prefetch_lists.is_null() {
+                        let slice = ptr::slice_from_raw_parts_mut(
+                            (*st).prefetch_lists,
+                            (*st).layers as usize,
+                        );
+                        drop(Box::from_raw(slice));
                     }
                     libc::pthread_cond_destroy(&raw mut (*st).qcond);
                     libc::pthread_mutex_destroy(&raw mut (*st).qlock);
@@ -5408,6 +5579,94 @@ mod tests {
             }
             (*st).cache_backbone = ptr::null_mut();
             memory_slot_remove(&raw mut backbone);
+        }
+    }
+
+    #[test]
+    fn victim_cutoff_prefill_zero_floor_fresh_and_prefetch_lists() {
+        let mut h = TestHarness::new(false);
+        let small = 16_384u64;
+        let large = 32_768u64;
+        let lens = [small, small, large, large];
+        let layout = OwnedLayout::single_span(h.zero_fd, 4, 70, 2, 0, &lens);
+        // SAFETY: Operates on a single store created under `TestHarness`.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 4);
+            (*st).serving = -1;
+
+            // Load 65 small slots and 1 large slot to exercise decode score cutoff and FIT_RANK.
+            let mut small_slots = Vec::new();
+            for e in 0..65 {
+                let s = take(st, 0, e, false);
+                assert!(s >= 0);
+                *(*st).score.add(s as usize) = (e + 1) as f64;
+                small_slots.push(s);
+            }
+            let fit_slot = take(st, 2, 0, false);
+            assert!(fit_slot >= 0);
+
+            // Tied lowest score picks the fitting slot directly without conversion.
+            let need_large = slot_need(st, 2);
+            *(*st).score.add(fit_slot as usize) = 1.0;
+            let mut convert_flag = false;
+            assert_eq!(victim_sized(st, need_large, &mut convert_flag), fit_slot);
+            assert!(!convert_flag);
+
+            // Rank FIT_RANK - 1 (63 scores 1..=63) below fit_lowest reuses the fitting slot.
+            *(*st).score.add(fit_slot as usize) = 63.5;
+            assert_eq!(victim_sized(st, need_large, &mut convert_flag), fit_slot);
+            assert!(!convert_flag);
+
+            // Rank FIT_RANK (64 scores 1..=64) below fit_lowest triggers conversion of the lowest small slot.
+            *(*st).score.add(fit_slot as usize) = 64.5;
+            assert_eq!(
+                victim_sized(st, need_large, &mut convert_flag),
+                small_slots[0]
+            );
+            assert!(convert_flag);
+
+            // Prefill zero-floor returns the least-recent fitting slot with decoding score 0,
+            // and yields to a cancelled empty (-inf) slot ahead of zero-scored entries.
+            (*st).pass_layer = 3;
+            assert_eq!((*st).cancelled_empty, 0);
+            assert_eq!(victim_sized(st, need_large, &mut convert_flag), fit_slot);
+            assert!(!convert_flag);
+
+            // Read-ahead tracking deduplicates, preserves expert order on cancel, and unprotects.
+            let preds = [3, 1, 2];
+            expert_store_read_ahead(st, 1, preds.as_ptr(), 3, 8);
+            let keep = [2];
+            assert_eq!(discard_unstarted(st, 1, keep.as_ptr(), 1), 2);
+            assert_eq!((*st).cancelled_empty, 2);
+            // Expert 1 cancels before expert 3, so expert 3 lands at tail and is picked first.
+            let tail_empty = (*st).tail;
+            assert_eq!((*(*st).slots.add(tail_empty as usize)).expert, -1);
+            assert_eq!(victim(st), tail_empty);
+            release(st, tail_empty);
+            assert_eq!((*st).cancelled_empty, 1);
+
+            let kept_slot = where_get(st, 1, 2);
+            assert_eq!((*(*st).slots.add(kept_slot as usize)).prefetched, 1);
+            expert_store_unprotect_read_aheads(st, 1);
+            assert_eq!((*(*st).slots.add(kept_slot as usize)).prefetched, 0);
+            assert!((*(*st).prefetch_lists.add(1)).is_empty());
+
+            // Fresh-slot tracking deduplicates remaps before commit and clears cleanly.
+            map_slot(st, fit_slot);
+            assert_eq!((*st).nfresh, 1);
+            (*(*st).slots.add(fit_slot as usize)).mapped = 0;
+            (*(*st).slots.add(fit_slot as usize)).fresh = 0;
+            (*st).nmapped -= 1;
+            (*st).mapped_bytes -= (*(*st).slots.add(fit_slot as usize)).b.size as u64;
+            map_slot(st, fit_slot);
+            assert_eq!((*st).nfresh, 1);
+            clear_fresh_slots(st);
+            assert_eq!((*st).nfresh, 0);
+            assert_eq!((*st).any_fresh, 0);
+            assert_eq!((*(*st).slots.add(fit_slot as usize)).fresh, 0);
+            assert_eq!((*(*st).slots.add(fit_slot as usize)).fresh_listed, 0);
         }
     }
 }
