@@ -43,6 +43,8 @@ pub const KERNEL_LIBRARY_SOURCE: &str = concat!(
     include_str!("../kernels/nemotron_audio.metal"),
     "\n",
     include_str!("../kernels/nemotron.metal"),
+    "\n",
+    include_str!("../kernels/qwen4.metal"),
 );
 
 /// Returns the full embedded Metal shader library source string.

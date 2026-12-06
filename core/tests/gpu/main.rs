@@ -14,3 +14,4 @@ mod minimax_h3_dit;
 mod minimax_h3_vae;
 mod nemotron;
 mod nemotron_audio;
+mod qwen4;
