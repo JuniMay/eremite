@@ -7,14 +7,15 @@ on one GPU, and serves an OpenAI- and Codex-compatible API.
 
 ## Performance
 
-DeepSeek V4.1 Flash on an Apple M5 Max with 128 GiB, `memory` 64 GiB,
-`reserve` 2 GiB, `lookup` 15, and one request at a time from a cold expert
-cache. Prefill reads 11,216 tokens of C source code. Decoding generates 256 tokens of C code.
+DeepSeek V4.1 Flash on an Apple M5 Max with 128 GiB (about 58 to 60 GiB free
+before each run), `memory` 64 GiB, `reserve` 2 GiB, `lookup` 15, and one
+request at a time from a cold expert cache. Prefill reads 11,216 tokens of C
+source code. Decoding generates 256 tokens of C code.
 
 | Experts | Prefill (11,216 tokens) | Decoding (`draft` 0) | Decoding (`draft` 3) |
 |---|---|---|---|
-| UD-IQ1_M | 849.9 token/s | 25.1 token/s | 29.6 token/s |
-| MXFP4 | 492.0 token/s | — | — |
+| UD-IQ1_M | 819.2 token/s | 25.4 token/s | 31.7 token/s |
+| MXFP4 | 531.8 token/s | — | — |
 
 `docs/performance/deepseek-v4.1-flash.md` gives the setup, kernel scaling,
 multi-request results, and measured runs.
