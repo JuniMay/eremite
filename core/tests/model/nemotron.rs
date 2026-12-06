@@ -748,6 +748,9 @@ fn model_nemotron_transcribe() {
         }
     }
 
+    if crate::common::run_isolated_if_parent("nemotron::model_nemotron_transcribe") {
+        return;
+    }
     let _guard = one_model();
     run_on_engine_stack(move || {
         let mut checks = Checker::new();
