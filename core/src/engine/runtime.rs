@@ -8,7 +8,7 @@
 
 use core::ffi::{CStr, c_char, c_double, c_float, c_int, c_void};
 use core::mem::{offset_of, size_of};
-use core::ptr;
+use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 use std::ffi::CString;
 
@@ -17,16 +17,14 @@ use crate::base::{
     shutdown_requests, shutdown_watch, xmalloc,
 };
 use crate::bytes::MAX_DRAFT_CEILING;
-use crate::engine::draft_choice::{
-    DraftChoice, draft_choice_init, draft_choice_next_count, draft_choice_record_pass,
-};
+use crate::engine::draft_choice::DraftChoice;
 use crate::engine::expert_store::{
     EXPERT_STORE_RESERVE_GIB_MAX, EXPERT_STORE_RESERVE_GIB_MIN, ExpertStoreCounts, MemorySettings,
     expert_store_read_times, expert_store_set_memory, expert_store_wait_for_all_reads,
 };
 use crate::engine::lookup::{
     ContextLookup, context_lookup_append, context_lookup_free, context_lookup_new,
-    context_lookup_propose, context_lookup_record_verification,
+    context_lookup_propose,
 };
 use crate::engine::media::{Media, media_expand_prompt, media_free, media_span_length};
 use crate::engine::pass::{
@@ -34,16 +32,14 @@ use crate::engine::pass::{
     pass_ready, pass_resume, pass_run, pass_set_wait_kind, pass_wait, pass_wait_for_any,
     pass_waiting_for,
 };
-use crate::engine::sampling::{
-    Sampler, sample_token, sample_verify_sampled_drafts, sampler_is_valid, sampler_set_seed,
-};
+use crate::engine::sampling::{Sampler, sample_token, sample_verify_sampled_drafts};
 use crate::engine::state_file::{
     StateIdentity, snapshot_file_read, snapshot_file_write, state_file_read, state_file_read_from,
     state_file_write, state_identity_write,
 };
 use crate::engine::tokenizer::{
-    TokenizeMode, Tokenizer, tokenizer_encode_bytes, tokenizer_find_added, tokenizer_open,
-    tokenizer_require_added, tokenizer_token_bytes, tokenizer_token_kind,
+    TokenizeMode, Tokenizer, tokenizer_encode_bytes, tokenizer_open, tokenizer_require_added,
+    tokenizer_token_bytes,
 };
 use crate::gpu::{
     GPU_THREAD_STATES, Gpu, GpuTimes, gpu_commit_residency, gpu_has_finished, gpu_last_committed,
@@ -1584,16 +1580,8 @@ unsafe fn state_bytes() -> u64 {
 }
 
 /// Writes one timestamped line to the log callback or `stderr`.
-///
-/// # Safety
-/// `line` must be null or point to a valid NUL-terminated C string.
-pub unsafe extern "C" fn eremite_log(line: *const c_char) {
-    if line.is_null() {
-        return;
-    }
-    // SAFETY: Caller provides a valid NUL-terminated string.
-    let text = unsafe { CStr::from_ptr(line) }.to_string_lossy();
-    say_msg(&text);
+pub fn log_line(line: &str) {
+    say_msg(line);
 }
 
 // ---- the process ----
@@ -2123,33 +2111,7 @@ pub unsafe extern "C" fn eremite_load(m: *mut EremiteModel) -> c_int {
     }
 }
 
-/// Runs periodic idle cache maintenance for `m` and returns remaining expert cache slots.
-///
-/// # Safety
-/// `m` must point to a live registered [`EremiteModel`].
-pub unsafe extern "C" fn eremite_run_idle_work(m: *mut EremiteModel) -> c_int {
-    // SAFETY: Single engine thread invokes `read_counters` and `run_idle_work`.
-    unsafe {
-        if (*m).loaded.load(Ordering::Acquire) == 0 {
-            return 0;
-        }
-        let ops = &*(*m).ops;
-        let mut c = ModelCounters::default();
-        if let Some(read_fn) = ops.read_counters {
-            read_fn(&raw mut c);
-        }
-        let before = c.cache_slots;
-        let after = ops.run_idle_work.map_or(0, |idle_fn| idle_fn());
-        if after < before {
-            say_msg(&format!(
-                "idle: memory short, expert cache {before} -> {after} slots"
-            ));
-        }
-        after
-    }
-}
-
-/// Returns the available-memory reading interval in seconds after [`eremite_init`], or `0.0`.
+/// Returns the available-memory reading interval in seconds after process setup, or `0.0`.
 pub extern "C" fn eremite_idle_work_interval_seconds() -> c_double {
     // SAFETY: Reads global `MEMORY` initialized by `eremite_init` on the engine thread.
     unsafe {
@@ -2542,76 +2504,6 @@ pub unsafe extern "C" fn eremite_image_result_free(result: *mut EremiteImageResu
 
 // ---- video models ----
 
-/// Returns non-zero when `m` is a video generation model.
-///
-/// # Safety
-/// `m` must point to a live registered [`EremiteModel`].
-pub unsafe extern "C" fn eremite_is_video_model(m: *const EremiteModel) -> c_int {
-    // SAFETY: Caller supplies a valid registered `EremiteModel`.
-    unsafe { c_int::from((*(*m).ops).generate_video.is_some()) }
-}
-
-/// Writes `m`'s video generation limits (with configured overrides) into `out`.
-///
-/// Returns `1` on success, or `0` when `m` or `out` is null or `m` is not a video model.
-///
-/// # Safety
-/// `m` and `out` may be null; when non-null, they must point to live objects.
-pub unsafe extern "C" fn eremite_video_model_limits(
-    m: *const EremiteModel,
-    out: *mut EremiteVideoLimits,
-) -> c_int {
-    // SAFETY: Null checks guard dereferences of `m` and `out`.
-    unsafe {
-        if m.is_null() || out.is_null() {
-            return 0;
-        }
-        let Some(read_limits) = (*(*m).ops).read_video_limits else {
-            return 0;
-        };
-        let mut lim = VideoLimits::default();
-        read_limits(&raw mut lim);
-        let vo = (*m).opt.family.minimax_h3_video;
-        lim.variant = vo.variant;
-        if vo.default_steps > 0 {
-            lim.default_steps = vo.default_steps;
-        }
-        if vo.shift_video > 0.0 {
-            lim.default_shift_video = vo.shift_video;
-        }
-        if vo.shift_audio > 0.0 {
-            lim.default_shift_audio = vo.shift_audio;
-        }
-        *out = EremiteVideoLimits {
-            max_prompt_tokens: lim.max_prompt_tokens,
-            patch_px: lim.patch_px,
-            max_dim: lim.max_dim,
-            default_width: lim.default_width,
-            default_height: lim.default_height,
-            max_canvas_area: lim.max_canvas_area,
-            fps: lim.fps,
-            min_frames: lim.min_frames,
-            max_frames: lim.max_frames,
-            default_frames: lim.default_frames,
-            min_seconds: lim.min_seconds,
-            max_seconds: lim.max_seconds,
-            default_seconds: lim.default_seconds,
-            min_steps: lim.min_steps,
-            max_steps: lim.max_steps,
-            default_steps: lim.default_steps,
-            max_ref_images: lim.max_ref_images,
-            max_ref_videos: lim.max_ref_videos,
-            max_ref_audios: lim.max_ref_audios,
-            max_total_refs: lim.max_total_refs,
-            variant: lim.variant as c_int,
-            guidance_scale: lim.guidance_scale,
-            default_shift_video: lim.default_shift_video,
-            default_shift_audio: lim.default_shift_audio,
-        };
-        1
-    }
-}
-
 /// Converts an [`EremiteVideoRequest`] and invokes the video model's generation callback.
 unsafe fn run_video_generation(
     m: *mut EremiteModel,
@@ -2671,19 +2563,6 @@ unsafe fn run_video_generation(
         (*out).video_seconds = res.video_seconds;
         ok
     }
-}
-
-/// Runs one audio-video generation call synchronously and writes into `out`.
-///
-/// # Safety
-/// `m`, `request`, and `out` must point to live objects matching the video request contract.
-pub unsafe extern "C" fn eremite_generate_video(
-    m: *mut EremiteModel,
-    request: *const EremiteVideoRequest,
-    out: *mut EremiteVideoResult,
-) -> c_int {
-    // SAFETY: Delegates to `run_video_generation` without wait or cancellation pointers.
-    unsafe { run_video_generation(m, request, ptr::null(), ptr::null(), out) }
 }
 
 /// Releases the encoded MP4 buffer owned by `result` and clears all fields.
@@ -2783,30 +2662,6 @@ pub unsafe extern "C" fn eremite_state_bytes(
     }
 }
 
-/// Returns the extra bytes allocated to fork `positions` tokens from `src` up to `target_positions`.
-///
-/// # Safety
-/// `m` must be a live stateful model; `src` must be null or owned by `m`.
-pub unsafe extern "C" fn eremite_state_copy_bytes(
-    m: *const EremiteModel,
-    src: *const EremiteState,
-    positions: c_int,
-    target_positions: c_int,
-) -> usize {
-    // SAFETY: Caller supplies valid model and optional source state.
-    unsafe {
-        require_states(m);
-        let ops = &*(*m).ops;
-        if let Some(copy_bytes_fn) = ops.state_copy_bytes {
-            return copy_bytes_fn(src, positions, target_positions);
-        }
-        let bytes_fn = ops
-            .state_bytes
-            .unwrap_or_else(|| die_msg("model family missing state_bytes callback"));
-        bytes_fn(ptr::null(), target_positions)
-    }
-}
-
 /// Copies immutable rows before `positions` from `src` into `dst`.
 ///
 /// # Safety
@@ -2900,114 +2755,7 @@ pub unsafe extern "C" fn eremite_snapshot_bytes(
     }
 }
 
-/// Returns the logits stored in snapshot `x`, or null if `x` carries none.
-///
-/// # Safety
-/// `m` must be a live stateful model and `x` a valid snapshot of `m`.
-pub unsafe extern "C" fn eremite_snapshot_logits(
-    m: *const EremiteModel,
-    x: *const EremiteSnapshot,
-) -> *const f32 {
-    // SAFETY: Caller supplies valid model and snapshot.
-    unsafe {
-        require_states(m);
-        let f = (*(*m).ops)
-            .snapshot_logits
-            .unwrap_or_else(|| die_msg("model family missing snapshot_logits callback"));
-        f(x)
-    }
-}
-
 // ---- saved states ----
-
-/// Writes state part `[from, to)` of `s` to `fd` (or measures its bytes when `fd == -1`).
-///
-/// # Safety
-/// `m` must be a live stateful model and `s` a valid state holding at least `to` positions.
-pub unsafe extern "C" fn eremite_state_write(
-    m: *mut EremiteModel,
-    s: *mut EremiteState,
-    from: c_int,
-    to: c_int,
-    fd: c_int,
-) -> i64 {
-    // SAFETY: Caller passes a live stateful model, valid state `s`, and writable `fd`.
-    unsafe {
-        require_states(m);
-        state_file_write((*m).ops, s, from, to, fd)
-    }
-}
-
-/// Reads saved state rows `[0, positions)` from `fds[..count]` into new state `s`.
-///
-/// # Safety
-/// `m` must be a live stateful model, `s` a valid state of `m`, and `fds` readable for `count`.
-pub unsafe extern "C" fn eremite_state_read(
-    m: *mut EremiteModel,
-    s: *mut EremiteState,
-    positions: c_int,
-    fds: *const c_int,
-    count: c_int,
-) -> c_int {
-    // SAFETY: Caller passes a live stateful model, valid state `s`, and readable `fds[..count]`.
-    unsafe {
-        require_states(m);
-        state_file_read((*m).ops, s, positions, fds, count)
-    }
-}
-
-/// Reads saved state rows `[keep, positions)` from `fds[..count]`, preserving `[0, keep)`.
-///
-/// # Safety
-/// `m` must be a live stateful model, `s` a valid state populated up to `keep`, and `fds`
-/// readable for `count`.
-pub unsafe extern "C" fn eremite_state_read_from(
-    m: *mut EremiteModel,
-    s: *mut EremiteState,
-    keep: c_int,
-    positions: c_int,
-    fds: *const c_int,
-    count: c_int,
-) -> c_int {
-    // SAFETY: Caller passes a live stateful model, valid state `s`, and readable `fds[..count]`.
-    unsafe {
-        require_states(m);
-        state_file_read_from((*m).ops, s, keep, positions, fds, count)
-    }
-}
-
-/// Writes snapshot `x` (or `s`'s rolling rows at `pos` when `x` is null) to `fd`.
-///
-/// # Safety
-/// `m` must be a live stateful model; either `x` or `s` must be valid for `m`.
-pub unsafe extern "C" fn eremite_snapshot_write(
-    m: *mut EremiteModel,
-    x: *const EremiteSnapshot,
-    s: *mut EremiteState,
-    pos: c_int,
-    fd: c_int,
-) -> i64 {
-    // SAFETY: Caller passes a live stateful model and valid `x` or `s`.
-    unsafe {
-        require_states(m);
-        snapshot_file_write((*m).ops, x.cast_mut(), s, pos, fd)
-    }
-}
-
-/// Reads a rolling snapshot from `fd`, returning null on error or corruption.
-///
-/// # Safety
-/// `m` must be a live stateful model and `fd` an open readable file descriptor.
-pub unsafe extern "C" fn eremite_snapshot_read(
-    m: *mut EremiteModel,
-    fd: c_int,
-) -> *mut EremiteSnapshot {
-    // SAFETY: Caller passes a live stateful model and open readable `fd`.
-    unsafe {
-        require_states(m);
-        snapshot_file_read((*m).ops, fd)
-    }
-}
 
 /// Writes the 32-byte SHA-256 saved-state identity digest of `m` into `out`.
 ///
@@ -3881,35 +3629,6 @@ pub unsafe extern "C" fn eremite_stream_decode_rows(
     }
 }
 
-/// Posts a speculative draft propose, verify, sample, and accept call onto stream `x`.
-///
-/// # Safety
-/// `x` must be idle and bound to a stateful model; `rows` must hold `drafts + 1` elements
-/// and stay valid until the call finishes.
-pub unsafe extern "C" fn eremite_stream_verify(
-    x: *mut EremiteStream,
-    s: *mut EremiteState,
-    rows: *mut i32,
-    drafts: c_int,
-    proposed: c_int,
-    pos: c_int,
-    sampler: *mut EremiteSampler,
-) {
-    // SAFETY: Caller supplies an idle stream and live arguments.
-    unsafe {
-        require_states((*x).m);
-        (*x).states[0] = s;
-        (*x).tokens = rows.cast_const();
-        (*x).verify_rows = rows;
-        (*x).drafts = drafts;
-        (*x).proposed = proposed;
-        (*x).pos = pos;
-        (*x).sampler = sampler;
-        (*x).accepted = 0;
-        post_call(x, StreamCall::Verify);
-    }
-}
-
 /// Posts a decision model scoring call onto stream `x`.
 ///
 /// # Safety
@@ -4143,46 +3862,6 @@ pub unsafe extern "C" fn eremite_stream_logits(x: *const EremiteStream) -> *cons
     unsafe { (*x).logits }
 }
 
-/// Returns the snapshot captured by `x`'s most recently finished prefill call, or null.
-///
-/// # Safety
-/// `x` must point to a live [`EremiteStream`].
-pub unsafe extern "C" fn eremite_stream_captured_snapshot(
-    x: *const EremiteStream,
-) -> *mut EremiteSnapshot {
-    // SAFETY: Caller supplies a live stream.
-    unsafe { (*x).captured }
-}
-
-/// Copies the prefill plan summary from `x`'s most recently finished prefill call into `info`.
-///
-/// # Safety
-/// `x` must point to a live stream and `info` must be writable.
-pub unsafe extern "C" fn eremite_stream_prefill_info(
-    x: *const EremiteStream,
-    info: *mut EremitePrefillInfo,
-) {
-    // SAFETY: Caller supplies a live stream and writable `info`.
-    unsafe { *info = (*x).info };
-}
-
-/// Returns the next token sampled by `x`'s finished verify call and writes kept draft count.
-///
-/// # Safety
-/// `x` must point to a live stream; `accepted` must be null or writable.
-pub unsafe extern "C" fn eremite_stream_next_token(
-    x: *const EremiteStream,
-    accepted: *mut c_int,
-) -> i32 {
-    // SAFETY: Caller supplies a live stream and optional writable `accepted`.
-    unsafe {
-        if !accepted.is_null() {
-            *accepted = (*x).accepted;
-        }
-        (*x).next
-    }
-}
-
 /// Moves `x`'s finished image generation result into `out`, returning `1` if `out.data` is set.
 ///
 /// # Safety
@@ -4227,18 +3906,6 @@ pub unsafe extern "C" fn eremite_replay_rows(m: *const EremiteModel, k: c_int) -
             .replay_rows
             .unwrap_or_else(|| die_msg("model family missing replay_rows callback"));
         f(k)
-    }
-}
-
-/// Returns the earliest token position recomputed when replaying at position `k`.
-///
-/// # Safety
-/// `m` must be a live stateful model.
-pub unsafe extern "C" fn eremite_replay_start(m: *const EremiteModel, k: c_int) -> c_int {
-    // SAFETY: Caller supplies a valid stateful model.
-    unsafe {
-        require_states(m);
-        (*(*m).ops).replay_start.map_or(k, |f| f(k))
     }
 }
 
@@ -4328,25 +3995,6 @@ pub unsafe extern "C" fn eremite_accept(
     }
 }
 
-/// Updates `s`'s prior token history at `pos` when the model family tracks token history.
-///
-/// # Safety
-/// `m` must be a live stateful model, `s` a valid state, and `tokens` readable for `pos`.
-pub unsafe extern "C" fn eremite_set_history(
-    m: *mut EremiteModel,
-    s: *mut EremiteState,
-    tokens: *const i32,
-    pos: c_int,
-) {
-    // SAFETY: Caller supplies valid model, state, and token history.
-    unsafe {
-        require_states(m);
-        if let Some(set_history_fn) = (*(*m).ops).set_history {
-            set_history_fn(s, tokens, pos);
-        }
-    }
-}
-
 // ---- sampling ----
 
 /// Allocates a new sampler for the given parameters, or returns null when invalid.
@@ -4357,29 +4005,32 @@ pub extern "C" fn eremite_sampler_new(
     seed: u64,
     seed_set: c_int,
 ) -> *mut EremiteSampler {
-    let sp = Sampler {
+    let mut sp = Sampler {
         temperature,
         top_p,
         seed: [0; 3],
         top_k,
     };
-    // SAFETY: Validates stack `Sampler`, allocates via `xmalloc`, and seeds the RNG.
-    unsafe {
-        if sampler_is_valid(&raw const sp) == 0 {
-            return ptr::null_mut();
-        }
-        let s = xmalloc(size_of::<EremiteSampler>()).cast::<EremiteSampler>();
-        (*s).sp = sp;
-        if seed_set != 0 {
-            sampler_set_seed(&raw mut (*s).sp, seed);
-        } else {
+    if !sp.is_valid() {
+        return ptr::null_mut();
+    }
+    if seed_set != 0 {
+        sp.set_seed(seed);
+    } else {
+        // SAFETY: Populates the 6-byte RNG seed with OS randomness.
+        unsafe {
             arc4random_buf(
-                (&raw mut (*s).sp.seed).cast::<c_void>(),
+                (&raw mut sp.seed).cast::<c_void>(),
                 size_of::<[core::ffi::c_ushort; 3]>(),
             );
         }
-        s
     }
+    let s = xmalloc(size_of::<EremiteSampler>()).cast::<EremiteSampler>();
+    // SAFETY: `s` is freshly allocated and properly sized for `EremiteSampler`.
+    unsafe {
+        ptr::write(s, EremiteSampler { sp });
+    }
+    s
 }
 
 /// Frees a sampler created by [`eremite_sampler_new`].
@@ -4485,35 +4136,18 @@ pub unsafe extern "C" fn eremite_lookup_propose(
     }
 }
 
-/// Records how many of `offered` context-copy drafts were accepted.
-///
-/// # Safety
-/// `x` must be null or point to a live [`EremiteLookup`].
-pub unsafe extern "C" fn eremite_lookup_record_verification(
-    x: *mut EremiteLookup,
-    offered: c_int,
-    accepted: c_int,
-) {
-    // SAFETY: Delegates directly to `context_lookup_record_verification`.
-    unsafe {
-        let _ = context_lookup_record_verification(x, offered, accepted);
-    }
-}
-
 /// Allocates and initializes an adaptive draft-count selector.
 pub extern "C" fn eremite_draft_choice_new() -> *mut EremiteDraftChoice {
-    // SAFETY: Allocates zeroed `DraftChoice` via `xmalloc` and initializes it.
-    unsafe {
-        let x = xmalloc(size_of::<DraftChoice>()).cast::<DraftChoice>();
-        draft_choice_init(x);
-        x
-    }
+    let x = xmalloc(size_of::<DraftChoice>()).cast::<DraftChoice>();
+    // SAFETY: `x` is freshly allocated and sized for one `DraftChoice`.
+    unsafe { ptr::write(x, DraftChoice::new()) };
+    x
 }
 
-/// Frees an adaptive draft-count selector created by [`eremite_draft_choice_new`].
+/// Frees an adaptive draft-count selector.
 ///
 /// # Safety
-/// `x` must be null or returned by [`eremite_draft_choice_new`] and not yet freed.
+/// `x` must be null or returned by `eremite_draft_choice_new` and not yet freed.
 pub unsafe extern "C" fn eremite_draft_choice_free(x: *mut EremiteDraftChoice) {
     // SAFETY: Matches allocation by `xmalloc`.
     unsafe { libc::free(x.cast::<c_void>()) };
@@ -4522,27 +4156,27 @@ pub unsafe extern "C" fn eremite_draft_choice_free(x: *mut EremiteDraftChoice) {
 /// Returns the next speculative draft count in `0..=most`.
 ///
 /// # Safety
-/// `x` must point to a live initialized [`EremiteDraftChoice`].
+/// `x` must point to a live initialized `EremiteDraftChoice`.
 pub unsafe extern "C" fn eremite_draft_choice_next_count(
     x: *mut EremiteDraftChoice,
     most: c_int,
 ) -> c_int {
-    // SAFETY: Delegates directly to `draft_choice_next_count`.
-    unsafe { draft_choice_next_count(x, most) }
+    // SAFETY: Caller supplies a live, exclusively accessed `DraftChoice`.
+    unsafe { (*x).next_count(most) }
 }
 
 /// Records one verification pass with `count` drafts, `kept` accepted, lasting `seconds`.
 ///
 /// # Safety
-/// `x` must point to a live initialized [`EremiteDraftChoice`].
+/// `x` must point to a live initialized `EremiteDraftChoice`.
 pub unsafe extern "C" fn eremite_draft_choice_record_pass(
     x: *mut EremiteDraftChoice,
     count: c_int,
     kept: c_int,
     seconds: c_double,
 ) {
-    // SAFETY: Delegates directly to `draft_choice_record_pass`.
-    unsafe { draft_choice_record_pass(x, count, kept, seconds) };
+    // SAFETY: Caller supplies a live, exclusively accessed `DraftChoice`.
+    unsafe { (*x).record_pass(count, kept, seconds) };
 }
 
 // ---- images and audio alignment ----
@@ -4815,25 +4449,7 @@ const fn copy_cache_counts(c: &ExpertStoreCounts) -> EremiteCacheCounts {
     }
 }
 
-/// Writes the routed experts and residency sources chosen for decode `row`, returning `1` or `0`.
-///
-/// # Safety
-/// `m` must be live; `experts` and `sources` must hold `experts_per_row` entries when `m` is MoE.
-pub unsafe extern "C" fn eremite_read_routes(
-    m: *const EremiteModel,
-    row: c_int,
-    experts: *mut u16,
-    sources: *mut u8,
-) -> c_int {
-    // SAFETY: Caller supplies a valid model and writable output buffers.
-    unsafe {
-        (*(*m).ops)
-            .read_routes
-            .map_or(0, |read_fn| read_fn(row, experts, sources))
-    }
-}
-
-/// Refreshes cached process-wide OS and GPU memory counters for subsequent [`eremite_read_stats`].
+/// Refreshes cached process-wide OS and GPU memory counters for subsequent stats reads.
 pub extern "C" fn eremite_refresh_stats() {
     // SAFETY: Runs on the engine thread between passes.
     unsafe {
@@ -5041,18 +4657,6 @@ pub unsafe extern "C" fn eremite_model_tokenizer(m: *const EremiteModel) -> *mut
     unsafe { (*m).tk }
 }
 
-/// Opens a checkpoint tokenizer from `dir` with optional media token spelling `image`.
-///
-/// # Safety
-/// `dir` must be a valid NUL-terminated path; `image` must be null or NUL-terminated.
-pub unsafe extern "C" fn eremite_tokenizer_open(
-    dir: *const c_char,
-    image: *const c_char,
-) -> *mut EremiteTokenizer {
-    // SAFETY: Delegates directly to `tokenizer_open`.
-    unsafe { tokenizer_open(dir, image) }
-}
-
 /// Encodes `len` bytes of `text` under `mode` (`0..=2`) into at most `max` token IDs in `out`.
 ///
 /// Returns the encoded token count, or `-1` for an invalid mode or when more than `max` tokens fit.
@@ -5110,10 +4714,10 @@ pub unsafe extern "C" fn eremite_token_bytes(
 /// Returns `2` for special added tokens, `1` for other added tokens, and `0` otherwise.
 ///
 /// # Safety
-/// `t` must point to a live [`EremiteTokenizer`].
+/// `t` must point to a live `EremiteTokenizer`.
 pub unsafe extern "C" fn eremite_token_kind(t: *const EremiteTokenizer, id: i32) -> c_int {
     // SAFETY: Caller supplies a live tokenizer.
-    unsafe { tokenizer_token_kind(t, id) as c_int }
+    unsafe { (&*t).token_kind(id) as c_int }
 }
 
 /// Returns the token ID of the added token matching `text[..len]`, or `-1`.
@@ -5125,8 +4729,1052 @@ pub unsafe extern "C" fn eremite_find_added_token(
     text: *const c_char,
     len: usize,
 ) -> i32 {
-    // SAFETY: Delegates directly to `tokenizer_find_added`.
-    unsafe { tokenizer_find_added(t, text, len) }
+    let slice = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller guarantees `text` holds `len` readable bytes.
+        unsafe { core::slice::from_raw_parts(text.cast::<u8>(), len) }
+    };
+    // SAFETY: Caller supplies a live tokenizer.
+    unsafe { (&*t).find_added(slice).unwrap_or(-1) }
+}
+
+// ---- Rust runtime handles ----
+
+/// Converts a `usize` count or position to `c_int`, aborting on overflow.
+fn to_c_int(value: usize, what: &str) -> c_int {
+    c_int::try_from(value).unwrap_or_else(|_| die_msg(&format!("{what} exceeds c_int::MAX")))
+}
+
+/// Decodes a NUL-terminated `c_char` message buffer without reading past its slice length.
+fn c_error_string(buf: &[c_char]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let bytes: Vec<u8> = buf[..end].iter().map(|&b| b as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Initializes process logging, stop handlers, memory policy, and QoS using safe callbacks.
+pub fn init_process(
+    mut process: EremiteProcess,
+    on_log: Option<extern "C" fn(*const c_char)>,
+    on_die: Option<extern "C" fn()>,
+    on_stop: Option<extern "C" fn()>,
+) -> bool {
+    process.on_log = on_log.map(|f| f as unsafe extern "C" fn(*const c_char));
+    process.on_die = on_die.map(|f| f as unsafe extern "C" fn());
+    process.on_stop = on_stop;
+    // SAFETY: `process` is initialized and all installed callbacks are safe functions.
+    unsafe { eremite_init(&raw const process) == 0 }
+}
+
+/// Reads the width and height of encoded `image` bytes without decoding pixels.
+pub fn read_image_size(image: &[u8]) -> Result<(i32, i32), String> {
+    let (mut width, mut height) = (0, 0);
+    let mut error = [0 as c_char; EREMITE_IMAGE_ERROR_BYTES];
+    // SAFETY: `image` and `error` provide valid slice lengths; outputs are initialized stack ints.
+    let ok = unsafe {
+        eremite_image_read_size(
+            image.as_ptr(),
+            image.len(),
+            &raw mut width,
+            &raw mut height,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    };
+    if ok != 0 {
+        Ok((width, height))
+    } else {
+        Err(c_error_string(&error))
+    }
+}
+
+/// Owned output bytes and timings returned by a completed image generation call.
+#[derive(Clone, Debug)]
+pub struct OwnedImageResult {
+    /// Encoded PNG, JPEG, or WebP image bytes.
+    pub bytes: Vec<u8>,
+    /// Prompt tokens processed by the text encoder.
+    pub prompt_tokens: usize,
+    /// Seconds spent in prompt encoding.
+    pub prefill_seconds: f64,
+    /// Seconds spent denoising, decoding, and encoding output pixels.
+    pub image_seconds: f64,
+}
+
+/// Owned MP4 bytes, dimensions, and timings returned by a completed video generation call.
+#[derive(Clone, Debug)]
+pub struct OwnedVideoResult {
+    /// Encoded H.264/AAC MP4 bytes.
+    pub bytes: Vec<u8>,
+    /// Generated video width in pixels.
+    pub width: i32,
+    /// Generated video height in pixels.
+    pub height: i32,
+    /// Generated video frame count.
+    pub frames: i32,
+    /// Generated video frame rate in frames per second.
+    pub fps: i32,
+    /// Prompt tokens processed by the text encoder.
+    pub prompt_tokens: usize,
+    /// Seconds spent in prompt encoding.
+    pub prefill_seconds: f64,
+    /// Seconds spent denoising, VAE decoding, and MP4 muxing.
+    pub video_seconds: f64,
+}
+
+/// Failure details returned by a completed image or video generation call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaCallError {
+    /// Human-readable error message from the engine.
+    pub message: String,
+    /// Whether the error resulted from invalid caller input.
+    pub invalid_input: bool,
+}
+
+/// Owned sampler handle keeping a stable heap address for stream verify calls.
+pub struct SamplerHandle(
+    /// Live heap-allocated sampler pointer freed on drop.
+    NonNull<EremiteSampler>,
+);
+
+impl SamplerHandle {
+    /// Allocates a sampler for the given parameters, returning `None` when rejected.
+    pub fn new(temperature: f64, top_p: f64, top_k: u32, seed: Option<u64>) -> Option<Self> {
+        let top_k = c_int::try_from(top_k).ok()?;
+        let raw = eremite_sampler_new(
+            temperature,
+            top_p,
+            top_k,
+            seed.unwrap_or(0),
+            c_int::from(seed.is_some()),
+        );
+        NonNull::new(raw).map(Self)
+    }
+}
+
+impl Drop for SamplerHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was allocated by `eremite_sampler_new` and is freed once here.
+        unsafe { eremite_sampler_free(self.0.as_ptr()) };
+    }
+}
+
+/// Owned decoded prompt media container bound to one registered model.
+pub struct MediaHandle(
+    /// Live heap-allocated media container freed on drop.
+    NonNull<EremiteMedia>,
+);
+
+impl MediaHandle {
+    /// Expands placeholder tokens in `prompt` into `out`, returning the full expanded length or `None`.
+    pub fn expand(&mut self, prompt: &[i32], out: &mut [i32]) -> Option<usize> {
+        let prompt_len = to_c_int(prompt.len(), "prompt length");
+        let out_len = to_c_int(out.len(), "expanded prompt capacity");
+        // SAFETY: `self.0` is live; `prompt` and `out` match the checked counts.
+        let n = unsafe {
+            eremite_media_expand(
+                self.0.as_ptr(),
+                prompt.as_ptr(),
+                prompt_len,
+                out.as_mut_ptr(),
+                out_len,
+            )
+        };
+        usize::try_from(n).ok()
+    }
+
+    /// Encodes all media items overlapping positions from `from` onward, returning count or `None`.
+    pub fn encode(&mut self, from: usize) -> Option<usize> {
+        let from = to_c_int(from, "media encode position");
+        // SAFETY: `self.0` is live on the engine thread.
+        let count = unsafe { eremite_media_encode(self.0.as_ptr(), from) };
+        usize::try_from(count).ok()
+    }
+}
+
+impl Drop for MediaHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `eremite_media_open` and is closed once here.
+        unsafe { eremite_media_close(self.0.as_ptr()) };
+    }
+}
+
+/// Non-owning handle to a registered process-lifetime model on the engine thread.
+pub struct ModelHandle(
+    /// Live pointer to a registered model that stays allocated for the process lifetime.
+    NonNull<EremiteModel>,
+);
+
+impl ModelHandle {
+    /// Registers a checkpoint described by `config`, returning `None` if refused.
+    ///
+    /// # Safety
+    /// Every non-null path pointer inside `config` must be a valid NUL-terminated string.
+    pub unsafe fn open(config: &EremiteConfig) -> Option<Self> {
+        // SAFETY: Caller validates every path pointer inside `config`.
+        NonNull::new(unsafe { eremite_open(config) }).map(Self)
+    }
+
+    /// Loads this model's weights into memory, returning whether loading succeeded.
+    pub fn load(&self) -> bool {
+        // SAFETY: `self.0` points to a live registered model on the engine thread.
+        unsafe { eremite_load(self.0.as_ptr()) != 0 }
+    }
+
+    /// Returns whether this model's weights are currently loaded.
+    pub fn is_loaded(&self) -> bool {
+        // SAFETY: `self.0` points to a live registered model.
+        unsafe { eremite_is_loaded(self.0.as_ptr()) != 0 }
+    }
+
+    /// Sets whether this model is actively running an admitted request.
+    pub fn set_request_running(&self, active: bool) {
+        // SAFETY: `self.0` points to a live registered model on the engine thread.
+        unsafe { eremite_set_request_running(self.0.as_ptr(), c_int::from(active)) };
+    }
+
+    /// Releases this model's weights and expert cache, returning the bytes freed.
+    pub fn unload(&self) -> u64 {
+        // SAFETY: `self.0` points to a live registered model on the engine thread.
+        unsafe { eremite_unload(self.0.as_ptr()) }
+    }
+
+    /// Returns the maximum batched decode rows accepted in one call.
+    pub fn max_rows(&self) -> usize {
+        // SAFETY: `self.0` points to a live registered model.
+        unsafe { eremite_max_rows(self.0.as_ptr()).max(0) as usize }
+    }
+
+    /// Runs periodic idle cache maintenance and returns remaining expert cache slots.
+    pub fn run_idle_work(&self) -> i32 {
+        let m = self.0.as_ptr();
+        // SAFETY: Single engine thread invokes `read_counters` and `run_idle_work`.
+        unsafe {
+            if (*m).loaded.load(Ordering::Acquire) == 0 {
+                return 0;
+            }
+            let ops = &*(*m).ops;
+            let mut c = ModelCounters::default();
+            if let Some(read_fn) = ops.read_counters {
+                read_fn(&raw mut c);
+            }
+            let before = c.cache_slots;
+            let after = ops.run_idle_work.map_or(0, |idle_fn| idle_fn());
+            if after < before {
+                say_msg(&format!(
+                    "idle: memory short, expert cache {before} -> {after} slots"
+                ));
+            }
+            after
+        }
+    }
+
+    /// Returns this model's counters and the latest process memory snapshot.
+    pub fn read_stats(&self) -> EremiteStats {
+        let mut stats = EremiteStats::default();
+        // SAFETY: `self.0` is live and `stats` is a valid writable stack struct.
+        unsafe { eremite_read_stats(self.0.as_ptr(), &raw mut stats) };
+        stats
+    }
+
+    /// Reads the routed experts and residency sources chosen for decode `row`.
+    pub fn read_routes(&self, row: usize, count: usize) -> Option<(Vec<u16>, Vec<u8>)> {
+        let m = self.0.as_ptr();
+        let mut c = ModelCounters::default();
+        // SAFETY: `m` is live on the engine thread.
+        let read_fn = unsafe {
+            if (*m).loaded.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+            let ops = &*(*m).ops;
+            if let Some(counters_fn) = ops.read_counters {
+                counters_fn(&raw mut c);
+            }
+            ops.read_routes?
+        };
+        let needed = usize::try_from(c.experts_per_row).ok()?;
+        if needed == 0 || count < needed {
+            return None;
+        }
+        let row = c_int::try_from(row).ok()?;
+        let mut experts = vec![0u16; count];
+        let mut sources = vec![0u8; count];
+        // SAFETY: Both vectors hold at least `needed == experts_per_row` writable entries.
+        let read = unsafe { read_fn(row, experts.as_mut_ptr(), sources.as_mut_ptr()) };
+        (read != 0).then_some((experts, sources))
+    }
+
+    /// Returns how many speculative drafts this model proposes per pass.
+    pub fn drafts_per_pass(&self) -> usize {
+        // SAFETY: `self.0` points to a live registered model.
+        unsafe { eremite_drafts_per_pass(self.0.as_ptr()).max(0) as usize }
+    }
+
+    /// Returns the maximum rows processed in one verify call.
+    pub fn max_verify(&self) -> usize {
+        // SAFETY: `self.0` points to a live registered model.
+        unsafe { eremite_max_verify(self.0.as_ptr()).max(0) as usize }
+    }
+
+    /// Returns the vocabulary size (floats per logit row).
+    pub fn vocab_size(&self) -> usize {
+        // SAFETY: `self.0` points to a live registered model.
+        unsafe { eremite_vocab_size(self.0.as_ptr()).max(0) as usize }
+    }
+
+    /// Returns whether `token` ends generation for this model.
+    pub fn is_stop_token(&self, token: i32) -> bool {
+        // SAFETY: `self.0` points to a live registered model.
+        unsafe { eremite_is_stop_token(self.0.as_ptr(), token) != 0 }
+    }
+
+    /// Returns whether this model is a decision model.
+    pub fn is_decision_model(&self) -> bool {
+        // SAFETY: `self.0` points to a live registered model.
+        unsafe { eremite_is_decision_model(self.0.as_ptr()) != 0 }
+    }
+
+    /// Returns whether this model generates images.
+    pub fn is_image_model(&self) -> bool {
+        // SAFETY: `self.0` points to a live registered model.
+        unsafe { eremite_is_image_model(self.0.as_ptr()) != 0 }
+    }
+
+    /// Returns whether this model generates audio-video clips.
+    pub fn is_video_model(&self) -> bool {
+        // SAFETY: `self.0` points to a live registered model.
+        unsafe { (*(*self.0.as_ptr()).ops).generate_video.is_some() }
+    }
+
+    /// Returns this model's video generation limits with configured overrides, if supported.
+    pub fn video_limits(&self) -> Option<EremiteVideoLimits> {
+        let m = self.0.as_ptr();
+        // SAFETY: `m` points to a live registered model on the engine thread.
+        unsafe {
+            let read_limits = (*(*m).ops).read_video_limits?;
+            let mut lim = VideoLimits::default();
+            read_limits(&raw mut lim);
+            let vo = (*m).opt.family.minimax_h3_video;
+            lim.variant = vo.variant;
+            if vo.default_steps > 0 {
+                lim.default_steps = vo.default_steps;
+            }
+            if vo.shift_video > 0.0 {
+                lim.default_shift_video = vo.shift_video;
+            }
+            if vo.shift_audio > 0.0 {
+                lim.default_shift_audio = vo.shift_audio;
+            }
+            Some(EremiteVideoLimits {
+                max_prompt_tokens: lim.max_prompt_tokens,
+                patch_px: lim.patch_px,
+                max_dim: lim.max_dim,
+                default_width: lim.default_width,
+                default_height: lim.default_height,
+                max_canvas_area: lim.max_canvas_area,
+                fps: lim.fps,
+                min_frames: lim.min_frames,
+                max_frames: lim.max_frames,
+                default_frames: lim.default_frames,
+                min_seconds: lim.min_seconds,
+                max_seconds: lim.max_seconds,
+                default_seconds: lim.default_seconds,
+                min_steps: lim.min_steps,
+                max_steps: lim.max_steps,
+                default_steps: lim.default_steps,
+                max_ref_images: lim.max_ref_images,
+                max_ref_videos: lim.max_ref_videos,
+                max_ref_audios: lim.max_ref_audios,
+                max_total_refs: lim.max_total_refs,
+                variant: lim.variant as c_int,
+                guidance_scale: lim.guidance_scale,
+                default_shift_video: lim.default_shift_video,
+                default_shift_audio: lim.default_shift_audio,
+            })
+        }
+    }
+
+    /// Returns this model's image generation limits, if supported.
+    pub fn image_limits(&self) -> Option<EremiteImageLimits> {
+        let mut out = EremiteImageLimits::default();
+        // SAFETY: `self.0` is live and `out` is writable.
+        let ok = unsafe { eremite_image_model_limits(self.0.as_ptr(), &raw mut out) };
+        (ok != 0).then_some(out)
+    }
+
+    /// Computes the largest supported canvas size with `(width, height)` aspect ratio.
+    pub fn fit_image_size(&self, width: i32, height: i32) -> Result<(i32, i32), String> {
+        let (mut out_width, mut out_height) = (0, 0);
+        let mut error = [0 as c_char; EREMITE_IMAGE_ERROR_BYTES];
+        // SAFETY: `self.0` is live; output integers and `error` buffer are writable.
+        let ok = unsafe {
+            eremite_image_fit_size(
+                self.0.as_ptr(),
+                width,
+                height,
+                &raw mut out_width,
+                &raw mut out_height,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if ok != 0 {
+            Ok((out_width, out_height))
+        } else {
+            Err(c_error_string(&error))
+        }
+    }
+
+    /// Allocates a new sequence state for this model, returning `None` if memory does not fit.
+    pub fn state_new(&self) -> Option<NonNull<EremiteState>> {
+        // SAFETY: `self.0` points to a live registered model on the engine thread.
+        NonNull::new(unsafe { eremite_state_new(self.0.as_ptr()) })
+    }
+
+    /// Frees a sequence state previously created by this model.
+    ///
+    /// # Safety
+    /// `state` must belong to this model, not be freed already, and not be used by any active call.
+    pub unsafe fn state_free(&self, state: NonNull<EremiteState>) {
+        // SAFETY: Caller guarantees ownership and exclusivity of `state`.
+        unsafe { eremite_state_free(self.0.as_ptr(), state.as_ptr()) };
+    }
+
+    /// Returns bytes needed by `state` (or a new state when `None`) at `positions` tokens.
+    ///
+    /// # Safety
+    /// When `Some`, `state` must be a live state created by this model.
+    pub unsafe fn state_bytes(
+        &self,
+        state: Option<NonNull<EremiteState>>,
+        positions: usize,
+    ) -> u64 {
+        let ptr = state.map_or(ptr::null_mut(), NonNull::as_ptr);
+        let pos = to_c_int(positions, "state positions");
+        // SAFETY: Caller guarantees `state` validity when present.
+        unsafe { eremite_state_bytes(self.0.as_ptr(), ptr, pos) as u64 }
+    }
+
+    /// Returns extra bytes allocated to fork `positions` tokens from `src` up to `target_positions`.
+    ///
+    /// # Safety
+    /// `src` must be a live state created by this model.
+    pub unsafe fn state_copy_bytes(
+        &self,
+        src: NonNull<EremiteState>,
+        positions: usize,
+        target_positions: usize,
+    ) -> u64 {
+        let m = self.0.as_ptr();
+        let pos = to_c_int(positions, "state copy positions");
+        let target = to_c_int(target_positions, "state target positions");
+        // SAFETY: `m` is live and caller guarantees `src` belongs to `m`.
+        unsafe {
+            require_states(m);
+            let ops = &*(*m).ops;
+            if let Some(copy_bytes_fn) = ops.state_copy_bytes {
+                return copy_bytes_fn(src.as_ptr(), pos, target) as u64;
+            }
+            let bytes_fn = ops
+                .state_bytes
+                .unwrap_or_else(|| die_msg("model family missing state_bytes callback"));
+            bytes_fn(ptr::null(), target) as u64
+        }
+    }
+
+    /// Copies immutable rows before `positions` from `src` into `dst`.
+    ///
+    /// # Safety
+    /// `dst` and `src` must be live states created by this model.
+    pub unsafe fn state_copy(
+        &self,
+        dst: NonNull<EremiteState>,
+        src: NonNull<EremiteState>,
+        positions: usize,
+    ) {
+        let pos = to_c_int(positions, "state copy positions");
+        // SAFETY: Caller guarantees `dst` and `src` belong to this model.
+        unsafe { eremite_state_copy(self.0.as_ptr(), dst.as_ptr(), src.as_ptr(), pos) };
+    }
+
+    /// Returns how many positions before a snapshot a state may rewind.
+    pub fn rewind_margin(&self) -> usize {
+        // SAFETY: `self.0` points to a live registered model.
+        unsafe { eremite_rewind_margin(self.0.as_ptr()).max(0) as usize }
+    }
+
+    /// Captures a snapshot of `state`'s rolling rows at `pos`, optionally storing `logits`.
+    ///
+    /// # Safety
+    /// `state` must belong to this model; when `Some`, `logits` must cover one vocabulary row.
+    pub unsafe fn snapshot_take(
+        &self,
+        state: NonNull<EremiteState>,
+        pos: usize,
+        logits: Option<NonNull<f32>>,
+    ) -> Option<NonNull<EremiteSnapshot>> {
+        let pos = to_c_int(pos, "snapshot position");
+        let lg = logits.map_or(ptr::null(), |p| p.as_ptr().cast_const());
+        // SAFETY: Caller guarantees `state` and optional `logits` validity.
+        NonNull::new(unsafe { eremite_snapshot_take(self.0.as_ptr(), state.as_ptr(), pos, lg) })
+    }
+
+    /// Restores rolling snapshot `snapshot` into `state`.
+    ///
+    /// # Safety
+    /// `state` and `snapshot` must be live and belong to this model.
+    pub unsafe fn snapshot_restore(
+        &self,
+        state: NonNull<EremiteState>,
+        snapshot: NonNull<EremiteSnapshot>,
+    ) {
+        // SAFETY: Caller guarantees `state` and `snapshot` belong to this model.
+        unsafe { eremite_snapshot_restore(self.0.as_ptr(), state.as_ptr(), snapshot.as_ptr()) };
+    }
+
+    /// Frees rolling snapshot `snapshot`.
+    ///
+    /// # Safety
+    /// `snapshot` must belong to this model and not be freed already.
+    pub unsafe fn snapshot_free(&self, snapshot: NonNull<EremiteSnapshot>) {
+        // SAFETY: Caller guarantees single free of a valid snapshot.
+        unsafe { eremite_snapshot_free(self.0.as_ptr(), snapshot.as_ptr()) };
+    }
+
+    /// Returns byte size of a snapshot with or without stored logits.
+    pub fn snapshot_bytes(&self, with_logits: bool) -> u64 {
+        // SAFETY: `self.0` points to a live registered model.
+        unsafe { eremite_snapshot_bytes(self.0.as_ptr(), c_int::from(with_logits)) as u64 }
+    }
+
+    /// Returns the logits stored inside `snapshot`, if present.
+    ///
+    /// # Safety
+    /// `snapshot` must be live and belong to this model.
+    pub unsafe fn snapshot_logits(
+        &self,
+        snapshot: NonNull<EremiteSnapshot>,
+    ) -> Option<NonNull<f32>> {
+        let m = self.0.as_ptr();
+        // SAFETY: `m` is live and caller guarantees `snapshot` belongs to `m`.
+        let lg = unsafe {
+            require_states(m);
+            let f = (*(*m).ops)
+                .snapshot_logits
+                .unwrap_or_else(|| die_msg("model family missing snapshot_logits callback"));
+            f(snapshot.as_ptr())
+        };
+        NonNull::new(lg.cast_mut())
+    }
+
+    /// Returns average extra rows recomputed per layer when replaying at `k`, or `None`.
+    pub fn replay_rows(&self, k: usize) -> Option<usize> {
+        let k = to_c_int(k, "replay position");
+        // SAFETY: `self.0` points to a live registered model.
+        let n = unsafe { eremite_replay_rows(self.0.as_ptr(), k) };
+        usize::try_from(n).ok()
+    }
+
+    /// Returns the earliest token position recomputed when replaying at `k`.
+    pub fn replay_start(&self, k: usize) -> usize {
+        let m = self.0.as_ptr();
+        let k_int = to_c_int(k, "replay position");
+        // SAFETY: `m` points to a live registered model.
+        let start = unsafe {
+            require_states(m);
+            (*(*m).ops).replay_start.map_or(k_int, |f| f(k_int))
+        };
+        start.max(0) as usize
+    }
+
+    /// Updates `state`'s prior token history at `pos` when the model family tracks it.
+    ///
+    /// # Safety
+    /// `state` must be a live state created by this model.
+    pub unsafe fn set_history(&self, state: NonNull<EremiteState>, tokens: &[i32], pos: usize) {
+        assert!(tokens.len() >= pos, "token history shorter than position");
+        let m = self.0.as_ptr();
+        let pos = to_c_int(pos, "history position");
+        // SAFETY: `m` is live, `tokens` covers `pos` entries, and caller guarantees `state`.
+        unsafe {
+            require_states(m);
+            if let Some(set_history_fn) = (*(*m).ops).set_history {
+                set_history_fn(state.as_ptr(), tokens.as_ptr(), pos);
+            }
+        }
+    }
+
+    /// Writes state part `[from, to)` of `state` into `fd` (or measures when `fd == -1`).
+    ///
+    /// # Safety
+    /// `state` must be a live state of this model holding at least `to` positions.
+    pub unsafe fn state_write(
+        &self,
+        state: NonNull<EremiteState>,
+        from: usize,
+        to: usize,
+        fd: c_int,
+    ) -> Option<u64> {
+        let m = self.0.as_ptr();
+        let from = to_c_int(from, "state write start");
+        let to = to_c_int(to, "state write end");
+        // SAFETY: `m` is live and caller guarantees `state` holds `to` positions.
+        let n = unsafe {
+            require_states(m);
+            state_file_write((*m).ops, state.as_ptr(), from, to, fd)
+        };
+        u64::try_from(n).ok()
+    }
+
+    /// Reads saved state rows `[0, positions)` from `fds` into new `state`.
+    ///
+    /// # Safety
+    /// `state` must be a live state created by this model.
+    pub unsafe fn state_read(
+        &self,
+        state: NonNull<EremiteState>,
+        positions: usize,
+        fds: &[c_int],
+    ) -> bool {
+        let m = self.0.as_ptr();
+        let pos = to_c_int(positions, "state read positions");
+        let count = to_c_int(fds.len(), "state part count");
+        // SAFETY: `m` is live, `fds` holds `count` elements, and caller guarantees `state`.
+        unsafe {
+            require_states(m);
+            state_file_read((*m).ops, state.as_ptr(), pos, fds.as_ptr(), count) == 0
+        }
+    }
+
+    /// Reads saved state rows `[keep, positions)` from `fds`, preserving `[0, keep)`.
+    ///
+    /// # Safety
+    /// `state` must be a live state of this model already populated up to `keep`.
+    pub unsafe fn state_read_from(
+        &self,
+        state: NonNull<EremiteState>,
+        keep: usize,
+        positions: usize,
+        fds: &[c_int],
+    ) -> bool {
+        let m = self.0.as_ptr();
+        let keep = to_c_int(keep, "state read keep");
+        let pos = to_c_int(positions, "state read positions");
+        let count = to_c_int(fds.len(), "state part count");
+        // SAFETY: `m` is live, `fds` holds `count` elements, and caller guarantees `state`.
+        unsafe {
+            require_states(m);
+            state_file_read_from((*m).ops, state.as_ptr(), keep, pos, fds.as_ptr(), count) == 0
+        }
+    }
+
+    /// Writes `snapshot` (or `state`'s rolling rows at `pos` when `None`) into `fd`.
+    ///
+    /// # Safety
+    /// `state` and any supplied `snapshot` must be live and belong to this model.
+    pub unsafe fn snapshot_write(
+        &self,
+        snapshot: Option<NonNull<EremiteSnapshot>>,
+        state: NonNull<EremiteState>,
+        pos: usize,
+        fd: c_int,
+    ) -> Option<u64> {
+        let m = self.0.as_ptr();
+        let pos = to_c_int(pos, "snapshot write position");
+        let snap = snapshot.map_or(ptr::null_mut(), NonNull::as_ptr);
+        // SAFETY: `m` is live and caller guarantees `state` and optional `snapshot`.
+        let n = unsafe {
+            require_states(m);
+            snapshot_file_write((*m).ops, snap, state.as_ptr(), pos, fd)
+        };
+        u64::try_from(n).ok()
+    }
+
+    /// Reads a rolling snapshot from `fd`, returning `None` on error or corruption.
+    pub fn snapshot_read(&self, fd: c_int) -> Option<NonNull<EremiteSnapshot>> {
+        let m = self.0.as_ptr();
+        // SAFETY: `m` is a live registered model; `snapshot_file_read` rejects invalid fds.
+        NonNull::new(unsafe {
+            require_states(m);
+            snapshot_file_read((*m).ops, fd)
+        })
+    }
+
+    /// Returns the 32-byte SHA-256 saved-state identity digest for this model.
+    pub fn state_identity(&self) -> [u8; STATE_IDENTITY_BYTES] {
+        let mut out = [0u8; STATE_IDENTITY_BYTES];
+        // SAFETY: `self.0` is live and `out` has `STATE_IDENTITY_BYTES` writable bytes.
+        unsafe { eremite_state_identity(self.0.as_ptr(), out.as_mut_ptr()) };
+        out
+    }
+
+    /// Samples one token from a vocabulary row starting at `logits`.
+    ///
+    /// # Safety
+    /// `logits` must be readable for `self.vocab_size()` contiguous `f32` values.
+    pub unsafe fn sample(&self, logits: NonNull<f32>, sampler: &mut SamplerHandle) -> i32 {
+        // SAFETY: Caller guarantees `logits` covers one vocabulary row; `sampler.0` is live.
+        unsafe { eremite_sample(self.0.as_ptr(), logits.as_ptr(), sampler.0.as_ptr()) }
+    }
+
+    /// Decodes encoded prompt `media` items in order for this model's encoder.
+    pub fn open_media(&self, media: &[Vec<u8>]) -> Result<MediaHandle, String> {
+        let data: Vec<*const u8> = media.iter().map(Vec::as_ptr).collect();
+        let len: Vec<usize> = media.iter().map(Vec::len).collect();
+        let count = to_c_int(media.len(), "media count");
+        let mut message = [0 as c_char; EREMITE_IMAGE_ERROR_BYTES];
+        // SAFETY: `self.0` is live; `data` and `len` each have `count` valid entries.
+        let raw = unsafe {
+            eremite_media_open(
+                self.0.as_ptr(),
+                data.as_ptr(),
+                len.as_ptr(),
+                count,
+                message.as_mut_ptr(),
+                message.len(),
+            )
+        };
+        NonNull::new(raw)
+            .map(MediaHandle)
+            .ok_or_else(|| c_error_string(&message))
+    }
+
+    /// Returns whether this model supports CTC word-level audio timestamp alignment.
+    pub fn can_align_audio(&self) -> bool {
+        // SAFETY: `self.0` points to a live registered model.
+        unsafe { eremite_can_align_audio(self.0.as_ptr()) != 0 }
+    }
+
+    /// Aligns UTF-8 `transcript` against encoded `audio` bytes, returning words and duration.
+    pub fn align_audio(
+        &self,
+        audio: &[u8],
+        transcript: &str,
+    ) -> Result<(Vec<EremiteAudioWord>, f64), String> {
+        let mut raw_words: *mut EremiteAudioWord = ptr::null_mut();
+        let mut count: c_int = 0;
+        let mut duration: f64 = 0.0;
+        let mut error = [0 as c_char; EREMITE_IMAGE_ERROR_BYTES];
+        // SAFETY: `self.0` is live; input slices and output stack variables are valid.
+        let ok = unsafe {
+            eremite_align_audio(
+                self.0.as_ptr(),
+                audio.as_ptr(),
+                audio.len(),
+                transcript.as_ptr().cast::<c_char>(),
+                transcript.len(),
+                &raw mut raw_words,
+                &raw mut count,
+                &raw mut duration,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        let result = if ok == 0 {
+            let message = c_error_string(&error);
+            Err(if message.is_empty() {
+                "audio timestamp alignment failed".into()
+            } else {
+                message
+            })
+        } else if count > 0 && !raw_words.is_null() {
+            // SAFETY: On success `eremite_align_audio` wrote `count` word descriptors to `raw_words`.
+            let slice = unsafe { core::slice::from_raw_parts(raw_words, count as usize) };
+            Ok((slice.to_vec(), duration))
+        } else {
+            Ok((Vec::new(), duration))
+        };
+        if !raw_words.is_null() {
+            // SAFETY: Releases the array allocated by `eremite_align_audio` once.
+            unsafe { eremite_audio_words_free(raw_words) };
+        }
+        result
+    }
+
+    /// Returns a process-lifetime shared reference to this model's tokenizer.
+    pub fn tokenizer(&self) -> &'static Tokenizer {
+        // SAFETY: `m.tk` is initialized once at registration, never freed, and internally locked.
+        unsafe { &*(*self.0.as_ptr()).tk }
+    }
+
+    /// Allocates a cooperative execution stream bound to this model.
+    pub fn new_stream(&self) -> StreamHandle {
+        // SAFETY: `self.0` points to a live registered model on the engine thread.
+        let raw = unsafe { eremite_stream_new(self.0.as_ptr()) };
+        StreamHandle(NonNull::new(raw).unwrap_or_else(|| die_msg("out of memory")))
+    }
+}
+
+/// Owned cooperative execution stream bound to one registered model.
+pub struct StreamHandle(
+    /// Live heap-allocated stream freed on drop.
+    NonNull<EremiteStream>,
+);
+
+impl StreamHandle {
+    /// Posts a prompt prefill call onto this stream.
+    ///
+    /// # Safety
+    /// `state`, `tokens`, and any supplied `media` must stay alive and valid until the call ends.
+    pub unsafe fn prefill(
+        &self,
+        state: NonNull<EremiteState>,
+        tokens: &[i32],
+        from: usize,
+        replay: bool,
+        capture: Option<usize>,
+        media: Option<&MediaHandle>,
+    ) {
+        let len = to_c_int(tokens.len(), "prefill token count");
+        let from = to_c_int(from, "prefill start position");
+        let capture = capture.map_or(-1, |p| to_c_int(p, "prefill capture position"));
+        let media_ptr = media.map_or(ptr::null(), |m| m.0.as_ptr());
+        // SAFETY: Caller guarantees lifetime of `state`, `tokens`, and `media` until completion.
+        unsafe {
+            eremite_stream_prefill(
+                self.0.as_ptr(),
+                state.as_ptr(),
+                tokens.as_ptr(),
+                len,
+                from,
+                c_int::from(replay),
+                capture,
+                media_ptr,
+            );
+        }
+    }
+
+    /// Posts a batched single-token decode call onto this stream.
+    ///
+    /// # Safety
+    /// Every handle in `states` must belong to this model and stay alive until the call ends.
+    pub unsafe fn decode_rows(
+        &self,
+        states: &[NonNull<EremiteState>],
+        tokens: &[i32],
+        pos: &[i32],
+    ) {
+        assert!(
+            tokens.len() == states.len() && pos.len() == states.len(),
+            "a decoding call has a token and a position for each state"
+        );
+        let count = to_c_int(states.len(), "decode batch rows");
+        let handles = states.as_ptr().cast::<*mut EremiteState>().cast_mut();
+        // SAFETY: `NonNull<T>` has identical layout to `*mut T`; caller guarantees state lifetimes.
+        unsafe {
+            eremite_stream_decode_rows(
+                self.0.as_ptr(),
+                handles,
+                tokens.as_ptr(),
+                pos.as_ptr(),
+                count,
+            );
+        }
+    }
+
+    /// Posts a speculative draft verification call onto this stream.
+    ///
+    /// # Safety
+    /// `state`, `rows`, and `sampler` must stay valid and unaliased until the call ends.
+    pub unsafe fn verify(
+        &self,
+        state: NonNull<EremiteState>,
+        rows: &mut [i32],
+        proposed: bool,
+        pos: usize,
+        sampler: &mut SamplerHandle,
+    ) {
+        assert!(
+            !rows.is_empty(),
+            "a verify call needs at least one token row"
+        );
+        let drafts = to_c_int(rows.len() - 1, "verify draft count");
+        let pos = to_c_int(pos, "verify position");
+        let x = self.0.as_ptr();
+        // SAFETY: Caller guarantees an idle stream and live arguments until completion.
+        unsafe {
+            require_states((*x).m);
+            (*x).states[0] = state.as_ptr();
+            (*x).tokens = rows.as_ptr();
+            (*x).verify_rows = rows.as_mut_ptr();
+            (*x).drafts = drafts;
+            (*x).proposed = c_int::from(proposed);
+            (*x).pos = pos;
+            (*x).sampler = sampler.0.as_ptr();
+            (*x).accepted = 0;
+            post_call(x, StreamCall::Verify);
+        }
+    }
+
+    /// Posts a decision model scoring call onto this stream.
+    ///
+    /// # Safety
+    /// All supplied slices and any `media` must stay alive until the call ends.
+    pub unsafe fn decide(
+        &self,
+        tokens: &[i32],
+        state_tokens: usize,
+        question_ends: &[i32],
+        rows: &[i32],
+        ids: &[i32],
+        media: Option<&MediaHandle>,
+    ) {
+        assert_eq!(rows.len(), ids.len(), "a pass reads one token at each row");
+        let tok_len = to_c_int(tokens.len(), "decision token count");
+        let state_len = to_c_int(state_tokens, "decision state token count");
+        let q_len = to_c_int(question_ends.len(), "decision question count");
+        let id_len = to_c_int(ids.len(), "decision query count");
+        let media_ptr = media.map_or(ptr::null(), |m| m.0.as_ptr());
+        // SAFETY: Caller keeps slices and `media` alive until the call completes.
+        unsafe {
+            eremite_stream_decide(
+                self.0.as_ptr(),
+                tokens.as_ptr(),
+                tok_len,
+                state_len,
+                question_ends.as_ptr(),
+                q_len,
+                rows.as_ptr(),
+                ids.as_ptr(),
+                id_len,
+                media_ptr,
+            );
+        }
+    }
+
+    /// Posts an image generation or editing call onto this stream.
+    ///
+    /// # Safety
+    /// All pointers referenced inside `request` must stay valid until the call ends.
+    pub unsafe fn generate_image(&self, request: &EremiteImageRequest) {
+        // SAFETY: Caller keeps buffers referenced by `request` alive until completion.
+        unsafe { eremite_stream_generate_image(self.0.as_ptr(), request) };
+    }
+
+    /// Posts an audio-video generation call onto this stream.
+    ///
+    /// # Safety
+    /// All pointers referenced inside `request` must stay valid until the call ends.
+    pub unsafe fn generate_video(&self, request: &EremiteVideoRequest) {
+        // SAFETY: Caller keeps buffers referenced by `request` alive until completion.
+        unsafe { eremite_stream_generate_video(self.0.as_ptr(), request) };
+    }
+
+    /// Requests cooperative cancellation of the call running on this stream.
+    pub fn cancel(&self) {
+        // SAFETY: `self.0` points to a live stream.
+        unsafe { eremite_stream_cancel(self.0.as_ptr()) };
+    }
+
+    /// Moves out the finished image call's encoded bytes and timings, or its failure.
+    pub fn take_image_result(&self) -> Result<OwnedImageResult, MediaCallError> {
+        let mut raw = EremiteImageResult::default();
+        // SAFETY: `self.0` is live and `raw` receives ownership of `raw.data`.
+        let ok = unsafe { eremite_stream_image_result(self.0.as_ptr(), &raw mut raw) != 0 };
+        let result = if ok && !raw.data.is_null() {
+            // SAFETY: On success `raw.data` holds `raw.len` encoded image bytes.
+            let bytes = unsafe { core::slice::from_raw_parts(raw.data, raw.len) }.to_vec();
+            Ok(OwnedImageResult {
+                bytes,
+                prompt_tokens: raw.prompt_tokens.max(0) as usize,
+                prefill_seconds: raw.prefill_seconds.max(0.0),
+                image_seconds: raw.image_seconds.max(0.0),
+            })
+        } else {
+            let message = c_error_string(&raw.error);
+            Err(MediaCallError {
+                message: if message.is_empty() {
+                    "image generation failed".into()
+                } else {
+                    message
+                },
+                invalid_input: raw.invalid_input != 0,
+            })
+        };
+        // SAFETY: Releases `raw.data` once and clears `raw`.
+        unsafe { eremite_image_result_free(&raw mut raw) };
+        result
+    }
+
+    /// Moves out the finished video call's encoded MP4 bytes and timings, or its failure.
+    pub fn take_video_result(&self) -> Result<OwnedVideoResult, MediaCallError> {
+        let mut raw = EremiteVideoResult::default();
+        // SAFETY: `self.0` is live and `raw` receives ownership of `raw.data`.
+        let ok = unsafe { eremite_stream_video_result(self.0.as_ptr(), &raw mut raw) != 0 };
+        let result = if ok && !raw.data.is_null() {
+            // SAFETY: On success `raw.data` holds `raw.len` encoded MP4 bytes.
+            let bytes = unsafe { core::slice::from_raw_parts(raw.data, raw.len) }.to_vec();
+            Ok(OwnedVideoResult {
+                bytes,
+                width: raw.width,
+                height: raw.height,
+                frames: raw.frames,
+                fps: raw.fps,
+                prompt_tokens: raw.prompt_tokens.max(0) as usize,
+                prefill_seconds: raw.prefill_seconds.max(0.0),
+                video_seconds: raw.video_seconds.max(0.0),
+            })
+        } else {
+            let message = c_error_string(&raw.error);
+            Err(MediaCallError {
+                message: if message.is_empty() {
+                    "video generation failed".into()
+                } else {
+                    message
+                },
+                invalid_input: raw.invalid_input != 0,
+            })
+        };
+        // SAFETY: Releases `raw.data` once and clears `raw`.
+        unsafe { eremite_video_result_free(&raw mut raw) };
+        result
+    }
+
+    /// Returns the next token sampled by the finished verify call and how many drafts were kept.
+    pub fn next_token(&self) -> (i32, usize) {
+        // SAFETY: `self.0` points to a live stream on the engine thread.
+        unsafe {
+            (
+                (*self.0.as_ptr()).next,
+                (*self.0.as_ptr()).accepted.max(0) as usize,
+            )
+        }
+    }
+
+    /// Returns the finished call's logits pointer, or `None` when the call did not fit.
+    pub fn logits(&self) -> Option<NonNull<f32>> {
+        // SAFETY: `self.0` points to a live stream.
+        NonNull::new(unsafe { eremite_stream_logits(self.0.as_ptr()) }.cast_mut())
+    }
+
+    /// Returns the snapshot captured by the finished prefill call, if one was requested.
+    pub fn captured_snapshot(&self) -> Option<NonNull<EremiteSnapshot>> {
+        // SAFETY: `self.0` points to a live stream.
+        NonNull::new(unsafe { (*self.0.as_ptr()).captured })
+    }
+
+    /// Returns the prefill summary for the finished prefill call.
+    pub fn prefill_info(&self) -> EremitePrefillInfo {
+        // SAFETY: `self.0` points to a live stream.
+        unsafe { (*self.0.as_ptr()).info }
+    }
+}
+
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was allocated by `eremite_stream_new` and is freed once here.
+        unsafe { eremite_stream_free(self.0.as_ptr()) };
+    }
+}
+
+/// Advances `streams` cooperatively until one call completes, returning its index or `None`.
+pub fn run_streams(streams: &[&StreamHandle]) -> Option<usize> {
+    let raw: Vec<*mut EremiteStream> = streams.iter().map(|s| s.0.as_ptr()).collect();
+    let count = to_c_int(raw.len(), "stream count");
+    // SAFETY: Raw pointers are extracted before calling into the coroutine scheduler.
+    let index = unsafe { eremite_run_streams(raw.as_ptr(), count) };
+    usize::try_from(index).ok()
 }
 
 #[cfg(test)]
@@ -6427,14 +7075,16 @@ mod tests {
         // SAFETY: Serialized by `TEST_LOCK`.
         unsafe {
             let _guard = reset_world(&[MockRole::Llm]);
-            let st = (&raw mut FAKE_GPU_SENTINEL).cast::<EremiteState>();
+            let st = NonNull::new((&raw mut FAKE_GPU_SENTINEL).cast::<EremiteState>())
+                .expect("non-null sentinel");
+            let model = ModelHandle(NonNull::new(mock_model_ptr(0)).expect("mock model"));
             let tokens = [10i32, 20, 30];
-            eremite_set_history(mock_model_ptr(0), st, tokens.as_ptr(), 3);
-            assert_eq!(eremite_replay_start(mock_model_ptr(0), 135), 135);
+            model.set_history(st, &tokens, 3);
+            assert_eq!(model.replay_start(135), 135);
 
             (*mock_model_ptr(0)).ops = &raw const NULL_OPTIONAL_OPS;
-            eremite_set_history(mock_model_ptr(0), st, tokens.as_ptr(), 3);
-            assert_eq!(eremite_replay_start(mock_model_ptr(0), 135), 135);
+            model.set_history(st, &tokens, 3);
+            assert_eq!(model.replay_start(135), 135);
         }
     }
 

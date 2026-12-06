@@ -5719,11 +5719,7 @@ impl WorkerModel {
         if self.view.kept_route_tokens == 0 || self.experts_per_row == 0 || other_decoding_call {
             return;
         }
-        // Safety: experts_per_row is the model's own, from its stats; a
-        // model's experts per row never change.
-        let Some((experts, sources)) =
-            (unsafe { self.model.read_routes(row, self.experts_per_row) })
-        else {
+        let Some((experts, sources)) = self.model.read_routes(row, self.experts_per_row) else {
             return;
         };
         let routes = &mut self.generations[index].routes;

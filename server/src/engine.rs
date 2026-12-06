@@ -10,54 +10,28 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr::{self, NonNull};
 
 use deepseek_recipe::stream::StreamTokenizer;
-#[cfg(test)]
-use eremite_core::engine::runtime::eremite_tokenizer_open;
+use eremite_core::engine::draft_choice::DraftChoice as CoreDraftChoice;
+use eremite_core::engine::lookup::ContextLookup;
 use eremite_core::engine::runtime::{
-    EREMITE_ABI as ABI, EREMITE_IMAGE_ERROR_BYTES as IMAGE_ERROR_BYTES,
-    EREMITE_VIDEO_ERROR_BYTES as VIDEO_ERROR_BYTES, EremiteAudioWord as RawAudioWord,
-    EremiteConfig as RawConfig, EremiteDeepSeekConfig as RawDeepSeekConfig,
-    EremiteDraftChoice as RawDraftChoice, EremiteImageInput as RawImageInput,
-    EremiteImageRequest as RawImageRequest, EremiteImageResult as RawImageResult,
-    EremiteInkling2Config as RawInkling2Config, EremiteLookup as RawLookup,
-    EremiteMedia as RawMedia, EremiteMinimaxH3Config as RawMinimaxH3Config,
-    EremiteMinimaxH3VideoConfig as RawMinimaxH3VideoConfig, EremiteModel as RawModel,
+    EREMITE_ABI as ABI, EremiteConfig as RawConfig, EremiteDeepSeekConfig as RawDeepSeekConfig,
+    EremiteImageInput as RawImageInput, EremiteImageRequest as RawImageRequest,
+    EremiteInkling2Config as RawInkling2Config, EremiteMinimaxH3Config as RawMinimaxH3Config,
+    EremiteMinimaxH3VideoConfig as RawMinimaxH3VideoConfig,
     EremitePartialImageFn as PartialImageFn, EremiteProcess as RawProcess,
-    EremiteSampler as RawSampler, EremiteSnapshot as RawSnapshot, EremiteState as RawState,
-    EremiteStream as RawStream, EremiteTokenizer as RawTokenizer,
+    EremiteSnapshot as RawSnapshot, EremiteState as RawState,
     EremiteVideoMediaInput as RawVideoMediaInput, EremiteVideoRequest as RawVideoRequest,
-    EremiteVideoResult as RawVideoResult, eremite_align_audio, eremite_audio_words_free,
-    eremite_can_align_audio, eremite_count_stop_requests, eremite_draft_choice_free,
-    eremite_draft_choice_new, eremite_draft_choice_next_count, eremite_draft_choice_record_pass,
-    eremite_drafts_per_pass, eremite_drain, eremite_find_added_token,
-    eremite_idle_work_interval_seconds, eremite_image_fit_size, eremite_image_model_limits,
-    eremite_image_read_size, eremite_image_result_free, eremite_init, eremite_is_decision_model,
-    eremite_is_image_model, eremite_is_loaded, eremite_is_stop_token, eremite_is_stopping,
-    eremite_is_video_model, eremite_load, eremite_log, eremite_lookup_append, eremite_lookup_free,
-    eremite_lookup_new, eremite_lookup_propose, eremite_lookup_record_verification,
-    eremite_maintain_memory, eremite_max_rows, eremite_max_verify, eremite_media_close,
-    eremite_media_encode, eremite_media_expand, eremite_media_open, eremite_model_tokenizer,
-    eremite_open, eremite_read_memory, eremite_read_routes, eremite_read_stats, eremite_reclaim,
-    eremite_refresh_stats, eremite_replay_rows, eremite_replay_start, eremite_request_stop,
-    eremite_rewind_margin, eremite_run_idle_work, eremite_run_streams, eremite_sample,
-    eremite_sampler_free, eremite_sampler_new, eremite_set_history, eremite_set_memory_limit,
-    eremite_set_request_running, eremite_snapshot_bytes, eremite_snapshot_free,
-    eremite_snapshot_logits, eremite_snapshot_read, eremite_snapshot_restore,
-    eremite_snapshot_take, eremite_snapshot_write, eremite_state_bytes, eremite_state_copy,
-    eremite_state_copy_bytes, eremite_state_free, eremite_state_identity, eremite_state_new,
-    eremite_state_read, eremite_state_read_from, eremite_state_write, eremite_stream_cancel,
-    eremite_stream_captured_snapshot, eremite_stream_decide, eremite_stream_decode_rows,
-    eremite_stream_free, eremite_stream_generate_image, eremite_stream_generate_video,
-    eremite_stream_image_result, eremite_stream_logits, eremite_stream_new,
-    eremite_stream_next_token, eremite_stream_prefill, eremite_stream_prefill_info,
-    eremite_stream_verify, eremite_stream_video_result, eremite_token_bytes, eremite_token_kind,
-    eremite_tokenize, eremite_unload, eremite_video_model_limits, eremite_video_result_free,
-    eremite_vocab_size, eremite_wake,
+    MediaHandle, ModelHandle, SamplerHandle, StreamHandle, eremite_count_stop_requests,
+    eremite_drain, eremite_idle_work_interval_seconds, eremite_is_stopping,
+    eremite_maintain_memory, eremite_read_memory, eremite_reclaim, eremite_refresh_stats,
+    eremite_request_stop, eremite_set_memory_limit, eremite_wake, init_process, log_line,
+    read_image_size as runtime_read_image_size, run_streams as runtime_run_streams,
 };
 pub use eremite_core::engine::runtime::{
     EremiteCacheCounts as CacheCounts, EremiteImageLimits as ImageLimits,
     EremiteMemoryInfo as MemoryInfo, EremitePrefillInfo as PrefillInfo, EremiteStats as Stats,
     EremiteVideoLimits as VideoLimits,
 };
+use eremite_core::engine::tokenizer::{TokenKind, TokenizeMode, Tokenizer as CoreTokenizer};
 
 /// Receives each partial image of an image call: its encoded bytes and its
 /// 0-based index. It runs inside the call, on the thread that runs the
@@ -77,44 +51,10 @@ unsafe extern "C" fn receive_partial_image(
     receiver(image, index as usize);
 }
 
-/// eremite_tokenize's mode for ordinary text without added-token recognition.
-const TOKENIZE_TEXT: c_int = 0;
-/// eremite_tokenize's mode that also takes the added tokens' spellings as
-/// those tokens.
-const TOKENIZE_ADDED_TOKENS: c_int = 1;
-/// eremite_tokenize's mode for a rendered prompt: as TOKENIZE_ADDED_TOKENS,
-/// with the byte 0xFF for an image's place.
-const TOKENIZE_PROMPT: c_int = 2;
-/// eremite_token_kind's answer for an added token that tokenizer.json marks
-/// special.
-const TOKEN_SPECIAL: c_int = 2;
-
-/// Returns the text of the NUL-terminated message in `error`.
-fn error_text(error: &[c_char]) -> String {
-    unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }
-        .to_string_lossy()
-        .into_owned()
-}
-
 /// Returns the width and height of the first image of the encoded `image`,
 /// read without decoding its pixels. Err holds why it cannot be read.
 pub fn read_image_size(image: &[u8]) -> Result<(i32, i32), String> {
-    let (mut width, mut height) = (0, 0);
-    let mut error = [0 as c_char; IMAGE_ERROR_BYTES];
-    let ok = unsafe {
-        eremite_image_read_size(
-            image.as_ptr(),
-            image.len(),
-            &mut width,
-            &mut height,
-            error.as_mut_ptr(),
-            error.len(),
-        )
-    };
-    if ok != 0 {
-        return Ok((width, height));
-    }
-    Err(error_text(&error))
+    runtime_read_image_size(image)
 }
 
 /// Returns `s` as a C string. A NUL byte would end the string early, so the
@@ -169,11 +109,11 @@ pub fn init(
         expert_cache_growth_margin_gb: 0.0,
         gpu_memory_limit_margin_gb: 0.0,
         occupy_free_memory: 1,
-        on_log: on_log.map(|f| f as unsafe extern "C" fn(*const c_char)),
-        on_die: on_die.map(|f| f as unsafe extern "C" fn()),
-        on_stop,
+        on_log: None,
+        on_die: None,
+        on_stop: None,
     };
-    unsafe { eremite_init(&p) == 0 }
+    init_process(p, on_log, on_die, on_stop)
 }
 
 /// Returns the seconds between two runs of a model's idle work: the engine's
@@ -239,8 +179,11 @@ pub fn wake() {
 
 /// Writes a line to the log, with the time: on stderr, or to init's on_log.
 pub fn log(line: &str) {
-    let line = c_string(line);
-    unsafe { eremite_log(line.as_ptr()) }
+    if line.contains('\0') {
+        log_line(&line.replace('\0', ""));
+    } else {
+        log_line(line);
+    }
 }
 
 /// Which format a checkpoint's requests take: its family, from config.json's
@@ -730,7 +673,8 @@ impl Logits {
 /// A registered model whose weights may still be unloaded. It stays on the
 /// engine's thread.
 pub struct Model {
-    raw: *mut RawModel,
+    /// Registered runtime model handle on the engine thread.
+    raw: ModelHandle,
     /// The checkpoint's directory.
     directory: String,
     /// Explicit safetensors files for multi-file models (MiniMax-H3-Image);
@@ -742,9 +686,6 @@ pub struct Model {
     /// Whether the weight files passed validation.
     validated: std::cell::Cell<bool>,
 }
-
-/// The room for the message that says why a media input cannot be decoded.
-const MEDIA_MESSAGE_BYTES: usize = 256;
 
 /// The largest safetensors header that validate_weight_files reads. A larger
 /// one is taken as damaged. The reason for this value is unknown.
@@ -952,8 +893,9 @@ impl Model {
         } else {
             None
         };
-        let m = unsafe { eremite_open(&raw) };
-        (!m.is_null()).then_some(Model {
+        // Safety: every non-null C string pointer in `raw` borrows a local `CString` above.
+        let m = unsafe { ModelHandle::open(&raw) }?;
+        Some(Model {
             raw: m,
             directory: o.model.clone(),
             weight_files,
@@ -979,7 +921,7 @@ impl Model {
             }
             self.validated.set(true);
         }
-        if unsafe { eremite_load(self.raw) != 0 } {
+        if self.raw.load() {
             Ok(())
         } else {
             Err("the model could not be loaded".into())
@@ -988,79 +930,61 @@ impl Model {
 
     /// Returns whether the model is loaded and its weights are in memory.
     pub fn is_loaded(&self) -> bool {
-        unsafe { eremite_is_loaded(self.raw) != 0 }
+        self.raw.is_loaded()
     }
 
     /// Sets whether the model runs admitted requests. While it does, its
     /// weights stay in memory.
     pub fn set_request_running(&self, active: bool) {
-        unsafe { eremite_set_request_running(self.raw, active.into()) };
+        self.raw.set_request_running(active);
     }
 
     /// Gives the model's expert cache and weights back to the system while
     /// the model runs no request. Its states stay, and the next load reads
     /// the weights again. Returns the bytes given back.
     pub fn unload(&self) -> u64 {
-        unsafe { eremite_unload(self.raw) }
+        self.raw.unload()
     }
 
     /// Returns how many rows of different states one decoding call takes at
     /// most.
     pub fn max_rows(&self) -> usize {
-        unsafe { eremite_max_rows(self.raw) as usize }
+        self.raw.max_rows()
     }
 
     /// Gives memory back to other programs if they need it, while the model
     /// runs no request. Returns the model's expert cache slots after that, or
     /// 0 without a cache.
     pub fn run_idle_work(&self) -> i32 {
-        unsafe { eremite_run_idle_work(self.raw) }
+        self.raw.run_idle_work()
     }
 
     /// Returns the model's counters and the process's memory, as
     /// refresh_stats last read it.
     pub fn read_stats(&self) -> Stats {
-        let mut stats = Stats::default();
-        unsafe { eremite_read_stats(self.raw, &mut stats) };
-        stats
+        self.raw.read_stats()
     }
 
     /// Returns the experts that row `row` of the model's latest decoding pass
     /// chose in each layer with routed experts, layer by layer, `count` of
     /// them. With them, it returns where each one was: 0 in memory, 1 read
     /// ahead, 2 late, 3 substituted, 4 from the SSD. Returns None for a model
-    /// without routed experts, and for a row that did not run every layer.
-    ///
-    /// # Safety
-    ///
-    /// `count` is the model's experts per row, as its stats give them: the
-    /// engine writes that many values to each buffer.
-    pub unsafe fn read_routes(&self, row: usize, count: usize) -> Option<(Vec<u16>, Vec<u8>)> {
-        let mut experts = vec![0u16; count];
-        let mut sources = vec![0u8; count];
-        // Safety: the engine writes the model's experts per row to each
-        // buffer, and the caller's count is that many.
-        let read = unsafe {
-            eremite_read_routes(
-                self.raw,
-                row as c_int,
-                experts.as_mut_ptr(),
-                sources.as_mut_ptr(),
-            )
-        };
-        (read != 0 && count > 0).then_some((experts, sources))
+    /// without routed experts, when `count` is below the model's experts per
+    /// row, and for a row that did not run every layer.
+    pub fn read_routes(&self, row: usize, count: usize) -> Option<(Vec<u16>, Vec<u8>)> {
+        self.raw.read_routes(row, count)
     }
 
     /// Returns how many drafts the model makes itself for one pass: the
     /// draft setting, at most its draft head's.
     pub fn drafts_per_pass(&self) -> usize {
-        unsafe { eremite_drafts_per_pass(self.raw) as usize }
+        self.raw.drafts_per_pass()
     }
 
     /// Returns how many rows one verify call takes at most: the token and its
     /// drafts.
     pub fn max_verify(&self) -> usize {
-        unsafe { eremite_max_verify(self.raw) as usize }
+        self.raw.max_verify()
     }
 
     /// Returns the most rows that one prefill call takes, or None when one
@@ -1072,86 +996,66 @@ impl Model {
 
     /// Returns the number of floats in a row of logits: the vocabulary's size.
     pub fn vocab_size(&self) -> usize {
-        unsafe { eremite_vocab_size(self.raw) as usize }
+        self.raw.vocab_size()
     }
 
     /// Returns whether a token ends a reply. The loaded model knows its end
     /// token.
     pub fn is_stop_token(&self, token: i32) -> bool {
-        unsafe { eremite_is_stop_token(self.raw, token) != 0 }
+        self.raw.is_stop_token(token)
     }
 
     /// Returns whether the model is a decision model: it answers questions in
     /// one pass each, and keeps no states.
     pub fn is_decision_model(&self) -> bool {
-        unsafe { eremite_is_decision_model(self.raw) != 0 }
+        self.raw.is_decision_model()
     }
 
     /// Returns whether the model is an image generation model.
     pub fn is_image_model(&self) -> bool {
-        unsafe { eremite_is_image_model(self.raw) != 0 }
+        self.raw.is_image_model()
     }
 
     /// Returns whether the model is a video generation model.
     pub fn is_video_model(&self) -> bool {
-        unsafe { eremite_is_video_model(self.raw) != 0 }
+        self.raw.is_video_model()
     }
 
     /// Returns this model's video generation limits, or None when the model
     /// generates no videos.
     pub fn video_limits(&self) -> Option<VideoLimits> {
-        let mut out = VideoLimits::default();
-        let ok = unsafe { eremite_video_model_limits(self.raw, &mut out) };
-        (ok != 0).then_some(out)
+        self.raw.video_limits()
     }
 
     /// Returns this model's image generation limits, or None when the model
     /// generates no images.
     pub fn image_limits(&self) -> Option<ImageLimits> {
-        let mut out = ImageLimits::default();
-        let ok = unsafe { eremite_image_model_limits(self.raw, &mut out) };
-        (ok != 0).then_some(out)
+        self.raw.image_limits()
     }
 
     /// Returns the largest size of a `width` by `height` image's shape that
     /// the model generates: the size itself when it fits. Err holds why no
     /// size of that shape fits.
     pub fn fit_image_size(&self, width: i32, height: i32) -> Result<(i32, i32), String> {
-        let (mut out_width, mut out_height) = (0, 0);
-        let mut error = [0 as c_char; IMAGE_ERROR_BYTES];
-        let ok = unsafe {
-            eremite_image_fit_size(
-                self.raw,
-                width,
-                height,
-                &mut out_width,
-                &mut out_height,
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        if ok != 0 {
-            return Ok((out_width, out_height));
-        }
-        Err(error_text(&error))
+        self.raw.fit_image_size(width, height)
     }
 
     /// Makes a new state, or returns None when its memory does not fit.
     pub fn state_new(&self) -> Option<StateHandle> {
-        let s = unsafe { eremite_state_new(self.raw) };
-        NonNull::new(s).map(StateHandle)
+        self.raw.state_new().map(StateHandle)
     }
 
     /// Frees a state that no call uses.
     pub fn state_free(&self, s: StateHandle) {
-        unsafe { eremite_state_free(self.raw, s.0.as_ptr()) }
+        // Safety: `StateHandle` is live, belongs to this model, and is unused.
+        unsafe { self.raw.state_free(s.0) }
     }
 
     /// Returns the bytes that `s`, or a new state for None, takes when it
     /// holds `positions` positions.
     pub fn state_bytes(&self, s: Option<StateHandle>, positions: usize) -> u64 {
-        let s = s.map_or(ptr::null_mut(), |s| s.0.as_ptr());
-        unsafe { eremite_state_bytes(self.raw, s, positions as c_int) as u64 }
+        // Safety: any `StateHandle` passed in is live and belongs to this model.
+        unsafe { self.raw.state_bytes(s.map(|h| h.0), positions) }
     }
 
     /// Returns the extra bytes allocated when copying `positions` tokens from
@@ -1162,26 +1066,24 @@ impl Model {
         positions: usize,
         target_positions: usize,
     ) -> u64 {
+        // Safety: `src` is a live state owned by this model.
         unsafe {
-            eremite_state_copy_bytes(
-                self.raw,
-                src.0.as_ptr(),
-                positions as c_int,
-                target_positions as c_int,
-            ) as u64
+            self.raw
+                .state_copy_bytes(src.0, positions, target_positions)
         }
     }
 
     /// Copies the rows of `src` before `positions` that later positions do
     /// not change into `dst`. `src` may be a running request's state.
     pub fn state_copy(&self, dst: StateHandle, src: StateHandle, positions: usize) {
-        unsafe { eremite_state_copy(self.raw, dst.0.as_ptr(), src.0.as_ptr(), positions as c_int) }
+        // Safety: `dst` and `src` are live states owned by this model.
+        unsafe { self.raw.state_copy(dst.0, src.0, positions) }
     }
 
     /// Returns how many positions before a snapshot's position a state may
     /// continue at.
     pub fn rewind_margin(&self) -> usize {
-        unsafe { eremite_rewind_margin(self.raw) as usize }
+        self.raw.rewind_margin()
     }
 
     /// Returns a snapshot of the rolling rows of `s` as they are at `pos`,
@@ -1192,50 +1094,52 @@ impl Model {
         pos: usize,
         logits: Option<Logits>,
     ) -> SnapshotHandle {
-        let logits = logits.map_or(ptr::null_mut(), |lg| lg.0.as_ptr());
-        let x = unsafe { eremite_snapshot_take(self.raw, s.0.as_ptr(), pos as c_int, logits) };
-        SnapshotHandle(NonNull::new(x).expect("the engine takes every snapshot asked for"))
+        // Safety: `s` belongs to this model and optional `logits` covers one row.
+        let x = unsafe { self.raw.snapshot_take(s.0, pos, logits.map(|lg| lg.0)) };
+        SnapshotHandle(x.expect("the engine takes every snapshot asked for"))
     }
 
     /// Restores the rolling rows of snapshot `x` into `s`, which then
     /// continues at the snapshot's position.
     pub fn snapshot_restore(&self, s: StateHandle, x: SnapshotHandle) {
-        unsafe { eremite_snapshot_restore(self.raw, s.0.as_ptr(), x.0.as_ptr()) }
+        // Safety: `s` and `x` are live and belong to this model.
+        unsafe { self.raw.snapshot_restore(s.0, x.0) }
     }
 
     /// Frees a snapshot.
     pub fn snapshot_free(&self, x: SnapshotHandle) {
-        unsafe { eremite_snapshot_free(self.raw, x.0.as_ptr()) }
+        // Safety: `x` belongs to this model and is freed once.
+        unsafe { self.raw.snapshot_free(x.0) }
     }
 
     /// Returns the bytes that a snapshot takes, with its logits or without.
     pub fn snapshot_bytes(&self, with_logits: bool) -> u64 {
-        unsafe { eremite_snapshot_bytes(self.raw, with_logits.into()) as u64 }
+        self.raw.snapshot_bytes(with_logits)
     }
 
     /// Returns the logits that a snapshot keeps, if it keeps any.
     pub fn snapshot_logits(&self, x: SnapshotHandle) -> Option<Logits> {
-        let lg = unsafe { eremite_snapshot_logits(self.raw, x.0.as_ptr()) };
-        NonNull::new(lg.cast_mut()).map(Logits)
+        // Safety: `x` is live and belongs to this model.
+        unsafe { self.raw.snapshot_logits(x.0) }.map(Logits)
     }
 
     /// Returns how many rows before position `k` a replay at `k` computes
     /// again, per layer on average. Returns None for a model that resumes
     /// only from snapshots.
     pub fn replay_rows(&self, k: usize) -> Option<usize> {
-        let n = unsafe { eremite_replay_rows(self.raw, k as c_int) };
-        (n >= 0).then_some(n as usize)
+        self.raw.replay_rows(k)
     }
 
     /// Returns the first position that a replay at `k` computes again.
     pub fn replay_start(&self, k: usize) -> usize {
-        unsafe { eremite_replay_start(self.raw, k as c_int).max(0) as usize }
+        self.raw.replay_start(k)
     }
 
     /// Sets the token history of `s` at `pos` from `tokens`, the tokens
     /// before `pos`, for a state that continues without a prefill.
     pub fn set_history(&self, s: StateHandle, tokens: &[i32], pos: usize) {
-        unsafe { eremite_set_history(self.raw, s.0.as_ptr(), tokens.as_ptr(), pos as c_int) }
+        // Safety: `s` is a live state belonging to this model.
+        unsafe { self.raw.set_history(s.0, tokens, pos) }
     }
 
     /// Writes one part of a saved state into `fd`: the rows of `s` that
@@ -1243,24 +1147,16 @@ impl Model {
     /// or None when a write failed or a second stop request ended it. With
     /// `fd` -1, it writes nothing and returns the bytes it would write.
     pub fn state_write(&self, s: StateHandle, from: usize, to: usize, fd: c_int) -> Option<u64> {
-        let n =
-            unsafe { eremite_state_write(self.raw, s.0.as_ptr(), from as c_int, to as c_int, fd) };
-        (n >= 0).then_some(n as u64)
+        // Safety: `s` belongs to this model and holds at least `to` positions.
+        unsafe { self.raw.state_write(s.0, from, to, fd) }
     }
 
     /// Fills `s`, a new state, with the rows before `positions` from a saved
     /// state's parts in `fds`, the first written first. Returns false when a
     /// part is short, damaged or of another shape; `s` is then of no use.
     pub fn state_read(&self, s: StateHandle, positions: usize, fds: &[c_int]) -> bool {
-        unsafe {
-            eremite_state_read(
-                self.raw,
-                s.0.as_ptr(),
-                positions as c_int,
-                fds.as_ptr(),
-                fds.len() as c_int,
-            ) == 0
-        }
+        // Safety: `s` is a live state belonging to this model.
+        unsafe { self.raw.state_read(s.0, positions, fds) }
     }
 
     /// Like `state_read`, except rows before `keep` are already populated in `s`
@@ -1273,16 +1169,8 @@ impl Model {
         positions: usize,
         fds: &[c_int],
     ) -> bool {
-        unsafe {
-            eremite_state_read_from(
-                self.raw,
-                s.0.as_ptr(),
-                keep as c_int,
-                positions as c_int,
-                fds.as_ptr(),
-                fds.len() as c_int,
-            ) == 0
-        }
+        // Safety: `s` belongs to this model and is populated up to `keep`.
+        unsafe { self.raw.state_read_from(s.0, keep, positions, fds) }
     }
 
     /// Writes snapshot `x` without its logits into `fd`, or for None, the
@@ -1295,136 +1183,78 @@ impl Model {
         pos: usize,
         fd: c_int,
     ) -> Option<u64> {
-        let x = x.map_or(ptr::null_mut(), |x| x.0.as_ptr());
-        let n = unsafe { eremite_snapshot_write(self.raw, x, s.0.as_ptr(), pos as c_int, fd) };
-        (n >= 0).then_some(n as u64)
+        // Safety: `s` and optional `x` belong to this model.
+        unsafe { self.raw.snapshot_write(x.map(|h| h.0), s.0, pos, fd) }
     }
 
     /// Returns the snapshot that snapshot_write wrote into `fd`, or None when
     /// the file is short, damaged or of another shape.
     pub fn snapshot_read(&self, fd: c_int) -> Option<SnapshotHandle> {
-        NonNull::new(unsafe { eremite_snapshot_read(self.raw, fd) }).map(SnapshotHandle)
+        self.raw.snapshot_read(fd).map(SnapshotHandle)
     }
 
     /// Returns the identity of this model's saved states: a hash of what
     /// they depend on, the weights and the settings that change a state's
     /// rows. A state saved with another identity is not read.
     pub fn state_identity(&self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        unsafe { eremite_state_identity(self.raw, out.as_mut_ptr()) };
-        out
+        self.raw.state_identity()
     }
 
     /// Returns a token sampled from one row of logits.
     pub fn sample(&self, logits: Logits, sampler: &mut Sampler) -> i32 {
-        unsafe { eremite_sample(self.raw, logits.0.as_ptr(), sampler.0) }
+        // Safety: `logits` points to one live vocabulary row from this model.
+        unsafe { self.raw.sample(logits.0, &mut sampler.0) }
     }
 
     /// Decodes a prompt's media files, in the prompt's order, for this
     /// model's encoder. Returns why a file cannot be decoded.
     pub fn open_media(&self, media: &[Vec<u8>]) -> Result<Media, String> {
-        let data: Vec<*const u8> = media.iter().map(|i| i.as_ptr()).collect();
-        let len: Vec<usize> = media.iter().map(|i| i.len()).collect();
-        let mut message = [0 as c_char; MEDIA_MESSAGE_BYTES];
-        let x = unsafe {
-            eremite_media_open(
-                self.raw,
-                data.as_ptr(),
-                len.as_ptr(),
-                media.len() as c_int,
-                message.as_mut_ptr(),
-                message.len(),
-            )
-        };
-        if x.is_null() {
-            return Err(unsafe { std::ffi::CStr::from_ptr(message.as_ptr()) }
-                .to_string_lossy()
-                .into_owned());
-        }
-        Ok(Media(x))
+        self.raw.open_media(media).map(Media)
     }
 
     /// Returns whether this model supports CTC word-level audio timestamp
     /// alignment.
     pub fn can_align_audio(&self) -> bool {
-        unsafe { eremite_can_align_audio(self.raw) != 0 }
+        self.raw.can_align_audio()
     }
 
     /// Aligns UTF-8 `transcript` against encoded `audio` bytes using the
     /// model's CTC timestamp head.
     pub fn align_audio(&self, audio: &[u8], transcript: &str) -> Result<AudioAlignment, String> {
-        let mut raw_words: *mut RawAudioWord = ptr::null_mut();
-        let mut count: c_int = 0;
-        let mut duration: f64 = 0.0;
-        let mut error = [0 as c_char; MEDIA_MESSAGE_BYTES];
-        let ok = unsafe {
-            eremite_align_audio(
-                self.raw,
-                audio.as_ptr(),
-                audio.len(),
-                transcript.as_ptr().cast::<c_char>(),
-                transcript.len(),
-                &mut raw_words,
-                &mut count,
-                &mut duration,
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        if ok == 0 {
-            if !raw_words.is_null() {
-                unsafe { eremite_audio_words_free(raw_words) };
+        let (raw_words, duration) = self.raw.align_audio(audio, transcript)?;
+        let mut words = Vec::with_capacity(raw_words.len());
+        let max_len = c_int::try_from(transcript.len()).unwrap_or(c_int::MAX);
+        for item in raw_words {
+            let byte_start = item.byte_start.max(0) as usize;
+            let byte_end = item.byte_end.max(item.byte_start).min(max_len) as usize;
+            if byte_start < byte_end
+                && transcript.is_char_boundary(byte_start)
+                && transcript.is_char_boundary(byte_end)
+            {
+                words.push(AudioWord {
+                    byte_start,
+                    byte_end,
+                    start: item.start,
+                    end: item.end,
+                });
             }
-            let message = error_text(&error);
-            return Err(if message.is_empty() {
-                "audio timestamp alignment failed".into()
-            } else {
-                message
-            });
-        }
-        let mut words = Vec::new();
-        if count > 0 && !raw_words.is_null() {
-            let slice = unsafe { std::slice::from_raw_parts(raw_words, count as usize) };
-            words.reserve(slice.len());
-            for item in slice {
-                let byte_start = item.byte_start.max(0) as usize;
-                let byte_end = item
-                    .byte_end
-                    .max(item.byte_start)
-                    .min(transcript.len() as c_int) as usize;
-                if byte_start < byte_end
-                    && transcript.is_char_boundary(byte_start)
-                    && transcript.is_char_boundary(byte_end)
-                {
-                    words.push(AudioWord {
-                        byte_start,
-                        byte_end,
-                        start: item.start,
-                        end: item.end,
-                    });
-                }
-            }
-        }
-        if !raw_words.is_null() {
-            unsafe { eremite_audio_words_free(raw_words) };
         }
         Ok(AudioAlignment { words, duration })
     }
 
     /// Returns the model's tokenizer.
     pub fn tokenizer(&self) -> Tokenizer {
-        Tokenizer(unsafe { eremite_model_tokenizer(self.raw) })
+        Tokenizer(self.raw.tokenizer())
     }
 }
 
 /// A checkpoint's tokenizer. It lives as long as the process, and any thread
 /// may use it.
 #[derive(Clone, Copy)]
-pub struct Tokenizer(*mut RawTokenizer);
-
-// Safety: each engine tokenizer has its own lock, and it is never freed.
-unsafe impl Send for Tokenizer {}
-unsafe impl Sync for Tokenizer {}
+pub struct Tokenizer(
+    /// Shared process-lifetime reference to the internally locked tokenizer.
+    &'static CoreTokenizer,
+);
 
 impl Tokenizer {
     /// Opens the tokenizer of the checkpoint in `dir` without its model, for
@@ -1433,14 +1263,7 @@ impl Tokenizer {
     /// a message.
     #[cfg(test)]
     pub fn open(dir: &str, image: Option<&str>) -> Tokenizer {
-        let dir = c_string(dir);
-        let image = image.map(c_string);
-        Tokenizer(unsafe {
-            eremite_tokenizer_open(
-                dir.as_ptr(),
-                image.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-            )
-        })
+        Tokenizer(Box::leak(Box::new(CoreTokenizer::open(dir, image))))
     }
 
     /// Opens a synthetic byte-level BPE tokenizer containing all 256 single
@@ -1518,21 +1341,13 @@ impl Tokenizer {
         Tokenizer::open(dir.0.to_str().expect("UTF-8 test dir"), image)
     }
 
-    /// Returns the token ids of `text` in eremite_tokenize's `mode`.
-    fn tokenize_in_mode(&self, text: &[u8], mode: c_int) -> Vec<i32> {
+    /// Returns the token ids of `text` under `mode`.
+    fn tokenize_in_mode(&self, text: &[u8], mode: TokenizeMode) -> Vec<i32> {
         // A token holds one byte at least, and the tokenizer may add one
         // token before the text and one after it.
-        let mut out = vec![0i32; text.len() + 2];
-        let n = unsafe {
-            eremite_tokenize(
-                self.0,
-                text.as_ptr().cast(),
-                text.len(),
-                mode,
-                out.as_mut_ptr(),
-                out.len() as c_int,
-            )
-        };
+        let cap = text.len().checked_add(2).expect("prompt length overflow");
+        let mut out = vec![0i32; cap];
+        let n = self.0.encode_slice(text, mode, &mut out);
         out.truncate(n.max(0) as usize);
         out
     }
@@ -1540,19 +1355,19 @@ impl Tokenizer {
     /// Returns the token ids of `text` as ordinary text, without recognizing
     /// added-token spellings.
     pub fn tokenize_text(&self, text: &[u8]) -> Vec<i32> {
-        self.tokenize_in_mode(text, TOKENIZE_TEXT)
+        self.tokenize_in_mode(text, TokenizeMode::Text)
     }
 
     /// Returns the token ids of `text`, in which the added tokens' spellings
     /// are those tokens.
     pub fn tokenize(&self, text: &str) -> Vec<i32> {
-        self.tokenize_in_mode(text.as_bytes(), TOKENIZE_ADDED_TOKENS)
+        self.tokenize_in_mode(text.as_bytes(), TokenizeMode::Added)
     }
 
     /// Returns the token ids of a rendered prompt: the added tokens'
     /// spellings are those tokens, and the byte 0xFF is an image's place.
     pub fn tokenize_prompt(&self, prompt: &[u8]) -> Vec<i32> {
-        self.tokenize_in_mode(prompt, TOKENIZE_PROMPT)
+        self.tokenize_in_mode(prompt, TokenizeMode::Prompt)
     }
 
     /// Returns the token ids of `prompt`, encoding each byte range in
@@ -1573,13 +1388,10 @@ impl Tokenizer {
             }
             let special = &prompt[start..end];
             if !special.is_empty() {
-                let id = unsafe {
-                    eremite_find_added_token(self.0, special.as_ptr().cast(), special.len())
-                };
-                if id >= 0 {
+                if let Some(id) = self.0.find_added(special) {
                     tokens.push(id);
                 } else {
-                    tokens.extend(self.tokenize_in_mode(special, TOKENIZE_ADDED_TOKENS));
+                    tokens.extend(self.tokenize_in_mode(special, TokenizeMode::Added));
                 }
             }
             at = end;
@@ -1592,57 +1404,38 @@ impl Tokenizer {
 
     /// Returns the id of the added token spelled `text`, if there is one.
     pub fn find_added_token(&self, text: &str) -> Option<i32> {
-        let id = unsafe { eremite_find_added_token(self.0, text.as_ptr().cast(), text.len()) };
-        (id >= 0).then_some(id)
+        self.0.find_added(text.as_bytes())
     }
 
     /// Returns whether a token is one of the tokenizer's added tokens.
     pub fn is_added(&self, id: i32) -> bool {
-        unsafe { eremite_token_kind(self.0, id) != 0 }
+        self.0.token_kind(id) != TokenKind::Regular
     }
 
     /// Returns whether a token is one of the tokenizer's added tokens that
     /// tokenizer.json marks special.
     pub fn is_special(&self, id: i32) -> bool {
-        unsafe { eremite_token_kind(self.0, id) == TOKEN_SPECIAL }
+        self.0.token_kind(id) == TokenKind::Special
     }
 
     /// Returns a token's bytes, or none for an unknown id.
     pub fn token_bytes(&self, id: i32) -> &'static [u8] {
-        let mut n = 0usize;
-        // Safety: the tokenizer and its bytes stay loaded while the process
-        // runs.
-        let p = unsafe { eremite_token_bytes(self.0, id, &mut n) };
-        if p.is_null() || n == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(p.cast::<u8>(), n) }
-        }
+        self.0.token_bytes(id)
     }
 }
 
 /// How a model picks a token from a row of logits.
-pub struct Sampler(*mut RawSampler);
+pub struct Sampler(
+    /// Owned runtime sampler handle.
+    SamplerHandle,
+);
 
 impl Sampler {
     /// Returns a sampler, or None for settings the engine refuses. A
     /// temperature of 0 is greedy, top_k 0 takes every token, and no seed
     /// gives a random one.
     pub fn new(temperature: f64, top_p: f64, top_k: u32, seed: Option<u64>) -> Option<Sampler> {
-        let s = eremite_sampler_new(
-            temperature,
-            top_p,
-            top_k as c_int,
-            seed.unwrap_or(0),
-            seed.is_some().into(),
-        );
-        (!s.is_null()).then_some(Sampler(s))
-    }
-}
-
-impl Drop for Sampler {
-    fn drop(&mut self) {
-        unsafe { eremite_sampler_free(self.0) }
+        SamplerHandle::new(temperature, top_p, top_k, seed).map(Sampler)
     }
 }
 
@@ -1673,64 +1466,66 @@ impl StreamTokenizer for Tokenizer {
 
 /// Context-copy proposals: drafts copied from where the context's last tokens
 /// appeared before.
-pub struct Lookup(*mut RawLookup);
+pub struct Lookup(
+    /// Owned context n-gram lookup table.
+    ContextLookup,
+);
 
 impl Lookup {
     /// Returns a lookup for `capacity` tokens, or None if it cannot hold that
     /// many.
     pub fn new(capacity: usize) -> Option<Lookup> {
-        let x = eremite_lookup_new(capacity as c_int);
-        (!x.is_null()).then_some(Lookup(x))
+        ContextLookup::new(capacity).map(Lookup)
     }
 
     /// Appends `tokens` to the context. Returns false when the lookup is full.
     pub fn append(&mut self, tokens: &[i32]) -> bool {
-        unsafe { eremite_lookup_append(self.0, tokens.as_ptr(), tokens.len() as c_int) != 0 }
+        self.0.append(tokens)
     }
 
     /// Writes up to `max` proposals into `drafts`, and returns how many.
     pub fn propose(&self, max: usize, drafts: &mut [i32]) -> usize {
-        unsafe {
-            eremite_lookup_propose(self.0, max.min(drafts.len()) as c_int, drafts.as_mut_ptr())
-                .max(0) as usize
-        }
+        let limit = c_int::try_from(max.min(drafts.len())).unwrap_or(c_int::MAX);
+        let proposal = self.0.propose(limit);
+        let count = proposal.count.max(0) as usize;
+        drafts[..count].copy_from_slice(&proposal.tokens[..count]);
+        count
     }
 
     /// Records how many of the `offered` proposals a verify call kept.
     pub fn record_verification(&mut self, offered: usize, accepted: usize) {
-        unsafe { eremite_lookup_record_verification(self.0, offered as c_int, accepted as c_int) }
-    }
-}
-
-impl Drop for Lookup {
-    fn drop(&mut self) {
-        unsafe { eremite_lookup_free(self.0) }
+        if let (Ok(offered), Ok(accepted)) = (c_int::try_from(offered), c_int::try_from(accepted)) {
+            let _ = self.0.record_verification(offered, accepted);
+        }
     }
 }
 
 /// How many of the draft head's drafts each pass of one request runs: the
 /// count with the most expected tokens per second, from the drafts kept and
 /// the times of earlier passes. The tokens do not depend on it.
-pub struct DraftChoice(*mut RawDraftChoice);
+pub struct DraftChoice(
+    /// Owned adaptive speculative draft-count policy.
+    CoreDraftChoice,
+);
 
 impl DraftChoice {
     /// Returns a choice with no passes recorded.
     pub fn new() -> DraftChoice {
-        DraftChoice(eremite_draft_choice_new())
+        DraftChoice(CoreDraftChoice::new())
     }
 
     /// Returns how many drafts the next pass runs, 0 to `most`.
     pub fn next_count(&mut self, most: usize) -> usize {
-        unsafe {
-            eremite_draft_choice_next_count(self.0, most.min(c_int::MAX as usize) as c_int).max(0)
-                as usize
-        }
+        let limit = c_int::try_from(most).unwrap_or(c_int::MAX);
+        self.0.next_count(limit).max(0) as usize
     }
 
     /// Records a pass with `count` drafts that kept the first `kept` of them
     /// and took `seconds`, with no other call beside it.
     pub fn record_pass(&mut self, count: usize, kept: usize, seconds: f64) {
-        unsafe { eremite_draft_choice_record_pass(self.0, count as c_int, kept as c_int, seconds) }
+        if let (Ok(count), Ok(kept)) = (c_int::try_from(count), c_int::try_from(kept)) {
+            self.0.record_pass(count, kept, seconds);
+        }
     }
 }
 
@@ -1740,15 +1535,12 @@ impl Default for DraftChoice {
     }
 }
 
-impl Drop for DraftChoice {
-    fn drop(&mut self) {
-        unsafe { eremite_draft_choice_free(self.0) }
-    }
-}
-
 /// A prompt's decoded media. Dropping it closes them and gives their memory
 /// back.
-pub struct Media(*mut RawMedia);
+pub struct Media(
+    /// Owned runtime media handle.
+    MediaHandle,
+);
 
 /// Why the media's spans could not be put in a prompt.
 #[derive(Debug, PartialEq, Eq)]
@@ -1764,16 +1556,7 @@ impl Media {
     /// at most `max` tokens.
     pub fn expand(&mut self, prompt: &[i32], max: usize) -> Result<Vec<i32>, ExpandError> {
         let mut out = vec![0i32; max];
-        let n = unsafe {
-            eremite_media_expand(
-                self.0,
-                prompt.as_ptr(),
-                prompt.len() as c_int,
-                out.as_mut_ptr(),
-                max as c_int,
-            )
-        };
-        let Ok(n) = usize::try_from(n) else {
+        let Some(n) = self.0.expand(prompt, &mut out) else {
             return Err(ExpandError::PlacesAndMediaDiffer);
         };
         if n > max {
@@ -1786,21 +1569,9 @@ impl Media {
     /// Encodes the media at positions from `from` on, for the next prefill.
     /// Returns how many it encoded, or why the encoder does not fit.
     pub fn encode(&mut self, from: usize) -> Result<usize, String> {
-        let count = unsafe { eremite_media_encode(self.0, from as c_int) };
-        if count < 0 {
-            Err(
-                "the global model-memory budget cannot fit the media encoder and its workspace"
-                    .into(),
-            )
-        } else {
-            Ok(count as usize)
-        }
-    }
-}
-
-impl Drop for Media {
-    fn drop(&mut self) {
-        unsafe { eremite_media_close(self.0) }
+        self.0.encode(from).ok_or_else(|| {
+            "the global model-memory budget cannot fit the media encoder and its workspace".into()
+        })
     }
 }
 
@@ -2161,12 +1932,15 @@ impl VideoInputs {
 /// buffers (eremite_stream). The calls of several streams run at the same
 /// time. A posted call runs when run_streams advances its stream. What the
 /// call was given must stay valid until it finishes.
-pub struct Stream(*mut RawStream);
+pub struct Stream(
+    /// Owned runtime stream handle.
+    StreamHandle,
+);
 
 impl Stream {
     /// Makes a stream for `model`'s calls.
     pub fn new(model: &Model) -> Stream {
-        Stream(unsafe { eremite_stream_new(model.raw) })
+        Stream(model.raw.new_stream())
     }
 
     /// Posts the prefill of a prompt's `tokens` from position `from` on, in
@@ -2184,36 +1958,23 @@ impl Stream {
         capture: Option<usize>,
         media: Option<&Media>,
     ) {
+        // Safety: caller keeps `s`, `tokens`, and `media` alive until the call completes.
         unsafe {
-            eremite_stream_prefill(
-                self.0,
-                s.0.as_ptr(),
-                tokens.as_ptr(),
-                tokens.len() as c_int,
-                from as c_int,
-                replay.into(),
-                capture.map_or(-1, |p| p as c_int),
-                media.map_or(ptr::null(), |media| media.0),
-            )
+            self.0
+                .prefill(s.0, tokens, from, replay, capture, media.map(|m| &m.0));
         }
     }
 
     /// Posts one decoding call: for each state, its token at its position.
     pub fn decode_rows(&self, states: &[StateHandle], tokens: &[i32], pos: &[i32]) {
-        assert!(
-            tokens.len() == states.len() && pos.len() == states.len(),
-            "a decoding call has a token and a position for each state"
-        );
-        // The engine copies the handles and writes none of them.
-        let handles = states.as_ptr().cast::<*mut RawState>().cast_mut();
+        // Safety: `StateHandle` is `#[repr(transparent)]` over `NonNull<RawState>`, and caller
+        // keeps every state alive until the call completes.
         unsafe {
-            eremite_stream_decode_rows(
-                self.0,
-                handles,
-                tokens.as_ptr(),
-                pos.as_ptr(),
-                states.len() as c_int,
-            )
+            let handles = std::slice::from_raw_parts(
+                states.as_ptr().cast::<NonNull<RawState>>(),
+                states.len(),
+            );
+            self.0.decode_rows(handles, tokens, pos);
         }
     }
 
@@ -2229,16 +1990,9 @@ impl Stream {
         pos: usize,
         sampler: &mut Sampler,
     ) {
+        // Safety: caller keeps `s`, `rows`, and `sampler` valid until the call completes.
         unsafe {
-            eremite_stream_verify(
-                self.0,
-                s.0.as_ptr(),
-                rows.as_mut_ptr(),
-                rows.len() as c_int - 1,
-                proposed.into(),
-                pos as c_int,
-                sampler.0,
-            )
+            self.0.verify(s.0, rows, proposed, pos, &mut sampler.0);
         }
     }
 
@@ -2256,20 +2010,16 @@ impl Stream {
         ids: &[i32],
         media: Option<&Media>,
     ) {
-        assert_eq!(rows.len(), ids.len(), "a pass reads one token at each row");
+        // Safety: caller keeps all slices and `media` alive until the call completes.
         unsafe {
-            eremite_stream_decide(
-                self.0,
-                tokens.as_ptr(),
-                tokens.len() as c_int,
-                state_tokens as c_int,
-                question_ends.as_ptr(),
-                question_ends.len() as c_int,
-                rows.as_ptr(),
-                ids.as_ptr(),
-                ids.len() as c_int,
-                media.map_or(ptr::null(), |media| media.0),
-            )
+            self.0.decide(
+                tokens,
+                state_tokens,
+                question_ends,
+                rows,
+                ids,
+                media.map(|m| &m.0),
+            );
         }
     }
 
@@ -2283,6 +2033,8 @@ impl Stream {
     /// Posts one image generation or editing call on this stream. `inputs`
     /// must remain alive until the call finishes.
     pub fn generate_image(&self, inputs: &ImageInputs, params: ImageCallParams) {
+        let ref_count = c_int::try_from(inputs.raw_refs.len()).expect("image ref count fits");
+        let partial_images = c_int::try_from(params.partial_images).expect("partial count fits");
         let req = RawImageRequest {
             prompt: inputs.prompt.as_ptr(),
             width: params.width as c_int,
@@ -2297,9 +2049,9 @@ impl Stream {
             } else {
                 inputs.raw_refs.as_ptr()
             },
-            ref_count: inputs.raw_refs.len() as c_int,
+            ref_count,
             mask: inputs.raw_mask,
-            partial_images: params.partial_images as c_int,
+            partial_images,
             on_partial_image: inputs
                 .partial_receiver
                 .is_some()
@@ -2311,55 +2063,41 @@ impl Stream {
                     receiver as *const PartialImageReceiver as *mut c_void
                 }),
         };
-        unsafe { eremite_stream_generate_image(self.0, &req) }
+        // Safety: caller keeps `inputs` alive until the stream call completes.
+        unsafe { self.0.generate_image(&req) }
     }
 
     /// Requests cooperative cancellation of the call running on this stream at
     /// its next layer boundary.
     pub fn cancel(&self) {
-        unsafe { eremite_stream_cancel(self.0) }
+        self.0.cancel();
     }
 
     /// Takes the finished image call's encoded bytes and timings, or its error.
     pub fn take_image_result(&self) -> Result<ImageCallOutput, ImageError> {
-        let mut raw = RawImageResult {
-            data: ptr::null_mut(),
-            len: 0,
-            error: [0; IMAGE_ERROR_BYTES],
-            invalid_input: 0,
-            prompt_tokens: 0,
-            prefill_seconds: 0.0,
-            image_seconds: 0.0,
-        };
-        let ok = unsafe { eremite_stream_image_result(self.0, &mut raw) != 0 };
-        let result = if ok && !raw.data.is_null() {
-            let bytes = unsafe { std::slice::from_raw_parts(raw.data, raw.len) }.to_vec();
-            Ok(ImageCallOutput {
-                bytes,
-                prompt_tokens: raw.prompt_tokens.max(0) as usize,
-                prefill_seconds: raw.prefill_seconds.max(0.0),
-                image_seconds: raw.image_seconds.max(0.0),
+        self.0
+            .take_image_result()
+            .map(|out| ImageCallOutput {
+                bytes: out.bytes,
+                prompt_tokens: out.prompt_tokens,
+                prefill_seconds: out.prefill_seconds,
+                image_seconds: out.image_seconds,
             })
-        } else {
-            let message = unsafe { std::ffi::CStr::from_ptr(raw.error.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            Err(ImageError {
-                message: if message.is_empty() {
-                    "image generation failed".into()
-                } else {
-                    message
-                },
-                invalid_input: raw.invalid_input != 0,
+            .map_err(|err| ImageError {
+                message: err.message,
+                invalid_input: err.invalid_input,
             })
-        };
-        unsafe { eremite_image_result_free(&mut raw) };
-        result
     }
 
     /// Posts one audio-video generation call on this stream. `inputs` must
     /// remain alive until the call finishes.
     pub fn generate_video(&self, inputs: &VideoInputs, params: VideoCallParams) {
+        let ref_image_count =
+            c_int::try_from(inputs.raw_ref_images.len()).expect("video ref image count fits");
+        let ref_video_count =
+            c_int::try_from(inputs.raw_ref_videos.len()).expect("video ref video count fits");
+        let ref_audio_count =
+            c_int::try_from(inputs.raw_ref_audios.len()).expect("video ref audio count fits");
         let req = RawVideoRequest {
             prompt: inputs.prompt.as_ptr(),
             width: params.width as c_int,
@@ -2377,7 +2115,7 @@ impl Stream {
             } else {
                 inputs.raw_ref_images.as_ptr()
             },
-            ref_image_count: inputs.raw_ref_images.len() as c_int,
+            ref_image_count,
             ref_videos: if inputs.raw_ref_videos.is_empty() {
                 ptr::null()
             } else {
@@ -2388,96 +2126,61 @@ impl Stream {
             } else {
                 inputs.raw_ref_video_audios.as_ptr()
             },
-            ref_video_count: inputs.raw_ref_videos.len() as c_int,
+            ref_video_count,
             ref_audios: if inputs.raw_ref_audios.is_empty() {
                 ptr::null()
             } else {
                 inputs.raw_ref_audios.as_ptr()
             },
-            ref_audio_count: inputs.raw_ref_audios.len() as c_int,
+            ref_audio_count,
             ref_image_max: params.ref_image_max.into(),
         };
-        unsafe { eremite_stream_generate_video(self.0, &req) }
+        // Safety: caller keeps `inputs` alive until the stream call completes.
+        unsafe { self.0.generate_video(&req) }
     }
 
     /// Takes the finished video call's encoded MP4 bytes and timings, or its
     /// error.
     pub fn take_video_result(&self) -> Result<VideoCallOutput, VideoError> {
-        let mut raw = RawVideoResult {
-            data: ptr::null_mut(),
-            len: 0,
-            width: 0,
-            height: 0,
-            frames: 0,
-            fps: 0,
-            error: [0; VIDEO_ERROR_BYTES],
-            invalid_input: 0,
-            prompt_tokens: 0,
-            prefill_seconds: 0.0,
-            video_seconds: 0.0,
-        };
-        let ok = unsafe { eremite_stream_video_result(self.0, &mut raw) != 0 };
-        let result = if ok && !raw.data.is_null() {
-            let bytes = unsafe { std::slice::from_raw_parts(raw.data, raw.len) }.to_vec();
-            Ok(VideoCallOutput {
-                bytes,
-                width: raw.width,
-                height: raw.height,
-                frames: raw.frames,
-                fps: raw.fps,
-                prompt_tokens: raw.prompt_tokens.max(0) as usize,
-                prefill_seconds: raw.prefill_seconds.max(0.0),
-                video_seconds: raw.video_seconds.max(0.0),
+        self.0
+            .take_video_result()
+            .map(|out| VideoCallOutput {
+                bytes: out.bytes,
+                width: out.width,
+                height: out.height,
+                frames: out.frames,
+                fps: out.fps,
+                prompt_tokens: out.prompt_tokens,
+                prefill_seconds: out.prefill_seconds,
+                video_seconds: out.video_seconds,
             })
-        } else {
-            let message = unsafe { std::ffi::CStr::from_ptr(raw.error.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            Err(VideoError {
-                message: if message.is_empty() {
-                    "video generation failed".into()
-                } else {
-                    message
-                },
-                invalid_input: raw.invalid_input != 0,
+            .map_err(|err| VideoError {
+                message: err.message,
+                invalid_input: err.invalid_input,
             })
-        };
-        unsafe { eremite_video_result_free(&mut raw) };
-        result
     }
 
     /// Returns the finished verify call's next token, and how many of its
     /// drafts it kept.
     pub fn next_token(&self) -> (i32, usize) {
-        let mut accepted = 0;
-        let token = unsafe { eremite_stream_next_token(self.0, &mut accepted) };
-        (token, accepted.max(0) as usize)
+        self.0.next_token()
     }
 
     /// Returns the finished call's logits, or None when the call did not fit
     /// in memory.
     pub fn logits(&self) -> Option<Logits> {
-        let lg = unsafe { eremite_stream_logits(self.0) };
-        NonNull::new(lg.cast_mut()).map(Logits)
+        self.0.logits().map(Logits)
     }
 
     /// Returns the snapshot that the finished prefill captured, if it took
     /// one.
     pub fn captured_snapshot(&self) -> Option<SnapshotHandle> {
-        NonNull::new(unsafe { eremite_stream_captured_snapshot(self.0) }).map(SnapshotHandle)
+        self.0.captured_snapshot().map(SnapshotHandle)
     }
 
     /// Returns what the finished prefill ran.
     pub fn prefill_info(&self) -> PrefillInfo {
-        let mut info = PrefillInfo::default();
-        unsafe { eremite_stream_prefill_info(self.0, &mut info) };
-        info
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        unsafe { eremite_stream_free(self.0) }
+        self.0.prefill_info()
     }
 }
 
@@ -2485,9 +2188,8 @@ impl Drop for Stream {
 /// index. Returns None when no stream has a call posted, and when wake asks
 /// it to return.
 pub fn run_streams(streams: &[&Stream]) -> Option<usize> {
-    let raw: Vec<*mut RawStream> = streams.iter().map(|x| x.0).collect();
-    let i = unsafe { eremite_run_streams(raw.as_ptr(), raw.len() as c_int) };
-    (i >= 0).then_some(i as usize)
+    let handles: Vec<&StreamHandle> = streams.iter().map(|x| &x.0).collect();
+    runtime_run_streams(&handles)
 }
 
 #[cfg(test)]
