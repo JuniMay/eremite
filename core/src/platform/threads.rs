@@ -6,6 +6,7 @@
 use core::ffi::{c_int, c_uint, c_void};
 #[cfg(not(threads_pthread))]
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// macOS `QOS_CLASS_USER_INTERACTIVE` priority value.
@@ -36,7 +37,9 @@ impl ThreadsPriority {
 /// Latching binary event matching `ThreadsEvent`: multiple signals coalesce to
 /// one, and `wait` / `take` consume the pending signal.
 pub struct ThreadsEvent {
-    /// Pending signal state guarded by `lock`.
+    /// Lock-free mirror of the pending flag for fast non-blocking polls.
+    pending: AtomicBool,
+    /// Pending signal state guarded by the mutex for blocking waits.
     signaled: Mutex<bool>,
     /// Condition variable woken whenever `signaled` turns true.
     changed: Condvar,
@@ -46,6 +49,7 @@ impl ThreadsEvent {
     /// Creates a new unsignaled event.
     pub const fn new() -> Self {
         Self {
+            pending: AtomicBool::new(false),
             signaled: Mutex::new(false),
             changed: Condvar::new(),
         }
@@ -55,6 +59,7 @@ impl ThreadsEvent {
     pub fn signal(&self) {
         let mut flag = self.signaled.lock().unwrap_or_else(|e| e.into_inner());
         *flag = true;
+        self.pending.store(true, Ordering::Release);
         self.changed.notify_one();
     }
 
@@ -65,13 +70,18 @@ impl ThreadsEvent {
             flag = self.changed.wait(flag).unwrap_or_else(|e| e.into_inner());
         }
         *flag = false;
+        self.pending.store(false, Ordering::Release);
     }
 
     /// Consumes a pending signal without blocking, returning whether one existed.
     pub fn take(&self) -> bool {
+        if !self.pending.load(Ordering::Acquire) {
+            return false;
+        }
         let mut flag = self.signaled.lock().unwrap_or_else(|e| e.into_inner());
         let was = *flag;
         *flag = false;
+        self.pending.store(false, Ordering::Release);
         was
     }
 }

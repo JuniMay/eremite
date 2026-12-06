@@ -3203,39 +3203,48 @@ pub unsafe extern "C" fn deepseek_read_routes(row: c_int, id: *mut u16, from: *m
     }
 }
 
+/// Selects up to `NEAR_MISSES` unselected expert indices with the highest logits in one row.
+pub(super) fn top_near_misses(
+    row_logits: &[f32],
+    used: &[u8; EXPERTS as usize],
+    out: &mut [usize; NEAR_MISSES as usize],
+) -> usize {
+    let cap = NEAR_MISSES as usize;
+    let mut top_val = [0.0f32; NEAR_MISSES as usize];
+    let mut nt = 0usize;
+    for (e, (&val, &is_used)) in row_logits.iter().zip(used.iter()).enumerate() {
+        if is_used == 0 && (nt < cap || val > top_val[nt - 1]) {
+            let mut k = if nt < cap {
+                let cur = nt;
+                nt += 1;
+                cur
+            } else {
+                nt - 1
+            };
+            while k > 0 && val > top_val[k - 1] {
+                out[k] = out[k - 1];
+                top_val[k] = top_val[k - 1];
+                k -= 1;
+            }
+            out[k] = e;
+            top_val[k] = val;
+        }
+    }
+    nt
+}
+
 /// Credits the `NEAR_MISSES` highest unselected router logits per row in layer `l`.
 unsafe fn near_misses(l: c_int, m: c_int, used: &[u8; EXPERTS as usize]) {
     // SAFETY: `GL` holds `m * EXPERTS` FP32 router logits from layer `l`.
     unsafe {
+        let experts = EXPERTS as usize;
+        let gate_logits = core::slice::from_raw_parts(GL.ptr.cast::<f32>(), (m as usize) * experts);
         let mut list = [0 as c_int; EXPERTS as usize];
         let mut n = 0usize;
         let mut listed = [false; EXPERTS as usize];
-        for r in 0..m as usize {
-            let lg = GL.ptr.cast::<f32>().add(r * (EXPERTS as usize));
+        for row_logits in gate_logits.as_chunks::<{ EXPERTS as usize }>().0 {
             let mut top = [0usize; NEAR_MISSES as usize];
-            let mut nt = 0usize;
-            for (e, &is_used) in used.iter().enumerate().take(EXPERTS as usize) {
-                let val = *lg.add(e);
-                if is_used != 0
-                    || (nt == NEAR_MISSES as usize
-                        && val.partial_cmp(&*lg.add(top[nt - 1]))
-                            != Some(core::cmp::Ordering::Greater))
-                {
-                    continue;
-                }
-                let mut k = if nt < NEAR_MISSES as usize {
-                    let cur = nt;
-                    nt += 1;
-                    cur
-                } else {
-                    nt - 1
-                };
-                while k > 0 && val > *lg.add(top[k - 1]) {
-                    top[k] = top[k - 1];
-                    k -= 1;
-                }
-                top[k] = e;
-            }
+            let nt = top_near_misses(row_logits, used, &mut top);
             for &e in &top[..nt] {
                 if !listed[e] {
                     listed[e] = true;
@@ -3293,11 +3302,17 @@ pub(super) unsafe fn routed_rows(
             }
         }
         let record = prompt_pass == 0 && l < LAYERS;
-        for r in 0..m as usize {
-            for k in 0..TOPK as usize {
-                let e = *rt.add(r * RT_ROW_INTS + k);
+        let rt_rows = core::slice::from_raw_parts(rt, (m as usize) * RT_ROW_INTS);
+        for (r, rt_row) in rt_rows.as_chunks::<RT_ROW_INTS>().0.iter().enumerate() {
+            let out_row = b.row + r as c_int;
+            let row_chosen = &chosen[r * (TOPK as usize)..(r + 1) * (TOPK as usize)];
+            for (k, (&e, &orig_e)) in rt_row[..TOPK as usize]
+                .iter()
+                .zip(row_chosen.iter())
+                .enumerate()
+            {
                 used[e as usize] = 1;
-                let where_idx = if args.approx && e != chosen[r * (TOPK as usize) + k] {
+                let where_idx = if args.approx && e != orig_e {
                     4usize
                 } else {
                     match ops::expert_store_locate(experts_store, l, e) {
@@ -3314,7 +3329,6 @@ pub(super) unsafe fn routed_rows(
                     3 => (*stats).row_late += 1,
                     _ => (*stats).row_sub += 1,
                 }
-                let out_row = b.row + r as c_int;
                 if record && out_row < FEW {
                     let id_slot = (&raw mut route_id)
                         .cast::<[[u16; TOPK as usize]; LAYERS as usize]>()
@@ -3529,27 +3543,27 @@ unsafe fn routed_batch(
         let m = b.m;
         let mut count = [0 as c_int; EXPERTS as usize];
         let mut start = [0 as c_int; EXPERTS as usize];
-        let mut fill = [0 as c_int; EXPERTS as usize];
         let mut need = [0 as c_int; EXPERTS as usize];
         let mut nn = 0usize;
         let mut nready = 0usize;
         let mut ready = [0u8; EXPERTS as usize];
         let rt = RT.ptr.cast::<c_int>();
-        let rw = RT.ptr.cast::<f32>();
         if approx {
             substitute_batch(l, m, b.row);
         }
-        for r in 0..m as usize {
-            for k in 0..TOPK as usize {
-                let e = *rt.add(r * RT_ROW_INTS + k) as usize;
-                count[e] += 1;
+        {
+            let rt_slice = core::slice::from_raw_parts(rt, (m as usize) * RT_ROW_INTS);
+            for rt_row in rt_slice.as_chunks::<RT_ROW_INTS>().0 {
+                for &e in &rt_row[..TOPK as usize] {
+                    count[e as usize] += 1;
+                }
             }
         }
         let mut s = 0 as c_int;
-        for e in 0..EXPERTS as usize {
-            start[e] = s;
-            s += count[e];
-            if count[e] != 0 {
+        for (e, (st_slot, &c_val)) in start.iter_mut().zip(count.iter()).enumerate() {
+            *st_slot = s;
+            s += c_val;
+            if c_val != 0 {
                 need[nn] = e as c_int;
                 nn += 1;
             }
@@ -3581,21 +3595,40 @@ unsafe fn routed_batch(
                 );
             }
         }
-        let ptok = PTOK.ptr.cast::<c_int>();
-        let tp = TP.ptr.cast::<c_int>();
-        let pw = PW.ptr.cast::<f32>();
-        for r in 0..m as usize {
+        let total_pairs = (m as usize) * (TOPK as usize);
+        let rt_slice =
+            core::slice::from_raw_parts(RT.ptr.cast::<c_int>(), (m as usize) * RT_ROW_INTS);
+        let rw_slice =
+            core::slice::from_raw_parts(RT.ptr.cast::<f32>(), (m as usize) * RT_ROW_INTS);
+        let ptok = core::slice::from_raw_parts_mut(PTOK.ptr.cast::<c_int>(), total_pairs);
+        let tp = core::slice::from_raw_parts_mut(TP.ptr.cast::<c_int>(), total_pairs);
+        let pw = core::slice::from_raw_parts_mut(PW.ptr.cast::<f32>(), total_pairs);
+        let mut cursor = start;
+        for (r, ((rt_row, rw_row), tp_row)) in rt_slice
+            .as_chunks::<RT_ROW_INTS>()
+            .0
+            .iter()
+            .zip(rw_slice.as_chunks::<RT_ROW_INTS>().0.iter())
+            .zip(tp.as_chunks_mut::<{ TOPK as usize }>().0.iter_mut())
+            .enumerate()
+        {
             let mut ek = [0 as c_int; TOPK as usize];
             let mut qk = [0 as c_int; TOPK as usize];
-            for k in 0..TOPK as usize {
-                let e = *rt.add(r * RT_ROW_INTS + k);
+            let ids = &rt_row[..TOPK as usize];
+            let weights = &rw_row[RT_WEIGHT_OFFSET..RT_WEIGHT_OFFSET + (TOPK as usize)];
+            for ((&e, &w), (ek_slot, qk_slot)) in ids
+                .iter()
+                .zip(weights.iter())
+                .zip(ek.iter_mut().zip(qk.iter_mut()))
+            {
                 let eu = e as usize;
-                let q = start[eu] + fill[eu];
-                fill[eu] += 1;
-                *ptok.add(q as usize) = r as c_int;
-                *pw.add(q as usize) = *rw.add(r * RT_ROW_INTS + RT_WEIGHT_OFFSET + k);
-                ek[k] = e;
-                qk[k] = q;
+                let q = cursor[eu];
+                cursor[eu] = q + 1;
+                let qu = q as usize;
+                ptok[qu] = r as c_int;
+                pw[qu] = w;
+                *ek_slot = e;
+                *qk_slot = q;
             }
             for i in 1..TOPK as usize {
                 let mut j = i;
@@ -3605,7 +3638,7 @@ unsafe fn routed_batch(
                     j -= 1;
                 }
             }
-            ptr::copy_nonoverlapping(qk.as_ptr(), tp.add(r * (TOPK as usize)), TOPK as usize);
+            tp_row.copy_from_slice(&qk);
         }
         for &e in &need[..nn] {
             let r = ops::expert_store_is_ready(experts_store, l, e) as u8;
