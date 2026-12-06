@@ -25,6 +25,7 @@ use crate::engine::media::Media;
 use crate::engine::pass::{Pass, PassVariable, PassWait, pass_new, pass_set_variables, pass_wait};
 use crate::engine::safetensors::{Tensor, TensorIndex, tensor_index_open};
 use crate::engine::sampling::{Sampler, sample_greedy};
+use crate::engine::tokenizer::MEDIA_MARK_BYTE;
 use crate::engine::weights::{
     OwnedWeightGroup, WeightGroup, weight_group_add_generated, weight_group_add_tensor,
     weight_group_load, weight_group_new, weight_group_required_bytes, weight_group_resident_bytes,
@@ -55,6 +56,8 @@ pub mod params;
 pub mod ple;
 /// Per-sequence rolling recurrent, PLE, paged QSA KV, and snapshot state management.
 pub mod state;
+/// Lazy BF16 image and video vision tower, preprocessing, and 3D M-RoPE layout.
+pub mod vision;
 /// Typed engine-contract wrapper implementing `ModelFamily`, `MoeModel`, `CausalLmModel`, and `SpeculativeModel`.
 pub mod wrapper;
 
@@ -66,14 +69,15 @@ use params::{
     Q4_EXPERT_SCALE_BYTES, Q4_EXPERT_WEIGHT_BYTES, Q4_EXPERTS, Q4_GDN_CHUNK, Q4_GDN_CONV_DIM,
     Q4_GDN_HD, Q4_GDN_LAYERS, Q4_GDN_SEQ_MAX_ROWS, Q4_GDN_V_DIM, Q4_GDN_VH, Q4_HC, Q4_HC_HIDDEN,
     Q4_HC_RANK, Q4_HIDDEN, Q4_IDX_BUDGET_GROUPS, Q4_IDX_GROUP, Q4_IDX_HD, Q4_IDX_QH, Q4_IDX_QK_DIM,
-    Q4_LAYERS, Q4_MAX_ATTN_PARTS, Q4_MAX_BATCH_ROWS, Q4_MAX_DRAFTS, Q4_MAX_VERIFY, Q4_MOE_INTER,
-    Q4_MOE_MM_TILE, Q4_PLE_HEADS, Q4_PLE_LAYER, Q4_PREFILL_CHUNK, Q4_QSA_LAYERS, Q4_ROPE_DIM,
-    Q4_ROPE_HALF, Q4_SHARED_INTER, Q4_STATE_VERSION, Q4_STOP_TOKENS, Q4_TOPK, Q4_VOCAB,
-    Q4AttendDecodeParam, Q4AttendPrefillParam, Q4EmbedParam, Q4ExpertAddr, Q4GdnChunkParam,
-    Q4GdnConvParam, Q4GdnDecodeParam, Q4GdnNormParam, Q4GdnVerifyParam, Q4HcMixParam,
-    Q4HcScaleParam, Q4IdxPrepParam, Q4IdxScoreParam, Q4IdxTopkParam, Q4MoeCombineParam,
-    Q4MoeMmParam, Q4MoeMvParam, Q4MoeTile, Q4MtpCombineParam, Q4NormParam, Q4PleConvParam,
-    Q4PleDequantParam, Q4PleGateParam, Q4QsaStoreParam, Q4RouteParam, Qwen4Config,
+    Q4_IMAGE_PAD_ID, Q4_LAYERS, Q4_MAX_ATTN_PARTS, Q4_MAX_BATCH_ROWS, Q4_MAX_DRAFTS, Q4_MAX_VERIFY,
+    Q4_MOE_INTER, Q4_MOE_MM_TILE, Q4_PLE_HEADS, Q4_PLE_LAYER, Q4_PREFILL_CHUNK, Q4_QSA_LAYERS,
+    Q4_ROPE_DIM, Q4_ROPE_HALF, Q4_SHARED_INTER, Q4_STATE_VERSION, Q4_STOP_TOKENS, Q4_TOPK,
+    Q4_VOCAB, Q4AttendDecodeParam, Q4AttendPrefillParam, Q4EmbedParam, Q4ExpertAddr,
+    Q4GdnChunkParam, Q4GdnConvParam, Q4GdnDecodeParam, Q4GdnNormParam, Q4GdnVerifyParam,
+    Q4HcMixParam, Q4HcScaleParam, Q4IdxPrepParam, Q4IdxScoreParam, Q4IdxTopkParam,
+    Q4MoeCombineParam, Q4MoeMmParam, Q4MoeMvParam, Q4MoeTile, Q4MtpCombineParam, Q4NormParam,
+    Q4PleConvParam, Q4PleDequantParam, Q4PleGateParam, Q4QsaStoreParam, Q4RouteParam,
+    Q4VisionScatterParam, Qwen4Config,
 };
 use ple::{PleCache, PleMetadata};
 use state::{
@@ -82,6 +86,10 @@ use state::{
     copy_state, free_snapshot, free_state, reset_rolling_state, restore_snapshot,
     rolling_gpu_bytes, snapshot_total_bytes, state_bytes, state_copy_bytes, state_needs_kv_sync,
     state_prepare_kv_write, state_prepare_mtp_kv_write, take_snapshot,
+};
+use vision::{
+    compute_mrope_range, ple_placeholder_id, qwen4_encode_media, qwen4_prepare_media,
+    qwen4_vision_init, qwen4_vision_resident_bytes,
 };
 
 /// Minimum dense tensor byte size eligible for sector-aligned direct I/O reads (1 MiB).
@@ -133,7 +141,7 @@ const LOGITS_LAST: c_int = 1;
 /// Logits projection mode computing all rows in the pass.
 const LOGITS_ALL: c_int = 2;
 /// Number of Qwen4 pass-local static variables registered with `pass_set_variables`.
-const OWN_PASS_VARS: usize = 4;
+const OWN_PASS_VARS: usize = 6;
 /// Number of consecutive `FusedRowDesc` entries for 2-way fused GEMV.
 const FUSED_TWO: usize = 2;
 /// Number of consecutive `FusedRowDesc` entries for 3-way fused GEMV.
@@ -172,6 +180,8 @@ struct Q4Kernels {
     mm_bf16: c_int,
     /// Embedding gather repeated across 4 residual streams.
     embed_repeat: c_int,
+    /// Scatters encoded BF16 vision embeddings across residual streams.
+    scatter_vision: c_int,
     /// Grouped zero-centered RMSNorm (`1 + w`).
     rmsnorm_grouped: c_int,
     /// Hyper-connection bottleneck SiLU scaling and injection gate sigmoid.
@@ -248,6 +258,7 @@ impl Q4Kernels {
             mvm_bf16_3: -1,
             mm_bf16: -1,
             embed_repeat: -1,
+            scatter_vision: -1,
             rmsnorm_grouped: -1,
             hc_silu_scale: -1,
             hc_up_mix_mv: -1,
@@ -296,6 +307,7 @@ impl Q4Kernels {
                 mvm_bf16_3: find(c"mvm_bf16_3"),
                 mm_bf16: find(c"mm_bf16"),
                 embed_repeat: find(c"q4_embed_repeat"),
+                scatter_vision: find(c"q4_scatter_vision"),
                 rmsnorm_grouped: find(c"q4_rmsnorm_grouped"),
                 hc_silu_scale: find(c"q4_hc_silu_scale"),
                 hc_up_mix_mv: find(c"q4_hc_up_mix_mv"),
@@ -916,6 +928,10 @@ static mut LAST_COMMITTED: u64 = 0;
 static mut HELD: HeldExperts = HeldExperts::EMPTY;
 /// Pass-local command buffer sequence number protecting `HELD`.
 static mut HELD_CMD: u64 = 0;
+/// Pass-local borrowed array of encoded prompt media items attached to the active prefill.
+static mut PREFILL_MEDIA: *const Media = ptr::null();
+/// Pass-local count of valid items in `PREFILL_MEDIA`.
+static mut PREFILL_MEDIA_COUNT: c_int = 0;
 /// Cumulative decode token rows processed since load.
 static mut DECODE_ROWS: u64 = 0;
 /// Cumulative prefill token rows processed since load.
@@ -1722,6 +1738,9 @@ pub(super) unsafe fn init_model_metadata(
         MTP_SCALE_TENSORS = mtp_s_box;
         EXPERT_SPANS = Some(spans);
         EXPERT_LOCS = Some(locs);
+        if cfg.has_vision {
+            qwen4_vision_init(gpu, WORK_SLOT, index_ptr, wg);
+        }
         TEXT_WEIGHTS_HANDLE = Some(owned_wg.into_handle());
         EXPERT_STORE_RAW = store_raw;
         EXPERT_STORE_CELL = Some(store_cell);
@@ -2425,7 +2444,7 @@ pub(super) fn memory_summary_now() -> ModelMemorySummary {
         let dense = if TEXT_WEIGHTS_RAW.is_null() {
             0
         } else {
-            weight_group_resident_bytes(TEXT_WEIGHTS_RAW)
+            weight_group_resident_bytes(TEXT_WEIGHTS_RAW) + qwen4_vision_resident_bytes()
         };
         let experts = if EXPERT_STORE_RAW.is_null() {
             0
@@ -2919,6 +2938,156 @@ fn choose_attn_parts(kv_len: usize, m: usize) -> u32 {
         .clamp(1, Q4_MAX_ATTN_PARTS) as u32
 }
 
+/// Returns the borrowed media items registered for the active cooperative pass's prefill.
+unsafe fn active_prefill_media() -> &'static [Media] {
+    // SAFETY: Caller registered a valid array covering the current prefill duration.
+    unsafe {
+        if PREFILL_MEDIA.is_null() || PREFILL_MEDIA_COUNT <= 0 {
+            &[]
+        } else {
+            core::slice::from_raw_parts(PREFILL_MEDIA, PREFILL_MEDIA_COUNT as usize)
+        }
+    }
+}
+
+/// Replaces a negative media span key at `abs_pos` with its positive PLE placeholder token ID.
+fn resolve_ple_token(tok: c_int, abs_pos: c_int, media: &[Media]) -> c_int {
+    if tok >= 0 {
+        return tok;
+    }
+    for item in media {
+        if item.start >= 0
+            && item.ntokens > 0
+            && abs_pos >= item.start
+            && abs_pos < item.start + item.ntokens
+        {
+            return ple_placeholder_id(item);
+        }
+    }
+    Q4_IMAGE_PAD_ID
+}
+
+/// Staged transient GPU buffers carrying BF16 visual embeddings and target row indices for one chunk.
+struct StagedVision {
+    /// Concatenated BF16 feature rows `[count, Q4_HIDDEN]`.
+    rows: Buf,
+    /// Target chunk-local row indices `[count]` (`u32`).
+    dst: Buf,
+    /// Number of staged visual rows.
+    count: u32,
+}
+
+impl StagedVision {
+    /// Releases transient GPU buffers once the command buffer referencing them has finished.
+    unsafe fn free(&mut self) {
+        // SAFETY: Caller synchronized the GPU before freeing `rows` and `dst`.
+        unsafe {
+            if !self.dst.obj.is_null() {
+                gpu_free(&raw mut self.dst);
+            }
+            if !self.rows.obj.is_null() {
+                gpu_free(&raw mut self.rows);
+            }
+            self.count = 0;
+        }
+    }
+}
+
+/// Collects and uploads encoded BF16 vision rows covering negative keys in `tokens`/`positions`.
+///
+/// Returns `Ok(None)` when the chunk contains no visual spans, or `Err(())` on GPU memory exhaustion.
+unsafe fn stage_vision_scatter(
+    tokens: &[c_int],
+    positions: &[c_int],
+    media: &[Media],
+) -> Result<Option<StagedVision>, ()> {
+    if media.is_empty() || !tokens.iter().any(|&t| t < 0) {
+        return Ok(None);
+    }
+    let mut pairs: Vec<(u32, *const u16)> = Vec::new();
+    for (local, (&tok, &abs_pos)) in tokens.iter().zip(positions).enumerate() {
+        if tok >= 0 {
+            continue;
+        }
+        for item in media {
+            if item.start >= 0
+                && item.ntokens > 0
+                && abs_pos >= item.start
+                && abs_pos < item.start + item.ntokens
+            {
+                if item.rows.is_null() {
+                    die_msg("qwen4: prefill encountered unencoded media item");
+                }
+                let rel = (abs_pos - item.start) as usize;
+                // SAFETY: `item.rows` holds `item.ntokens * Q4_HIDDEN` BF16 elements.
+                let row_ptr = unsafe { item.rows.add(rel * Q4_HIDDEN) };
+                pairs.push((local as u32, row_ptr));
+                break;
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let count = pairs.len();
+    // SAFETY: Allocates transient staging buffers under `WORK_SLOT` on the engine thread.
+    unsafe {
+        let mut rows = gpu_try_alloc_required(GPU, WORK_SLOT, count * Q4_HIDDEN * size_of::<u16>());
+        let mut dst = gpu_try_alloc_required(GPU, WORK_SLOT, count * size_of::<u32>());
+        if rows.obj.is_null() || dst.obj.is_null() {
+            if !rows.obj.is_null() {
+                gpu_free(&raw mut rows);
+            }
+            if !dst.obj.is_null() {
+                gpu_free(&raw mut dst);
+            }
+            return Err(());
+        }
+        let rows_dst = rows.ptr.cast::<u16>();
+        let idx_dst = core::slice::from_raw_parts_mut(dst.ptr.cast::<u32>(), count);
+        for (i, &(local, src_ptr)) in pairs.iter().enumerate() {
+            ptr::copy_nonoverlapping(src_ptr, rows_dst.add(i * Q4_HIDDEN), Q4_HIDDEN);
+            idx_dst[i] = local;
+        }
+        Ok(Some(StagedVision {
+            rows,
+            dst,
+            count: count as u32,
+        }))
+    }
+}
+
+/// Dispatches `q4_scatter_vision` to write staged BF16 visual rows across `hc` residual streams.
+unsafe fn dispatch_vision_scatter(
+    c: *mut GpuCommandBuffer,
+    staged: &StagedVision,
+    out: *const Buf,
+    hc: usize,
+) {
+    let sp = Q4VisionScatterParam {
+        count: staged.count,
+        dim: Q4_HIDDEN as u32,
+        hc: hc as u32,
+    };
+    // SAFETY: `staged.rows`, `staged.dst`, and `out` stay valid until command completion.
+    unsafe {
+        gpu_select_kernel(c, KERNELS.scatter_vision);
+        gpu_bind_buffer(c, 0, &raw const staged.rows, 0);
+        gpu_bind_buffer(c, 1, &raw const staged.dst, 0);
+        gpu_bind_buffer(c, 2, out, 0);
+        bind_val(c, 3, &sp);
+        gpu_run_kernel(
+            c,
+            (Q4_HIDDEN as u32).div_ceil(ELEM_THREADS),
+            staged.count,
+            1,
+            ELEM_THREADS,
+            1,
+            1,
+        );
+    }
+}
+
 /// Executes the Qwen4 40-layer forward pass for decode batch, sequential prefill, or verify.
 ///
 /// When `all_resident && m < MOE_MM_MIN_ROWS`, encodes all 40 layers into a single
@@ -2934,6 +3103,8 @@ unsafe fn run_forward(
     save_verify_stash: bool,
     logits_mode: c_int,
     is_decode_stat: bool,
+    mrope_override: Option<&[[i32; 4]]>,
+    media: &[Media],
 ) -> bool {
     let m = tokens.len();
     debug_assert!(m > 0);
@@ -2972,13 +3143,20 @@ unsafe fn run_forward(
         ptr::copy_nonoverlapping(positions.as_ptr(), WORK.positions.ptr.cast::<c_int>(), m);
         let mpos_dst =
             core::slice::from_raw_parts_mut(WORK.mrope_pos.ptr.cast::<i32>(), m * MROPE_STRIDE);
-        for i in 0..m {
-            let s = states[if is_batch { i } else { 0 }];
-            let rp = positions[i] + (*s).mrope_delta;
-            mpos_dst[i * MROPE_STRIDE] = rp;
-            mpos_dst[i * MROPE_STRIDE + 1] = rp;
-            mpos_dst[i * MROPE_STRIDE + 2] = rp;
-            mpos_dst[i * MROPE_STRIDE + 3] = 0;
+        if let Some(coords) = mrope_override {
+            debug_assert_eq!(coords.len(), m);
+            for (i, c4) in coords.iter().enumerate() {
+                mpos_dst[i * MROPE_STRIDE..(i + 1) * MROPE_STRIDE].copy_from_slice(c4);
+            }
+        } else {
+            for i in 0..m {
+                let s = states[if is_batch { i } else { 0 }];
+                let rp = positions[i] + (*s).mrope_delta;
+                mpos_dst[i * MROPE_STRIDE] = rp;
+                mpos_dst[i * MROPE_STRIDE + 1] = rp;
+                mpos_dst[i * MROPE_STRIDE + 2] = rp;
+                mpos_dst[i * MROPE_STRIDE + 3] = 0;
+            }
         }
         if save_verify_stash {
             ptr::copy_nonoverlapping(
@@ -2993,8 +3171,29 @@ unsafe fn run_forward(
             );
         }
 
-        // Gather layer-1 PLE FP8 codes once up front while the GPU is clean.
-        let ple_scale = gather_ple_codes(states, tokens, is_batch, write_state);
+        let Ok(mut staged_vis) = stage_vision_scatter(tokens, positions, media) else {
+            return false;
+        };
+
+        // Gather layer-1 PLE FP8 codes once up front while the GPU is clean, replacing any
+        // negative media prefix-cache keys with positive `<|image_pad|>` / `<|video_pad|>` IDs.
+        let ple_toks: Option<Vec<c_int>> = if tokens.iter().any(|&t| t < 0) {
+            Some(
+                tokens
+                    .iter()
+                    .zip(positions)
+                    .map(|(&t, &p)| resolve_ple_token(t, p, media))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let ple_scale = gather_ple_codes(
+            states,
+            ple_toks.as_deref().unwrap_or(tokens),
+            is_batch,
+            write_state,
+        );
 
         // Build per-layer indirect address arrays for states using small inline stack buffers.
         // Because the all-resident path runs in ONE command buffer without CPU sync, we copy
@@ -3029,6 +3228,9 @@ unsafe fn run_forward(
                 1,
                 1,
             );
+            if let Some(ref sv) = staged_vis {
+                dispatch_vision_scatter(e.cmd_ptr(), sv, &raw const WORK.h, Q4_HC);
+            }
         }
 
         let mut ptr_scratch = [0u64; Q4_MAX_BATCH_ROWS];
@@ -4105,6 +4307,9 @@ unsafe fn run_forward(
         }
         gpu_wait_until_finished(GPU, end_seq);
         LAST_COMMITTED = 0;
+        if let Some(ref mut sv) = staged_vis {
+            sv.free();
+        }
         release_held_experts();
 
         if save_verify_stash {
@@ -4492,13 +4697,17 @@ unsafe extern "C" fn q4_set_history(ms: *mut ModelState, tokens: *const c_int, p
         let eos = static_ref(&raw const CONFIG)
             .as_ref()
             .map_or(Q4_EOS_ID, |c| c.eos_token_id);
+        let media = active_prefill_media();
         let p = pos.max(0) as usize;
         (*s).ple_ctx = if p == 0 || tokens.is_null() {
             [eos, eos]
         } else if p == 1 {
-            [eos, *tokens]
+            [eos, resolve_ple_token(*tokens, 0, media)]
         } else {
-            [*tokens.add(p - 2), *tokens.add(p - 1)]
+            [
+                resolve_ple_token(*tokens.add(p - 2), (p - 2) as c_int, media),
+                resolve_ple_token(*tokens.add(p - 1), (p - 1) as c_int, media),
+            ]
         };
     }
 }
@@ -4560,6 +4769,14 @@ pub(super) unsafe extern "C" fn q4_prefill(
         }
 
         let total_rows = (n - from) as usize;
+        let media = active_prefill_media();
+        let (full_mrope, final_delta) = if media.is_empty() {
+            (None, (*s).mrope_delta)
+        } else {
+            let (coords, delta) =
+                compute_mrope_range(from as usize, total_rows, (*s).mrope_delta, media);
+            (Some(coords), delta)
+        };
         let mut cursor = from as usize;
         let end_all = n as usize;
         let mut chunks_run = 0 as c_int;
@@ -4606,6 +4823,9 @@ pub(super) unsafe extern "C" fn q4_prefill(
                 for p in cursor..chunk_end {
                     pos_buf.push(p as c_int);
                 }
+                let chunk_mrope = full_mrope
+                    .as_deref()
+                    .map(|all| &all[cursor - (from as usize)..chunk_end - (from as usize)]);
                 if run_forward(
                     &[s],
                     &tok_slice[cursor..chunk_end],
@@ -4616,6 +4836,8 @@ pub(super) unsafe extern "C" fn q4_prefill(
                     false,
                     mode,
                     false,
+                    chunk_mrope,
+                    media,
                 ) {
                     if !all_logits_out.is_null() {
                         ptr::copy_nonoverlapping(
@@ -4632,14 +4854,29 @@ pub(super) unsafe extern "C" fn q4_prefill(
                                 PREFILL_ROWS_NOW = 0;
                                 return ptr::null();
                             }
+                            let mtp_mrope = full_mrope.as_deref().map(|all| {
+                                &all[cursor - (from as usize)..mtp_end - (from as usize)]
+                            });
                             mtp_store_kv_from_work_h(
                                 s,
                                 &tok_slice[cursor + 1..mtp_end + 1],
                                 cursor as c_int,
+                                mtp_mrope,
+                                media,
                             );
                         }
                     }
                     if is_cap && !snap_out.is_null() {
+                        if let Some(ref coords) = full_mrope {
+                            let upto = chunk_end - (from as usize);
+                            if let Some(max_r) = coords[..upto]
+                                .iter()
+                                .map(|v| v[0].max(v[1]).max(v[2]))
+                                .max()
+                            {
+                                (*s).mrope_delta = max_r + 1 - (chunk_end as i32);
+                            }
+                        }
                         let lg_off = if mode == LOGITS_ALL {
                             (step - 1) * Q4_VOCAB
                         } else {
@@ -4670,6 +4907,7 @@ pub(super) unsafe extern "C" fn q4_prefill(
             }
         }
 
+        (*s).mrope_delta = final_delta;
         PREFILL_ROWS_NOW = 0;
         LAST_PLAN = ModelPlan {
             chunks: chunks_run,
@@ -4743,7 +4981,13 @@ pub(super) unsafe extern "C" fn q4_decode_rows(
                         WORK.h.ptr,
                         LAST_HIDDEN_BYTES,
                     );
-                    mtp_store_kv_from_work_h(states[i], &tokens[i..i + 1], positions[i] - 1);
+                    mtp_store_kv_from_work_h(
+                        states[i],
+                        &tokens[i..i + 1],
+                        positions[i] - 1,
+                        None,
+                        &[],
+                    );
                 }
             }
         }
@@ -4763,6 +5007,8 @@ pub(super) unsafe extern "C" fn q4_decode_rows(
             false,
             LOGITS_ALL,
             true,
+            None,
+            &[],
         );
         let dt = (monotonic_seconds() - t0).max(0.0);
         let dg = (gpu_times(GPU).busy_seconds - g0).max(0.0);
@@ -4829,6 +5075,8 @@ pub(super) unsafe extern "C" fn q4_verify(
             true,
             LOGITS_ALL,
             true,
+            None,
+            &[],
         );
         let dt = (monotonic_seconds() - t0).max(0.0);
         let dg = (gpu_times(GPU).busy_seconds - g0).max(0.0);
@@ -5042,7 +5290,7 @@ pub(super) unsafe extern "C" fn q4_accept(
                         (n_u - 1) * LAST_HIDDEN_BYTES,
                     );
                 }
-                mtp_store_kv_from_work_h(s, tokens, pos - 1);
+                mtp_store_kv_from_work_h(s, tokens, pos - 1, None, &[]);
             }
             ptr::copy_nonoverlapping(
                 WORK.verify_hidden.ptr.add((n_u - 1) * LAST_HIDDEN_BYTES),
@@ -5067,6 +5315,7 @@ unsafe fn encode_mtp_input_fuse(
     wb: &BackboneWeights,
     m: usize,
     eps: f32,
+    staged_vis: Option<&StagedVision>,
 ) {
     // SAFETY: `WORK` buffers hold at least `m` rows; `WORK.ids[0..m]` holds `next_tok`.
     unsafe {
@@ -5103,6 +5352,9 @@ unsafe fn encode_mtp_input_fuse(
                 eps,
             );
         });
+        if let Some(sv) = staged_vis {
+            dispatch_vision_scatter(enc.cmd_ptr(), sv, &raw const WORK.ple_v, 1);
+        }
         dispatch_rmsnorm(
             enc.cmd_ptr(),
             &raw const WORK.ple_v,
@@ -5165,7 +5417,13 @@ unsafe fn encode_mtp_input_fuse(
 
 /// Populates `s.mtp_kv` and `s.mtp_tail_*` for `start_pos..start_pos + next_tokens.len()`
 /// using pre-final-mixer 4-stream hidden states currently stored in `WORK.h`.
-unsafe fn mtp_store_kv_from_work_h(s: *mut Qwen4State, next_tokens: &[c_int], start_pos: c_int) {
+unsafe fn mtp_store_kv_from_work_h(
+    s: *mut Qwen4State,
+    next_tokens: &[c_int],
+    start_pos: c_int,
+    mrope_override: Option<&[[i32; 4]]>,
+    media: &[Media],
+) {
     let m = next_tokens.len();
     if m == 0 {
         return;
@@ -5188,16 +5446,33 @@ unsafe fn mtp_store_kv_from_work_h(s: *mut Qwen4State, next_tokens: &[c_int], st
             core::slice::from_raw_parts_mut(WORK.mrope_pos.ptr.cast::<i32>(), m * MROPE_STRIDE);
         for (i, pos_slot) in pos_dst.iter_mut().enumerate() {
             let p = start_pos + (i as c_int);
-            let rp = p + delta;
             *pos_slot = p;
-            mp_dst[i * MROPE_STRIDE] = rp;
-            mp_dst[i * MROPE_STRIDE + 1] = rp;
-            mp_dst[i * MROPE_STRIDE + 2] = rp;
-            mp_dst[i * MROPE_STRIDE + 3] = 0;
+            if let Some(coords) = mrope_override {
+                mp_dst[i * MROPE_STRIDE..(i + 1) * MROPE_STRIDE].copy_from_slice(&coords[i]);
+            } else {
+                let rp = p + delta;
+                mp_dst[i * MROPE_STRIDE] = rp;
+                mp_dst[i * MROPE_STRIDE + 1] = rp;
+                mp_dst[i * MROPE_STRIDE + 2] = rp;
+                mp_dst[i * MROPE_STRIDE + 3] = 0;
+            }
         }
+        let next_positions: Vec<c_int> = if !media.is_empty() && next_tokens.iter().any(|&t| t < 0)
+        {
+            (0..m).map(|i| start_pos + 1 + (i as c_int)).collect()
+        } else {
+            Vec::new()
+        };
+        let mut staged_vis = if next_positions.is_empty() {
+            None
+        } else {
+            stage_vision_scatter(next_tokens, &next_positions, media)
+                .ok()
+                .flatten()
+        };
 
         let mut enc = MetalConcurrentBackend::begin(GPU);
-        encode_mtp_input_fuse(&mut enc, wb, m, eps);
+        encode_mtp_input_fuse(&mut enc, wb, m, eps, staged_vis.as_ref());
         encode_hc_mix(&mut enc, &mw.attn_hc, m, eps, false);
         enc.parallel(|scope| {
             let c = scope.encoder_mut().raw_mut();
@@ -5274,6 +5549,9 @@ unsafe fn mtp_store_kv_from_work_h(s: *mut Qwen4State, next_tokens: &[c_int], st
         let seq = commit_enc(enc);
         gpu_wait_until_finished(GPU, seq);
         LAST_COMMITTED = 0;
+        if let Some(ref mut sv) = staged_vis {
+            sv.free();
+        }
     }
 }
 
@@ -5350,7 +5628,7 @@ pub(super) unsafe extern "C" fn q4_propose_drafts(
             mp[3] = 0;
 
             let mut enc = MetalConcurrentBackend::begin(GPU);
-            encode_mtp_input_fuse(&mut enc, wb, 1, eps);
+            encode_mtp_input_fuse(&mut enc, wb, 1, eps, None);
             encode_hc_mix(&mut enc, &mw.attn_hc, 1, eps, true);
 
             enc.parallel(|scope| {
@@ -5696,24 +5974,26 @@ unsafe extern "C" fn q4_render_chat_turn(
     }
     // SAFETY: Caller supplies writable `text[..cap]` and null or NUL-terminated `prompt`.
     unsafe {
-        let user_text = if prompt.is_null() {
-            ""
+        let user_bytes = if prompt.is_null() {
+            &[][..]
         } else {
-            CStr::from_ptr(prompt).to_str().unwrap_or("")
+            CStr::from_ptr(prompt).to_bytes()
         };
-        let mut rendered = String::new();
-        rendered.push_str("<|im_start|>user\n");
+        let mut rendered =
+            Vec::with_capacity(user_bytes.len() + 128 + (media_count.max(0) as usize) * 32);
+        rendered.extend_from_slice(b"<|im_start|>user\n");
         for _ in 0..media_count.max(0) {
-            rendered.push_str("<|vision_start|><|image_pad|><|vision_end|>");
+            rendered.extend_from_slice(b"<|vision_start|>");
+            rendered.push(MEDIA_MARK_BYTE);
+            rendered.extend_from_slice(b"<|vision_end|>");
         }
-        rendered.push_str(user_text);
-        rendered.push_str("<|im_end|>\n<|im_start|>assistant\n<think>");
+        rendered.extend_from_slice(user_bytes);
+        rendered.extend_from_slice(b"<|im_end|>\n<|im_start|>assistant\n<think>");
         if think == 0 {
-            rendered.push_str("</think>");
+            rendered.extend_from_slice(b"</think>");
         }
-        let bytes = rendered.as_bytes();
-        let copy_len = bytes.len().min(cap - 1);
-        ptr::copy_nonoverlapping(bytes.as_ptr(), text.cast::<u8>(), copy_len);
+        let copy_len = rendered.len().min(cap - 1);
+        ptr::copy_nonoverlapping(rendered.as_ptr(), text.cast::<u8>(), copy_len);
         *text.add(copy_len) = 0;
     }
 }
@@ -5764,6 +6044,14 @@ unsafe extern "C" fn q4_pass_new(
             address: (&raw mut HELD_CMD).cast::<c_void>(),
             bytes: size_of::<u64>(),
         };
+        vars[4] = PassVariable {
+            address: (&raw mut PREFILL_MEDIA).cast::<c_void>(),
+            bytes: size_of::<*const Media>(),
+        };
+        vars[5] = PassVariable {
+            address: (&raw mut PREFILL_MEDIA_COUNT).cast::<c_void>(),
+            bytes: size_of::<c_int>(),
+        };
         let mut count = OWN_PASS_VARS;
         if !EXPERT_STORE_RAW.is_null() {
             let mut es_vars = [PassVariable {
@@ -5790,6 +6078,8 @@ unsafe extern "C" fn q4_pass_begin() {
         LAST_COMMITTED = 0;
         HELD = HeldExperts::EMPTY;
         HELD_CMD = 0;
+        PREFILL_MEDIA = ptr::null();
+        PREFILL_MEDIA_COUNT = 0;
     }
 }
 
@@ -5813,8 +6103,14 @@ unsafe extern "C" fn q4_set_other_passes(passes: c_int) {
     }
 }
 
-/// Unused placeholder hook keeping `Media` imported for multimodal prefill wiring.
-unsafe extern "C" fn q4_set_prefill_media(_media: *const Media, _count: c_int) {}
+/// Registers the borrowed encoded prompt media array for the active pass's next prefill.
+unsafe extern "C" fn q4_set_prefill_media(media: *const Media, count: c_int) {
+    // SAFETY: Stores borrowed pass-local pointer and count swapped across cooperative passes.
+    unsafe {
+        PREFILL_MEDIA = media;
+        PREFILL_MEDIA_COUNT = count.max(0);
+    }
+}
 
 /// Static runtime operations table exported to `core/src/model/mod.rs`.
 #[allow(non_upper_case_globals)]
@@ -5857,6 +6153,8 @@ pub static qwen4_ops: ModelOps = ModelOps {
     set_history: Some(q4_set_history),
     run_idle_work: Some(q4_run_idle_work),
     print_report: Some(q4_print_report),
+    prepare_media: Some(qwen4_prepare_media),
+    encode_media: Some(qwen4_encode_media),
     set_prefill_media: Some(q4_set_prefill_media),
     read_routes: Some(q4_read_routes),
     render_chat_turn: Some(q4_render_chat_turn),
