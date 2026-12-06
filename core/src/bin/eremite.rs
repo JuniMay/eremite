@@ -15,7 +15,7 @@ use eremite_core::engine::draft_choice::{
 };
 use eremite_core::engine::expert_store::{
     EXPERT_STORE_RESERVE_GIB_DEFAULT, EXPERT_STORE_RESERVE_GIB_MAX, EXPERT_STORE_RESERVE_GIB_MIN,
-    MemorySettings, expert_store_set_memory,
+    ExpertStoreCounts, MemorySettings, expert_store_set_memory,
 };
 use eremite_core::engine::lookup::{
     ContextDraft, context_lookup_append, context_lookup_free, context_lookup_new,
@@ -1453,19 +1453,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                 m2.compressions - m0.compressions,
                 system_memory_compressed(1) as f64 / MIB,
             );
-            let gen_f = f64::from(generated);
-            eprintln!(
-                "decode reads per token: {:.1} on demand, {:.1} ahead ({:.1} used, \
-                 {:.1} of them late), {:.1} cancelled; \
-                 {:.1} experts substituted, {:.1} mapped for the GPU again",
-                (c2.misses - c1.misses) as f64 / gen_f,
-                (c2.prefetches - c1.prefetches) as f64 / gen_f,
-                (c2.prefetch_hits - c1.prefetch_hits) as f64 / gen_f,
-                (c2.late - c1.late) as f64 / gen_f,
-                (c2.cancelled - c1.cancelled) as f64 / gen_f,
-                (c2.substituted - c1.substituted) as f64 / gen_f,
-                (c2.remaps - c1.remaps) as f64 / gen_f,
-            );
+            eprintln!("{}", format_decode_reads_per_token(&c1, &c2, generated));
         } else {
             eprint!(
                 "prefill: {n} tokens in {prefill_dt:.2} s, {:.2} tok/s, GPU {:.2} s\n\
@@ -1484,6 +1472,33 @@ fn run_cli(raw_args: &[CString]) -> i32 {
         emit_model_report(ops, 1, generated);
     }
     0
+}
+
+/// Formats average expert cache activity per decoded token between `before` and `after`.
+fn format_decode_reads_per_token(
+    before: &ExpertStoreCounts,
+    after: &ExpertStoreCounts,
+    generated: c_int,
+) -> String {
+    let rate = |delta: u64| {
+        if generated > 0 {
+            delta as f64 / f64::from(generated)
+        } else {
+            0.0
+        }
+    };
+    format!(
+        "decode reads per token: {:.1} on demand, {:.1} ahead ({:.1} used, \
+         {:.1} of them late), {:.1} cancelled; \
+         {:.1} experts substituted, {:.1} mapped for the GPU again",
+        rate(after.misses - before.misses),
+        rate(after.prefetches - before.prefetches),
+        rate(after.prefetch_hits - before.prefetch_hits),
+        rate(after.late - before.late),
+        rate(after.cancelled - before.cancelled),
+        rate(after.substituted - before.substituted),
+        rate(after.remaps - before.remaps),
+    )
 }
 
 /// Entry point collecting raw OS argument bytes so `--rendered` `0xFF` markers stay intact.
@@ -1552,6 +1567,37 @@ mod tests {
         assert!(
             said.contains("[0, infinity)"),
             "--gpu-timeout should report [0, infinity), got: {said}"
+        );
+    }
+
+    #[test]
+    fn format_decode_reads_per_token_reports_zero_when_no_tokens_decoded() {
+        let counts = ExpertStoreCounts::default();
+        let line = format_decode_reads_per_token(&counts, &counts, 0);
+        assert_eq!(
+            line,
+            "decode reads per token: 0.0 on demand, 0.0 ahead (0.0 used, 0.0 of them late), \
+             0.0 cancelled; 0.0 experts substituted, 0.0 mapped for the GPU again"
+        );
+        let after = ExpertStoreCounts {
+            misses: 5,
+            prefetches: 10,
+            prefetch_hits: 4,
+            late: 2,
+            cancelled: 1,
+            substituted: 3,
+            remaps: 6,
+            ..ExpertStoreCounts::default()
+        };
+        assert_eq!(
+            format_decode_reads_per_token(&counts, &after, 0),
+            "decode reads per token: 0.0 on demand, 0.0 ahead (0.0 used, 0.0 of them late), \
+             0.0 cancelled; 0.0 experts substituted, 0.0 mapped for the GPU again"
+        );
+        assert_eq!(
+            format_decode_reads_per_token(&counts, &after, 2),
+            "decode reads per token: 2.5 on demand, 5.0 ahead (2.0 used, 1.0 of them late), \
+             0.5 cancelled; 1.5 experts substituted, 3.0 mapped for the GPU again"
         );
     }
 }
