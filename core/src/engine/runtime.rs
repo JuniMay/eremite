@@ -1720,19 +1720,26 @@ fn join_c_path(dir_bytes: &[u8], suffix: &[u8]) -> CString {
     CString::new(raw).unwrap_or_else(|_| die_msg("invalid checkpoint path"))
 }
 
-/// Resolves `dir`, `dir/tokenizer`, or `dir/processor` for a model's `tokenizer.json`.
+/// Resolves `dir`, `dir/tokenizer`, or `dir/processor` for a model's `tokenizer.json` or `tiktoken.model`.
 unsafe fn open_model_tokenizer(dir: *const c_char, media: *const c_char) -> *mut Tokenizer {
     // SAFETY: Caller supplies a valid NUL-terminated `dir` and nullable `media`.
     unsafe {
         let dir_bytes = CStr::from_ptr(dir).to_bytes();
-        let direct = join_c_path(dir_bytes, b"/tokenizer.json");
-        if libc::access(direct.as_ptr(), libc::R_OK) == 0 {
-            return tokenizer_open(dir, media);
+        for suffix in [b"/tokenizer.json".as_slice(), b"/tiktoken.model".as_slice()] {
+            let direct = join_c_path(dir_bytes, suffix);
+            if libc::access(direct.as_ptr(), libc::R_OK) == 0 {
+                return tokenizer_open(dir, media);
+            }
         }
-        let nested_file = join_c_path(dir_bytes, b"/tokenizer/tokenizer.json");
-        if libc::access(nested_file.as_ptr(), libc::R_OK) == 0 {
-            let nested_dir = join_c_path(dir_bytes, b"/tokenizer");
-            return tokenizer_open(nested_dir.as_ptr(), media);
+        for suffix in [
+            b"/tokenizer/tokenizer.json".as_slice(),
+            b"/tokenizer/tiktoken.model".as_slice(),
+        ] {
+            let nested_file = join_c_path(dir_bytes, suffix);
+            if libc::access(nested_file.as_ptr(), libc::R_OK) == 0 {
+                let nested_dir = join_c_path(dir_bytes, b"/tokenizer");
+                return tokenizer_open(nested_dir.as_ptr(), media);
+            }
         }
         let processor_dir = join_c_path(dir_bytes, b"/processor");
         tokenizer_open(processor_dir.as_ptr(), media)
@@ -7406,5 +7413,46 @@ mod tests {
             ptr::write(&raw mut MEMORY, saved_mem);
             memory_free(mem);
         }
+    }
+
+    #[test]
+    fn open_model_tokenizer_resolves_root_and_nested_tiktoken() {
+        use crate::engine::tokenizer::{tokenizer_close, tokenizer_vocab_size};
+        let base =
+            std::env::temp_dir().join(format!("eremite-runtime-tiktoken-{}", std::process::id()));
+        let root = base.join("root");
+        let nested = base.join("nested").join("tokenizer");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).expect("create root dir");
+        std::fs::create_dir_all(&nested).expect("create nested tokenizer dir");
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut model = String::new();
+        for b in 0u8..=255 {
+            let c0 = B64[(b >> 2) as usize] as char;
+            let c1 = B64[((b & 0x03) << 4) as usize] as char;
+            model.push_str(&format!("{c0}{c1}== {b}\n"));
+        }
+        let cfg = r#"{"pretokenize_regex": ".", "added_tokens_decoder": {}}"#;
+        for dir in [&root, &nested] {
+            std::fs::write(dir.join("tiktoken.model"), &model).expect("write tiktoken.model");
+            std::fs::write(dir.join("tokenizer_config.json"), cfg)
+                .expect("write tokenizer_config.json");
+        }
+        let c_root = CString::new(root.to_str().expect("utf-8 root")).expect("cstring root");
+        let c_nested = CString::new(base.join("nested").to_str().expect("utf-8 nested"))
+            .expect("cstring nested");
+        // SAFETY: Both temp directories hold valid NUL-terminated UTF-8 paths and synthetic tiktoken files.
+        unsafe {
+            let t_root = open_model_tokenizer(c_root.as_ptr(), ptr::null());
+            assert!(!t_root.is_null());
+            assert_eq!(tokenizer_vocab_size(t_root), 256);
+            tokenizer_close(t_root);
+
+            let t_nested = open_model_tokenizer(c_nested.as_ptr(), ptr::null());
+            assert!(!t_nested.is_null());
+            assert_eq!(tokenizer_vocab_size(t_nested), 256);
+            tokenizer_close(t_nested);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

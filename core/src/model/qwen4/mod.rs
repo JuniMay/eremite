@@ -4527,6 +4527,16 @@ unsafe extern "C" fn q4_drafts_per_pass() -> c_int {
     unsafe { ACTIVE_DRAFTS as c_int }
 }
 
+/// Returns zero rewind margin because Qwen4 resumes prior positions from snapshots.
+unsafe extern "C" fn q4_rewind_margin() -> c_int {
+    0
+}
+
+/// Returns `-1` to tell the state cache that recurrent GDN states resume from snapshots only.
+unsafe extern "C" fn q4_replay_rows(_k: c_int) -> c_int {
+    -1
+}
+
 /// Returns non-zero when `token` is a stop token (`<|im_end|>` or `<|endoftext|>`).
 pub(super) unsafe extern "C" fn q4_is_stop_token(token: c_int) -> c_int {
     c_int::from(Q4_STOP_TOKENS.contains(&token))
@@ -4796,9 +4806,9 @@ pub(super) unsafe extern "C" fn q4_prefill(
                 // Keep per-chunk full-vocab logits buffer bounded (<= 16 MiB).
                 limit = limit.min(Q4_MAX_VERIFY);
             }
-            let want_capture = capture_at >= cursor as c_int && (capture_at as usize) < end_all;
+            let want_capture = capture_at > cursor as c_int && (capture_at as usize) <= end_all;
             if want_capture {
-                let cap_end = (capture_at as usize) + 1;
+                let cap_end = capture_at as usize;
                 if cap_end - cursor < limit {
                     limit = cap_end - cursor;
                 }
@@ -4808,10 +4818,10 @@ pub(super) unsafe extern "C" fn q4_prefill(
             loop {
                 let chunk_end = cursor + step;
                 let is_last = chunk_end == end_all;
-                let is_cap = want_capture && chunk_end == (capture_at as usize) + 1;
+                let is_cap = want_capture && chunk_end == capture_at as usize;
                 let mode = if !all_logits_out.is_null() {
                     LOGITS_ALL
-                } else if is_last || is_cap {
+                } else if is_last {
                     LOGITS_LAST
                 } else {
                     LOGITS_NONE
@@ -4877,18 +4887,19 @@ pub(super) unsafe extern "C" fn q4_prefill(
                                 (*s).mrope_delta = max_r + 1 - (chunk_end as i32);
                             }
                         }
-                        let lg_off = if mode == LOGITS_ALL {
-                            (step - 1) * Q4_VOCAB
+                        let snap_logits = if is_last {
+                            let lg_off = if mode == LOGITS_ALL {
+                                (step - 1) * Q4_VOCAB
+                            } else {
+                                0
+                            };
+                            WORK.logits.ptr.cast::<f32>().add(lg_off).cast_const()
                         } else {
-                            0
+                            ptr::null()
                         };
-                        *snap_out = take_snapshot(
-                            &raw mut STATE_SLOT,
-                            s,
-                            chunk_end as c_int,
-                            WORK.logits.ptr.cast::<f32>().add(lg_off).cast_const(),
-                        )
-                        .cast::<ModelSnapshot>();
+                        *snap_out =
+                            take_snapshot(&raw mut STATE_SLOT, s, chunk_end as c_int, snap_logits)
+                                .cast::<ModelSnapshot>();
                     }
                     cursor = chunk_end;
                     chunks_run += 1;
@@ -6142,6 +6153,7 @@ pub static qwen4_ops: ModelOps = ModelOps {
     max_rows: Some(q4_max_rows),
     max_verify: Some(q4_max_verify),
     drafts_per_pass: Some(q4_drafts_per_pass),
+    rewind_margin: Some(q4_rewind_margin),
     is_stop_token: Some(q4_is_stop_token),
     state_new: Some(q4_state_new),
     state_free: Some(q4_state_free),
@@ -6158,6 +6170,7 @@ pub static qwen4_ops: ModelOps = ModelOps {
     write_snapshot_parts: Some(q4_write_snapshot_parts),
     snapshot_new_empty: Some(q4_snapshot_new_empty),
     prefill: Some(q4_prefill),
+    replay_rows: Some(q4_replay_rows),
     decode_rows: Some(q4_decode_rows),
     propose_drafts: Some(q4_propose_drafts),
     verify: Some(q4_verify),
@@ -6176,3 +6189,43 @@ pub static qwen4_ops: ModelOps = ModelOps {
     set_other_passes: Some(q4_set_other_passes),
     ..ModelOps::empty()
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies that `qwen4_ops` registers every callback required by `eremite_core::engine::runtime`.
+    #[test]
+    fn qwen4_ops_exposes_all_required_runtime_callbacks() {
+        assert!(qwen4_ops.load.is_some());
+        assert!(qwen4_ops.vocab_size.is_some());
+        assert!(qwen4_ops.drafts_per_pass.is_some());
+        assert!(qwen4_ops.rewind_margin.is_some());
+        assert!(qwen4_ops.replay_rows.is_some());
+        assert!(qwen4_ops.state_new.is_some());
+        assert!(qwen4_ops.state_free.is_some());
+        assert!(qwen4_ops.state_bytes.is_some());
+        assert!(qwen4_ops.state_copy.is_some());
+        assert!(qwen4_ops.snapshot_take.is_some());
+        assert!(qwen4_ops.snapshot_restore.is_some());
+        assert!(qwen4_ops.snapshot_free.is_some());
+        assert!(qwen4_ops.snapshot_bytes.is_some());
+        assert!(qwen4_ops.snapshot_logits.is_some());
+        assert!(qwen4_ops.prefill.is_some());
+        assert!(qwen4_ops.decode_rows.is_some());
+        assert!(qwen4_ops.propose_drafts.is_some());
+        assert!(qwen4_ops.verify.is_some());
+        assert!(qwen4_ops.accept.is_some());
+        assert!(qwen4_ops.prepare_media.is_some());
+        assert!(qwen4_ops.encode_media.is_some());
+        assert!(qwen4_ops.set_prefill_media.is_some());
+        assert!(qwen4_ops.pass_new.is_some());
+        assert!(qwen4_ops.pass_begin.is_some());
+        assert!(qwen4_ops.pass_end.is_some());
+        // SAFETY: Both callbacks are pure stateless queries.
+        unsafe {
+            assert_eq!((qwen4_ops.rewind_margin.unwrap())(), 0);
+            assert_eq!((qwen4_ops.replay_rows.unwrap())(1), -1);
+        }
+    }
+}

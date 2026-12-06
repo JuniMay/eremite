@@ -9,3 +9,4 @@ mod engine_llm;
 mod lfm3;
 mod minimax_h3;
 mod nemotron;
+mod qwen4;
