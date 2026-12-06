@@ -295,18 +295,6 @@ pub unsafe extern "C" fn context_lookup_free(lookup: *mut ContextLookup) {
     }
 }
 
-/// Clears the history and hash indexes stored inside `lookup`.
-///
-/// # Safety
-/// `lookup` must point to a live `ContextLookup`.
-pub unsafe extern "C" fn context_lookup_reset(lookup: *mut ContextLookup) {
-    if lookup.is_null() {
-        return;
-    }
-    // SAFETY: Caller supplies a live, exclusively accessed `ContextLookup`.
-    unsafe { (*lookup).reset() };
-}
-
 /// Appends `count` tokens to `lookup`, returning `1` on success or `0` on invalid input or full
 /// capacity.
 ///
@@ -461,7 +449,7 @@ mod tests {
             assert_eq!(context_lookup_record_verification(s, 15, 1), 1);
             assert_eq!(context_lookup_propose(s, 15).count, 15);
 
-            context_lookup_reset(s);
+            (*s).reset();
             let n4 = build_pair(&mut tokens, 4);
             assert_eq!(context_lookup_append(s, tokens.as_ptr(), n4 as c_int), 1);
             assert_eq!(context_lookup_propose(s, 15).count, 0);
@@ -472,14 +460,14 @@ mod tests {
             assert_eq!(context_lookup_record_verification(s, 0, 0), 1);
             assert_eq!(context_lookup_propose(s, 15).count, 15);
 
-            context_lookup_reset(s);
+            (*s).reset();
             let n16 = build_pair(&mut tokens, 16);
             assert_eq!(context_lookup_append(s, tokens.as_ptr(), n16 as c_int), 1);
             assert_eq!(context_lookup_record_verification(s, 15, 0), 1);
             assert_eq!(context_lookup_record_verification(s, 15, 0), 1);
             assert_eq!(context_lookup_propose(s, 15).count, 15);
 
-            context_lookup_reset(s);
+            (*s).reset();
             let n12 = build_pair(&mut tokens, 12);
             tokens[14] = -7;
             assert_eq!(context_lookup_append(s, tokens.as_ptr(), n12 as c_int), 1);
@@ -488,7 +476,7 @@ mod tests {
             assert_eq!(context_lookup_append(s, &raw const media_tok, 1), 1);
             assert_eq!(context_lookup_propose(s, 15).count, 0);
 
-            context_lookup_reset(s);
+            (*s).reset();
             tokens.fill(7);
             assert_eq!(context_lookup_append(s, tokens.as_ptr(), 512), 1);
             let bounded = context_lookup_propose(s, 15);
@@ -498,7 +486,7 @@ mod tests {
             assert_eq!(bounded.source, 497);
             assert!(bounded.source >= 0 && bounded.source + bounded.count <= 512);
 
-            context_lookup_reset(s);
+            (*s).reset();
             assert_eq!(context_lookup_propose(s, 15).count, 0);
             context_lookup_free(s);
         }

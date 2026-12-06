@@ -906,8 +906,57 @@ impl Tokenizer {
         written
     }
 
+    /// Returns the vocabulary size (highest token identifier plus one).
+    pub fn vocab_size(&self) -> usize {
+        self.pieces.len()
+    }
+
+    /// Returns the raw byte slice for `id`, or an empty slice when unknown or empty.
+    pub fn token_bytes(&self, id: c_int) -> &[u8] {
+        if id >= 0
+            && let Some(Some(piece)) = self.pieces.get(id as usize)
+            && piece.len > 0
+        {
+            return &piece.bytes[..piece.len as usize];
+        }
+        &[]
+    }
+
+    /// Returns whether `id` is a regular, added, or special token.
+    pub fn token_kind(&self, id: c_int) -> TokenKind {
+        for entry in &self.added {
+            if entry.id == id {
+                return if entry.special {
+                    TokenKind::Special
+                } else {
+                    TokenKind::Added
+                };
+            }
+        }
+        TokenKind::Regular
+    }
+
+    /// Returns the identifier of the added token matching `target`, if present.
+    pub fn find_added(&self, target: &[u8]) -> Option<c_int> {
+        self.added
+            .iter()
+            .find(|entry| entry.bytes.as_ref() == target)
+            .map(|entry| entry.id)
+    }
+
+    /// Returns the identifier of the added token matching `special`, or exits the process.
+    pub fn require_added(&self, special: &[u8]) -> c_int {
+        match self.find_added(special) {
+            Some(id) => id,
+            None => {
+                let label = String::from_utf8_lossy(special);
+                die_msg(&format!("no special token {label}"));
+            }
+        }
+    }
+
     /// Encodes `input` under `mode` into `out`, returning the count of token identifiers written.
-    fn encode_slice(&self, input: &[u8], mode: TokenizeMode, out: &mut [c_int]) -> c_int {
+    pub fn encode_slice(&self, input: &[u8], mode: TokenizeMode, out: &mut [c_int]) -> c_int {
         let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = 0usize;
         let mut start = 0usize;
@@ -994,7 +1043,7 @@ pub unsafe extern "C" fn tokenizer_close(tokenizer: *mut Tokenizer) {
 /// `t` must point to a live `Tokenizer`.
 pub unsafe extern "C" fn tokenizer_vocab_size(t: *const Tokenizer) -> c_int {
     // SAFETY: Caller supplies a live `Tokenizer`.
-    unsafe { (*t).pieces.len() as c_int }
+    unsafe { (*t).vocab_size() as c_int }
 }
 
 /// Encodes `len` raw bytes (including embedded NULs) under `mode` into at most `max` ids in `out`.
@@ -1027,23 +1076,6 @@ pub unsafe extern "C" fn tokenizer_encode_bytes(
     };
     // SAFETY: Caller supplies a live `Tokenizer`; encoding acquires its internal mutex.
     unsafe { (&*t).encode_slice(input, parsed_mode, output) }
-}
-
-/// Encodes a NUL-terminated string as plain text without recognizing added tokens.
-///
-/// # Safety
-/// `t` must be live, `text` must be NUL-terminated, and `out` must hold `max` writable ints.
-pub unsafe extern "C" fn tokenizer_encode_text(
-    t: *mut Tokenizer,
-    text: *const c_char,
-    out: *mut c_int,
-    max: c_int,
-) -> c_int {
-    // SAFETY: Caller passes valid NUL-terminated `text` and writable `out`.
-    unsafe {
-        let len = CStr::from_ptr(text).to_bytes().len();
-        tokenizer_encode_bytes(t, text, len, TokenizeMode::Text as c_int, out, max)
-    }
 }
 
 /// Encodes a NUL-terminated string while recognizing added token spellings.
@@ -1112,17 +1144,7 @@ pub unsafe extern "C" fn tokenizer_token_bytes(
 /// `t` must point to a live `Tokenizer`.
 pub unsafe extern "C" fn tokenizer_token_kind(t: *const Tokenizer, id: c_int) -> TokenKind {
     // SAFETY: Caller provides a live `Tokenizer`.
-    let tok = unsafe { &*t };
-    for entry in &tok.added {
-        if entry.id == id {
-            return if entry.special {
-                TokenKind::Special
-            } else {
-                TokenKind::Added
-            };
-        }
-    }
-    TokenKind::Regular
+    unsafe { (&*t).token_kind(id) }
 }
 
 /// Returns the identifier of the added token matching `text[..len]`, or `-1` if absent.
@@ -1141,13 +1163,7 @@ pub unsafe extern "C" fn tokenizer_find_added(
         unsafe { core::slice::from_raw_parts(text.cast::<u8>(), len) }
     };
     // SAFETY: Caller provides a live `Tokenizer`.
-    let tok = unsafe { &*t };
-    for entry in &tok.added {
-        if entry.bytes.as_ref() == target {
-            return entry.id;
-        }
-    }
-    -1
+    unsafe { (&*t).find_added(target).unwrap_or(-1) }
 }
 
 /// Returns the identifier of the added token spelled `special`, or terminates the process.
@@ -1161,12 +1177,7 @@ pub unsafe extern "C" fn tokenizer_require_added(
     // SAFETY: Caller passes live `t` and valid NUL-terminated `special`.
     unsafe {
         let bytes = CStr::from_ptr(special).to_bytes();
-        let id = tokenizer_find_added(t, special, bytes.len());
-        if id < 0 {
-            let label = String::from_utf8_lossy(bytes);
-            die_msg(&format!("no special token {label}"));
-        }
-        id
+        (&*t).require_added(bytes)
     }
 }
 
@@ -1263,33 +1274,32 @@ mod tests {
         });
         fs::write(dir.join("tokenizer.json"), doc.to_string()).expect("write tokenizer.json");
 
-        let c_dir = CString::new(dir.to_str().expect("utf8 path")).expect("cstr path");
         let run = " ".repeat(MOST_SPACES);
-        let c_run = CString::new(run.as_str()).expect("cstr spaces");
         let mut ids = [0 as c_int; 8];
-        // SAFETY: Valid C strings, writable output array, and live tokenizer pointer.
+        let tok = Tokenizer::open(dir.to_str().expect("utf8 path"), None);
+        assert_eq!(tok.vocab_size(), 256 + 8);
+        let n = tok.encode_slice(run.as_bytes(), TokenizeMode::Text, &mut ids);
+        assert_eq!(n, 1);
+        assert_eq!(ids[0], 256 + 7);
+
+        let n = tok.encode_slice(b"a  b", TokenizeMode::Text, &mut ids);
+        assert_eq!(n, 3);
+        assert_eq!(&ids[..3], &[c_int::from(b'a'), 256, c_int::from(b'b')]);
+
+        assert_eq!(tok.token_bytes(256 + 7), run.as_bytes());
+        assert!(tok.token_bytes(9999).is_empty());
+
+        let mut length: c_int = 0;
+        // SAFETY: `tok` and `length` point to live stack values.
         unsafe {
-            let tok = tokenizer_open(c_dir.as_ptr(), ptr::null());
-            assert_eq!(tokenizer_vocab_size(tok), 256 + 8);
-            let n = tokenizer_encode_text(tok, c_run.as_ptr(), ids.as_mut_ptr(), 8);
-            assert_eq!(n, 1);
-            assert_eq!(ids[0], 256 + 7);
-
-            let n = tokenizer_encode_text(tok, c"a  b".as_ptr(), ids.as_mut_ptr(), 8);
-            assert_eq!(n, 3);
-            assert_eq!(&ids[..3], &[c_int::from(b'a'), 256, c_int::from(b'b')]);
-
-            let mut length: c_int = 0;
-            let bytes = tokenizer_token_bytes(tok, 256 + 7, &raw mut length);
+            let bytes = tokenizer_token_bytes(&raw const tok, 256 + 7, &raw mut length);
             assert_eq!(length as usize, MOST_SPACES);
             let slice = core::slice::from_raw_parts(bytes.cast::<u8>(), length as usize);
             assert_eq!(slice, run.as_bytes());
 
-            let empty = tokenizer_token_bytes(tok, 9999, &raw mut length);
+            let empty = tokenizer_token_bytes(&raw const tok, 9999, &raw mut length);
             assert_eq!(length, 0);
             assert_eq!(*empty, 0);
-
-            tokenizer_close(tok);
         }
         let _ = fs::remove_dir_all(&dir);
     }

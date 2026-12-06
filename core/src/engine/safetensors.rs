@@ -76,6 +76,84 @@ pub struct TensorIndex {
     metadata: HashMap<Vec<u8>, Box<[u8]>>,
 }
 
+impl Tensor {
+    /// Reads all bytes of this tensor into `dst`, exiting when the length does not match.
+    pub fn read_exact(&self, dst: &mut [u8]) {
+        if self.size != dst.len() as u64 {
+            die_msg(&format!(
+                "tensor byte count {} does not match expected {}",
+                self.size,
+                dst.len()
+            ));
+        }
+        if !dst.is_empty() {
+            // SAFETY: `dst` provides `dst.len()` writable bytes.
+            unsafe {
+                pread_exact(
+                    self.fd,
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                    self.off,
+                    "tensor bytes",
+                );
+            }
+        }
+    }
+
+    /// Reads all bytes of this tensor into `dst`, exiting when `dst` is too small.
+    pub fn read_into(&self, dst: &mut [u8]) {
+        if self.size > dst.len() as u64 {
+            die_msg(&format!(
+                "tensor byte count {} exceeds buffer capacity {}",
+                self.size,
+                dst.len()
+            ));
+        }
+        if self.size > 0 {
+            // SAFETY: `self.size <= dst.len()` and `dst` is writable.
+            unsafe {
+                pread_exact(
+                    self.fd,
+                    dst.as_mut_ptr(),
+                    self.size as usize,
+                    self.off,
+                    "tensor bytes",
+                );
+            }
+        }
+    }
+}
+
+impl TensorIndex {
+    /// Returns the descriptor for `name`, if present.
+    pub fn find(&self, name: &str) -> Option<Tensor> {
+        self.tensors.get(name.as_bytes()).copied()
+    }
+
+    /// Returns the descriptor for `name`, exiting when it is absent.
+    pub fn get(&self, name: &[u8]) -> Tensor {
+        match self.tensors.get(name) {
+            Some(&tensor) => tensor,
+            None => {
+                let missing = String::from_utf8_lossy(name);
+                die_msg(&format!("checkpoint has no tensor {missing}"));
+            }
+        }
+    }
+
+    /// Returns whether `name` is present in this index.
+    pub fn has(&self, name: &[u8]) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    /// Returns the `__metadata__` string bytes for `key`, excluding the trailing NUL byte.
+    pub fn metadata_bytes(&self, key: &[u8]) -> Option<&[u8]> {
+        self.metadata
+            .get(key)
+            .map(|value| value.strip_suffix(b"\0").unwrap_or(value))
+    }
+}
+
 impl Drop for TensorIndex {
     fn drop(&mut self) {
         for &fd in &self.fds {
@@ -447,13 +525,7 @@ pub unsafe extern "C" fn tensor_index_get(
     let (index, (buf, len)) = unsafe { (&*index, format_name(fmt, ap)) };
     // SAFETY: `buf` holds `len` valid initialized bytes before its NUL terminator.
     let key = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
-    match index.tensors.get(key) {
-        Some(&tensor) => tensor,
-        None => {
-            let missing = String::from_utf8_lossy(key);
-            die_msg(&format!("checkpoint has no tensor {missing}"));
-        }
-    }
+    index.get(key)
 }
 
 /// Returns `1` when the tensor named by printf format `fmt` exists in `index`, or `0` otherwise.
@@ -470,7 +542,7 @@ pub unsafe extern "C" fn tensor_index_has(
     let (index, (buf, len)) = unsafe { (&*index, format_name(fmt, ap)) };
     // SAFETY: `buf` holds `len` valid initialized bytes before its NUL terminator.
     let key = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
-    c_int::from(index.tensors.contains_key(key))
+    c_int::from(index.has(key))
 }
 
 /// Returns the NUL-terminated string value for `key` from `__metadata__`, or null if absent.
@@ -506,15 +578,8 @@ pub unsafe extern "C" fn tensor_read_exact(
     }
     if expected_bytes > 0 {
         // SAFETY: Caller guarantees `dst` holds `expected_bytes` writable bytes.
-        unsafe {
-            pread_exact(
-                tensor.fd,
-                dst.cast::<u8>(),
-                expected_bytes,
-                tensor.off,
-                "tensor bytes",
-            );
-        }
+        let slice = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u8>(), expected_bytes) };
+        tensor.read_exact(slice);
     }
 }
 
@@ -531,15 +596,9 @@ pub unsafe extern "C" fn tensor_read_into(tensor: Tensor, dst: *mut c_void, capa
     }
     if tensor.size > 0 {
         // SAFETY: `tensor.size <= capacity` and caller guarantees `dst` holds `capacity` bytes.
-        unsafe {
-            pread_exact(
-                tensor.fd,
-                dst.cast::<u8>(),
-                tensor.size as usize,
-                tensor.off,
-                "tensor bytes",
-            );
-        }
+        let slice =
+            unsafe { core::slice::from_raw_parts_mut(dst.cast::<u8>(), tensor.size as usize) };
+        tensor.read_into(slice);
     }
 }
 

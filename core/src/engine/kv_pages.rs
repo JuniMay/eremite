@@ -389,18 +389,6 @@ pub extern "C" fn kv_page_layout_init_packed(
     KvPageLayout::packed(page_tokens, page_bytes, table_growth)
 }
 
-/// Returns the backend-rounded byte size of one page buffer.
-///
-/// # Safety
-/// `backend` may be null or live; `layout` must point to a live `KvPageLayout`.
-pub unsafe extern "C" fn kv_page_alloc_bytes(
-    backend: *const KvPageBackend,
-    layout: *const KvPageLayout,
-) -> usize {
-    // SAFETY: Caller provides a valid `layout` and nullable `backend`.
-    unsafe { round_backend_bytes(backend, (*layout).page_bytes) }
-}
-
 /// Initializes an empty page table at `t` with `backend` and `layout`.
 ///
 /// # Safety
@@ -771,7 +759,7 @@ pub unsafe extern "C" fn kv_page_table_bytes(
     unsafe {
         let lay = *layout;
         let need_pages = lay.pages_for_positions(target_positions);
-        let page_bytes = kv_page_alloc_bytes(backend, layout);
+        let page_bytes = round_backend_bytes(backend, lay.page_bytes);
         if t.is_null() {
             let cap = if need_pages > 0 {
                 lay.grown_table_cap(0, need_pages)
@@ -837,13 +825,12 @@ pub unsafe extern "C" fn kv_page_table_fork_delta_bytes(
             0
         };
         let backend_ptr = &raw const (*src).backend;
-        let layout_ptr = &raw const (*src).layout;
         let addr_bytes = if cap > 0 {
             round_backend_bytes(backend_ptr, (cap as usize) * size_of::<u64>())
         } else {
             0
         };
-        new_pages * kv_page_alloc_bytes(backend_ptr, layout_ptr) + addr_bytes
+        new_pages * round_backend_bytes(backend_ptr, lay.page_bytes) + addr_bytes
     }
 }
 
@@ -1022,7 +1009,7 @@ mod tests {
             slot.automatic = 1;
 
             let backend = make_backend(&raw mut ctx, &raw mut slot);
-            let page_alloc_bytes = kv_page_alloc_bytes(&raw const backend, &raw const layout);
+            let page_alloc_bytes = round_backend_bytes(&raw const backend, layout.page_bytes);
 
             // 1. Linear page allocation and fast-path sync query.
             let mut a_raw = MaybeUninit::<KvPageTable>::uninit();
