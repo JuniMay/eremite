@@ -1185,7 +1185,7 @@ kernel void q4_idx_k_compress(device const float *qk_raw [[buffer(0)]],
   for (uint row = r_start; row < r_end; row++) {
     uint pos = uint(positions[row]);
     uint slot = pos & 3u;
-    float kv = qk_raw[(ulong)row * ((Q4_IDX_QH + 1u) * Q4_IDX_HD) + Q4_IDX_QH * Q4_IDX_HD + t];
+    float kv = bf(qk_raw[(ulong)row * ((Q4_IDX_QH + 1u) * Q4_IDX_HD) + Q4_IDX_QH * Q4_IDX_HD + t]);
     if (slot == 0u) {
       slot0 = kv;
       if (t == 0u) gpos_s = mrope_pos[row];
