@@ -26,11 +26,13 @@ pub mod lfm3;
 pub mod minimax_h3;
 /// Nemotron-H hybrid Mamba/attention/MoE family, audio encoder, and CTC aligner.
 pub mod nemotron;
+/// Qwen4-35B-A3B hybrid Gated DeltaNet, sparse QSA attention, PLE, and FP8 MoE family.
+pub mod qwen4;
 
 pub use abi::{Model, ModelOps, Options};
 
 /// Number of compiled-in model families in [`REGISTERED_FAMILIES`].
-const REGISTERED_FAMILY_COUNT: usize = 6;
+const REGISTERED_FAMILY_COUNT: usize = 7;
 
 /// Model family registration tying a [`ModelFamily`] implementation to its [`ModelOps`] table.
 struct RegisteredFamily {
@@ -97,6 +99,7 @@ static REGISTERED_FAMILIES: [RegisteredFamily; REGISTERED_FAMILY_COUNT] = [
         &minimax_h3::video_model::minimax_h3_video_ops,
     ),
     register_family::<nemotron::NemotronModel>(&nemotron::nemotron_ops),
+    register_family::<qwen4::Qwen4Model>(&qwen4::qwen4_ops),
 ];
 
 const _: () = {
@@ -107,6 +110,7 @@ const _: () = {
         minimax_h3::traits_impl::MinimaxH3ImageModel::MODEL_TYPES,
         minimax_h3::traits_impl::MinimaxH3VideoModel::MODEL_TYPES,
         nemotron::NemotronModel::MODEL_TYPES,
+        qwen4::Qwen4Model::MODEL_TYPES,
     ];
     let mut fi = 0;
     while fi < all_types.len() {
