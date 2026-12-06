@@ -61,6 +61,7 @@ make cli          # builds build/eremite
 make server       # builds build/eremite-server
 make app          # builds build/eremite-app (without GPU/media shims)
 make test         # core unit tests and compile-fail contract doctests
+make guard-test   # core unit tests under macOS Guard Malloc and MallocScribble
 make gpu-test     # Metal GPU tests (no checkpoint files required)
 make server-test  # server unit and integration tests
 make app-test     # desktop app tests

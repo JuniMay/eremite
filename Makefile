@@ -14,7 +14,7 @@ APP_VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml)
 ICON_SIZES := 16 32 128 256 512
 BUNDLE_STAGE := $(BUILD)/bundle/eremite.app
 
-.PHONY: all build cli server app bundle test gpu-test server-test app-test clippy format format-check clean
+.PHONY: all build cli server app bundle test guard-test gpu-test server-test app-test clippy format format-check clean
 
 all: build
 
@@ -41,6 +41,13 @@ app:
 
 test:
 	EREMITE_THREADS=$(THREADS) $(CARGO) test --release --locked -p eremite-core --features engine
+
+# Run core unit tests under macOS Guard Malloc and malloc scribble/guard edges.
+guard-test:
+	@set -o pipefail; bin=$$(EREMITE_THREADS=$(THREADS) $(CARGO) test --release --locked -p eremite-core --features engine --lib --no-run --message-format=json \
+	  | python3 -c 'import json,sys; print(next(m["executable"] for l in sys.stdin if l.startswith("{") for m in [json.loads(l)] if m.get("reason")=="compiler-artifact" and m.get("profile",{}).get("test") and m.get("executable")))') && \
+	  MallocScribble=1 MallocPreScribble=1 MallocGuardEdges=1 "$$bin" && \
+	  DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib "$$bin" --test-threads=1
 
 gpu-test:
 	EREMITE_THREADS=$(THREADS) $(CARGO) test --release --locked -p eremite-core --features engine --test gpu -- --ignored --test-threads=1
