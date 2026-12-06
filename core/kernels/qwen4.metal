@@ -590,7 +590,8 @@ kernel void q4_gdn_recurrent_decode(device const float *qkv [[buffer(0)]],
                                     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float qs[Q4_GDN_HD];
   threadgroup float ks[Q4_GDN_HD];
-  threadgroup float red[4u * 32u];
+  threadgroup float red_kv[4u * 32u];
+  threadgroup float red_out[4u * 32u];
   threadgroup float norm_tmp[4];
 
   uint row = tg.y;
@@ -633,9 +634,9 @@ kernel void q4_gdn_recurrent_decode(device const float *qkv [[buffer(0)]],
     s_reg[r] = sv;
     kv_part += sv * ks[kr];
   }
-  red[sg * 32u + lane] = kv_part;
+  red_kv[sg * 32u + lane] = kv_part;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float kv_mem = red[lane] + red[32u + lane] + red[64u + lane] + red[96u + lane];
+  float kv_mem = red_kv[lane] + red_kv[32u + lane] + red_kv[64u + lane] + red_kv[96u + lane];
   float v_cur = qrow[Q4_GDN_K_DIM * 2u + vh * Q4_GDN_HD + vc];
   float delta = (v_cur - kv_mem) * beta;
 
@@ -648,10 +649,10 @@ kernel void q4_gdn_recurrent_decode(device const float *qkv [[buffer(0)]],
     }
     out_part += sv * qs[kr];
   }
-  red[sg * 32u + lane] = out_part;
+  red_out[sg * 32u + lane] = out_part;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0u) {
-    float oy = red[lane] + red[32u + lane] + red[64u + lane] + red[96u + lane];
+    float oy = red_out[lane] + red_out[32u + lane] + red_out[64u + lane] + red_out[96u + lane];
     out[(ulong)row * Q4_GDN_V_DIM + vh * Q4_GDN_HD + vc] = bf(oy);
   }
 }
@@ -672,7 +673,8 @@ kernel void q4_gdn_recurrent_seq(device const float *qkv [[buffer(0)]],
                                  uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float qs[Q4_GDN_HD];
   threadgroup float ks[Q4_GDN_HD];
-  threadgroup float red[4u * 32u];
+  threadgroup float red_kv[4u * 32u];
+  threadgroup float red_out[4u * 32u];
   threadgroup float norm_tmp[4];
 
   uint vh = tg >> 2u;
@@ -720,9 +722,9 @@ kernel void q4_gdn_recurrent_seq(device const float *qkv [[buffer(0)]],
       s_reg[r] = sv;
       kv_part += sv * ks[kr];
     }
-    red[sg * 32u + lane] = kv_part;
+    red_kv[sg * 32u + lane] = kv_part;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float kv_mem = red[lane] + red[32u + lane] + red[64u + lane] + red[96u + lane];
+    float kv_mem = red_kv[lane] + red_kv[32u + lane] + red_kv[64u + lane] + red_kv[96u + lane];
     float v_cur = qrow[Q4_GDN_K_DIM * 2u + vh * Q4_GDN_HD + vc];
     float delta = (v_cur - kv_mem) * beta;
 
@@ -733,10 +735,10 @@ kernel void q4_gdn_recurrent_seq(device const float *qkv [[buffer(0)]],
       s_reg[r] = sv;
       out_part += sv * qs[kr];
     }
-    red[sg * 32u + lane] = out_part;
+    red_out[sg * 32u + lane] = out_part;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-      float oy = red[lane] + red[32u + lane] + red[64u + lane] + red[96u + lane];
+      float oy = red_out[lane] + red_out[32u + lane] + red_out[64u + lane] + red_out[96u + lane];
       out[(ulong)row * Q4_GDN_V_DIM + vh * Q4_GDN_HD + vc] = bf(oy);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1619,7 +1621,8 @@ kernel void q4_route_topk(device const float *logits [[buffer(0)]],
                           constant Q4RouteParam &p [[buffer(3)]],
                           uint row [[threadgroup_position_in_grid]],
                           uint t [[thread_index_in_threadgroup]]) {
-  threadgroup float tmp[8];
+  threadgroup float max_tmp[8];
+  threadgroup float sum_tmp[8];
   threadgroup float vals[8u * Q4_TOPK];
   threadgroup uint idxs[8u * Q4_TOPK];
   threadgroup float sel[Q4_TOPK];
@@ -1628,12 +1631,12 @@ kernel void q4_route_topk(device const float *logits [[buffer(0)]],
   float lg = logits[(ulong)row * Q4_EXPERTS + t];
   float smax = simd_max(lg);
   uint lane = t & 31u, sg = t >> 5u;
-  if (lane == 0u) tmp[sg] = smax;
+  if (lane == 0u) max_tmp[sg] = smax;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float gmax = tmp[0];
-  for (uint s = 1u; s < 8u; s++) gmax = max(gmax, tmp[s]);
+  float gmax = max_tmp[0];
+  for (uint s = 1u; s < 8u; s++) gmax = max(gmax, max_tmp[s]);
   float ex = exp(lg - gmax);
-  float denom = q4_tg_sum(ex, tmp, t, 256u);
+  float denom = q4_tg_sum(ex, sum_tmp, t, 256u);
   float prob = ex / denom;
 
   device uint *out_ids = route_ids + (ulong)row * Q4_TOPK;
