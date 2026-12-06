@@ -255,6 +255,9 @@ pub fn unique_temp_file(prefix: &str, ext: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{prefix}-{}-{seq}.{ext}", std::process::id()))
 }
 
+/// Environment variable naming the checkpoint test already isolated in a child process.
+const ISOLATED_CHILD_ENV: &str = "EREMITE_MODEL_TEST_ISOLATED";
+
 /// Re-executes the current integration test binary on one exact ignored test with extra env pairs.
 pub fn spawn_test_subcase(test_name: &str, envs: &[(&str, &str)]) -> Output {
     let exe = std::env::current_exe().expect("locate current test executable");
@@ -264,6 +267,30 @@ pub fn spawn_test_subcase(test_name: &str, envs: &[(&str, &str)]) -> Output {
         cmd.env(key, value);
     }
     cmd.output().expect("spawn isolated test subprocess")
+}
+
+/// Re-executes `test_name` inside a dedicated child process when running in the parent harness.
+///
+/// Returns `true` after the child finishes so the parent exits early, and `false` inside the
+/// child process so the test executes once with fresh process-global engine state.
+pub fn run_isolated_if_parent(test_name: &str) -> bool {
+    if opt_env(ISOLATED_CHILD_ENV).as_deref() == Some(test_name) {
+        return false;
+    }
+    let _guard = one_model();
+    let output = spawn_test_subcase(test_name, &[(ISOLATED_CHILD_ENV, test_name)]);
+    if !output.stdout.is_empty() {
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+    if !output.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    }
+    assert!(
+        output.status.success(),
+        "isolated checkpoint test {test_name} failed with status {:?}",
+        output.status
+    );
+    true
 }
 
 /// Synthesizes 16 kHz 16-bit mono WAV audio using macOS `/usr/bin/say`.

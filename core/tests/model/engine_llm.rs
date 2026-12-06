@@ -67,9 +67,9 @@ use eremite_core::model::abi::{
     region_row_ptr, region_rows,
 };
 use eremite_core::model::deepseek::{
-    Engram, VERIFY_DRAFTS, VOCAB, deepseek_accept, deepseek_forward, deepseek_load, deepseek_ops,
-    deepseek_propose_drafts, deepseek_restore_rewind_point, deepseek_save_rewind_point,
-    deepseek_verify, engram_free, engram_init,
+    BATCH_ROWS, Engram, VERIFY_DRAFTS, VOCAB, deepseek_accept, deepseek_forward, deepseek_load,
+    deepseek_ops, deepseek_propose_drafts, deepseek_restore_rewind_point,
+    deepseek_save_rewind_point, deepseek_verify, engram_free, engram_init,
 };
 use eremite_core::model::{model_load, model_open, model_set_request_running};
 use eremite_core::platform::image::{
@@ -81,8 +81,8 @@ use eremite_core::video::{VideoDecoded, video_decode_mp4_bounded, video_decoded_
 use crate::common::{
     Checker, argmax_token, buf_cstr_lossy, cli_binary, contains_ci, cstr_lossy, load_deepseek,
     make_test_bmp, one_model, open_gpu, opt_env, opt_env_f64, opt_env_i32, require_env,
-    require_env_any, run_on_engine_stack, spawn_test_subcase, to_cstring, unique_temp_dir,
-    zeroed_options,
+    require_env_any, run_isolated_if_parent, run_on_engine_stack, spawn_test_subcase, to_cstring,
+    unique_temp_dir, zeroed_options,
 };
 
 /// Bytes per GiB used for memory arithmetic and logging.
@@ -310,6 +310,9 @@ fn model_load_room() {
     let Some(checkpoint) = require_env("EREMITE_CHECKPOINT") else {
         return;
     };
+    if run_isolated_if_parent("engine_llm::model_load_room") {
+        return;
+    }
     let experts = opt_env("EREMITE_EXPERTS");
     let _guard = one_model();
     run_on_engine_stack(move || {
@@ -440,6 +443,9 @@ fn model_decode_pressure() {
     let Some(checkpoint) = require_env("EREMITE_CHECKPOINT") else {
         return;
     };
+    if run_isolated_if_parent("engine_llm::model_decode_pressure") {
+        return;
+    }
     let experts = opt_env("EREMITE_EXPERTS");
     let _guard = one_model();
     run_on_engine_stack(move || {
@@ -555,6 +561,9 @@ fn model_memory() {
     let Some(checkpoint) = require_env("EREMITE_CHECKPOINT") else {
         return;
     };
+    if run_isolated_if_parent("engine_llm::model_memory") {
+        return;
+    }
     let memory_gib = opt_env_f64("EREMITE_MEMORY_GIB", 24.0);
     let _guard = one_model();
     run_on_engine_stack(move || {
@@ -748,6 +757,9 @@ fn model_verification_model() {
     let Some(checkpoint) = require_env("EREMITE_CHECKPOINT") else {
         return;
     };
+    if run_isolated_if_parent("engine_llm::model_verification_model") {
+        return;
+    }
     let experts = opt_env("EREMITE_EXPERTS");
     let longer = env_flag("EREMITE_VERIFY_LONG");
     let with_draft = env_flag("EREMITE_VERIFY_DRAFT");
@@ -892,6 +904,9 @@ fn model_prompt_pressure() {
     let Some(checkpoint) = require_env("EREMITE_CHECKPOINT") else {
         return;
     };
+    if run_isolated_if_parent("engine_llm::model_prompt_pressure") {
+        return;
+    }
     let experts = opt_env("EREMITE_EXPERTS");
     let _guard = one_model();
     run_on_engine_stack(move || {
@@ -1098,6 +1113,9 @@ fn model_engine() {
     let Some(checkpoint) = require_env("EREMITE_CHECKPOINT") else {
         return;
     };
+    if run_isolated_if_parent("engine_llm::model_engine") {
+        return;
+    }
     let _guard = one_model();
 
     let child_out = spawn_test_subcase(
@@ -1228,9 +1246,9 @@ fn model_engine() {
                 return;
             }
             checks.check(
-                eremite_vocab_size(m) == 129_280
-                    && eremite_max_rows(m) == 6
-                    && eremite_max_verify(m) == 16
+                eremite_vocab_size(m) == VOCAB
+                    && eremite_max_rows(m) == BATCH_ROWS
+                    && eremite_max_verify(m) == VERIFY_DRAFTS + 1
                     && eremite_drafts_per_pass(m) == 2,
                 "the model's limits are known before it loads",
             );
@@ -1755,6 +1773,9 @@ fn model_engine_decide() {
     let Some(checkpoint) = require_env_any(DECISION_MODEL_ENVS) else {
         return;
     };
+    if run_isolated_if_parent("engine_llm::model_engine_decide") {
+        return;
+    }
     let _guard = one_model();
 
     let image_cases = [
@@ -2080,6 +2101,9 @@ fn model_engine_run() {
     let Some(checkpoint) = require_env("EREMITE_CHECKPOINT") else {
         return;
     };
+    if run_isolated_if_parent("engine_llm::model_engine_run") {
+        return;
+    }
     let experts = opt_env("EREMITE_EXPERTS");
     let _guard = one_model();
     run_on_engine_stack(move || {
@@ -2681,6 +2705,9 @@ fn model_decision_turns() {
     let Some(d1_dir) = require_env_any(DECISION_MODEL_ENVS) else {
         return;
     };
+    if run_isolated_if_parent("engine_llm::model_decision_turns") {
+        return;
+    }
     let experts = opt_env("EREMITE_EXPERTS");
     let _guard = one_model();
 
@@ -2945,6 +2972,9 @@ fn model_video_llm_turns() {
     let video_h = opt_env_i32("EREMITE_VIDEO_TURNS_HEIGHT", 448);
     let video_frames = opt_env_i32("EREMITE_VIDEO_TURNS_FRAMES", 22);
     let video_steps = opt_env_i32("EREMITE_VIDEO_TURNS_STEPS", 4);
+    if run_isolated_if_parent("engine_llm::model_video_llm_turns") {
+        return;
+    }
     let _guard = one_model();
 
     run_on_engine_stack(move || {
@@ -3562,6 +3592,9 @@ fn model_state_file() {
         "EREMITE_STATE_FP8_KV cannot be combined with EREMITE_STATE_PACKED_ROWS or EREMITE_EXPERTS"
     );
 
+    if run_isolated_if_parent("engine_llm::model_state_file") {
+        return;
+    }
     let _guard = one_model();
     run_on_engine_stack(move || {
         let temp_dir = TempDirGuard::new("eremite-state-file-model");
@@ -4114,6 +4147,9 @@ fn model_engine_image() {
         return;
     };
     let ref_path = opt_env("EREMITE_MINIMAX_H3_REF_IMAGE");
+    if run_isolated_if_parent("engine_llm::model_engine_image") {
+        return;
+    }
     let _guard = one_model();
 
     run_on_engine_stack(move || {
@@ -4958,6 +4994,9 @@ fn model_inkling2() {
         return;
     };
     let fp8_kv = env_flag("EREMITE_INKLING2_FP8_KV");
+    if run_isolated_if_parent("engine_llm::model_inkling2") {
+        return;
+    }
     let _guard = one_model();
 
     run_on_engine_stack(move || {
