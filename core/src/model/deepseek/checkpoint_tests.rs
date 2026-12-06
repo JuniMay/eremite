@@ -926,6 +926,7 @@ unsafe fn ced_benchmark(
             top_p: 1.0,
             seed: [0; 3],
             top_k: 0,
+            ..Sampler::default()
         };
         sampler_set_seed(&raw mut sampler, CED_SEED);
         let mut current = sample_token(lg, VOCAB, &raw mut sampler);
@@ -1189,6 +1190,7 @@ fn model_deepseek_ced() {
             top_p: 1.0,
             seed: [0; 3],
             top_k: 0,
+            ..Sampler::default()
         };
         sampler_set_seed(&raw mut sampler, CED_SEED);
 
@@ -1699,6 +1701,7 @@ unsafe fn job_decode(j: *mut PassJob) {
             top_p: 1.0,
             seed: [0; 3],
             top_k: 0,
+            ..Sampler::default()
         };
         let mut done: c_int = 0;
         while done < (*j).decode {
