@@ -1,4 +1,4 @@
-//! Byte-level BPE tokenizer loaded from `tokenizer.json`.
+//! Byte-level BPE tokenizer loaded from `tokenizer.json` or `tiktoken.model`.
 //!
 //! Input text passes through an optional NFC normalizer and a sequence of
 //! isolating `Split` regular expressions executed by macOS `libicucore`, then
@@ -10,6 +10,7 @@ use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 
 use serde_json::Value;
@@ -57,6 +58,36 @@ const UTF8_3_LEAD_END: u8 = 0xf0;
 const UTF8_CONT_MASK: u32 = 0x3f;
 /// Prefix tag for a UTF-8 continuation byte.
 const UTF8_CONT_TAG: u32 = 0x80;
+/// Sentinel value marking an invalid byte inside the base64 decode table.
+const BASE64_INVALID: u8 = 0xff;
+/// Sentinel value marking the base64 padding character `=`.
+const BASE64_PAD: u8 = 0xfe;
+/// Number of ASCII characters in one base64 quantum.
+const BASE64_GROUP_LEN: usize = 4;
+/// Number of payload bits carried by one base64 digit.
+const BASE64_BITS: u32 = 6;
+/// Lookup table mapping ASCII bytes to 6-bit base64 values or sentinels.
+const BASE64_TABLE: [u8; BYTE_COUNT] = build_base64_table();
+
+/// Builds the base64 decode lookup table at compile time.
+const fn build_base64_table() -> [u8; BYTE_COUNT] {
+    let mut table = [BASE64_INVALID; BYTE_COUNT];
+    let mut i = 0u8;
+    while i < 26 {
+        table[(b'A' + i) as usize] = i;
+        table[(b'a' + i) as usize] = i + 26;
+        i += 1;
+    }
+    let mut d = 0u8;
+    while d < 10 {
+        table[(b'0' + d) as usize] = d + 52;
+        d += 1;
+    }
+    table[b'+' as usize] = 62;
+    table[b'/' as usize] = 63;
+    table[b'=' as usize] = BASE64_PAD;
+    table
+}
 
 /// Inverse GPT-2 byte-level alphabet mapping Unicode code points to raw bytes.
 const UNBYTE: [u8; UNBYTE_LEN] = build_unbyte();
@@ -317,6 +348,8 @@ struct EncodeScratch {
     prv: Vec<i32>,
     /// Next active index in the intrusive doubly linked byte list (`-1` at tail).
     nxt: Vec<i32>,
+    /// Exclusive ending byte index for each active span during rank-based BPE.
+    span_end: Vec<usize>,
     /// Min-heap of candidate merges ordered by `(rank, position)`.
     heap: BinaryHeap<Reverse<(i32, i32)>>,
     /// Primary UTF-16 span buffer used during regex splitting.
@@ -337,14 +370,18 @@ pub struct Tokenizer {
     merges: MergeTable,
     /// Per-id raw token byte spellings indexed by token id.
     pieces: Vec<Option<Piece>>,
-    /// Added token spellings and flags in `tokenizer.json` order.
+    /// Added token spellings and flags in load order.
     added: Vec<AddedToken>,
+    /// Quick filter set for the first byte of every non-empty added token.
+    added_first_byte: [bool; BYTE_COUNT],
     /// Token id emitted for `MEDIA_MARK_BYTE` in prompt mode, or `-1` when absent.
     image: c_int,
     /// Whether input text is normalized with ICU NFC before splitting.
     nfc: bool,
     /// Whether whole pre-tokenized pieces matching `vocab` skip BPE merges.
     ignore_merges: bool,
+    /// Whether BPE ranks adjacent spans directly from `vocab` instead of `merges`.
+    rank_bpe: bool,
     /// Per-tokenizer mutex protecting ICU regex handles and scratch storage.
     scratch: Mutex<EncodeScratch>,
 }
@@ -377,6 +414,71 @@ fn json_id(value: Option<&Value>, message: &str) -> i32 {
     } else {
         die_msg(message)
     }
+}
+
+/// Decodes one standard base64 token spelling into raw bytes.
+fn decode_base64(text: &str, path: &str) -> Vec<u8> {
+    let raw = text.as_bytes();
+    if raw.is_empty() || !raw.len().is_multiple_of(BASE64_GROUP_LEN) {
+        die_msg(&format!("{path}: invalid base64 token length"));
+    }
+    let mut out = Vec::with_capacity((raw.len() / BASE64_GROUP_LEN) * 3);
+    let groups = raw.len() / BASE64_GROUP_LEN;
+    let (chunks, _) = raw.as_chunks::<BASE64_GROUP_LEN>();
+    for (gi, chunk) in chunks.iter().enumerate() {
+        let a = BASE64_TABLE[usize::from(chunk[0])];
+        let b = BASE64_TABLE[usize::from(chunk[1])];
+        let c = BASE64_TABLE[usize::from(chunk[2])];
+        let d = BASE64_TABLE[usize::from(chunk[3])];
+        let is_last = gi + 1 == groups;
+        if a >= BASE64_PAD || b >= BASE64_PAD || c == BASE64_INVALID || d == BASE64_INVALID {
+            die_msg(&format!("{path}: invalid base64 character"));
+        }
+        if (c == BASE64_PAD || d == BASE64_PAD) && !is_last {
+            die_msg(&format!("{path}: unexpected base64 padding"));
+        }
+        if c == BASE64_PAD && d != BASE64_PAD {
+            die_msg(&format!("{path}: invalid base64 padding"));
+        }
+        let c_val = if c == BASE64_PAD { 0 } else { u32::from(c) };
+        let d_val = if d == BASE64_PAD { 0 } else { u32::from(d) };
+        let triple = (u32::from(a) << (3 * BASE64_BITS))
+            | (u32::from(b) << (2 * BASE64_BITS))
+            | (c_val << BASE64_BITS)
+            | d_val;
+        out.push(((triple >> 16) & 0xff) as u8);
+        if c != BASE64_PAD {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if d != BASE64_PAD {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    out
+}
+
+/// Builds the 256-entry first-byte lookup table for fast added-token scanning.
+fn build_added_first_byte(added: &[AddedToken]) -> [bool; BYTE_COUNT] {
+    let mut table = [false; BYTE_COUNT];
+    for token in added {
+        if let Some(&first) = token.bytes.first() {
+            table[usize::from(first)] = true;
+        }
+    }
+    table
+}
+
+/// Reads an optional vocabulary size bound from `dir/config.json`.
+fn read_config_vocab_size(dir: &str) -> Option<i32> {
+    let path = format!("{dir}/config.json");
+    let data = fs::read(&path).ok()?;
+    let root: Value = serde_json::from_slice(&data).ok()?;
+    let value = root
+        .get("text_config")
+        .and_then(|cfg| cfg.get("vocab_size"))
+        .or_else(|| root.get("vocab_size"))?;
+    let raw = value.as_i64()?;
+    i32::try_from(raw).ok().filter(|&n| n > 0)
 }
 
 /// Decodes a GPT-2 byte-level token spelling into raw bytes.
@@ -569,10 +671,182 @@ fn parse_pipeline(root: &Value, path: &str) -> (bool, bool, Vec<IcuRegex>) {
 }
 
 impl Tokenizer {
-    /// Opens and validates `dir/tokenizer.json` with an optional literal image token spelling.
+    /// Opens and validates `dir/tokenizer.json` or `dir/tiktoken.model` with an optional image token spelling.
     pub fn open(dir: &str, image: Option<&str>) -> Self {
-        let path = format!("{dir}/tokenizer.json");
-        let data = fs::read(&path).unwrap_or_else(|_| die_msg(&format!("cannot open {path}")));
+        let json_path = format!("{dir}/tokenizer.json");
+        if Path::new(&json_path).is_file() {
+            return Self::open_json(&json_path, image);
+        }
+        let tiktoken_path = format!("{dir}/tiktoken.model");
+        if Path::new(&tiktoken_path).is_file() {
+            return Self::open_tiktoken(dir, &tiktoken_path, image);
+        }
+        die_msg(&format!("cannot open {json_path}"))
+    }
+
+    /// Opens and validates a `tiktoken.model` vocabulary paired with `tokenizer_config.json`.
+    fn open_tiktoken(dir: &str, path: &str, image: Option<&str>) -> Self {
+        let data =
+            fs::read_to_string(path).unwrap_or_else(|_| die_msg(&format!("cannot open {path}")));
+        let mut base_entries: Vec<(Box<[u8]>, i32)> = Vec::new();
+        let mut max_base: i32 = 0;
+        for line in data.lines() {
+            let trimmed = line.trim_end_matches('\r');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((encoded, rank_text)) = trimmed.split_once(' ') else {
+                die_msg(&format!("{path}: malformed tiktoken line"));
+            };
+            let rank: i32 = rank_text
+                .parse()
+                .ok()
+                .filter(|&r| r >= 0)
+                .unwrap_or_else(|| die_msg(&format!("{path}: invalid rank {rank_text}")));
+            let decoded = decode_base64(encoded, path);
+            if rank >= max_base {
+                max_base = rank
+                    .checked_add(1)
+                    .unwrap_or_else(|| die_msg("tokenizer: vocabulary id out of range"));
+            }
+            base_entries.push((decoded.into_boxed_slice(), rank));
+        }
+
+        let cfg_path = format!("{dir}/tokenizer_config.json");
+        let cfg_data =
+            fs::read(&cfg_path).unwrap_or_else(|_| die_msg(&format!("cannot open {cfg_path}")));
+        let cfg_root: Value = serde_json::from_slice(&cfg_data)
+            .unwrap_or_else(|err| die_msg(&format!("invalid JSON: {err}")));
+        let Some(pattern) = cfg_root.get("pretokenize_regex").and_then(Value::as_str) else {
+            die_msg(&format!("{cfg_path}: missing pretokenize_regex"));
+        };
+        let splits = vec![compile_regex(pattern)];
+
+        let mut nvocab = max_base;
+        if let Some(cfg_vocab) = read_config_vocab_size(dir)
+            && cfg_vocab > nvocab
+        {
+            nvocab = cfg_vocab;
+        }
+
+        let mut added = Vec::new();
+        let mut known_added: HashMap<i32, usize> = HashMap::new();
+        let mut image_id: c_int = -1;
+        if let Some(decoder_map) = cfg_root
+            .get("added_tokens_decoder")
+            .and_then(Value::as_object)
+        {
+            for (id_text, entry) in decoder_map {
+                let id: i32 = id_text
+                    .parse()
+                    .ok()
+                    .filter(|&v| v >= 0)
+                    .unwrap_or_else(|| die_msg("tokenizer: added token id out of range"));
+                let Some(content) = entry.get("content").and_then(Value::as_str) else {
+                    die_msg(&format!("{cfg_path}: added token {id} missing content"));
+                };
+                if !is_false(entry.get("lstrip"))
+                    || !is_false(entry.get("rstrip"))
+                    || !is_false(entry.get("single_word"))
+                {
+                    die_msg(&format!(
+                        "{cfg_path}: added token {content} strips or matches whole words"
+                    ));
+                }
+                let special = matches!(entry.get("special"), Some(Value::Bool(true)));
+                if id >= nvocab {
+                    nvocab = id
+                        .checked_add(1)
+                        .unwrap_or_else(|| die_msg("tokenizer: vocabulary id out of range"));
+                }
+                if image == Some(content) {
+                    image_id = id;
+                }
+                known_added.insert(id, added.len());
+                added.push(AddedToken {
+                    bytes: content.as_bytes().to_vec().into_boxed_slice(),
+                    id,
+                    special,
+                });
+            }
+        }
+        for id in max_base..nvocab {
+            if !known_added.contains_key(&id) {
+                let name = format!("<|reserved_token_{id}|>");
+                if image == Some(name.as_str()) {
+                    image_id = id;
+                }
+                added.push(AddedToken {
+                    bytes: name.into_bytes().into_boxed_slice(),
+                    id,
+                    special: true,
+                });
+            }
+        }
+        added.sort_by_key(|entry| entry.id);
+        if let Some(wanted) = image
+            && image_id < 0
+        {
+            die_msg(&format!("{cfg_path}: no image token {wanted}"));
+        }
+
+        let mut pieces: Vec<Option<Piece>> = Vec::with_capacity(nvocab as usize);
+        pieces.resize_with(nvocab as usize, || None);
+        for token in &added {
+            if token.id >= 0 {
+                pieces[token.id as usize] = Some(Piece::from_bytes(&token.bytes));
+            }
+        }
+
+        let mut vocab: HashMap<Box<[u8]>, i32> = HashMap::with_capacity(base_entries.len());
+        let mut byte_ids = [-1i32; BYTE_COUNT];
+        for (decoded, id) in base_entries {
+            if pieces[id as usize].is_some() {
+                die_msg(&format!("{path}: duplicate token id {id}"));
+            }
+            if decoded.len() == 1 && byte_ids[decoded[0] as usize] < 0 {
+                byte_ids[decoded[0] as usize] = id;
+            }
+            pieces[id as usize] = Some(Piece::from_bytes(&decoded));
+            if vocab.insert(decoded, id).is_some() {
+                die_msg(&format!("{path}: duplicate token bytes for id {id}"));
+            }
+        }
+        for (byte, &id) in byte_ids.iter().enumerate() {
+            if id < 0 {
+                die_msg(&format!("{path}: no token for byte {byte}"));
+            }
+        }
+
+        let added_first_byte = build_added_first_byte(&added);
+        Self {
+            vocab,
+            byte_ids,
+            merges: MergeTable::with_capacity(0),
+            pieces,
+            added,
+            added_first_byte,
+            image: image_id,
+            nfc: false,
+            ignore_merges: true,
+            rank_bpe: true,
+            scratch: Mutex::new(EncodeScratch {
+                splits,
+                sym: Vec::new(),
+                prv: Vec::new(),
+                nxt: Vec::new(),
+                span_end: Vec::new(),
+                heap: BinaryHeap::new(),
+                spans_a: Vec::new(),
+                spans_b: Vec::new(),
+                piece: Vec::new(),
+            }),
+        }
+    }
+
+    /// Opens and validates a Hugging Face `tokenizer.json` file with an optional image token spelling.
+    fn open_json(path: &str, image: Option<&str>) -> Self {
+        let data = fs::read(path).unwrap_or_else(|_| die_msg(&format!("cannot open {path}")));
         let root: Value = serde_json::from_slice(&data)
             .unwrap_or_else(|err| die_msg(&format!("invalid JSON: {err}")));
         let model = root.get("model");
@@ -589,7 +863,7 @@ impl Tokenizer {
             die_msg(&format!("{path}: no vocabulary, merges or added tokens"));
         };
 
-        let (nfc, ignore_merges, splits) = parse_pipeline(&root, &path);
+        let (nfc, ignore_merges, splits) = parse_pipeline(&root, path);
 
         let mut nvocab: i32 = 0;
         for value in vocab_obj.values() {
@@ -702,20 +976,24 @@ impl Tokenizer {
             }
         }
 
+        let added_first_byte = build_added_first_byte(&added);
         Self {
             vocab,
             byte_ids,
             merges,
             pieces,
             added,
+            added_first_byte,
             image: image_id,
             nfc,
             ignore_merges,
+            rank_bpe: false,
             scratch: Mutex::new(EncodeScratch {
                 splits,
                 sym: Vec::new(),
                 prv: Vec::new(),
                 nxt: Vec::new(),
+                span_end: Vec::new(),
                 heap: BinaryHeap::new(),
                 spans_a: Vec::new(),
                 spans_b: Vec::new(),
@@ -724,8 +1002,95 @@ impl Tokenizer {
         }
     }
 
+    /// Runs heap-ordered rank-based byte-pair merging matching `tiktoken` on `piece`.
+    fn run_rank_bpe(&self, scratch: &mut EncodeScratch, out: &mut [c_int]) -> usize {
+        let len = scratch.piece.len();
+        if len == 0 {
+            return 0;
+        }
+        if let Some(&id) = self.vocab.get(scratch.piece.as_slice()) {
+            if out.is_empty() {
+                die_msg("prompt too long");
+            }
+            out[0] = id;
+            return 1;
+        }
+        let len_i32 = i32::try_from(len).unwrap_or_else(|_| die_msg("prompt too long"));
+        scratch.sym.clear();
+        scratch.prv.clear();
+        scratch.nxt.clear();
+        scratch.span_end.clear();
+        scratch.heap.clear();
+        scratch.sym.reserve(len);
+        scratch.prv.reserve(len);
+        scratch.nxt.reserve(len);
+        scratch.span_end.reserve(len);
+        for (i, &byte) in scratch.piece.iter().enumerate() {
+            let idx = i as i32;
+            scratch.sym.push(self.byte_ids[usize::from(byte)]);
+            scratch.prv.push(idx - 1);
+            scratch
+                .nxt
+                .push(if idx + 1 < len_i32 { idx + 1 } else { -1 });
+            scratch.span_end.push(i + 1);
+        }
+        for i in 0..len.saturating_sub(1) {
+            if let Some(&rank) = self.vocab.get(&scratch.piece[i..i + 2]) {
+                scratch.heap.push(Reverse((rank, i as i32)));
+            }
+        }
+        while let Some(Reverse((rank, pos))) = scratch.heap.pop() {
+            let i = pos as usize;
+            let j = scratch.nxt[i];
+            if scratch.sym[i] < 0 || j < 0 {
+                continue;
+            }
+            let ju = j as usize;
+            let merged_end = scratch.span_end[ju];
+            if self.vocab.get(&scratch.piece[i..merged_end]) != Some(&rank) {
+                continue;
+            }
+            scratch.sym[i] = rank;
+            scratch.sym[ju] = -1;
+            scratch.span_end[i] = merged_end;
+            let after = scratch.nxt[ju];
+            scratch.nxt[i] = after;
+            if after >= 0 {
+                scratch.prv[after as usize] = pos;
+            }
+            let prev = scratch.prv[i];
+            if prev >= 0 {
+                let pu = prev as usize;
+                if let Some(&prank) = self.vocab.get(&scratch.piece[pu..merged_end]) {
+                    scratch.heap.push(Reverse((prank, prev)));
+                }
+            }
+            if after >= 0 {
+                let after_end = scratch.span_end[after as usize];
+                if let Some(&nrank) = self.vocab.get(&scratch.piece[i..after_end]) {
+                    scratch.heap.push(Reverse((nrank, pos)));
+                }
+            }
+        }
+        let mut written = 0usize;
+        let mut cur: i32 = 0;
+        while cur >= 0 {
+            if written >= out.len() {
+                die_msg("prompt too long");
+            }
+            let idx = cur as usize;
+            out[written] = scratch.sym[idx];
+            written += 1;
+            cur = scratch.nxt[idx];
+        }
+        written
+    }
+
     /// Runs heap-ordered byte-level BPE on `piece`, writing token ids into `out`.
     fn run_bpe(&self, scratch: &mut EncodeScratch, out: &mut [c_int]) -> usize {
+        if self.rank_bpe {
+            return self.run_rank_bpe(scratch, out);
+        }
         let len = scratch.piece.len();
         if len == 0 {
             return 0;
@@ -968,6 +1333,9 @@ impl Tokenizer {
                         die_msg("an image's place in a prompt for a model without images");
                     }
                     (self.image, 1usize)
+                } else if !self.added_first_byte[usize::from(input[i])] {
+                    i += 1;
+                    continue;
                 } else {
                     let rest = &input[i..];
                     let mut best: Option<&AddedToken> = None;
@@ -1490,5 +1858,127 @@ mod tests {
             .expect("spawn child test");
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(output.status.code(), Some(1));
+    }
+
+    /// Encodes raw bytes as standard padded base64 for synthetic `tiktoken.model` tests.
+    fn encode_base64(input: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(ALPHABET[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(ALPHABET[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(ALPHABET[((triple >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(ALPHABET[(triple & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn tiktoken_model_loads_merges_by_rank_and_respects_allow_special() {
+        let dir = make_temp_dir("tiktoken");
+        let mut model = String::new();
+        for b in 0u8..=255 {
+            model.push_str(&format!("{} {b}\n", encode_base64(&[b])));
+        }
+        // Rank 256: "bc", rank 257: "ab", rank 258: "abc", rank 259: "cd", rank 260: "bcd".
+        model.push_str(&format!("{} 256\n", encode_base64(b"bc")));
+        model.push_str(&format!("{} 257\n", encode_base64(b"ab")));
+        model.push_str(&format!("{} 258\n", encode_base64(b"abc")));
+        model.push_str(&format!("{} 259\n", encode_base64(b"cd")));
+        model.push_str(&format!("{} 260\n", encode_base64(b"bcd")));
+        // Separate "xy"/"yz"/"xyz"/"yzw" with "yzw" (263) < "xyz" (264).
+        model.push_str(&format!("{} 261\n", encode_base64(b"yz")));
+        model.push_str(&format!("{} 262\n", encode_base64(b"xy")));
+        model.push_str(&format!("{} 263\n", encode_base64(b"yzw")));
+        model.push_str(&format!("{} 264\n", encode_base64(b"xyz")));
+        fs::write(dir.join("tiktoken.model"), model).expect("write tiktoken.model");
+        let cfg = serde_json::json!({
+            "pretokenize_regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+            "added_tokens_decoder": {
+                "265": {
+                    "content": "<|im_start|>",
+                    "lstrip": false,
+                    "rstrip": false,
+                    "single_word": false,
+                    "normalized": false,
+                    "special": true
+                },
+                "266": {
+                    "content": "<|image_pad|>",
+                    "lstrip": false,
+                    "rstrip": false,
+                    "single_word": false,
+                    "normalized": false,
+                    "special": true
+                }
+            }
+        });
+        fs::write(dir.join("tokenizer_config.json"), cfg.to_string())
+            .expect("write tokenizer_config.json");
+        let model_cfg = serde_json::json!({ "text_config": { "vocab_size": 268 } });
+        fs::write(dir.join("config.json"), model_cfg.to_string()).expect("write config.json");
+
+        let tok = Tokenizer::open(dir.to_str().expect("utf8 path"), Some("<|image_pad|>"));
+        assert_eq!(tok.vocab_size(), 268);
+        assert_eq!(tok.token_bytes(256), b"bc");
+        assert_eq!(tok.token_bytes(267), b"<|reserved_token_267|>");
+        assert_eq!(tok.token_kind(265), TokenKind::Special);
+        assert_eq!(tok.token_kind(267), TokenKind::Special);
+        assert_eq!(tok.find_added(b"<|im_start|>"), Some(265));
+        assert_eq!(tok.find_added(b"<|reserved_token_267|>"), Some(267));
+
+        let mut out = [0 as c_int; 32];
+        // Whole piece "abc" hits rank 258 directly.
+        let n = tok.encode_slice(b"abc", TokenizeMode::Text, &mut out);
+        assert_eq!(&out[..n as usize], &[258]);
+
+        // "abcd": "bc" (256) merges first, then "abc" (258) < "bcd" (260), leaving [abc, d].
+        let n = tok.encode_slice(b"abcd", TokenizeMode::Text, &mut out);
+        assert_eq!(&out[..n as usize], &[258, c_int::from(b'd')]);
+
+        // "xyzw": "yz" (261) merges first, then "yzw" (263) < "xyz" (264), leaving [x, yzw].
+        let n = tok.encode_slice(b"xyzw", TokenizeMode::Text, &mut out);
+        assert_eq!(&out[..n as usize], &[c_int::from(b'x'), 263]);
+
+        // Text mode leaves special tokens as literal bytes (anti-injection).
+        let n_plain = tok.encode_slice(b"<|im_start|>", TokenizeMode::Text, &mut out);
+        assert!(n_plain > 1);
+        assert!(!out[..n_plain as usize].contains(&265));
+
+        // Added mode recognizes special and reserved tokens.
+        let n_added = tok.encode_slice(
+            b"<|im_start|><|reserved_token_267|>abc",
+            TokenizeMode::Added,
+            &mut out,
+        );
+        assert_eq!(&out[..n_added as usize], &[265, 267, 258]);
+
+        // Prompt mode maps 0xff to `<|image_pad|>` and keeps literal spelling as text.
+        let n_prompt = tok.encode_slice(b"\xff<|image_pad|>", TokenizeMode::Prompt, &mut out);
+        assert_eq!(out[0], 266);
+        assert!(!out[1..n_prompt as usize].contains(&266));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
