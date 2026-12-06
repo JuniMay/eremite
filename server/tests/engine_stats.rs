@@ -72,16 +72,14 @@ fn counters_and_memory_follow_the_model() {
             // The last decoding call ran one row: its experts, one for each
             // choice in each layer with routed experts, and where each was.
             let count = after.experts_per_row as usize;
-            // Safety: count is the model's experts per row, from its stats.
-            let (experts, sources) =
-                unsafe { model.read_routes(0, count) }.expect("row 0's routes");
+            let (experts, sources) = model.read_routes(0, count).expect("row 0's routes");
             assert!(
                 experts
                     .iter()
                     .all(|&e| (e as i32) < after.experts_per_layer)
             );
             assert!(sources.iter().all(|&s| s <= 4), "{sources:?}");
-            let second = unsafe { model.read_routes(1, count) };
+            let second = model.read_routes(1, count);
             assert_eq!(second, None, "no second row ran");
             assert_eq!(
                 after.decode_rows - before.decode_rows,
