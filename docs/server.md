@@ -83,11 +83,12 @@ Each entry of the list holds one model's settings:
 
 ## Requests
 
-A request names its model by its `id` in `model`. A request that names no
-served model goes to the only model that answers its endpoint: a chat request
-to the model that generates text, a decision to the decision model, an image
-request to the image model, a video request to the video model, and an audio
-request to the audio transcription model.
+A request names its served model by its `id` in `model` (ASCII
+case-insensitively). A request that omits `model`, sets it to `null`, or names
+a model that is not served gets HTTP 404 listing the served models. The single
+exception is `gpt-image-2` on `POST /v1/images/generations` and
+`POST /v1/images/edits`, which routes to the served image model when the server
+serves only one (for Codex's `image_gen` tool; see `docs/codex.md`).
 
 Each request sets its own sampling and thinking effort. A request that sets
 none samples with temperature 1, top_p 1 and every token, and thinks at high
@@ -533,9 +534,8 @@ Request form fields accepted by the audio endpoints:
 - `file`: required non-empty audio file (WAV, FLAC, MP3, M4A, AAC, OGG, MP4 or
   any format macOS AVFoundation decodes; resampled to 16 kHz mono, up to 1 hour
   long).
-- `model`: optional model id. When omitted or unrecognized and only one audio
-  model is served (for example clients sending `whisper-1`), the request routes
-  to that audio model.
+- `model`: required model id matching a served audio transcription model (such
+  as `nemotron-3.5-transcribe`). Omitted or unrecognized names return HTTP 404.
 - `language`: `/v1/audio/transcriptions` only; optional ISO-639-1 or BCP-47
   language code (for example `en`, `zh`, `ja`, `de`) or English language name.
   Refused on `/v1/audio/translations`.

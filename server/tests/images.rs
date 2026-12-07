@@ -287,14 +287,23 @@ fn minimax_h3_image_serves_generations_and_edits_over_http() {
     }
 
     // 2. Request validation errors return HTTP 400 before loading weights.
+    // 2. Omitted or unrecognized non-alias model names get 404, and invalid
+    // parameters on the served model get 400.
+    for missing in [
+        json!({"prompt": "a cat", "size": "512x512"}),
+        json!({"model": "dall-e-3", "prompt": "a cat", "size": "512x512"}),
+    ] {
+        let (code, answer) = ask(&server, "POST", "/v1/images/generations", Some(&missing));
+        assert_eq!(code, 404, "missing={missing} -> {answer}");
+    }
     for bad in [
-        json!({"prompt": "a cat", "size": "512x512", "num_inference_steps": 12}),
-        json!({"prompt": "a cat", "size": "512x512", "guidance_scale": 5.0}),
-        json!({"prompt": "a cat", "size": "512x512", "negative_prompt": "ugly"}),
-        json!({"prompt": "a cat", "size": "512x512", "response_format": "url"}),
-        json!({"prompt": "a cat", "size": "512x512", "background": "clear"}),
-        json!({"prompt": "a cat", "size": "512x512", "background": "transparent", "output_format": "jpeg"}),
-        json!({"prompt": "a cat", "output_format": "gif", "frame_count": 4}),
+        json!({"model": "minimax-h3-image", "prompt": "a cat", "size": "512x512", "num_inference_steps": 12}),
+        json!({"model": "minimax-h3-image", "prompt": "a cat", "size": "512x512", "guidance_scale": 5.0}),
+        json!({"model": "minimax-h3-image", "prompt": "a cat", "size": "512x512", "negative_prompt": "ugly"}),
+        json!({"model": "minimax-h3-image", "prompt": "a cat", "size": "512x512", "response_format": "url"}),
+        json!({"model": "minimax-h3-image", "prompt": "a cat", "size": "512x512", "background": "clear"}),
+        json!({"model": "minimax-h3-image", "prompt": "a cat", "size": "512x512", "background": "transparent", "output_format": "jpeg"}),
+        json!({"model": "minimax-h3-image", "prompt": "a cat", "output_format": "gif", "frame_count": 4}),
     ] {
         let (code, answer) = ask(&server, "POST", "/v1/images/generations", Some(&bad));
         assert_eq!(code, 400, "bad={bad} -> {answer}");
@@ -321,8 +330,9 @@ fn minimax_h3_image_serves_generations_and_edits_over_http() {
     assert_eq!(answer["size"], "500x500", "{answer}");
     assert_eq!(answer["background"], "opaque", "{answer}");
 
-    // 4. Text-to-image JPEG with model omitted (default single image model).
+    // 4. Text-to-image JPEG with explicit served model id.
     let jpg_req = json!({
+        "model": "minimax-h3-image",
         "prompt": "A blue sailboat on calm water under a clear sky.",
         "size": "512x512",
         "seed": 7,
@@ -343,6 +353,7 @@ fn minimax_h3_image_serves_generations_and_edits_over_http() {
 
     // 4a. Text-to-image WebP at the lowest compression value.
     let webp_req = json!({
+        "model": "minimax-h3-image",
         "prompt": "A yellow rubber duck on a bathroom tile floor.",
         "size": "512x512",
         "seed": 9,
@@ -360,7 +371,7 @@ fn minimax_h3_image_serves_generations_and_edits_over_http() {
     );
 
     // 4b. Text-to-image with size omitted gets the model's default size.
-    let auto_req = json!({"prompt": "A small green cactus in a terracotta pot.", "seed": 3});
+    let auto_req = json!({"model": "minimax-h3-image", "prompt": "A small green cactus in a terracotta pot.", "seed": 3});
     let (code, answer) = ask(&server, "POST", "/v1/images/generations", Some(&auto_req));
     assert_eq!(code, 200, "auto t2i failed: {answer}");
     assert_eq!(answer["size"], "2048x2048", "{answer}");
@@ -369,6 +380,7 @@ fn minimax_h3_image_serves_generations_and_edits_over_http() {
 
     // 4c. Text-to-image with a transparent background gives a PNG with alpha.
     let clear_req = json!({
+        "model": "minimax-h3-image",
         "prompt": "A red paper lantern.",
         "size": "512x512",
         "seed": 5,
@@ -388,6 +400,7 @@ fn minimax_h3_image_serves_generations_and_edits_over_http() {
     // 4d. A streamed request sends two partial images, then the image, all
     // PNGs of its size.
     let stream_req = json!({
+        "model": "minimax-h3-image",
         "prompt": "A blue glass bottle on a wooden shelf.",
         "size": "512x512",
         "seed": 13,
@@ -436,6 +449,7 @@ fn minimax_h3_image_serves_generations_and_edits_over_http() {
     let edit_form = |size: Option<&str>| {
         let mut form = Vec::new();
         for (name, val) in [
+            ("model", "minimax-h3-image"),
             (
                 "prompt",
                 "Keep <Picture 1> with warm golden sunset lighting.",
@@ -511,6 +525,7 @@ fn minimax_h3_image_serves_generations_and_edits_over_http() {
     });
     let masked = |size: &str| {
         json!({
+            "model": "minimax-h3-image",
             "prompt": "Turn <Picture 1> into a pencil sketch.",
             "images": [{"image_url": png_data_url(&ref_bytes)}],
             "mask": {"image_url": png_data_url(&mask)},

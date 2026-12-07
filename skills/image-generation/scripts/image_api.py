@@ -33,6 +33,9 @@ AUTH_FILE_VARIABLE = "IMAGE_API_AUTH_FILE"
 # The file name that a request's output gets when the call names none.
 DEFAULT_OUTPUT = Path("output/images/image.png")
 
+# Default served image model id sent when --model is not given.
+DEFAULT_MODEL = "minimax-h3-image"
+
 # Seconds that a call may wait for the server's answer. A large image takes
 # minutes, and a waiting queue adds more.
 DEFAULT_TIMEOUT = 900.0
@@ -201,10 +204,10 @@ def build_body(options, prompt):
             MIN_GENERATION_AREA,
             MAX_GENERATION_AREA,
         )
-    if options.model is not None:
-        if not isinstance(options.model, str) or not options.model.strip():
-            raise ImageError("model must be a nonempty string")
-        body["model"] = options.model.strip()
+    model = DEFAULT_MODEL if options.model is None else options.model
+    if not isinstance(model, str) or not model.strip():
+        raise ImageError("model must be a nonempty string")
+    body["model"] = model.strip()
     return body
 
 
@@ -479,7 +482,11 @@ def add_shared_options(parser):
         type=int,
         help="minimum canvas area in pixels (1024 to 16777216; 1024 disables upscaling)",
     )
-    parser.add_argument("--model", help="the image model, when the server has several")
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"served image model id (default {DEFAULT_MODEL})",
+    )
     parser.add_argument("--out", help=f"the output file (default {DEFAULT_OUTPUT})")
     parser.add_argument("--out-dir", help="a folder for the outputs: image_1, image_2 and so on")
     parser.add_argument("--force", action="store_true", help="replace existing files")

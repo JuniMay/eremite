@@ -249,6 +249,18 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
         );
         assert_eq!(code, 400);
 
+        // Missing or unrecognized model names return HTTP 404.
+        let (ct, body) = build_multipart(&[("file", Some("speech.wav"), &speech_wav)]);
+        let (code, _, _) = post_raw(&server, "/v1/audio/transcriptions", &ct, &body);
+        assert_eq!(code, 404);
+
+        let (ct, body) = build_multipart(&[
+            ("file", Some("speech.wav"), &speech_wav),
+            ("model", None, b"whisper-1"),
+        ]);
+        let (code, _, _) = post_raw(&server, "/v1/audio/transcriptions", &ct, &body);
+        assert_eq!(code, 404);
+
         // Validation errors return HTTP 400.
         let (code, _, _) = post_raw(
             &server,
@@ -258,15 +270,19 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
         );
         assert_eq!(code, 400);
 
-        let (ct, body) = build_multipart(&[("model", None, b"whisper-1")]);
-        let (code, _, _) = post_raw(&server, "/v1/audio/transcriptions", &ct, &body);
-        assert_eq!(code, 400);
-
-        let (ct, body) = build_multipart(&[("file", Some("bad.wav"), b"not audio data at all")]);
+        let (ct, body) = build_multipart(&[("model", None, b"nemotron-3.5-transcribe")]);
         let (code, _, _) = post_raw(&server, "/v1/audio/transcriptions", &ct, &body);
         assert_eq!(code, 400);
 
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
+            ("file", Some("bad.wav"), b"not audio data at all"),
+        ]);
+        let (code, _, _) = post_raw(&server, "/v1/audio/transcriptions", &ct, &body);
+        assert_eq!(code, 400);
+
+        let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("response_format", None, b"xml"),
         ]);
@@ -274,6 +290,7 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
         assert_eq!(code, 400);
 
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("timestamp_granularities[]", None, b"word"),
         ]);
@@ -281,6 +298,7 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
         assert_eq!(code, 400);
 
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("response_format", None, b"verbose_json"),
             ("timestamp_granularities[]", None, b"word"),
@@ -289,6 +307,7 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
         assert_eq!(code, 400);
 
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("response_format", None, b"srt"),
             ("stream", None, b"true"),
@@ -297,16 +316,17 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
         assert_eq!(code, 400);
 
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("language", None, b"en"),
         ]);
         let (code, _, _) = post_raw(&server, "/v1/audio/translations", &ct, &body);
         assert_eq!(code, 400);
 
-        // Transcription (default json, using OpenAI model alias whisper-1).
+        // Transcription (default json, explicit served model id).
         let (ct, body) = build_multipart(&[
             ("file", Some("speech.wav"), &speech_wav),
-            ("model", None, b"whisper-1"),
+            ("model", None, b"nemotron-3.5-transcribe"),
         ]);
         let (code, resp_ct, resp_body) = post_raw(&server, "/v1/audio/transcriptions", &ct, &body);
         assert_eq!(code, 200, "{}", String::from_utf8_lossy(&resp_body));
@@ -323,6 +343,7 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
 
         // Plain text format matches JSON text.
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("response_format", None, b"text"),
         ]);
@@ -333,6 +354,7 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
 
         // Verbose JSON with language and context prompt defaults to segment timestamps.
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("language", None, b"en"),
             ("prompt", None, b"Apple silicon"),
@@ -361,6 +383,7 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
 
         // Verbose JSON with word + segment timestamp granularities.
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("response_format", None, b"verbose_json"),
             ("timestamp_granularities[]", None, b"word"),
@@ -394,6 +417,7 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
 
         // SubRip (SRT) and WebVTT (VTT) caption formats.
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("response_format", None, b"srt"),
         ]);
@@ -405,6 +429,7 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
         assert!(srt.contains(" --> ") && srt.to_ascii_lowercase().contains("quick brown fox"));
 
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("response_format", None, b"vtt"),
         ]);
@@ -420,6 +445,7 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
 
         // SSE streaming transcription.
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("stream", None, b"true"),
         ]);
@@ -449,7 +475,10 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
         assert_eq!(streamed.trim(), text);
 
         // Translation endpoint (/v1/audio/translations) in JSON and VTT.
-        let (ct, body) = build_multipart(&[("file", Some("speech.wav"), &speech_wav)]);
+        let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
+            ("file", Some("speech.wav"), &speech_wav),
+        ]);
         let (code, _, resp_body) = post_raw(&server, "/v1/audio/translations", &ct, &body);
         assert_eq!(code, 200, "{}", String::from_utf8_lossy(&resp_body));
         let trans: Value = serde_json::from_slice(&resp_body).expect("JSON");
@@ -461,6 +490,7 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
                 .contains("quick brown fox")
         );
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("response_format", None, b"vtt"),
         ]);
@@ -477,7 +507,10 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
     // transcript and live expert cache misses reported in model status.
     {
         let server = start_audio_server(&model_dir, json!({"memory": 5}));
-        let (ct, body) = build_multipart(&[("file", Some("speech.wav"), &speech_wav)]);
+        let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
+            ("file", Some("speech.wav"), &speech_wav),
+        ]);
         let (code, _, resp_body) = post_raw(&server, "/v1/audio/transcriptions", &ct, &body);
         assert_eq!(code, 200, "{}", String::from_utf8_lossy(&resp_body));
         let json_resp: Value = serde_json::from_slice(&resp_body).expect("JSON");
@@ -503,6 +536,7 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
     {
         let server = start_audio_server(&model_dir, json!({"memory": 6, "draft": 7}));
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("response_format", None, b"verbose_json"),
             ("timestamp_granularities[]", None, b"word"),
@@ -516,6 +550,7 @@ fn nemotron_transcribe_serves_audio_endpoints_full_and_ssd_streaming() {
         assert!(json_resp.get("segments").is_none());
 
         let (ct, body) = build_multipart(&[
+            ("model", None, b"nemotron-3.5-transcribe"),
             ("file", Some("speech.wav"), &speech_wav),
             ("response_format", None, b"srt"),
         ]);
