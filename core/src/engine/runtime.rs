@@ -59,11 +59,12 @@ use crate::model::abi::{
     AudioWord, DeepSeekOptions, IMAGE_ERROR_BYTES, ImageBackground, ImageFormat, ImageInput,
     ImageLimits, ImageRequest, ImageResult, Inkling2Options, MinimaxH3ImageOptions,
     MinimaxH3VideoOptions, Model, ModelCounters, ModelOps, ModelPlan, ModelSnapshot, ModelState,
-    Options, VIDEO_ERROR_BYTES, VideoLimits, VideoMediaInput, VideoRequest, VideoResult,
-    VideoVariant,
+    Options, Qwen4Options, VIDEO_ERROR_BYTES, VideoLimits, VideoMediaInput, VideoRequest,
+    VideoResult, VideoVariant,
 };
 use crate::model::deepseek::deepseek_ops;
 use crate::model::inkling2::inkling2_ops;
+use crate::model::qwen4::qwen4_ops;
 use crate::model::{model_create, model_find_family, model_load, model_set_request_running};
 use crate::platform::image::image_read_size;
 use crate::platform::memory_policy::{
@@ -274,7 +275,7 @@ impl Default for EremiteDeepSeekConfig {
     }
 }
 
-/// Inkling-2-Mini family-specific options passed inside [`EremiteConfig`].
+/// FP8 KV cache option (Inkling-2-Mini and Qwen4-35B-A3B) passed inside [`EremiteConfig`].
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct EremiteInkling2Config {
@@ -1771,6 +1772,7 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
         let h3 = cfg.minimax_h3;
         let hv = cfg.minimax_h3_video;
         let inkling2_ptr: *const ModelOps = &raw const inkling2_ops;
+        let qwen4_ptr: *const ModelOps = &raw const qwen4_ops;
         let deepseek_ptr: *const ModelOps = &raw const deepseek_ops;
 
         let has_deepseek = !d.experts.is_null()
@@ -1778,7 +1780,7 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
             || d.substitute != 0.0
             || d.no_prefill_prune != 0
             || d.unpacked_state_rows != 0;
-        let has_inkling2 = ik.fp8_kv != 0;
+        let has_fp8_kv = ik.fp8_kv != 0;
         let has_minimax_h3 = !h3.text_encoder.is_null() || !h3.dit.is_null() || !h3.vae.is_null();
         let has_minimax_h3_video = !hv.text_encoder.is_null()
             || !hv.dit.is_null()
@@ -1852,6 +1854,10 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
             options.family.inkling2 = Inkling2Options {
                 fp8_kv: c_int::from(ik.fp8_kv != 0),
             };
+        } else if ops == qwen4_ptr {
+            options.family.qwen4 = Qwen4Options {
+                fp8_kv: c_int::from(ik.fp8_kv != 0),
+            };
         } else {
             options.family.deepseek = DeepSeekOptions {
                 substitute: d.substitute,
@@ -1872,7 +1878,7 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
             && (options.draft != 0
                 || options.lookup != 0
                 || has_deepseek
-                || has_inkling2
+                || has_fp8_kv
                 || has_minimax_h3
                 || has_minimax_h3_video)
         {
@@ -1884,7 +1890,7 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
             && (options.draft != 0
                 || options.lookup != 0
                 || has_deepseek
-                || has_inkling2
+                || has_fp8_kv
                 || has_minimax_h3_video)
         {
             Some(
@@ -1903,7 +1909,7 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
             && (options.draft != 0
                 || options.lookup != 0
                 || has_deepseek
-                || has_inkling2
+                || has_fp8_kv
                 || has_minimax_h3)
         {
             Some(
@@ -1938,8 +1944,8 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
             Some("video default_steps is out of range")
         } else if !is_video && has_minimax_h3_video {
             Some("video checkpoint paths apply to video models only")
-        } else if ops != inkling2_ptr && has_inkling2 {
-            Some("fp8_kv applies to Inkling-2-Mini models only")
+        } else if ops != inkling2_ptr && ops != qwen4_ptr && has_fp8_kv {
+            Some("fp8_kv applies to Inkling-2-Mini and Qwen4-35B-A3B models only")
         } else if ops != deepseek_ptr && !is_decide && !is_image && !is_video && has_deepseek {
             Some("experts, ced, substitute and packed state rows apply to DeepSeek models only")
         } else if options.draft < 0 || options.draft > ops_ref.max_drafts {
@@ -2083,6 +2089,7 @@ pub unsafe extern "C" fn eremite_load(m: *mut EremiteModel) -> c_int {
             let ops = &*ops_ptr;
             let family_label = cstr_text(ops.family);
             let inkling2_ptr: *const ModelOps = &raw const inkling2_ops;
+            let qwen4_ptr: *const ModelOps = &raw const qwen4_ops;
             let deepseek_ptr: *const ModelOps = &raw const deepseek_ops;
             if ops.decide.is_some() {
                 say_msg(&format!(
@@ -2108,12 +2115,13 @@ pub unsafe extern "C" fn eremite_load(m: *mut EremiteModel) -> c_int {
                     .rewind_margin
                     .unwrap_or_else(|| die_msg("model family missing rewind_margin callback"))(
                 );
-                if ops_ptr == inkling2_ptr {
-                    let fp8 = if (*m).opt.family.inkling2.fp8_kv != 0 {
-                        "on (approximate)"
+                if ops_ptr == inkling2_ptr || ops_ptr == qwen4_ptr {
+                    let fp8_on = if ops_ptr == inkling2_ptr {
+                        (*m).opt.family.inkling2.fp8_kv != 0
                     } else {
-                        "off"
+                        (*m).opt.family.qwen4.fp8_kv != 0
                     };
+                    let fp8 = if fp8_on { "on (approximate)" } else { "off" };
                     say_msg(&format!(
                         "{dir_label}: {family_label}, context {}, drafts {drafts}, \
                          rewind margin {rewind}, context lookup {}; fp8 kv {fp8}",
@@ -2823,9 +2831,13 @@ pub unsafe extern "C" fn eremite_state_identity(m: *mut EremiteModel, out: *mut 
                 settings_count: 0,
             };
             let inkling2_ptr: *const ModelOps = &raw const inkling2_ops;
+            let qwen4_ptr: *const ModelOps = &raw const qwen4_ops;
             let deepseek_ptr: *const ModelOps = &raw const deepseek_ops;
             if ops == inkling2_ptr {
                 settings[count] = i64::from((*m).opt.family.inkling2.fp8_kv != 0);
+                count += 1;
+            } else if ops == qwen4_ptr {
+                settings[count] = i64::from((*m).opt.family.qwen4.fp8_kv != 0);
                 count += 1;
             } else if ops == deepseek_ptr {
                 let d = (*m).opt.family.deepseek;

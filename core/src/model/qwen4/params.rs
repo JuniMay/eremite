@@ -110,8 +110,26 @@ pub const Q4_IK_ROW_BYTES: usize = Q4_IDX_HD * core::mem::size_of::<u16>();
 pub const Q4_KV_V_BYTE_OFF: usize = Q4_KV_PAGE_TOKENS * Q4_KV_ROW_BYTES;
 /// Byte offset of `IK` inside one combined KV page (`512 KiB`).
 pub const Q4_KV_IK_BYTE_OFF: usize = Q4_KV_V_BYTE_OFF * 2;
+/// BF16 element offset of `IK` inside one BF16 combined KV page (`262,144` bfloats).
+pub const Q4_KV_IK_BF_OFF: usize = Q4_KV_IK_BYTE_OFF / core::mem::size_of::<u16>();
 /// Total byte length of one combined `K + V + IK` KV page (`528 KiB`, 33 × 16 KiB).
 pub const Q4_KV_PAGE_BYTES: usize = Q4_KV_IK_BYTE_OFF + Q4_KV_PAGE_GROUPS * Q4_IK_ROW_BYTES;
+/// Byte width of one token's FP8 E4M3 keys or values across both KV heads (`512 B`, 256-byte aligned per head).
+pub const Q4_KV_FP8_ROW_BYTES: usize = Q4_ATTN_KV_DIM;
+/// Byte width of one token's paired FP16 per-head `(K, V)` scale row (`4 x half = 8 B`).
+pub const Q4_KV_FP8_SCALES_ROW_BYTES: usize = Q4_ATTN_KVH * 2 * core::mem::size_of::<u16>();
+/// Byte offset of FP8 `V` codes inside one FP8 combined KV page (`128 KiB`).
+pub const Q4_KV_FP8_V_BYTE_OFF: usize = Q4_KV_PAGE_TOKENS * Q4_KV_FP8_ROW_BYTES;
+/// Byte offset of BF16 `IK` inside one FP8 combined KV page (`256 KiB`, 16 KiB aligned).
+pub const Q4_KV_FP8_IK_BYTE_OFF: usize = Q4_KV_FP8_V_BYTE_OFF * 2;
+/// BF16 element offset of `IK` inside one FP8 combined KV page (`131,072` bfloats).
+pub const Q4_KV_FP8_IK_BF_OFF: usize = Q4_KV_FP8_IK_BYTE_OFF / core::mem::size_of::<u16>();
+/// Byte offset of paired FP16 `(K, V)` per-head scales inside one FP8 combined KV page (`272 KiB`).
+pub const Q4_KV_FP8_SCALES_BYTE_OFF: usize =
+    Q4_KV_FP8_IK_BYTE_OFF + Q4_KV_PAGE_GROUPS * Q4_IK_ROW_BYTES;
+/// Total raw byte length of one FP8 combined `K + V + IK + scales` KV page (`274 KiB`, rounded to 18 × 16 KiB).
+pub const Q4_KV_FP8_PAGE_BYTES: usize =
+    Q4_KV_FP8_SCALES_BYTE_OFF + Q4_KV_PAGE_TOKENS * Q4_KV_FP8_SCALES_ROW_BYTES;
 /// Number of routed experts per MoE layer.
 pub const Q4_EXPERTS: usize = 256;
 /// Active routed experts chosen per token.
@@ -663,6 +681,8 @@ pub struct Q4IdxPrepParam {
     pub eps: f32,
     /// Non-zero to persist unfinished block-4 tail keys and positions.
     pub write_tail: u32,
+    /// BF16 element offset of compressed `IK` inside one KV page.
+    pub ik_bf_off: u32,
 }
 
 /// Parameter block for `q4_idx_score`.
@@ -675,6 +695,8 @@ pub struct Q4IdxScoreParam {
     pub max_groups: u32,
     /// Non-zero for batched single-token decode mode.
     pub is_batch: u32,
+    /// BF16 element offset of compressed `IK` inside one KV page.
+    pub ik_bf_off: u32,
 }
 
 /// Parameter block for `q4_idx_topk_512`.

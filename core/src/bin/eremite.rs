@@ -34,10 +34,11 @@ use eremite_core::kernels::kernel_library_source;
 use eremite_core::memory::{memory_new, memory_read_system, memory_set_eviction_callback};
 use eremite_core::model::abi::{
     DeepSeekOptions, Inkling2Options, Model, ModelCounters, ModelOps, ModelSnapshot, ModelState,
-    Options,
+    Options, Qwen4Options,
 };
 use eremite_core::model::deepseek::deepseek_ops;
 use eremite_core::model::inkling2::inkling2_ops;
+use eremite_core::model::qwen4::qwen4_ops;
 use eremite_core::model::{model_find_family, model_open};
 use eremite_core::platform::system_memory::{
     system_memory_compressed, system_memory_footprint, system_memory_gpu_driver,
@@ -113,8 +114,8 @@ usage: eremite -m MODEL [-p PROMPT | -f FILE | --tokens IDS] [options]
                 default whenever CED and substitution are off)
   --unpacked-state-rows  store state compressed rows and index keys unpacked in BF16 for
                 benchmarking (lossless FP4 + scales packing is on by default, ~28% of BF16)
-  --fp8-kv      Inkling-2-Mini: approximate state storing KV caches in FP8 E4M3 with per-head
-                scales instead of BF16, about half the KV bytes (default off)
+  --fp8-kv      Inkling-2-Mini and Qwen4-35B-A3B: approximate state storing KV caches in FP8
+                E4M3 with per-head scales instead of BF16, about half the KV bytes (default off)
   --ced off|N   approximate prefill: replay N decoder tokens, 128-1048576 (default off);
                 keeps the verification rewind margin; decoding uses all layers
   --memory GB   upper limit of model memory, state memory included (default: none; the free
@@ -631,16 +632,22 @@ fn run_cli(raw_args: &[CString]) -> i32 {
         let ops = model_find_family(dir.as_ptr());
         let ops_ref = &*ops;
         let inkling2_ptr: *const ModelOps = &raw const inkling2_ops;
+        let qwen4_ptr: *const ModelOps = &raw const qwen4_ops;
         let deepseek_ptr: *const ModelOps = &raw const deepseek_ops;
 
-        if fp8_kv != 0 && ops != inkling2_ptr {
-            die_msg("--fp8-kv applies to Inkling-2-Mini models only");
+        if fp8_kv != 0 && ops != inkling2_ptr && ops != qwen4_ptr {
+            die_msg("--fp8-kv applies to Inkling-2-Mini and Qwen4-35B-A3B models only");
         }
         if ops == inkling2_ptr {
             if ds_experts.is_some() || ds_ced != 0 || ds_substitute != 0.0 || ds_flags {
                 die_msg("DeepSeek options do not apply to Inkling-2-Mini");
             }
             options.family.inkling2 = Inkling2Options { fp8_kv };
+        } else if ops == qwen4_ptr {
+            if ds_experts.is_some() || ds_ced != 0 || ds_substitute != 0.0 || ds_flags {
+                die_msg("DeepSeek options do not apply to Qwen4-35B-A3B");
+            }
+            options.family.qwen4 = Qwen4Options { fp8_kv };
         } else if ops == deepseek_ptr {
             options.family.deepseek = DeepSeekOptions {
                 substitute: ds_substitute,

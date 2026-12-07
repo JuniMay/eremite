@@ -48,8 +48,8 @@ const MAX_QWEN4_DRAFTS: usize = 8;
 const DEFAULT_NEMOTRON_CONTEXT_TOKENS: i32 = 65_536;
 /// Keys of a model entry that belong only to DeepSeek models.
 const DEEPSEEK_ONLY_KEYS: [&str; 2] = ["experts", "ced"];
-/// Keys of a model entry that belong only to Inkling-2-Mini models.
-const INKLING2_ONLY_KEYS: [&str; 1] = ["fp8_kv"];
+/// Keys of a model entry that belong only to FP8-KV families (Inkling-2-Mini and Qwen4-35B-A3B).
+const FP8_KV_KEYS: [&str; 1] = ["fp8_kv"];
 
 /// One model's settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -133,10 +133,10 @@ pub fn list_model_keys(family: engine::Architecture) -> Vec<&'static str> {
             .collect()
     };
     let own = match family {
-        Family::DeepSeek => generating_without(&INKLING2_ONLY_KEYS),
-        Family::Inkling2 => generating_without(&DEEPSEEK_ONLY_KEYS),
-        Family::Qwen4 | Family::NemotronTranscribe => {
-            generating_without(&[DEEPSEEK_ONLY_KEYS.as_slice(), &INKLING2_ONLY_KEYS].concat())
+        Family::DeepSeek => generating_without(&FP8_KV_KEYS),
+        Family::Inkling2 | Family::Qwen4 => generating_without(&DEEPSEEK_ONLY_KEYS),
+        Family::NemotronTranscribe => {
+            generating_without(&[DEEPSEEK_ONLY_KEYS.as_slice(), &FP8_KV_KEYS].concat())
         }
         Family::D1 => Vec::new(),
         Family::MinimaxH3Image => IMAGE_KEYS.to_vec(),
@@ -295,14 +295,14 @@ impl ModelConfig {
     }
 
     /// Fits the settings to a Nemotron-3.5-Transcribe audio model. Rejects
-    /// DeepSeek-only, Inkling-2-Mini-only and image/video-only keys, defaults
-    /// an omitted `ctx` to 65,536 tokens, and disables context lookup unless
-    /// explicitly set.
+    /// DeepSeek-only, FP8-KV and image/video-only keys, defaults an omitted
+    /// `ctx` to 65,536 tokens, and disables context lookup unless explicitly
+    /// set.
     pub fn fit_nemotron_model(&mut self) -> Result<(), String> {
         let model = &self.engine.model;
         if let Some(key) = self.keys.iter().find(|key| {
             DEEPSEEK_ONLY_KEYS.contains(&key.as_str())
-                || INKLING2_ONLY_KEYS.contains(&key.as_str())
+                || FP8_KV_KEYS.contains(&key.as_str())
                 || MEDIA_MODEL_KEYS.contains(&key.as_str())
         }) {
             return Err(format!(
@@ -401,7 +401,7 @@ impl ModelConfig {
                     _ => integer()?,
                 }
             }
-            "fp8_kv" => options.inkling2_mut()?.fp8_kv = switch()?,
+            "fp8_kv" => options.set_fp8_kv(switch()?)?,
             "memory" => {
                 options.memory_gb = value
                     .as_f64()
@@ -1438,22 +1438,23 @@ mod tests {
     }
 
     #[test]
-    fn fp8_kv_is_an_inkling2_switch() {
+    fn fp8_kv_is_an_inkling2_and_qwen4_switch() {
         let models = parse(&json!({"models": [
-            {"model": "/m/inkling2", "fp8_kv": true}
+            {"model": "/m/inkling2", "fp8_kv": true},
+            {"model": "/m/qwen4", "fp8_kv": true}
         ]}))
         .unwrap()
         .models;
-        assert!(models[0].engine.inkling2().unwrap().fp8_kv);
-        let models = parse(&json!({"models": [{"model": "/m/inkling2"}]}))
+        assert!(models[0].engine.fp8_kv());
+        assert!(models[1].engine.fp8_kv());
+        let mut qwen = models[1].engine.clone();
+        qwen.configure(engine::Architecture::Qwen4).unwrap();
+        assert!(qwen.fp8_kv());
+
+        let models = parse(&json!({"models": [{"model": "/m/qwen4"}]}))
             .unwrap()
             .models;
-        assert!(
-            !models[0]
-                .engine
-                .inkling2()
-                .is_some_and(|inkling2| inkling2.fp8_kv)
-        );
+        assert!(!models[0].engine.fp8_kv());
         assert!(parse(&json!({"models": [{"model": "/m", "fp8_kv": 1}]})).is_err());
         assert!(
             parse(&json!({"models": [

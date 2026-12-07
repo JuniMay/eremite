@@ -69,14 +69,14 @@ use params::{
     Q4_EXPERT_SCALE_BYTES, Q4_EXPERT_WEIGHT_BYTES, Q4_EXPERTS, Q4_GDN_CHUNK, Q4_GDN_CONV_DIM,
     Q4_GDN_HD, Q4_GDN_LAYERS, Q4_GDN_SEQ_MAX_ROWS, Q4_GDN_V_DIM, Q4_GDN_VH, Q4_HC, Q4_HC_HIDDEN,
     Q4_HC_RANK, Q4_HIDDEN, Q4_IDX_BUDGET_GROUPS, Q4_IDX_GROUP, Q4_IDX_HD, Q4_IDX_QH, Q4_IDX_QK_DIM,
-    Q4_IMAGE_PAD_ID, Q4_LAYERS, Q4_MAX_ATTN_PARTS, Q4_MAX_BATCH_ROWS, Q4_MAX_DRAFTS, Q4_MAX_VERIFY,
-    Q4_MOE_INTER, Q4_MOE_MM_TILE, Q4_PLE_HEADS, Q4_PLE_LAYER, Q4_PREFILL_CHUNK, Q4_QSA_LAYERS,
-    Q4_ROPE_DIM, Q4_ROPE_HALF, Q4_SHARED_INTER, Q4_STATE_VERSION, Q4_STOP_TOKENS, Q4_TOPK,
-    Q4_VOCAB, Q4AttendDecodeParam, Q4AttendPrefillParam, Q4EmbedParam, Q4ExpertAddr,
-    Q4GdnChunkParam, Q4GdnConvParam, Q4GdnDecodeParam, Q4GdnNormParam, Q4GdnVerifyParam,
-    Q4HcMixParam, Q4HcScaleParam, Q4IdxPrepParam, Q4IdxScoreParam, Q4IdxTopkParam,
-    Q4MoeCombineParam, Q4MoeMmParam, Q4MoeMvParam, Q4MoeTile, Q4MtpCombineParam, Q4NormParam,
-    Q4PleConvParam, Q4PleDequantParam, Q4PleGateParam, Q4QsaStoreParam, Q4RouteParam,
+    Q4_IMAGE_PAD_ID, Q4_KV_FP8_IK_BF_OFF, Q4_KV_IK_BF_OFF, Q4_LAYERS, Q4_MAX_ATTN_PARTS,
+    Q4_MAX_BATCH_ROWS, Q4_MAX_DRAFTS, Q4_MAX_VERIFY, Q4_MOE_INTER, Q4_MOE_MM_TILE, Q4_PLE_HEADS,
+    Q4_PLE_LAYER, Q4_PREFILL_CHUNK, Q4_QSA_LAYERS, Q4_ROPE_DIM, Q4_ROPE_HALF, Q4_SHARED_INTER,
+    Q4_STATE_VERSION, Q4_STOP_TOKENS, Q4_TOPK, Q4_VOCAB, Q4AttendDecodeParam, Q4AttendPrefillParam,
+    Q4EmbedParam, Q4ExpertAddr, Q4GdnChunkParam, Q4GdnConvParam, Q4GdnDecodeParam, Q4GdnNormParam,
+    Q4GdnVerifyParam, Q4HcMixParam, Q4HcScaleParam, Q4IdxPrepParam, Q4IdxScoreParam,
+    Q4IdxTopkParam, Q4MoeCombineParam, Q4MoeMmParam, Q4MoeMvParam, Q4MoeTile, Q4MtpCombineParam,
+    Q4NormParam, Q4PleConvParam, Q4PleDequantParam, Q4PleGateParam, Q4QsaStoreParam, Q4RouteParam,
     Q4VisionScatterParam, Qwen4Config,
 };
 use ple::{PleCache, PleMetadata};
@@ -91,6 +91,15 @@ use vision::{
     compute_mrope_range, ple_placeholder_id, qwen4_encode_media, qwen4_prepare_media,
     qwen4_vision_init, qwen4_vision_resident_bytes,
 };
+
+/// Returns the BF16 element offset of compressed `IK` inside a KV page for the active KV mode.
+const fn active_ik_bf_off(fp8_kv: bool) -> u32 {
+    if fp8_kv {
+        Q4_KV_FP8_IK_BF_OFF as u32
+    } else {
+        Q4_KV_IK_BF_OFF as u32
+    }
+}
 
 /// Minimum dense tensor byte size eligible for sector-aligned direct I/O reads (1 MiB).
 const ALIGN_READ_MIN_BYTES: u64 = 1 << 20;
@@ -212,6 +221,8 @@ struct Q4Kernels {
     gdn_norm_sigmoid: c_int,
     /// QSA interleaved Q/gate split, `1+w` Q/K norm, 3D M-RoPE, and paged KV store.
     qsa_qk_store: c_int,
+    /// FP8 E4M3 variant of QSA Q/K/V prep and paged KV store.
+    qsa_qk_store_fp8: c_int,
     /// QSA indexer query `1+w` norm and partial 3D M-RoPE.
     idx_q_prep: c_int,
     /// QSA block-4 indexer key compression and paged `IK` store.
@@ -222,10 +233,14 @@ struct Q4Kernels {
     idx_topk_512: c_int,
     /// Split-K GQA decode/verify attention partial reduction.
     qsa_attend_part: c_int,
+    /// FP8 E4M3 KV split-K GQA decode/verify attention partial reduction.
+    qsa_attend_part_fp8: c_int,
     /// Split-K GQA decode/verify combine fused with `* sigmoid(gate)`.
     qsa_attend_combine: c_int,
     /// Prefill GQA attention (dense or sparse + tail) fused with `* sigmoid(gate)`.
     qsa_attend_prefill: c_int,
+    /// FP8 E4M3 KV prefill GQA attention (dense or sparse + tail) fused with `* sigmoid(gate)`.
+    qsa_attend_prefill_fp8: c_int,
     /// Softmax top-8 router with `norm_topk_prob = true`.
     route_topk: c_int,
     /// Shared expert scalar gate dot product (`[1, 2048]`).
@@ -274,13 +289,16 @@ impl Q4Kernels {
             gdn_chunk_scan: -1,
             gdn_norm_sigmoid: -1,
             qsa_qk_store: -1,
+            qsa_qk_store_fp8: -1,
             idx_q_prep: -1,
             idx_k_compress: -1,
             idx_score: -1,
             idx_topk_512: -1,
             qsa_attend_part: -1,
+            qsa_attend_part_fp8: -1,
             qsa_attend_combine: -1,
             qsa_attend_prefill: -1,
+            qsa_attend_prefill_fp8: -1,
             route_topk: -1,
             shared_gate_dot: -1,
             swiglu_bf: -1,
@@ -323,13 +341,16 @@ impl Q4Kernels {
                 gdn_chunk_scan: find(c"q4_gdn_chunk_scan"),
                 gdn_norm_sigmoid: find(c"q4_gdn_norm_sigmoid"),
                 qsa_qk_store: find(c"q4_qsa_qk_store"),
+                qsa_qk_store_fp8: find(c"q4_qsa_qk_store_fp8"),
                 idx_q_prep: find(c"q4_idx_q_prep"),
                 idx_k_compress: find(c"q4_idx_k_compress"),
                 idx_score: find(c"q4_idx_score"),
                 idx_topk_512: find(c"q4_idx_topk_512"),
                 qsa_attend_part: find(c"q4_qsa_attend_part"),
+                qsa_attend_part_fp8: find(c"q4_qsa_attend_part_fp8"),
                 qsa_attend_combine: find(c"q4_qsa_attend_combine"),
                 qsa_attend_prefill: find(c"q4_qsa_attend_prefill"),
+                qsa_attend_prefill_fp8: find(c"q4_qsa_attend_prefill_fp8"),
                 route_topk: find(c"q4_route_topk"),
                 shared_gate_dot: find(c"q4_shared_gate_dot"),
                 swiglu_bf: find(c"q4_swiglu_bf"),
@@ -844,6 +865,8 @@ static mut MAX_CTX: c_int = Q4_DEFAULT_CTX;
 static mut QUIET: bool = false;
 /// Active MTP draft count (0 until native MTP head is wired).
 static mut ACTIVE_DRAFTS: usize = 0;
+/// True when QSA and MTP KV caches store approximate FP8 E4M3 rows with per-head FP16 scales.
+static mut FP8_KV: bool = false;
 /// True once `preload_if_fits()` succeeded and `ALL_RESIDENT_ADDRS` is populated.
 static mut ALL_RESIDENT: bool = false;
 /// Parsed checkpoint configuration.
@@ -1254,6 +1277,7 @@ pub(super) unsafe fn init_model_metadata(
         } else {
             0
         };
+        FP8_KV = opts.family.qwen4.fp8_kv != 0;
 
         let account = (*work_slot).account;
         memory_slot_init(
@@ -3423,15 +3447,24 @@ unsafe fn run_forward(
                     eps,
                     write_kv: u32::from(write_kv),
                 };
+                let ik_bf_off = active_ik_bf_off(FP8_KV);
                 let ip = Q4IdxPrepParam {
                     rows: m as u32,
                     is_batch: u32::from(is_batch),
                     eps,
                     write_tail: u32::from(write_state),
+                    ik_bf_off,
                 };
                 e.parallel(|scope| {
                     let c = scope.encoder_mut().raw_mut();
-                    gpu_select_kernel(c, KERNELS.qsa_qk_store);
+                    gpu_select_kernel(
+                        c,
+                        if FP8_KV {
+                            KERNELS.qsa_qk_store_fp8
+                        } else {
+                            KERNELS.qsa_qk_store
+                        },
+                    );
                     gpu_bind_buffer(c, 0, &raw const WORK.qkv_raw, 0);
                     gpu_bind_buffer(c, 1, &raw const WORK.k_raw, 0);
                     gpu_bind_buffer(c, 2, &raw const WORK.v_raw, 0);
@@ -3505,6 +3538,7 @@ unsafe fn run_forward(
                         rows: m as u32,
                         max_groups: max_groups as u32,
                         is_batch: u32::from(is_batch),
+                        ik_bf_off,
                     };
                     let c = e.cmd_ptr();
                     gpu_select_kernel(c, KERNELS.idx_score);
@@ -3556,7 +3590,14 @@ unsafe fn run_forward(
                         has_sel: u32::from(use_sparse),
                     };
                     let c = e.cmd_ptr();
-                    gpu_select_kernel(c, KERNELS.qsa_attend_part);
+                    gpu_select_kernel(
+                        c,
+                        if FP8_KV {
+                            KERNELS.qsa_attend_part_fp8
+                        } else {
+                            KERNELS.qsa_attend_part
+                        },
+                    );
                     gpu_bind_buffer(c, 0, &raw const WORK.q_bf, 0);
                     gpu_bind_buffer(c, 1, &raw const WORK.positions, 0);
                     gpu_copy_bytes(
@@ -3594,7 +3635,14 @@ unsafe fn run_forward(
                         use_sparse: u32::from(use_sparse),
                     };
                     let c = e.cmd_ptr();
-                    gpu_select_kernel(c, KERNELS.qsa_attend_prefill);
+                    gpu_select_kernel(
+                        c,
+                        if FP8_KV {
+                            KERNELS.qsa_attend_prefill_fp8
+                        } else {
+                            KERNELS.qsa_attend_prefill
+                        },
+                    );
                     gpu_bind_buffer(c, 0, &raw const WORK.q_bf, 0);
                     gpu_bind_buffer(c, 1, &raw const WORK.g_bf, 0);
                     gpu_bind_buffer(c, 2, &raw const (*states[0]).kv[qi].gpu_addrs, 0);
@@ -4546,7 +4594,15 @@ pub(super) unsafe extern "C" fn q4_state_new() -> *mut ModelState {
         let eos = static_ref(&raw const CONFIG)
             .as_ref()
             .map_or(Q4_EOS_ID, |c| c.eos_token_id);
-        alloc_state(GPU, &raw mut STATE_SLOT, MAX_CTX, eos, ACTIVE_DRAFTS > 0).cast::<ModelState>()
+        alloc_state(
+            GPU,
+            &raw mut STATE_SLOT,
+            MAX_CTX,
+            eos,
+            ACTIVE_DRAFTS > 0,
+            FP8_KV,
+        )
+        .cast::<ModelState>()
     }
 }
 
@@ -4565,6 +4621,7 @@ unsafe extern "C" fn q4_state_bytes(ms: *const ModelState, positions: c_int) -> 
             &raw mut STATE_SLOT,
             MAX_CTX,
             ACTIVE_DRAFTS > 0,
+            FP8_KV,
             ms.cast::<Qwen4State>(),
             positions,
         )
@@ -4648,7 +4705,7 @@ unsafe extern "C" fn q4_write_state_regions(
         if prepare != 0 {
             model_sync();
         }
-        state::write_state_regions(ms, positions, prepare, ACTIVE_DRAFTS > 0, out)
+        state::write_state_regions(ms, positions, prepare, ACTIVE_DRAFTS > 0, FP8_KV, out)
     }
 }
 
@@ -5228,6 +5285,7 @@ pub(super) unsafe extern "C" fn q4_accept(
                 is_batch: 0,
                 eps: cfg.rms_norm_eps,
                 write_tail: 1,
+                ik_bf_off: active_ik_bf_off(FP8_KV),
             };
             for qi in 0..Q4_QSA_LAYERS {
                 let ioff = qi * Q4_MAX_VERIFY * Q4_IDX_QK_DIM * size_of::<f32>();
@@ -5516,10 +5574,18 @@ unsafe fn mtp_store_kv_from_work_h(
             is_batch: 0,
             eps,
             write_tail: 1,
+            ik_bf_off: active_ik_bf_off(FP8_KV),
         };
         enc.parallel(|scope| {
             let c = scope.encoder_mut().raw_mut();
-            gpu_select_kernel(c, KERNELS.qsa_qk_store);
+            gpu_select_kernel(
+                c,
+                if FP8_KV {
+                    KERNELS.qsa_qk_store_fp8
+                } else {
+                    KERNELS.qsa_qk_store
+                },
+            );
             gpu_bind_buffer(c, 0, &raw const WORK.qkv_raw, 0);
             gpu_bind_buffer(c, 1, &raw const WORK.k_raw, 0);
             gpu_bind_buffer(c, 2, &raw const WORK.v_raw, 0);
@@ -5677,15 +5743,24 @@ pub(super) unsafe extern "C" fn q4_propose_drafts(
                 eps,
                 write_kv: 1,
             };
+            let ik_bf_off = active_ik_bf_off(FP8_KV);
             let ip = Q4IdxPrepParam {
                 rows: 1,
                 is_batch: 0,
                 eps,
                 write_tail: 1,
+                ik_bf_off,
             };
             enc.parallel(|scope| {
                 let c = scope.encoder_mut().raw_mut();
-                gpu_select_kernel(c, KERNELS.qsa_qk_store);
+                gpu_select_kernel(
+                    c,
+                    if FP8_KV {
+                        KERNELS.qsa_qk_store_fp8
+                    } else {
+                        KERNELS.qsa_qk_store
+                    },
+                );
                 gpu_bind_buffer(c, 0, &raw const WORK.qkv_raw, 0);
                 gpu_bind_buffer(c, 1, &raw const WORK.k_raw, 0);
                 gpu_bind_buffer(c, 2, &raw const WORK.v_raw, 0);
@@ -5737,6 +5812,7 @@ pub(super) unsafe extern "C" fn q4_propose_drafts(
                     rows: 1,
                     max_groups: ngroups as u32,
                     is_batch: 0,
+                    ik_bf_off,
                 };
                 let c = enc.cmd_ptr();
                 gpu_select_kernel(c, KERNELS.idx_score);
@@ -5782,7 +5858,14 @@ pub(super) unsafe extern "C" fn q4_propose_drafts(
                 has_sel: u32::from(use_sparse),
             };
             let c = enc.cmd_ptr();
-            gpu_select_kernel(c, KERNELS.qsa_attend_part);
+            gpu_select_kernel(
+                c,
+                if FP8_KV {
+                    KERNELS.qsa_attend_part_fp8
+                } else {
+                    KERNELS.qsa_attend_part
+                },
+            );
             gpu_bind_buffer(c, 0, &raw const WORK.q_bf, 0);
             gpu_bind_buffer(c, 1, &raw const WORK.positions, 0);
             bind_val(c, 2, &pt_addr);
@@ -6237,6 +6320,69 @@ mod tests {
                 expected,
                 "partition count changed for rows={rows}"
             );
+        }
+    }
+
+    /// Verifies BF16 and FP8 KV page geometry and exported `StateRegion` descriptors.
+    #[test]
+    fn fp8_kv_layout_and_state_regions_match_page_offsets() {
+        use crate::engine::state_file::STATE_REGIONS_MAX;
+        use params::{
+            Q4_IK_ROW_BYTES, Q4_KV_FP8_IK_BYTE_OFF, Q4_KV_FP8_PAGE_BYTES, Q4_KV_FP8_ROW_BYTES,
+            Q4_KV_FP8_SCALES_BYTE_OFF, Q4_KV_FP8_SCALES_ROW_BYTES, Q4_KV_FP8_V_BYTE_OFF,
+            Q4_KV_IK_BYTE_OFF, Q4_KV_PAGE_BYTES, Q4_KV_ROW_BYTES, Q4_KV_V_BYTE_OFF,
+        };
+        use state::{kv_layout, write_state_regions};
+
+        assert_eq!(Q4_KV_PAGE_BYTES, 540_672);
+        assert_eq!(Q4_KV_FP8_ROW_BYTES, 512);
+        assert_eq!(Q4_KV_FP8_V_BYTE_OFF, 131_072);
+        assert_eq!(Q4_KV_FP8_IK_BYTE_OFF, 262_144);
+        assert_eq!(Q4_KV_FP8_SCALES_BYTE_OFF, 278_528);
+        assert_eq!(Q4_KV_FP8_SCALES_ROW_BYTES, 8);
+        assert_eq!(Q4_KV_FP8_PAGE_BYTES, 280_576);
+        assert_eq!(Q4_KV_FP8_V_BYTE_OFF % 256, 0);
+        assert_eq!(Q4_KV_FP8_IK_BYTE_OFF % 16_384, 0);
+        assert_eq!(Q4_KV_FP8_SCALES_BYTE_OFF % 16_384, 0);
+
+        let bf16 = kv_layout(4096, false);
+        let fp8 = kv_layout(4096, true);
+        assert_eq!(bf16.page_bytes, Q4_KV_PAGE_BYTES);
+        assert_eq!(fp8.page_bytes, Q4_KV_FP8_PAGE_BYTES);
+
+        let mut regions = [StateRegion {
+            data: ptr::null_mut(),
+            unit: 0,
+            ratio: 0,
+            guard: 0,
+            lag: 0,
+            page_rows: 0,
+            page_offset: 0,
+        }; STATE_REGIONS_MAX];
+
+        // SAFETY: Null state queries descriptor templates only; `regions` fits `4 * 11` entries.
+        unsafe {
+            let n_bf =
+                write_state_regions(ptr::null_mut(), 0, 0, true, false, regions.as_mut_ptr());
+            assert_eq!(n_bf, (3 * (Q4_QSA_LAYERS + 1)) as c_int);
+            assert_eq!(regions[0].unit, Q4_KV_ROW_BYTES as u32);
+            assert_eq!(regions[0].page_offset, 0);
+            assert_eq!(regions[1].unit, Q4_KV_ROW_BYTES as u32);
+            assert_eq!(regions[1].page_offset, Q4_KV_V_BYTE_OFF);
+            assert_eq!(regions[2].unit, Q4_IK_ROW_BYTES as u32);
+            assert_eq!(regions[2].page_offset, Q4_KV_IK_BYTE_OFF);
+
+            let n_fp8 =
+                write_state_regions(ptr::null_mut(), 0, 0, true, true, regions.as_mut_ptr());
+            assert_eq!(n_fp8, (4 * (Q4_QSA_LAYERS + 1)) as c_int);
+            assert_eq!(regions[0].unit, Q4_KV_FP8_ROW_BYTES as u32);
+            assert_eq!(regions[0].page_offset, 0);
+            assert_eq!(regions[1].unit, Q4_KV_FP8_ROW_BYTES as u32);
+            assert_eq!(regions[1].page_offset, Q4_KV_FP8_V_BYTE_OFF);
+            assert_eq!(regions[2].unit, Q4_IK_ROW_BYTES as u32);
+            assert_eq!(regions[2].page_offset, Q4_KV_FP8_IK_BYTE_OFF);
+            assert_eq!(regions[3].unit, Q4_KV_FP8_SCALES_ROW_BYTES as u32);
+            assert_eq!(regions[3].page_offset, Q4_KV_FP8_SCALES_BYTE_OFF);
         }
     }
 }

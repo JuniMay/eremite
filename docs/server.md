@@ -73,7 +73,7 @@ Each entry of the list holds one model's settings:
 | `draft` | the most proposals of the model's draft head per pass: 0 to 5 for DeepSeek, 0 to 7 for Inkling-2-Mini, 0 to 8 for Qwen4-35B-A3B, 0 to 8 for Nemotron-3.5-Transcribe; each pass runs the count that has given the most tokens per second | 0 |
 | `lookup` | `off`, or the most context-copy proposals per pass, 1 to 15 | 15 |
 | `ced` | DeepSeek: `off`, or an approximate prefill that replays this many decoder tokens, 128 to 1048576, plus the rewind margin: 8, or the most draft or lookup proposals when more (15 with the default lookup) | `off` |
-| `fp8_kv` | Inkling-2-Mini: approximate state storing global, sliding-window and draft-head KV caches in FP8 E4M3 with per-head scales instead of BF16, in about 51% of BF16's KV bytes | `false` |
+| `fp8_kv` | Inkling-2-Mini and Qwen4-35B-A3B: approximate state storing KV caches in FP8 E4M3 with per-head FP16 scales instead of BF16 (about 51% of BF16 KV bytes on Inkling-2-Mini, 54.5% of BF16 KV GPU page bytes and 51.9% on disk on Qwen4-35B-A3B while keeping Qwen4 indexer keys in BF16) | `false` |
 | `memory` | GiB of the model's own memory: its weights, expert cache, workspace and states; 0: none of its own | 0 |
 | `max_cached_states` | the most states of the model kept in memory | 256 |
 | `snapshot_prefill` | the model's own `snapshot_prefill` (`true` or `false`); a text model's setting | the server-wide one |
@@ -123,9 +123,11 @@ Qwen4-35B-A3B checkpoints (`model_type` `qwen4_moe`) serve
 `POST /v1/chat/completions`, `POST /v1/responses`, and `GET /v1/codex/models`.
 Their entry takes `model`, `id`, `ctx` (up to 1,048,576), `draft` (0 to 8,
 using the checkpoint's built-in 1-layer MTP draft head), `lookup` (`off` or 1
-to 15), `memory`, `max_cached_states`, `snapshot_prefill`, `snapshot_interval`,
-`state_tag`, and `idle_unload`, and refuses DeepSeek-only, Inkling-2-Mini-only,
-and MiniMax-H3 settings. Its 10,240 routed FP8 experts across 40 layers live in
+to 15), `fp8_kv` (approximate FP8 E4M3 QSA and MTP KV caches, 288 KiB per
+256-token GPU page vs 528 KiB in BF16, keeping compressed indexer keys in
+BF16), `memory`, `max_cached_states`, `snapshot_prefill`, `snapshot_interval`,
+`state_tag`, and `idle_unload`, and refuses DeepSeek-only and MiniMax-H3
+settings. Its 10,240 routed FP8 experts across 40 layers live in
 the SSD-backed expert cache (about 30.6 GiB when preloaded into GPU memory),
 and its 128 per-layer embedding shards (about 19.1 GiB) preload when memory
 allows or stream on demand from SSD on smaller-memory Macs. Reasoning effort

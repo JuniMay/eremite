@@ -8,13 +8,14 @@ use core::ptr;
 use std::process::Command;
 
 use eremite_core::engine::runtime::{
-    EREMITE_ABI, EremiteConfig, EremiteDeepSeekConfig, EremiteProcess, EremiteSnapshot,
-    eremite_accept, eremite_decode_rows, eremite_drafts_per_pass, eremite_init, eremite_is_loaded,
-    eremite_load, eremite_media_close, eremite_media_encode, eremite_media_expand,
-    eremite_media_open, eremite_model_tokenizer, eremite_open, eremite_prefill,
-    eremite_propose_drafts, eremite_sampler_free, eremite_sampler_new, eremite_snapshot_free,
-    eremite_snapshot_restore, eremite_state_copy, eremite_state_free, eremite_state_new,
-    eremite_token_bytes, eremite_tokenize, eremite_unload, eremite_verify, eremite_vocab_size,
+    EREMITE_ABI, EremiteConfig, EremiteDeepSeekConfig, EremiteInkling2Config, EremiteProcess,
+    EremiteSnapshot, eremite_accept, eremite_decode_rows, eremite_drafts_per_pass, eremite_init,
+    eremite_is_loaded, eremite_load, eremite_media_close, eremite_media_encode,
+    eremite_media_expand, eremite_media_open, eremite_model_tokenizer, eremite_open,
+    eremite_prefill, eremite_propose_drafts, eremite_sampler_free, eremite_sampler_new,
+    eremite_snapshot_free, eremite_snapshot_restore, eremite_state_bytes, eremite_state_copy,
+    eremite_state_free, eremite_state_identity, eremite_state_new, eremite_token_bytes,
+    eremite_tokenize, eremite_unload, eremite_verify, eremite_vocab_size,
 };
 use eremite_core::engine::tokenizer::{
     MEDIA_MARK_BYTE, TokenizeMode, tokenizer_close, tokenizer_encode_bytes,
@@ -78,6 +79,8 @@ const SUITE_PROMPT: &str = "<|im_start|>user\nExplain in one concise sentence ho
 const IMAGE_PROMPT: &str = "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>What color is this solid image? Reply with one word.<|im_end|>\n<|im_start|>assistant\n<think></think>";
 /// Video prompt carrying one timestamped two-frame block placeholder.
 const VIDEO_PROMPT: &str = "<|im_start|>user\n<0.2 seconds><|vision_start|><|image_pad|><|vision_end|>Did the frame change from dark to bright?<|im_end|>\n<|im_start|>assistant\n<think></think>";
+/// Byte length of one SHA-256 saved-state identity digest.
+const STATE_IDENTITY_BYTES: usize = 32;
 /// Streaming parity CLI prompt matching `SUITE_PROMPT`'s plain-user text.
 const STREAMING_CLI_PROMPT: &str =
     "Explain in one concise sentence how a binary search tree stores keys.";
@@ -666,4 +669,272 @@ fn qwen4_streaming_matches_resident_greedy() {
         resident, streaming,
         "24 GiB SSD-streaming greedy output differs from 72 GiB resident output"
     );
+}
+
+/// Verifies FP8 E4M3 KV cache memory reduction, coherent greedy decode, MTP parity,
+/// and exact snapshot/fork parity against a live Qwen4-35B-A3B checkpoint.
+#[test]
+#[ignore = "requires local checkpoint"]
+fn qwen4_checkpoint_fp8_kv_suite() {
+    let Some(checkpoint) = require_env(MODEL_ENV) else {
+        return;
+    };
+    if run_isolated_if_parent("qwen4::qwen4_checkpoint_fp8_kv_suite") {
+        return;
+    }
+    let _guard = one_model();
+
+    run_on_engine_stack(move || {
+        let mut checks = Checker::new();
+        let c_dir = to_cstring(&checkpoint);
+
+        // SAFETY: Runs all `eremite_*` calls sequentially on this dedicated engine thread.
+        unsafe {
+            let proc_cfg = EremiteProcess {
+                abi: EREMITE_ABI,
+                memory_gb: RESIDENT_MEMORY_GB,
+                reserve_gb: RESERVE_GB,
+                ..EremiteProcess::default()
+            };
+            checks.check(eremite_init(&raw const proc_cfg) == 0, "engine initializes");
+
+            let cfg = EremiteConfig {
+                abi: EREMITE_ABI,
+                model: c_dir.as_ptr(),
+                ctx: SUITE_CONTEXT,
+                deepseek: EremiteDeepSeekConfig {
+                    draft: MTP_DRAFTS as c_int,
+                    ..EremiteDeepSeekConfig::default()
+                },
+                inkling2: EremiteInkling2Config { fp8_kv: 1 },
+                ..EremiteConfig::default()
+            };
+            let m = eremite_open(&raw const cfg);
+            checks.check(!m.is_null(), "Qwen4 FP8 KV model opens");
+            if m.is_null() {
+                checks.finish();
+                return;
+            }
+            let loaded = eremite_load(m) != 0 && eremite_is_loaded(m) != 0;
+            checks.check(loaded, "Qwen4 FP8 KV weights load into memory");
+            if !loaded {
+                checks.finish();
+                return;
+            }
+
+            // 1. State identity is populated and KV growth is ~54.5% of BF16 (288 KiB vs 528 KiB per page).
+            let mut id = [0u8; STATE_IDENTITY_BYTES];
+            eremite_state_identity(m, id.as_mut_ptr());
+            checks.check(
+                id.iter().any(|&b| b != 0),
+                "FP8 KV state identity is populated",
+            );
+            let bytes_0 = eremite_state_bytes(m, ptr::null(), 0);
+            let bytes_4k = eremite_state_bytes(m, ptr::null(), SUITE_CONTEXT);
+            let kv_delta = bytes_4k.saturating_sub(bytes_0);
+            // 16 pages x 11 layers x 288 KiB = 51,896,320 B (vs BF16's 95,158,272 B), plus page tables.
+            let bf16_4k_kv_bytes = 16 * 11 * 528 * 1024;
+            checks.check(
+                kv_delta > 0 && kv_delta * 100 <= bf16_4k_kv_bytes * 60,
+                &format!(
+                    "FP8 KV 4096-token delta ({kv_delta} B) stays under 60% of BF16 ({bf16_4k_kv_bytes} B)"
+                ),
+            );
+
+            let vocab = eremite_vocab_size(m) as usize;
+            let tk = eremite_model_tokenizer(m);
+            let mut prompt_ids = [0i32; MAX_TOKENS];
+            let n_prompt = eremite_tokenize(
+                tk,
+                SUITE_PROMPT.as_ptr().cast::<c_char>(),
+                SUITE_PROMPT.len(),
+                TokenizeMode::Added as c_int,
+                prompt_ids.as_mut_ptr(),
+                MAX_TOKENS as c_int,
+            );
+            checks.check(n_prompt > 8, "suite prompt tokenizes cleanly");
+
+            // 2. Plain greedy decode trajectory under FP8 KV.
+            let mut s_plain = eremite_state_new(m);
+            let lg0 = eremite_prefill(
+                m,
+                s_plain,
+                prompt_ids.as_ptr(),
+                n_prompt,
+                0,
+                0,
+                -1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            );
+            checks.check(!lg0.is_null(), "FP8 KV prefill returns logits");
+            let first_logits = core::slice::from_raw_parts(lg0, vocab).to_vec();
+            checks.check(
+                first_logits.iter().all(|v| v.is_finite()),
+                "FP8 KV prefill logits are all finite",
+            );
+            let mut plain_tokens = Vec::with_capacity(GEN_STEPS);
+            plain_tokens.push(argmax_token(&first_logits));
+            for step in 1..GEN_STEPS {
+                let prev = plain_tokens[step - 1];
+                let pos = n_prompt + (step as c_int) - 1;
+                let lg =
+                    eremite_decode_rows(m, &raw mut s_plain, &raw const prev, &raw const pos, 1);
+                checks.check(!lg.is_null(), "FP8 KV decode step succeeds");
+                plain_tokens.push(argmax_token(core::slice::from_raw_parts(lg, vocab)));
+            }
+            let plain_text = decode_runtime_tokens(tk, &plain_tokens);
+            checks.check(
+                contains_ci(&plain_text, "left") || contains_ci(&plain_text, "node"),
+                &format!("FP8 KV greedy completion is coherent: {plain_text:?}"),
+            );
+            eremite_state_free(m, s_plain);
+
+            // 3. Native MTP speculative loop matches plain FP8 KV greedy trajectory identically.
+            let s_mtp = eremite_state_new(m);
+            let lg_mtp0 = eremite_prefill(
+                m,
+                s_mtp,
+                prompt_ids.as_ptr(),
+                n_prompt,
+                0,
+                0,
+                -1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            );
+            let mut mtp_tokens = Vec::with_capacity(GEN_STEPS);
+            mtp_tokens.push(argmax_token(core::slice::from_raw_parts(lg_mtp0, vocab)));
+            let greedy = eremite_sampler_new(0.0, 1.0, 0, 1, 0);
+            let mut accepted_drafts_total = 0usize;
+            while mtp_tokens.len() < GEN_STEPS {
+                let cur_len = mtp_tokens.len();
+                let pos = n_prompt + (cur_len as c_int) - 1;
+                let last_tok = mtp_tokens[cur_len - 1];
+                let mut drafts = [0i32; MTP_DRAFTS];
+                let _probs = eremite_propose_drafts(
+                    m,
+                    s_mtp,
+                    last_tok,
+                    pos,
+                    drafts.as_mut_ptr(),
+                    MTP_DRAFTS as c_int,
+                    greedy,
+                );
+                let nd_u = MTP_DRAFTS;
+                let mut vtoks = [0i32; MTP_DRAFTS + 1];
+                vtoks[0] = last_tok;
+                vtoks[1..=nd_u].copy_from_slice(&drafts[..nd_u]);
+                let vlg = eremite_verify(m, s_mtp, vtoks.as_ptr(), (nd_u + 1) as c_int, pos);
+                let mut kept = 0usize;
+                let mut bonus = argmax_token(core::slice::from_raw_parts(vlg, vocab));
+                while kept < nd_u && bonus == drafts[kept] {
+                    kept += 1;
+                    bonus = argmax_token(core::slice::from_raw_parts(vlg.add(kept * vocab), vocab));
+                }
+                eremite_accept(m, s_mtp, vtoks.as_ptr(), (kept + 1) as c_int, pos);
+                accepted_drafts_total += kept;
+                for &tok in &drafts[..kept] {
+                    if mtp_tokens.len() < GEN_STEPS {
+                        mtp_tokens.push(tok);
+                    }
+                }
+                if mtp_tokens.len() < GEN_STEPS {
+                    mtp_tokens.push(bonus);
+                }
+            }
+            checks.check(
+                mtp_tokens == plain_tokens,
+                "FP8 KV native MTP speculative decoding matches plain greedy tokens identically",
+            );
+            checks.check(
+                accepted_drafts_total > 0,
+                &format!("FP8 KV native MTP accepted {accepted_drafts_total} draft tokens"),
+            );
+            eremite_sampler_free(greedy);
+            eremite_state_free(m, s_mtp);
+
+            // 4. Mid-prompt snapshot capture + state_copy + snapshot_restore exact parity under FP8 KV.
+            let cap_pos = n_prompt / 2;
+            let s_cap = eremite_state_new(m);
+            let mut snap: *mut EremiteSnapshot = ptr::null_mut();
+            let lg_cap = eremite_prefill(
+                m,
+                s_cap,
+                prompt_ids.as_ptr(),
+                n_prompt,
+                0,
+                0,
+                cap_pos,
+                &raw mut snap,
+                ptr::null_mut(),
+                ptr::null(),
+            );
+            checks.check(
+                !snap.is_null(),
+                "FP8 KV mid-prompt snapshot capture succeeds",
+            );
+            let cap_logits = core::slice::from_raw_parts(lg_cap, vocab).to_vec();
+            let s_fork = eremite_state_new(m);
+            eremite_state_copy(m, s_fork, s_cap, cap_pos);
+            eremite_snapshot_restore(m, s_fork, snap);
+            let lg_fork = eremite_prefill(
+                m,
+                s_fork,
+                prompt_ids.as_ptr(),
+                n_prompt,
+                cap_pos,
+                0,
+                -1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            );
+            let fork_diff = max_abs_diff(&cap_logits, core::slice::from_raw_parts(lg_fork, vocab));
+            checks.check(
+                fork_diff < EXACT_TOL,
+                &format!(
+                    "FP8 KV state_copy + snapshot_restore exact parity (max diff {fork_diff:.6})"
+                ),
+            );
+            let vpair = [plain_tokens[0], plain_tokens[1]];
+            let vpair_lg = eremite_verify(m, s_fork, vpair.as_ptr(), 2, n_prompt);
+            let mut s_ref = eremite_state_new(m);
+            eremite_state_copy(m, s_ref, s_cap, cap_pos);
+            eremite_snapshot_restore(m, s_ref, snap);
+            let _ = eremite_prefill(
+                m,
+                s_ref,
+                prompt_ids.as_ptr(),
+                n_prompt,
+                cap_pos,
+                0,
+                -1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            );
+            let p0 = plain_tokens[0];
+            let dec_lg =
+                eremite_decode_rows(m, &raw mut s_ref, &raw const p0, &raw const n_prompt, 1);
+            let ver_diff = max_abs_diff(
+                core::slice::from_raw_parts(vpair_lg, vocab),
+                core::slice::from_raw_parts(dec_lg, vocab),
+            );
+            checks.check(
+                ver_diff < VERIFY_TOL,
+                &format!("FP8 KV verify row 0 matches single-row decode (max diff {ver_diff:.6})"),
+            );
+            eremite_snapshot_free(m, snap);
+            eremite_state_free(m, s_ref);
+            eremite_state_free(m, s_fork);
+            eremite_state_free(m, s_cap);
+
+            eremite_unload(m);
+        }
+
+        checks.finish();
+    });
 }
