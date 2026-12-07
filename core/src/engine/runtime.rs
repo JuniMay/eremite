@@ -5137,28 +5137,26 @@ impl ModelHandle {
     /// Reads the routed experts and residency sources chosen for decode `row`.
     pub fn read_routes(&self, row: usize, count: usize) -> Option<(Vec<u16>, Vec<u8>)> {
         let m = self.0.as_ptr();
-        let mut c = ModelCounters::default();
         // SAFETY: `m` is live on the engine thread.
-        let read_fn = unsafe {
+        let (geometry, read_fn) = unsafe {
             if (*m).loaded.load(Ordering::Acquire) == 0 {
                 return None;
             }
             let ops = &*(*m).ops;
-            if let Some(counters_fn) = ops.read_counters {
-                counters_fn(&raw mut c);
-            }
-            ops.read_routes?
+            (ops.routed_geometry?, ops.read_routes?)
         };
-        let needed = usize::try_from(c.experts_per_row).ok()?;
-        if needed == 0 || count < needed {
+        let needed = geometry.slots_per_row().get();
+        if count < needed {
             return None;
         }
-        let row = c_int::try_from(row).ok()?;
         let mut experts = vec![0u16; count];
         let mut sources = vec![0u8; count];
-        // SAFETY: Both vectors hold at least `needed == experts_per_row` writable entries.
-        let read = unsafe { read_fn(row, experts.as_mut_ptr(), sources.as_mut_ptr()) };
-        (read != 0).then_some((experts, sources))
+        let route_row = crate::bytes::RouteRowMut::new(
+            geometry,
+            &mut experts[..needed],
+            &mut sources[..needed],
+        )?;
+        read_fn(row, route_row).then_some((experts, sources))
     }
 
     /// Returns how many speculative drafts this model proposes per pass.
@@ -5967,66 +5965,7 @@ mod tests {
     const fn empty_model_ops(family: *const c_char) -> ModelOps {
         ModelOps {
             family,
-            model_types: ptr::null(),
-            media_token: ptr::null(),
-            max_drafts: 0,
-            load: None,
-            dense_weight_slot: None,
-            is_loaded: None,
-            set_request_running: None,
-            read_counters: None,
-            expert_store_bytes: None,
-            read_last_plan: None,
-            vocab_size: None,
-            max_rows: None,
-            max_verify: None,
-            drafts_per_pass: None,
-            rewind_margin: None,
-            is_stop_token: None,
-            state_new: None,
-            state_free: None,
-            state_bytes: None,
-            state_copy_bytes: None,
-            state_copy: None,
-            snapshot_take: None,
-            snapshot_restore: None,
-            snapshot_free: None,
-            snapshot_bytes: None,
-            snapshot_logits: None,
-            state_version: 0,
-            write_state_regions: None,
-            write_snapshot_parts: None,
-            snapshot_new_empty: None,
-            prefill: None,
-            replay_rows: None,
-            replay_start: None,
-            decode_rows: None,
-            decide: None,
-            generate_image: None,
-            read_image_limits: None,
-            fit_image_size: None,
-            generate_video: None,
-            read_video_limits: None,
-            propose_drafts: None,
-            verify: None,
-            accept: None,
-            set_history: None,
-            run_idle_work: None,
-            print_report: None,
-            prepare_media: None,
-            encode_media: None,
-            set_prefill_media: None,
-            can_align_audio: None,
-            align_audio: None,
-            read_routes: None,
-            render_chat_turn: None,
-            run_bench: None,
-            pass_new: None,
-            pass_begin: None,
-            pass_end: None,
-            set_other_passes: None,
-            set_turn_budget: None,
-            pass_release: None,
+            ..ModelOps::empty()
         }
     }
 
@@ -7466,5 +7405,42 @@ mod tests {
             tokenizer_close(t_nested);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn model_handle_read_routes_enforces_routed_geometry_bounds() {
+        use crate::bytes::{
+            ActiveExpertsPerLayer, ExpertsPerLayer, RouteRowMut, RoutedGeometry, RoutedLayers,
+        };
+        const GEOM: RoutedGeometry = RoutedGeometry::new(
+            RoutedLayers::exact::<3>(),
+            ActiveExpertsPerLayer::exact::<2>(),
+            ExpertsPerLayer::exact::<16>(),
+        );
+        fn mock_routes(row: usize, mut out: RouteRowMut<'_>) -> bool {
+            if row != 0 {
+                return false;
+            }
+            out.copy_layers(&[[1, 2], [3, 4], [5, 6]], &[[0, 1], [2, 3], [0, 1]])
+        }
+        static ROUTE_OPS: ModelOps = ModelOps {
+            family: c"MockRoutes".as_ptr(),
+            read_routes: Some(mock_routes),
+            routed_geometry: Some(GEOM),
+            ..ModelOps::empty()
+        };
+        // SAFETY: Zeroed `EremiteModel` with populated `ops` and `loaded` is valid for `read_routes`.
+        let mut raw: Box<EremiteModel> = unsafe { Box::new(core::mem::zeroed()) };
+        raw.ops = &raw const ROUTE_OPS;
+        raw.loaded.store(1, Ordering::Release);
+        let handle = ModelHandle(NonNull::from(&mut *raw));
+        // Undersized request (`topk = 2` instead of `3 * 2 = 6`) must return `None`.
+        assert!(handle.read_routes(0, 2).is_none());
+        // Exact slot count succeeds and returns bounded copies.
+        let (experts, sources) = handle.read_routes(0, 6).expect("exact route count");
+        assert_eq!(experts, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(sources, vec![0, 1, 2, 3, 0, 1]);
+        // Missing row returns `None`.
+        assert!(handle.read_routes(1, 6).is_none());
     }
 }

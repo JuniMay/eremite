@@ -6,13 +6,14 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::base::{die_msg, xmalloc};
+use crate::bytes::RoutedGeometry;
 use crate::engine::weights::weight_group_set_stop_on_quit;
 use crate::gpu::Gpu;
 use crate::memory::{
     Memory, MemoryAccount, MemoryAdmission, MemoryKind, MemorySlot, memory_account_init,
     memory_pin, memory_set_minimum, memory_slot_init,
 };
-use crate::traits::ModelFamily;
+use crate::traits::{ModelFamily, MoeModel};
 
 /// Canonical `#[repr(C)]` model options, counters, media requests, and `ModelOps`.
 pub mod abi;
@@ -42,12 +43,14 @@ struct RegisteredFamily {
     model_types: &'static [&'static str],
     /// Maximum draft proposals per pass declared by [`ModelFamily::MAX_DRAFTS`].
     max_drafts: c_int,
+    /// Static MoE routing geometry declared by [`MoeModel::ROUTED_GEOMETRY`], or `None` for dense models.
+    routed_geometry: Option<RoutedGeometry>,
     /// Static runtime operations table for this family.
     ops: &'static ModelOps,
 }
 
-/// Registers a family operations table, requiring `M` to implement [`ModelFamily`].
-const fn register_family<M: ModelFamily>(ops: &'static ModelOps) -> RegisteredFamily {
+/// Validates family metadata shared by dense and MoE registrations in `const` evaluation.
+const fn validate_family_metadata<M: ModelFamily>() {
     assert!(
         !M::FAMILY.is_empty(),
         "ModelFamily::FAMILY must be non-empty"
@@ -64,10 +67,48 @@ const fn register_family<M: ModelFamily>(ops: &'static ModelOps) -> RegisteredFa
         );
         i += 1;
     }
+}
+
+/// Registers a non-MoE family operations table, requiring `M` to implement [`ModelFamily`].
+const fn register_family<M: ModelFamily>(ops: &'static ModelOps) -> RegisteredFamily {
+    validate_family_metadata::<M>();
+    assert!(
+        ops.routed_geometry.is_none(),
+        "non-MoE family ModelOps must not set routed_geometry"
+    );
+    assert!(
+        ops.read_routes.is_none(),
+        "non-MoE family ModelOps must not set read_routes"
+    );
     RegisteredFamily {
         family: M::FAMILY,
         model_types: M::MODEL_TYPES,
         max_drafts: M::MAX_DRAFTS.get() as c_int,
+        routed_geometry: None,
+        ops,
+    }
+}
+
+/// Registers an MoE family operations table, checking [`MoeModel::ROUTED_GEOMETRY`]
+/// and `read_routes` presence at compile time.
+const fn register_moe_family<M: MoeModel>(ops: &'static ModelOps) -> RegisteredFamily {
+    validate_family_metadata::<M>();
+    match ops.routed_geometry {
+        Some(geom) => assert!(
+            geom.equals(M::ROUTED_GEOMETRY),
+            "MoE family ModelOps::routed_geometry must match MoeModel::ROUTED_GEOMETRY"
+        ),
+        None => panic!("MoE family ModelOps must set routed_geometry"),
+    }
+    assert!(
+        ops.read_routes.is_some(),
+        "MoE family ModelOps must provide read_routes"
+    );
+    RegisteredFamily {
+        family: M::FAMILY,
+        model_types: M::MODEL_TYPES,
+        max_drafts: M::MAX_DRAFTS.get() as c_int,
+        routed_geometry: Some(M::ROUTED_GEOMETRY),
         ops,
     }
 }
@@ -89,8 +130,8 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// All registered model families compiled into this engine.
 static REGISTERED_FAMILIES: [RegisteredFamily; REGISTERED_FAMILY_COUNT] = [
-    register_family::<deepseek::DeepSeekModel>(&deepseek::deepseek_ops),
-    register_family::<inkling2::Inkling2Model>(&inkling2::inkling2_ops),
+    register_moe_family::<deepseek::DeepSeekModel>(&deepseek::deepseek_ops),
+    register_moe_family::<inkling2::Inkling2Model>(&inkling2::inkling2_ops),
     register_family::<lfm3::Lfm3Model>(&lfm3::lfm3_ops),
     register_family::<minimax_h3::traits_impl::MinimaxH3ImageModel>(
         &minimax_h3::image_model::minimax_h3_image_ops,
@@ -98,8 +139,8 @@ static REGISTERED_FAMILIES: [RegisteredFamily; REGISTERED_FAMILY_COUNT] = [
     register_family::<minimax_h3::traits_impl::MinimaxH3VideoModel>(
         &minimax_h3::video_model::minimax_h3_video_ops,
     ),
-    register_family::<nemotron::NemotronModel>(&nemotron::nemotron_ops),
-    register_family::<qwen4::Qwen4Model>(&qwen4::qwen4_ops),
+    register_moe_family::<nemotron::NemotronModel>(&nemotron::nemotron_ops),
+    register_moe_family::<qwen4::Qwen4Model>(&qwen4::qwen4_ops),
 ];
 
 const _: () = {
@@ -144,7 +185,7 @@ fn registered_families() -> &'static [RegisteredFamily; REGISTERED_FAMILY_COUNT]
 ///
 /// # Safety
 /// `dir` must point to a valid NUL-terminated directory path string.
-pub unsafe extern "C" fn model_find_family(dir: *const c_char) -> *const ModelOps {
+pub unsafe fn model_find_family(dir: *const c_char) -> *const ModelOps {
     // SAFETY: Caller passes a valid NUL-terminated path.
     let dir_str = unsafe { CStr::from_ptr(dir) }.to_string_lossy();
     let config_path = PathBuf::from(dir_str.as_ref()).join("config.json");
@@ -167,7 +208,10 @@ pub unsafe extern "C" fn model_find_family(dir: *const c_char) -> *const ModelOp
         if entry.model_types.contains(&model_type) {
             // SAFETY: `entry.ops.family` is a static NUL-terminated family label.
             let ops_family = unsafe { CStr::from_ptr(entry.ops.family) }.to_bytes();
-            if ops_family != entry.family.as_bytes() || entry.ops.max_drafts != entry.max_drafts {
+            if ops_family != entry.family.as_bytes()
+                || entry.ops.max_drafts != entry.max_drafts
+                || entry.ops.routed_geometry != entry.routed_geometry
+            {
                 die_msg(&format!(
                     "{}: ModelOps metadata disagrees with ModelFamily",
                     entry.family
@@ -186,7 +230,7 @@ pub unsafe extern "C" fn model_find_family(dir: *const c_char) -> *const ModelOp
 ///
 /// # Safety
 /// `memory`, `gpu`, and `dir` must remain valid for the lifetime of the returned [`Model`].
-pub unsafe extern "C" fn model_create(
+pub unsafe fn model_create(
     memory: *mut Memory,
     gpu: *mut Gpu,
     dir: *const c_char,
@@ -224,7 +268,7 @@ pub unsafe extern "C" fn model_create(
 ///
 /// # Safety
 /// `model` and `options` must point to live initialized structs.
-pub unsafe extern "C" fn model_load(model: *mut Model, options: *const Options) -> c_int {
+pub unsafe fn model_load(model: *mut Model, options: *const Options) -> c_int {
     // SAFETY: Caller supplies valid `model` and `options`.
     unsafe {
         weight_group_set_stop_on_quit(1);
@@ -241,7 +285,7 @@ pub unsafe extern "C" fn model_load(model: *mut Model, options: *const Options) 
 ///
 /// # Safety
 /// `model` must point to a live [`Model`].
-pub unsafe extern "C" fn model_set_request_running(model: *mut Model, active: c_int) {
+pub unsafe fn model_set_request_running(model: *mut Model, active: c_int) {
     // SAFETY: Caller supplies a valid `model`.
     unsafe {
         let ops = &*(*model).ops;
@@ -264,7 +308,7 @@ pub unsafe extern "C" fn model_set_request_running(model: *mut Model, active: c_
 ///
 /// # Safety
 /// `memory`, `gpu`, `dir`, and `options` must point to valid live inputs.
-pub unsafe extern "C" fn model_open(
+pub unsafe fn model_open(
     memory: *mut Memory,
     gpu: *mut Gpu,
     dir: *const c_char,
@@ -284,6 +328,7 @@ pub unsafe extern "C" fn model_open(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bytes::RouteRowMut;
     use crate::memory::{memory_free, memory_new};
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -407,6 +452,55 @@ mod tests {
                     cursor = cursor.add(1);
                 }
                 assert_eq!(ops_types.as_slice(), entry.model_types);
+            }
+        }
+    }
+
+    #[test]
+    fn registered_moe_families_report_consistent_routed_slots() {
+        for entry in registered_families() {
+            let mut c = abi::ModelCounters::default();
+            if let Some(read_counters) = entry.ops.read_counters {
+                // SAFETY: Every registered family's `read_counters` is safe before load.
+                unsafe { read_counters(&raw mut c) };
+            }
+            if let Some(geom) = entry.routed_geometry {
+                assert_eq!(entry.ops.routed_geometry, Some(geom));
+                let read_routes = entry
+                    .ops
+                    .read_routes
+                    .expect("MoE family must expose read_routes");
+                assert_eq!(
+                    c.routed_layers,
+                    geom.routed_layers().get() as c_int,
+                    "{}: routed_layers mismatch",
+                    entry.family
+                );
+                assert_eq!(
+                    c.experts_per_layer,
+                    geom.experts_per_layer().get() as c_int,
+                    "{}: experts_per_layer mismatch",
+                    entry.family
+                );
+                assert_eq!(
+                    c.experts_per_row,
+                    geom.slots_per_row().get() as c_int,
+                    "{}: experts_per_row mismatch",
+                    entry.family
+                );
+                let mut ids = vec![0u16; geom.slots_per_row().get()];
+                let mut sources = vec![0u8; geom.slots_per_row().get()];
+                let row = RouteRowMut::new(geom, &mut ids, &mut sources).expect("exact slices");
+                assert!(
+                    !read_routes(0, row),
+                    "{}: read_routes must return false before any decode step",
+                    entry.family
+                );
+            } else {
+                assert!(entry.ops.routed_geometry.is_none());
+                assert!(entry.ops.read_routes.is_none());
+                assert_eq!(c.routed_layers, 0);
+                assert_eq!(c.experts_per_row, 0);
             }
         }
     }

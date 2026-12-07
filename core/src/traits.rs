@@ -60,7 +60,7 @@ use std::path::Path;
 
 use crate::bytes::{
     AlignedIoBytes, DraftCount, LayerCount, LogicalBytes, MaxDrafts, ModelBytes, PassRows,
-    StateBytes, TokenId, TokenPos, VocabSize,
+    RouteRowMut, RoutedGeometry, StateBytes, TokenId, TokenPos, VocabSize,
 };
 
 /// Admission policy controlling what idle memory may be evicted to fit a claim.
@@ -851,6 +851,8 @@ pub trait ModelFamily: Sized {
 pub trait MoeModel: ModelFamily {
     /// Concrete expert-store backend.
     type Store: ExpertStoreBackend;
+    /// Static MoE routing geometry (`routed_layers`, `topk`, and `experts_per_layer`).
+    const ROUTED_GEOMETRY: RoutedGeometry;
 
     /// Returns the typestate expert-store cell (shared).
     fn expert_store(&self) -> &ExpertStoreCell<Self::Store>;
@@ -860,6 +862,10 @@ pub trait MoeModel: ModelFamily {
 
     /// Total layers managed by the expert store (scored layers plus stages).
     fn total_expert_layers(&self) -> LayerCount;
+
+    /// Copies the routed expert IDs and source codes chosen for decode `row`
+    /// into bounded slices matching [`Self::ROUTED_GEOMETRY`].
+    fn read_routes(&self, row: usize, out: RouteRowMut<'_>) -> bool;
 
     /// Hook executed once right before the expert store starts (e.g. allocating
     /// per-layer GPU expert address tables).
@@ -1631,6 +1637,11 @@ mod tests {
 
     impl MoeModel for MockMoe {
         type Store = MockStore;
+        const ROUTED_GEOMETRY: RoutedGeometry = RoutedGeometry::new(
+            crate::bytes::RoutedLayers::exact::<4>(),
+            crate::bytes::ActiveExpertsPerLayer::exact::<2>(),
+            crate::bytes::ExpertsPerLayer::exact::<8>(),
+        );
         fn expert_store(&self) -> &ExpertStoreCell<MockStore> {
             &self.store
         }
@@ -1639,6 +1650,9 @@ mod tests {
         }
         fn total_expert_layers(&self) -> LayerCount {
             LayerCount::new(4)
+        }
+        fn read_routes(&self, _row: usize, _out: RouteRowMut<'_>) -> bool {
+            false
         }
         fn before_store_start(&mut self) {
             self.trace.borrow_mut().events.push("before_start".into());

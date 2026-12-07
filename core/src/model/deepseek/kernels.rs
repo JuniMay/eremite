@@ -3166,40 +3166,28 @@ unsafe fn read_ahead_rows(m: c_int, l: c_int, pr: *const c_int, ahead: c_int, in
     }
 }
 
-/// Copies the latest decoded step's routed expert IDs and origin codes for `row`.
+/// Copies the latest decoded step's routed expert IDs and origin codes for `row` into `out`.
 ///
-/// Returns `1` when `row` completed every backbone layer in the latest step, or `0` otherwise.
-///
-/// # Safety
-/// When returning `1`, `id` must point to `LAYERS * TOPK` writable `u16` entries and `from`
-/// must point to `LAYERS * TOPK` writable `u8` entries.
-pub unsafe extern "C" fn deepseek_read_routes(row: c_int, id: *mut u16, from: *mut u8) -> c_int {
-    // SAFETY: Reads static routing telemetry arrays using raw pointers without forming references.
+/// Returns `true` when `row` completed every backbone layer in the latest step, or `false` otherwise.
+pub fn deepseek_read_routes(row: usize, mut out: crate::bytes::RouteRowMut<'_>) -> bool {
+    // SAFETY: Reads static routing telemetry arrays on the engine thread after bounds validation.
     unsafe {
-        if !(0..FEW).contains(&row) || route_steps == 0 {
-            return 0;
+        if row >= FEW as usize || route_steps == 0 {
+            return false;
         }
-        let step_row = (&raw const route_step)
+        let step_row = &*(&raw const route_step)
             .cast::<[u64; LAYERS as usize]>()
-            .add(row as usize)
-            .cast::<u64>();
-        for l in 0..LAYERS as usize {
-            if *step_row.add(l) != route_steps {
-                return 0;
-            }
+            .add(row);
+        if step_row.iter().any(|&step| step != route_steps) {
+            return false;
         }
-        let total = (LAYERS * TOPK) as usize;
-        let src_id = (&raw const route_id)
+        let ids = &*(&raw const route_id)
             .cast::<[[u16; TOPK as usize]; LAYERS as usize]>()
-            .add(row as usize)
-            .cast::<u16>();
-        let src_from = (&raw const route_from)
+            .add(row);
+        let from = &*(&raw const route_from)
             .cast::<[[u8; TOPK as usize]; LAYERS as usize]>()
-            .add(row as usize)
-            .cast::<u8>();
-        ptr::copy_nonoverlapping(src_id, id, total);
-        ptr::copy_nonoverlapping(src_from, from, total);
-        1
+            .add(row);
+        out.copy_layers(ids, from)
     }
 }
 

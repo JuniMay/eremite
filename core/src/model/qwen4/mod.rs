@@ -1002,12 +1002,24 @@ static mut LAST_PLAN: ModelPlan = ModelPlan {
     prune_applied: 0,
     prefix_tokens: 0,
 };
+/// Static MoE routing geometry for Qwen4-35B-A3B (`40` routed layers, `top-8`, `256` experts).
+pub(super) const Q4_ROUTED_GEOMETRY: crate::bytes::RoutedGeometry =
+    crate::bytes::RoutedGeometry::new(
+        crate::bytes::RoutedLayers::exact::<Q4_LAYERS>(),
+        crate::bytes::ActiveExpertsPerLayer::exact::<Q4_TOPK>(),
+        crate::bytes::ExpertsPerLayer::exact::<Q4_EXPERTS>(),
+    );
 /// Last recorded routed expert IDs per decode batch row `[8][40 * 8]`.
 static mut LAST_ROUTE_IDS: [[u16; Q4_LAYERS * Q4_TOPK]; Q4_MAX_BATCH_ROWS] =
     [[0; Q4_LAYERS * Q4_TOPK]; Q4_MAX_BATCH_ROWS];
 /// Last recorded route source codes per decode batch row `[8][40 * 8]`.
 static mut LAST_ROUTE_SRCS: [[u8; Q4_LAYERS * Q4_TOPK]; Q4_MAX_BATCH_ROWS] =
     [[ROUTE_SRC_MEMORY; Q4_LAYERS * Q4_TOPK]; Q4_MAX_BATCH_ROWS];
+/// Per-layer decode step numbers matching [`LAST_ROUTE_STEPS`] when that layer's route was recorded.
+static mut LAST_ROUTE_STEP: [[u64; Q4_LAYERS]; Q4_MAX_BATCH_ROWS] =
+    [[0; Q4_LAYERS]; Q4_MAX_BATCH_ROWS];
+/// Monotonic counter incremented on every batched decode pass that records expert routes.
+static mut LAST_ROUTE_STEPS: u64 = 0;
 /// Number of peer cooperative passes currently sharing the GPU.
 static mut OTHER_PASSES: c_int = 0;
 /// Cached minimum bytes required to run a full pass.
@@ -2043,7 +2055,8 @@ pub(super) fn estimate_work_bytes_pub(rows: usize) -> u64 {
     sum += round_gpu(dec_r * Q4_MAX_ATTN_PARTS * Q4_ATTN_QH * Q4_ATTN_HD * f); // attn_part_o
     sum += round_gpu(dec_r * Q4_MAX_ATTN_PARTS * Q4_ATTN_QH * 2 * f); // attn_part_ml
     sum += round_gpu(r * Q4_EXPERTS * f); // route_logits
-    sum += round_gpu(pairs * size_of::<u32>()); // route_ids
+    let route_id_count = pairs.max(Q4_LAYERS * Q4_MAX_VERIFY * Q4_TOPK);
+    sum += round_gpu(route_id_count * size_of::<u32>()); // route_ids
     sum += round_gpu(pairs * f); // route_wts
     sum += round_gpu(r * Q4_SHARED_INTER * f) * 2; // sh_g, sh_u
     sum += round_gpu(r * f); // sh_gate
@@ -2312,7 +2325,8 @@ unsafe fn ensure_work(rows: usize, logits_rows: usize) -> bool {
         );
         WORK.attn_part_ml = try_alloc_work(dec_r * Q4_MAX_ATTN_PARTS * Q4_ATTN_QH * 2 * f, &mut ok);
         WORK.route_logits = try_alloc_work(cap * Q4_EXPERTS * f, &mut ok);
-        WORK.route_ids = try_alloc_work(pairs * size_of::<u32>(), &mut ok);
+        let route_id_count = pairs.max(Q4_LAYERS * Q4_MAX_VERIFY * Q4_TOPK);
+        WORK.route_ids = try_alloc_work(route_id_count * size_of::<u32>(), &mut ok);
         WORK.route_wts = try_alloc_work(pairs * f, &mut ok);
         WORK.sh_g = try_alloc_work(cap * Q4_SHARED_INTER * f, &mut ok);
         WORK.sh_u = try_alloc_work(cap * Q4_SHARED_INTER * f, &mut ok);
@@ -3256,6 +3270,13 @@ unsafe fn run_forward(
 
         let mut ptr_scratch = [0u64; Q4_MAX_BATCH_ROWS];
         let mut ptr_scratch2 = [0u64; Q4_MAX_BATCH_ROWS];
+        let record_routes = is_decode_stat && is_batch && m <= Q4_MAX_BATCH_ROWS;
+        if record_routes {
+            LAST_ROUTE_STEPS = LAST_ROUTE_STEPS.wrapping_add(1);
+            if LAST_ROUTE_STEPS == 0 {
+                LAST_ROUTE_STEPS = 1;
+            }
+        }
 
         for l in 0..Q4_LAYERS {
             if !is_decode_stat {
@@ -3934,11 +3955,16 @@ unsafe fn run_forward(
             });
 
             let sw_count = (m * Q4_SHARED_INTER) as u32;
+            let route_ids_off = if fast_all_resident && record_routes {
+                l * m * Q4_TOPK * size_of::<u32>()
+            } else {
+                0
+            };
             e.parallel(|scope| {
                 let c = scope.encoder_mut().raw_mut();
                 gpu_select_kernel(c, KERNELS.route_topk);
                 gpu_bind_buffer(c, 0, &raw const WORK.route_logits, 0);
-                gpu_bind_buffer(c, 1, &raw const WORK.route_ids, 0);
+                gpu_bind_buffer(c, 1, &raw const WORK.route_ids, route_ids_off);
                 gpu_bind_buffer(c, 2, &raw const WORK.route_wts, 0);
                 bind_val(c, 3, &rp);
                 gpu_run_kernel(c, m as u32, 1, 1, Q4_EXPERTS as u32, 1, 1);
@@ -3975,7 +4001,7 @@ unsafe fn run_forward(
                     gpu_select_kernel(c, KERNELS.moe_fp8_up_swiglu_mv);
                     gpu_bind_buffer(c, 0, &raw const LAYER_ADDR_BUFS[l], 0);
                     gpu_bind_buffer(c, 1, &raw const WORK.mixed, 0);
-                    gpu_bind_buffer(c, 2, &raw const WORK.route_ids, 0);
+                    gpu_bind_buffer(c, 2, &raw const WORK.route_ids, route_ids_off);
                     gpu_bind_buffer(c, 3, &raw const WORK.moe_inter, 0);
                     bind_val(c, 4, &mvp);
                     gpu_run_kernel(
@@ -3992,7 +4018,7 @@ unsafe fn run_forward(
                 gpu_select_kernel(c, KERNELS.moe_fp8_down_reduce_mv);
                 gpu_bind_buffer(c, 0, &raw const LAYER_ADDR_BUFS[l], 0);
                 gpu_bind_buffer(c, 1, &raw const WORK.moe_inter, 0);
-                gpu_bind_buffer(c, 2, &raw const WORK.route_ids, 0);
+                gpu_bind_buffer(c, 2, &raw const WORK.route_ids, route_ids_off);
                 gpu_bind_buffer(c, 3, &raw const WORK.route_wts, 0);
                 gpu_bind_buffer(c, 4, &raw const WORK.sh_out, 0);
                 gpu_bind_buffer(c, 5, &raw const WORK.sh_gate, 0);
@@ -4038,10 +4064,20 @@ unsafe fn run_forward(
 
                 let resident_now = can_run_all_resident();
                 let addr_buf: *const Buf = if resident_now {
+                    if record_routes {
+                        for r in 0..m {
+                            for k in 0..Q4_TOPK {
+                                let eid = rids[r * Q4_TOPK + k] as u16;
+                                LAST_ROUTE_IDS[r][l * Q4_TOPK + k] = eid;
+                                LAST_ROUTE_SRCS[r][l * Q4_TOPK + k] = ROUTE_SRC_MEMORY;
+                            }
+                            LAST_ROUTE_STEP[r][l] = LAST_ROUTE_STEPS;
+                        }
+                    }
                     &raw const LAYER_ADDR_BUFS[l]
                 } else {
-                    if is_decode_stat && is_batch {
-                        for r in 0..m.min(Q4_MAX_BATCH_ROWS) {
+                    if record_routes {
+                        for r in 0..m {
                             for k in 0..Q4_TOPK {
                                 let eid = rids[r * Q4_TOPK + k] as c_int;
                                 let place = expert_store_locate(store, l as c_int, eid);
@@ -4053,6 +4089,7 @@ unsafe fn run_forward(
                                     ExpertPlace::OnSsd => ROUTE_SRC_SSD,
                                 };
                             }
+                            LAST_ROUTE_STEP[r][l] = LAST_ROUTE_STEPS;
                         }
                     }
 
@@ -4352,6 +4389,23 @@ unsafe fn run_forward(
         }
         gpu_wait_until_finished(GPU, end_seq);
         LAST_COMMITTED = 0;
+        if fast_all_resident && record_routes {
+            let all_rids = core::slice::from_raw_parts(
+                WORK.route_ids.ptr.cast::<u32>(),
+                Q4_LAYERS * m * Q4_TOPK,
+            );
+            for l in 0..Q4_LAYERS {
+                let layer_base = l * m * Q4_TOPK;
+                for r in 0..m {
+                    for k in 0..Q4_TOPK {
+                        LAST_ROUTE_IDS[r][l * Q4_TOPK + k] =
+                            all_rids[layer_base + r * Q4_TOPK + k] as u16;
+                        LAST_ROUTE_SRCS[r][l * Q4_TOPK + k] = ROUTE_SRC_MEMORY;
+                    }
+                    LAST_ROUTE_STEP[r][l] = LAST_ROUTE_STEPS;
+                }
+            }
+        }
         if let Some(ref mut sv) = staged_vis {
             sv.free();
         }
@@ -4502,9 +4556,6 @@ unsafe extern "C" fn q4_read_counters(out: *mut ModelCounters) {
             prefill_layer: PREFILL_LAYER_NOW,
             prefill_rows_now: PREFILL_ROWS_NOW,
             layers: Q4_LAYERS as c_int,
-            experts_per_row: Q4_TOPK as c_int,
-            routed_layers: Q4_LAYERS as c_int,
-            experts_per_layer: Q4_EXPERTS as c_int,
             dense_bytes: if TEXT_WEIGHTS_RAW.is_null() {
                 0
             } else {
@@ -4516,6 +4567,7 @@ unsafe extern "C" fn q4_read_counters(out: *mut ModelCounters) {
             experts: TOTAL_BACKBONE_EXPERTS as c_int,
             ..ModelCounters::default()
         };
+        c.set_routed_geometry(Q4_ROUTED_GEOMETRY);
         if !EXPERT_STORE_RAW.is_null() {
             c.cache = *expert_store_counts(EXPERT_STORE_RAW);
             c.cache_bytes = expert_store_bytes(EXPERT_STORE_RAW);
@@ -6037,19 +6089,30 @@ unsafe extern "C" fn q4_run_idle_work() -> c_int {
     }
 }
 
-/// Copies routed expert IDs and source codes recorded for decode `row`.
-unsafe extern "C" fn q4_read_routes(row: c_int, ids: *mut u16, sources: *mut u8) -> c_int {
-    let r = row as usize;
-    if r >= Q4_MAX_BATCH_ROWS || ids.is_null() || sources.is_null() {
-        return 0;
-    }
-    let count = Q4_LAYERS * Q4_TOPK;
-    // SAFETY: Caller supplies writable `ids[..count]` and `sources[..count]`.
+/// Copies routed expert IDs and source codes recorded for decode `row` into `out`.
+///
+/// Returns `true` only when every routed layer completed for `row` on the latest decode step.
+pub(super) fn q4_read_routes(row: usize, mut out: crate::bytes::RouteRowMut<'_>) -> bool {
+    // SAFETY: Engine thread reads static route telemetry after checking row bounds and step completion.
     unsafe {
-        ptr::copy_nonoverlapping(LAST_ROUTE_IDS[r].as_ptr(), ids, count);
-        ptr::copy_nonoverlapping(LAST_ROUTE_SRCS[r].as_ptr(), sources, count);
+        let steps = LAST_ROUTE_STEPS;
+        if row >= Q4_MAX_BATCH_ROWS || steps == 0 {
+            return false;
+        }
+        let step_row = &*(&raw const LAST_ROUTE_STEP)
+            .cast::<[u64; Q4_LAYERS]>()
+            .add(row);
+        if step_row.iter().any(|&s| s != steps) {
+            return false;
+        }
+        let ids = &*(&raw const LAST_ROUTE_IDS)
+            .cast::<[u16; Q4_LAYERS * Q4_TOPK]>()
+            .add(row);
+        let srcs = &*(&raw const LAST_ROUTE_SRCS)
+            .cast::<[u8; Q4_LAYERS * Q4_TOPK]>()
+            .add(row);
+        out.copy_from(ids, srcs)
     }
-    count as c_int
 }
 
 /// Renders one CLI chat user turn following Qwen4's `<|im_start|>` / `<think>` format.
@@ -6262,6 +6325,7 @@ pub static qwen4_ops: ModelOps = ModelOps {
     encode_media: Some(qwen4_encode_media),
     set_prefill_media: Some(q4_set_prefill_media),
     read_routes: Some(q4_read_routes),
+    routed_geometry: Some(Q4_ROUTED_GEOMETRY),
     render_chat_turn: Some(q4_render_chat_turn),
     pass_new: Some(q4_pass_new),
     pass_begin: Some(q4_pass_begin),
@@ -6306,6 +6370,73 @@ mod tests {
         unsafe {
             assert_eq!((qwen4_ops.rewind_margin.unwrap())(), 0);
             assert_eq!((qwen4_ops.replay_rows.unwrap())(1), -1);
+        }
+    }
+
+    /// Verifies Qwen4 reports total routed slots per row (`Q4_LAYERS * Q4_TOPK`),
+    /// refuses `read_routes` before any decode step completes or with missing layers,
+    /// and copies all 320 entries safely once a decode step completes.
+    #[test]
+    fn q4_counters_and_read_routes_require_full_routed_slots_and_completed_step() {
+        use crate::bytes::RouteRowMut;
+
+        let mut c = ModelCounters::default();
+        // SAFETY: `q4_read_counters` is safe before model load.
+        unsafe {
+            (qwen4_ops.read_counters.unwrap())(&raw mut c);
+        }
+        assert_eq!(c.layers, Q4_LAYERS as c_int);
+        assert_eq!(c.routed_layers, Q4_LAYERS as c_int);
+        assert_eq!(c.experts_per_layer, Q4_EXPERTS as c_int);
+        assert_eq!(c.experts_per_row, (Q4_LAYERS * Q4_TOPK) as c_int);
+        assert_eq!(qwen4_ops.routed_geometry, Some(Q4_ROUTED_GEOMETRY));
+
+        let read_routes = qwen4_ops.read_routes.unwrap();
+        let slots = Q4_ROUTED_GEOMETRY.slots_per_row().get();
+        let mut ids = vec![0u16; slots];
+        let mut sources = vec![0u8; slots];
+        let row = RouteRowMut::new(Q4_ROUTED_GEOMETRY, &mut ids, &mut sources).expect("exact");
+        assert!(
+            !read_routes(0, row),
+            "read_routes must return false before any decode step completes"
+        );
+
+        // SAFETY: Test-exclusive mutation of static route buffers, restored before returning.
+        unsafe {
+            let prev_steps = LAST_ROUTE_STEPS;
+            let prev_step_row = LAST_ROUTE_STEP[0];
+            let prev_ids = LAST_ROUTE_IDS[0];
+            let prev_srcs = LAST_ROUTE_SRCS[0];
+
+            LAST_ROUTE_STEPS = 42;
+            for l in 0..Q4_LAYERS {
+                for k in 0..Q4_TOPK {
+                    LAST_ROUTE_IDS[0][l * Q4_TOPK + k] = (l * Q4_TOPK + k) as u16;
+                    LAST_ROUTE_SRCS[0][l * Q4_TOPK + k] = ROUTE_SRC_MEMORY;
+                }
+                LAST_ROUTE_STEP[0][l] = 42;
+            }
+            // Incomplete step (one layer behind) must return false.
+            LAST_ROUTE_STEP[0][Q4_LAYERS - 1] = 41;
+            let row = RouteRowMut::new(Q4_ROUTED_GEOMETRY, &mut ids, &mut sources).expect("exact");
+            assert!(!read_routes(0, row));
+
+            // Completed step must return true and populate all 320 slots.
+            LAST_ROUTE_STEP[0][Q4_LAYERS - 1] = 42;
+            let row = RouteRowMut::new(Q4_ROUTED_GEOMETRY, &mut ids, &mut sources).expect("exact");
+            assert!(read_routes(0, row));
+            assert_eq!(ids[0], 0);
+            assert_eq!(ids[slots - 1], (slots - 1) as u16);
+            assert!(sources.iter().all(|&s| s == ROUTE_SRC_MEMORY));
+
+            // Out-of-range row must return false.
+            let row = RouteRowMut::new(Q4_ROUTED_GEOMETRY, &mut ids, &mut sources).expect("exact");
+            assert!(!read_routes(Q4_MAX_BATCH_ROWS, row));
+
+            LAST_ROUTE_STEPS = prev_steps;
+            LAST_ROUTE_STEP[0] = prev_step_row;
+            LAST_ROUTE_IDS[0] = prev_ids;
+            LAST_ROUTE_SRCS[0] = prev_srcs;
         }
     }
 

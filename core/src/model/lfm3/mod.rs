@@ -3582,6 +3582,7 @@ pub static lfm3_ops: ModelOps = ModelOps {
     can_align_audio: None,
     align_audio: None,
     read_routes: None,
+    routed_geometry: None,
     render_chat_turn: None,
     run_bench: None,
     pass_new: Some(lfm3_pass_new),

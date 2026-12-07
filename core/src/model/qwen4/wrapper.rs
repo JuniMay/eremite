@@ -8,8 +8,8 @@ use std::ffi::CString;
 use std::path::Path;
 
 use crate::bytes::{
-    DraftCount, LayerCount, MaxDrafts, ModelBytes, PassRows, StateBytes, TokenId, TokenPos,
-    VocabSize,
+    DraftCount, LayerCount, MaxDrafts, ModelBytes, PassRows, RouteRowMut, RoutedGeometry,
+    StateBytes, TokenId, TokenPos, VocabSize,
 };
 use crate::engine::expert_store::ExpertStoreHandle;
 use crate::engine::weights::OwnedWeightGroup;
@@ -26,11 +26,11 @@ use super::params::{
     Q4_LAYERS, Q4_MAX_BATCH_ROWS, Q4_MAX_DRAFTS, Q4_MAX_VERIFY, Q4_PREFILL_CHUNK, Q4_VOCAB,
 };
 use super::{
-    active_draft_count, allocate_expert_tables, estimate_work_bytes_pub, init_model_metadata,
-    memory_summary_now, q4_accept, q4_decode_rows, q4_is_stop_token, q4_prefill, q4_propose_drafts,
-    q4_snapshot_free, q4_snapshot_logits, q4_state_free, q4_state_new, q4_verify,
-    refresh_after_load, restore_handles, shrink_work_to, state_rolling_bytes, take_handles,
-    work_cap_rows, work_fixed_bytes,
+    Q4_ROUTED_GEOMETRY, active_draft_count, allocate_expert_tables, estimate_work_bytes_pub,
+    init_model_metadata, memory_summary_now, q4_accept, q4_decode_rows, q4_is_stop_token,
+    q4_prefill, q4_propose_drafts, q4_read_routes, q4_snapshot_free, q4_snapshot_logits,
+    q4_state_free, q4_state_new, q4_verify, refresh_after_load, restore_handles, shrink_work_to,
+    state_rolling_bytes, take_handles, work_cap_rows, work_fixed_bytes,
 };
 
 /// Opening parameters required to initialize a [`Qwen4Model`] handle.
@@ -236,6 +236,7 @@ impl ModelFamily for Qwen4Model {
 
 impl MoeModel for Qwen4Model {
     type Store = ExpertStoreHandle;
+    const ROUTED_GEOMETRY: RoutedGeometry = Q4_ROUTED_GEOMETRY;
 
     fn expert_store(&self) -> &ExpertStoreCell<Self::Store> {
         self.store.as_ref().expect("qwen4 expert store populated")
@@ -247,6 +248,10 @@ impl MoeModel for Qwen4Model {
 
     fn total_expert_layers(&self) -> LayerCount {
         LayerCount::new(Q4_LAYERS)
+    }
+
+    fn read_routes(&self, row: usize, out: RouteRowMut<'_>) -> bool {
+        q4_read_routes(row, out)
     }
 
     fn before_store_start(&mut self) {

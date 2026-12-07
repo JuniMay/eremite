@@ -9,8 +9,8 @@ use std::ffi::CString;
 use std::path::Path;
 
 use crate::bytes::{
-    DraftCount, LayerCount, MaxDrafts, ModelBytes, PassRows, StateBytes, TokenId, TokenPos,
-    VocabSize,
+    DraftCount, LayerCount, MaxDrafts, ModelBytes, PassRows, RouteRowMut, RoutedGeometry,
+    StateBytes, TokenId, TokenPos, VocabSize,
 };
 use crate::engine::expert_store::ExpertStoreHandle;
 use crate::engine::weights::OwnedWeightGroup;
@@ -27,12 +27,12 @@ use super::params::{
     NEMO_MAX_BATCH_ROWS, NEMO_MAX_VERIFY, NEMO_MOE_LAYERS, NEMO_MTP_MAX_DRAFTS, NEMO_VOCAB,
 };
 use super::{
-    PREFILL_CHUNK, active_draft_count, allocate_expert_tables, estimate_work_bytes_pub,
-    init_model_metadata, memory_summary_now, nemo_accept, nemo_align_audio, nemo_decode_rows,
-    nemo_is_stop_token, nemo_prefill, nemo_propose_drafts, nemo_snapshot_free,
-    nemo_snapshot_logits, nemo_state_free, nemo_state_new, nemo_verify, refresh_after_load,
-    restore_handles, shrink_work_to, state_rolling_bytes, take_handles, work_cap_rows,
-    work_fixed_bytes,
+    NEMO_ROUTED_GEOMETRY, PREFILL_CHUNK, active_draft_count, allocate_expert_tables,
+    estimate_work_bytes_pub, init_model_metadata, memory_summary_now, nemo_accept,
+    nemo_align_audio, nemo_decode_rows, nemo_is_stop_token, nemo_prefill, nemo_propose_drafts,
+    nemo_read_routes, nemo_snapshot_free, nemo_snapshot_logits, nemo_state_free, nemo_state_new,
+    nemo_verify, refresh_after_load, restore_handles, shrink_work_to, state_rolling_bytes,
+    take_handles, work_cap_rows, work_fixed_bytes,
 };
 
 /// Stack buffer byte capacity for audio-alignment diagnostic messages.
@@ -241,6 +241,7 @@ impl ModelFamily for NemotronModel {
 
 impl MoeModel for NemotronModel {
     type Store = ExpertStoreHandle;
+    const ROUTED_GEOMETRY: RoutedGeometry = NEMO_ROUTED_GEOMETRY;
 
     fn expert_store(&self) -> &ExpertStoreCell<Self::Store> {
         self.store
@@ -256,6 +257,10 @@ impl MoeModel for NemotronModel {
 
     fn total_expert_layers(&self) -> LayerCount {
         LayerCount::new(NEMO_MOE_LAYERS)
+    }
+
+    fn read_routes(&self, row: usize, out: RouteRowMut<'_>) -> bool {
+        nemo_read_routes(row, out)
     }
 
     fn before_store_start(&mut self) {

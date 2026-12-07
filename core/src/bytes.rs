@@ -35,6 +35,17 @@
 //! const TOO_MANY: MaxDrafts = MaxDrafts::exact::<16>();
 //! let _ = TOO_MANY;
 //! ```
+//!
+//! ```compile_fail
+//! use eremite_core::bytes::{ActiveExpertsPerLayer, RouteSlotsPerRow};
+//! let topk = ActiveExpertsPerLayer::exact::<8>();
+//! let _: RouteSlotsPerRow = topk;
+//! ```
+//!
+//! ```compile_fail
+//! use eremite_core::bytes::RouteSlotsPerRow;
+//! let _ = RouteSlotsPerRow(core::num::NonZeroUsize::new(8).unwrap());
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -585,6 +596,247 @@ impl VocabSize {
     }
 }
 
+/// Number of layers containing routed MoE experts (strictly positive).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct RoutedLayers(NonZeroUsize);
+
+impl RoutedLayers {
+    /// Wraps `count`, returning `None` when zero.
+    pub const fn new(count: usize) -> Option<Self> {
+        match NonZeroUsize::new(count) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    /// Compile-time validated positive routed-layer count.
+    pub const fn exact<const N: usize>() -> Self {
+        assert!(N > 0, "RoutedLayers must be >= 1");
+        match NonZeroUsize::new(N) {
+            Some(nz) => Self(nz),
+            None => unreachable!(),
+        }
+    }
+
+    /// Returns the raw routed-layer count.
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+}
+
+/// Active routed experts selected per layer for one token (`topk`, strictly positive).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct ActiveExpertsPerLayer(NonZeroUsize);
+
+impl ActiveExpertsPerLayer {
+    /// Wraps `count`, returning `None` when zero.
+    pub const fn new(count: usize) -> Option<Self> {
+        match NonZeroUsize::new(count) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    /// Compile-time validated positive per-layer active expert count.
+    pub const fn exact<const N: usize>() -> Self {
+        assert!(N > 0, "ActiveExpertsPerLayer must be >= 1");
+        match NonZeroUsize::new(N) {
+            Some(nz) => Self(nz),
+            None => unreachable!(),
+        }
+    }
+
+    /// Returns the raw active expert count per layer.
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+}
+
+/// Total routed experts defined in each routed layer (strictly positive).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct ExpertsPerLayer(NonZeroUsize);
+
+impl ExpertsPerLayer {
+    /// Wraps `count`, returning `None` when zero.
+    pub const fn new(count: usize) -> Option<Self> {
+        match NonZeroUsize::new(count) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    /// Compile-time validated positive per-layer expert pool size.
+    pub const fn exact<const N: usize>() -> Self {
+        assert!(N > 0, "ExpertsPerLayer must be >= 1");
+        match NonZeroUsize::new(N) {
+            Some(nz) => Self(nz),
+            None => unreachable!(),
+        }
+    }
+
+    /// Returns the raw total expert count per layer.
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+}
+
+/// Total route slots recorded per decoded token across all routed layers
+/// (`routed_layers * active_per_layer`).
+///
+/// Constructible only via [`RoutedGeometry::slots_per_row`] so callers cannot
+/// pass a per-layer `topk` where full-model route slots are required.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct RouteSlotsPerRow(NonZeroUsize);
+
+impl RouteSlotsPerRow {
+    /// Returns the total route slots per decoded token.
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+}
+
+/// Complete static MoE routing geometry for one model family.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct RoutedGeometry {
+    /// Number of routed MoE layers.
+    routed_layers: RoutedLayers,
+    /// Active experts routed per layer per token (`topk`).
+    active_per_layer: ActiveExpertsPerLayer,
+    /// Total routed experts defined per layer.
+    experts_per_layer: ExpertsPerLayer,
+}
+
+impl RoutedGeometry {
+    /// Builds a validated routing geometry (`active_per_layer <= experts_per_layer`
+    /// and non-overflowing `routed_layers * active_per_layer`).
+    pub const fn new(
+        routed_layers: RoutedLayers,
+        active_per_layer: ActiveExpertsPerLayer,
+        experts_per_layer: ExpertsPerLayer,
+    ) -> Self {
+        assert!(
+            active_per_layer.get() <= experts_per_layer.get(),
+            "ActiveExpertsPerLayer must not exceed ExpertsPerLayer"
+        );
+        assert!(
+            routed_layers
+                .get()
+                .checked_mul(active_per_layer.get())
+                .is_some(),
+            "RoutedGeometry slots_per_row overflow"
+        );
+        Self {
+            routed_layers,
+            active_per_layer,
+            experts_per_layer,
+        }
+    }
+
+    /// Returns the number of routed MoE layers.
+    pub const fn routed_layers(self) -> RoutedLayers {
+        self.routed_layers
+    }
+
+    /// Returns the number of active experts selected per layer per token.
+    pub const fn active_per_layer(self) -> ActiveExpertsPerLayer {
+        self.active_per_layer
+    }
+
+    /// Returns the total experts defined in each routed layer.
+    pub const fn experts_per_layer(self) -> ExpertsPerLayer {
+        self.experts_per_layer
+    }
+
+    /// Computes the total route slots per decoded token (`routed_layers * active_per_layer`).
+    pub const fn slots_per_row(self) -> RouteSlotsPerRow {
+        let total = self.routed_layers.get() * self.active_per_layer.get();
+        match NonZeroUsize::new(total) {
+            Some(nz) => RouteSlotsPerRow(nz),
+            None => unreachable!(),
+        }
+    }
+
+    /// Compares two routing geometries in `const` evaluation.
+    pub const fn equals(self, other: Self) -> bool {
+        self.routed_layers.get() == other.routed_layers.get()
+            && self.active_per_layer.get() == other.active_per_layer.get()
+            && self.experts_per_layer.get() == other.experts_per_layer.get()
+    }
+}
+
+/// Bounded mutable route-telemetry buffers sized strictly to a [`RoutedGeometry`].
+pub struct RouteRowMut<'a> {
+    /// Declared routing geometry sizing both slices.
+    geometry: RoutedGeometry,
+    /// Writable expert IDs (`len == geometry.slots_per_row().get()`).
+    ids: &'a mut [u16],
+    /// Writable residency source codes (`len == geometry.slots_per_row().get()`).
+    sources: &'a mut [u8],
+}
+
+impl<'a> RouteRowMut<'a> {
+    /// Wraps `ids` and `sources`, returning `None` unless both match `geometry.slots_per_row()`.
+    pub fn new(
+        geometry: RoutedGeometry,
+        ids: &'a mut [u16],
+        sources: &'a mut [u8],
+    ) -> Option<Self> {
+        let expected = geometry.slots_per_row().get();
+        if ids.len() != expected || sources.len() != expected {
+            return None;
+        }
+        Some(Self {
+            geometry,
+            ids,
+            sources,
+        })
+    }
+
+    /// Returns the routing geometry enforced by this view.
+    pub const fn geometry(&self) -> RoutedGeometry {
+        self.geometry
+    }
+
+    /// Returns the exact number of route slots in both slices.
+    pub const fn len(&self) -> usize {
+        self.geometry.slots_per_row().get()
+    }
+
+    /// Returns `false` because [`RouteSlotsPerRow`] is always non-zero.
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Copies flat `ids` and `sources` slices after verifying exact length match.
+    pub fn copy_from(&mut self, ids: &[u16], sources: &[u8]) -> bool {
+        if ids.len() != self.ids.len() || sources.len() != self.sources.len() {
+            return false;
+        }
+        self.ids.copy_from_slice(ids);
+        self.sources.copy_from_slice(sources);
+        true
+    }
+
+    /// Copies `[layer][topk]` matrices into the flat output slices after verifying
+    /// `L == routed_layers` and `K == active_per_layer`.
+    pub fn copy_layers<const L: usize, const K: usize>(
+        &mut self,
+        ids: &[[u16; K]; L],
+        sources: &[[u8; K]; L],
+    ) -> bool {
+        if L != self.geometry.routed_layers().get() || K != self.geometry.active_per_layer().get() {
+            return false;
+        }
+        for (layer_idx, (src_ids, src_from)) in ids.iter().zip(sources.iter()).enumerate() {
+            let start = layer_idx * K;
+            let end = start + K;
+            self.ids[start..end].copy_from_slice(src_ids);
+            self.sources[start..end].copy_from_slice(src_from);
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,5 +893,32 @@ mod tests {
         assert_eq!(ds.clamp_count(9).get(), 5);
         assert!(ds.try_count(6).is_none());
         assert_eq!(ds.try_count(5).unwrap().get(), 5);
+    }
+
+    #[test]
+    fn routed_geometry_and_route_row_mut_enforce_slot_counts() {
+        let geom = RoutedGeometry::new(
+            RoutedLayers::exact::<40>(),
+            ActiveExpertsPerLayer::exact::<8>(),
+            ExpertsPerLayer::exact::<256>(),
+        );
+        assert_eq!(geom.slots_per_row().get(), 320);
+
+        let mut short_ids = vec![0u16; 8];
+        let mut short_src = vec![0u8; 8];
+        assert!(RouteRowMut::new(geom, &mut short_ids, &mut short_src).is_none());
+
+        let small = RoutedGeometry::new(
+            RoutedLayers::exact::<2>(),
+            ActiveExpertsPerLayer::exact::<3>(),
+            ExpertsPerLayer::exact::<16>(),
+        );
+        let mut ids = vec![0u16; 6];
+        let mut src = vec![0u8; 6];
+        let mut row = RouteRowMut::new(small, &mut ids, &mut src).expect("exact slices");
+        assert!(!row.copy_from(&[1, 2], &[0, 0]));
+        assert!(row.copy_layers(&[[10, 11, 12], [20, 21, 22]], &[[0, 1, 2], [3, 0, 1]]));
+        assert_eq!(ids, vec![10, 11, 12, 20, 21, 22]);
+        assert_eq!(src, vec![0, 1, 2, 3, 0, 1]);
     }
 }

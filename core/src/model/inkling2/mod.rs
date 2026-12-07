@@ -5629,25 +5629,30 @@ unsafe extern "C" fn ink2_cache_bytes() -> u64 {
     }
 }
 
+/// Static MoE routing geometry for Inkling-2-Mini (`48` logical routed visits, `top-8`, `64` experts).
+pub(super) const INK2_ROUTED_GEOMETRY: crate::bytes::RoutedGeometry =
+    crate::bytes::RoutedGeometry::new(
+        crate::bytes::RoutedLayers::exact::<{ INK2_TOTAL_LAYERS as usize }>(),
+        crate::bytes::ActiveExpertsPerLayer::exact::<{ INK2_TOPK as usize }>(),
+        crate::bytes::ExpertsPerLayer::exact::<{ INK2_EXPERTS as usize }>(),
+    );
+
 /// Writes the routed expert IDs and source codes chosen for `row` in the latest
-/// decode pass across all 48 logical visits. Returns `1` on success or `0` if incomplete.
-unsafe extern "C" fn ink2_read_routes(row: c_int, id: *mut u16, from: *mut u8) -> c_int {
-    // SAFETY: Caller provides writable buffers for `48 * 8` entries.
+/// decode pass across all 48 logical visits. Returns `true` on success or `false` if incomplete.
+pub(super) fn ink2_read_routes(row: usize, mut out: crate::bytes::RouteRowMut<'_>) -> bool {
+    // SAFETY: Engine thread reads static route telemetry after checking row bounds.
     unsafe {
         let g = global();
-        if row < 0 || (row as usize) >= ROUTE_DECODE_CAP || (*g).route_steps == 0 {
-            return 0;
+        if row >= ROUTE_DECODE_CAP || (*g).route_steps == 0 {
+            return false;
         }
-        let ru = row as usize;
-        for v in 0..INK2_TOTAL_LAYERS as usize {
-            if (*g).route_step[ru][v] != (*g).route_steps {
-                return 0;
-            }
+        if (*g).route_step[row]
+            .iter()
+            .any(|&step| step != (*g).route_steps)
+        {
+            return false;
         }
-        let count = (INK2_TOTAL_LAYERS as usize) * (INK2_TOPK as usize);
-        ptr::copy_nonoverlapping((*g).route_id[ru].as_ptr().cast::<u16>(), id, count);
-        ptr::copy_nonoverlapping((*g).route_from[ru].as_ptr().cast::<u8>(), from, count);
-        1
+        out.copy_layers(&(*g).route_id[row], &(*g).route_from[row])
     }
 }
 
@@ -5669,9 +5674,6 @@ unsafe extern "C" fn ink2_read_counters(c: *mut ModelCounters) {
             prefill_layer: (*g).prefill_layer_now,
             prefill_rows_now: (*g).prefill_rows_now,
             layers: INK2_TOTAL_LAYERS,
-            experts_per_row: INK2_TOTAL_LAYERS * INK2_TOPK,
-            routed_layers: INK2_TOTAL_LAYERS,
-            experts_per_layer: INK2_EXPERTS,
             dense_bytes,
             required_bytes: (*g).required_bytes,
             decode: (*g).decode_stats,
@@ -5679,6 +5681,7 @@ unsafe extern "C" fn ink2_read_counters(c: *mut ModelCounters) {
             experts: INK2_PHYS_LAYERS * INK2_EXPERTS,
             ..ModelCounters::default()
         };
+        (*c).set_routed_geometry(INK2_ROUTED_GEOMETRY);
         let store = (*g).experts_store;
         if store.is_null() {
             return;
@@ -6296,6 +6299,7 @@ pub static inkling2_ops: ModelOps = ModelOps {
     can_align_audio: None,
     align_audio: None,
     read_routes: Some(ink2_read_routes),
+    routed_geometry: Some(INK2_ROUTED_GEOMETRY),
     render_chat_turn: Some(ink2_render_chat_turn),
     run_bench: Some(bench::ink2_run_bench),
     pass_new: Some(ink2_pass_new),

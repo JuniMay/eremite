@@ -5527,37 +5527,35 @@ unsafe extern "C" fn nemo_cache_bytes() -> u64 {
     }
 }
 
+/// Static MoE routing geometry for Nemotron-H (`23` MoE layers, `top-6`, `128` experts).
+pub(super) const NEMO_ROUTED_GEOMETRY: crate::bytes::RoutedGeometry =
+    crate::bytes::RoutedGeometry::new(
+        crate::bytes::RoutedLayers::exact::<NEMO_MOE_LAYERS>(),
+        crate::bytes::ActiveExpertsPerLayer::exact::<NEMO_TOPK>(),
+        crate::bytes::ExpertsPerLayer::exact::<NEMO_EXPERTS>(),
+    );
+
 /// Writes routed expert IDs and source codes chosen for decode `row` across all 23 MoE layers.
-unsafe extern "C" fn nemo_read_routes(row: c_int, id: *mut u16, from: *mut u8) -> c_int {
+pub(super) fn nemo_read_routes(row: usize, mut out: crate::bytes::RouteRowMut<'_>) -> bool {
     // SAFETY: Validates `row` bounds before copying fixed-size 23 x 6 route arrays.
     unsafe {
         let steps = ROUTE_STEPS;
-        if row < 0 || (row as usize) >= ROUTE_DECODE_CAP || steps == 0 {
-            return 0;
+        if row >= ROUTE_DECODE_CAP || steps == 0 {
+            return false;
         }
-        let r = row as usize;
         let row_steps = &*(&raw const ROUTE_STEP)
             .cast::<[u64; NEMO_MOE_LAYERS]>()
-            .add(r);
-        for &st in row_steps {
-            if st != steps {
-                return 0;
-            }
+            .add(row);
+        if row_steps.iter().any(|&st| st != steps) {
+            return false;
         }
-        let total = NEMO_MOE_LAYERS * NEMO_TOPK;
-        let src_id = (*(&raw const ROUTE_ID)
+        let ids = &*(&raw const ROUTE_ID)
             .cast::<[[u16; NEMO_TOPK]; NEMO_MOE_LAYERS]>()
-            .add(r))
-        .as_ptr()
-        .cast::<u16>();
-        let src_from = (*(&raw const ROUTE_FROM)
+            .add(row);
+        let from = &*(&raw const ROUTE_FROM)
             .cast::<[[u8; NEMO_TOPK]; NEMO_MOE_LAYERS]>()
-            .add(r))
-        .as_ptr()
-        .cast::<u8>();
-        ptr::copy_nonoverlapping(src_id, id, total);
-        ptr::copy_nonoverlapping(src_from, from, total);
-        1
+            .add(row);
+        out.copy_layers(ids, from)
     }
 }
 
@@ -5574,9 +5572,6 @@ unsafe extern "C" fn nemo_read_counters(c: *mut ModelCounters) {
             prefill_layer: PREFILL_LAYER_NOW,
             prefill_rows_now: PREFILL_ROWS_NOW,
             layers: NEMO_LAYERS as c_int,
-            experts_per_row: (NEMO_MOE_LAYERS * NEMO_TOPK) as c_int,
-            routed_layers: NEMO_MOE_LAYERS as c_int,
-            experts_per_layer: NEMO_EXPERTS as c_int,
             dense_bytes: summary.dense_bytes.get(),
             required_bytes: summary.required_bytes.get(),
             decode: DECODE_STATS,
@@ -5584,6 +5579,7 @@ unsafe extern "C" fn nemo_read_counters(c: *mut ModelCounters) {
             experts: (NEMO_MOE_LAYERS * NEMO_EXPERTS) as c_int,
             ..ModelCounters::default()
         };
+        (*c).set_routed_geometry(NEMO_ROUTED_GEOMETRY);
         let store = EXPERT_STORE_RAW;
         if store.is_null() {
             return;
@@ -6703,6 +6699,7 @@ pub static nemotron_ops: ModelOps = ModelOps {
     can_align_audio: Some(nemo_can_align_audio),
     align_audio: Some(nemo_align_audio),
     read_routes: Some(nemo_read_routes),
+    routed_geometry: Some(NEMO_ROUTED_GEOMETRY),
     render_chat_turn: Some(nemo_render_chat_turn),
     run_bench: None,
     pass_new: Some(nemo_pass_new),

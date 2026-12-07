@@ -8,7 +8,8 @@ use std::ffi::CString;
 use std::path::Path;
 
 use crate::bytes::{
-    DraftCount, LayerCount, MaxDrafts, ModelBytes, PassRows, TokenId, TokenPos, VocabSize,
+    DraftCount, LayerCount, MaxDrafts, ModelBytes, PassRows, RouteRowMut, RoutedGeometry, TokenId,
+    TokenPos, VocabSize,
 };
 use crate::engine::expert_store::{
     ExpertStoreHandle, expert_store_bytes, expert_store_pass_minimum_bytes,
@@ -29,11 +30,11 @@ use crate::traits::{
 use super::mtp::{INK2_MTP_MAX_DRAFTS, inkling2_mtp_active_drafts, inkling2_mtp_prepare_weights};
 use super::vision::inkling2_vision_resident_bytes;
 use super::{
-    ExpertRef, INK2_EXPERTS, INK2_MAX_BATCH_ROWS, INK2_MAX_VERIFY, INK2_PHYS_LAYERS, INK2_VOCAB,
-    PREFILL_CHUNK, estimate_work_bytes, free_work, global, init_once, ink2_accept,
-    ink2_decode_rows, ink2_prefill, ink2_propose_drafts, ink2_snapshot_free, ink2_snapshot_logits,
-    ink2_state_free, ink2_state_new, ink2_verify, model_sync, pass_local, sync_packed_weight_views,
-    work_alloc, work_resizable_bytes,
+    ExpertRef, INK2_EXPERTS, INK2_MAX_BATCH_ROWS, INK2_MAX_VERIFY, INK2_PHYS_LAYERS,
+    INK2_ROUTED_GEOMETRY, INK2_VOCAB, PREFILL_CHUNK, estimate_work_bytes, free_work, global,
+    init_once, ink2_accept, ink2_decode_rows, ink2_prefill, ink2_propose_drafts, ink2_read_routes,
+    ink2_snapshot_free, ink2_snapshot_logits, ink2_state_free, ink2_state_new, ink2_verify,
+    model_sync, pass_local, sync_packed_weight_views, work_alloc, work_resizable_bytes,
 };
 
 /// Compile-time draft ceiling matching [`INK2_MTP_MAX_DRAFTS`].
@@ -347,6 +348,7 @@ impl ModelFamily for Inkling2Model {
 
 impl MoeModel for Inkling2Model {
     type Store = ExpertStoreHandle;
+    const ROUTED_GEOMETRY: RoutedGeometry = INK2_ROUTED_GEOMETRY;
 
     fn expert_store(&self) -> &ExpertStoreCell<Self::Store> {
         &self.store
@@ -358,6 +360,10 @@ impl MoeModel for Inkling2Model {
 
     fn total_expert_layers(&self) -> LayerCount {
         LayerCount::new(INK2_PHYS_LAYERS as usize)
+    }
+
+    fn read_routes(&self, row: usize, out: RouteRowMut<'_>) -> bool {
+        ink2_read_routes(row, out)
     }
 
     fn before_store_start(&mut self) {
