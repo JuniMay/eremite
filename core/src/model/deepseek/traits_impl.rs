@@ -11,8 +11,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::bytes::{
-    DraftCount, LayerCount, MaxDrafts, ModelBytes, PassRows, StateBytes, TokenId, TokenPos,
-    VocabSize,
+    DraftCount, LayerCount, MaxDrafts, ModelBytes, PassRows, RouteRowMut, RoutedGeometry,
+    StateBytes, TokenId, TokenPos, VocabSize,
 };
 use crate::engine::expert_store::{
     ExpertStore, expert_store_bytes, expert_store_minimum_bytes, expert_store_pass_minimum_bytes,
@@ -35,9 +35,10 @@ use crate::traits::{
     WeightGroupHandle,
 };
 
+use super::DEEPSEEK_ROUTED_GEOMETRY;
 use super::kernels::{
     deepseek_accept, deepseek_decode_rows, deepseek_forward, deepseek_prefill,
-    deepseek_propose_drafts, deepseek_verify,
+    deepseek_propose_drafts, deepseek_read_routes, deepseek_verify,
 };
 use super::ops;
 use super::state::{
@@ -527,6 +528,7 @@ impl ModelFamily for DeepSeekModel {
 
 impl MoeModel for DeepSeekModel {
     type Store = DeepSeekStore;
+    const ROUTED_GEOMETRY: RoutedGeometry = DEEPSEEK_ROUTED_GEOMETRY;
 
     fn expert_store(&self) -> &ExpertStoreCell<Self::Store> {
         &self.store
@@ -540,6 +542,10 @@ impl MoeModel for DeepSeekModel {
         // SAFETY: Single engine thread reads `opt.draft`.
         let layers = unsafe { if opt.draft != 0 { CACHE_LAYERS } else { LAYERS } };
         LayerCount::new(layers as usize)
+    }
+
+    fn read_routes(&self, row: usize, out: RouteRowMut<'_>) -> bool {
+        deepseek_read_routes(row, out)
     }
 
     fn after_store_ready(&mut self, _residency: ResidencyMode) {

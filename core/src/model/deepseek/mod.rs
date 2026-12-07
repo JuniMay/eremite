@@ -11,6 +11,7 @@ use core::ptr;
 use std::path::Path;
 
 use crate::base::die_msg;
+use crate::bytes::{ActiveExpertsPerLayer, ExpertsPerLayer, RoutedGeometry, RoutedLayers};
 use crate::engine::expert_store::{
     expert_store_bytes, expert_store_bytes_without_slot, expert_store_set_other_passes,
     expert_store_set_request_running, expert_store_slot_bytes, expert_store_slot_limit,
@@ -438,6 +439,13 @@ unsafe extern "C" fn ds_weight_slot() -> *mut MemorySlot {
     }
 }
 
+/// Static MoE routing geometry for DeepSeek V4.1 Flash (`40` routed layers, `top-6`, `256` experts).
+pub(super) const DEEPSEEK_ROUTED_GEOMETRY: RoutedGeometry = RoutedGeometry::new(
+    RoutedLayers::exact::<{ LAYERS as usize }>(),
+    ActiveExpertsPerLayer::exact::<{ TOPK as usize }>(),
+    ExpertsPerLayer::exact::<{ EXPERTS as usize }>(),
+);
+
 /// Populates runtime throughput, weight, and expert-cache counters into `c`.
 unsafe extern "C" fn ds_counters(c: *mut ModelCounters) {
     // SAFETY: Caller supplies writable `c`; guards against unloaded `experts_store`.
@@ -452,15 +460,13 @@ unsafe extern "C" fn ds_counters(c: *mut ModelCounters) {
             prefill_layer,
             prefill_rows_now: prefill_n,
             layers: LAYERS,
-            experts_per_row: LAYERS * TOPK,
-            routed_layers: LAYERS,
-            experts_per_layer: EXPERTS,
             dense_bytes: dense,
             decode: decode_stats,
             prefill: prefill_stats,
             experts: LAYERS * EXPERTS,
             ..ModelCounters::default()
         };
+        (*c).set_routed_geometry(DEEPSEEK_ROUTED_GEOMETRY);
         if experts_store.is_null() {
             return;
         }
@@ -718,6 +724,7 @@ pub static deepseek_ops: ModelOps = ModelOps {
     can_align_audio: None,
     align_audio: None,
     read_routes: Some(deepseek_read_routes),
+    routed_geometry: Some(DEEPSEEK_ROUTED_GEOMETRY),
     render_chat_turn: Some(ds_chat),
     run_bench: Some(deepseek_run_bench),
     pass_new: Some(deepseek_pass_new),

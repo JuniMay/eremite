@@ -221,14 +221,6 @@ const _: () = {
     assert!(offset_of!(StateIdentity, settings) == 48);
     assert!(offset_of!(StateIdentity, settings_count) == 56);
     assert!(size_of::<CcSha256Ctx>() == 104);
-    assert!(offset_of!(ModelOps, family) == 0);
-    assert!(offset_of!(ModelOps, snapshot_free) == 192);
-    assert!(offset_of!(ModelOps, snapshot_logits) == 208);
-    assert!(offset_of!(ModelOps, state_version) == 216);
-    assert!(offset_of!(ModelOps, write_state_regions) == 224);
-    assert!(offset_of!(ModelOps, write_snapshot_parts) == 232);
-    assert!(offset_of!(ModelOps, snapshot_new_empty) == 240);
-    assert!(size_of::<ModelOps>() == 488);
 };
 
 unsafe extern "C" {
@@ -704,7 +696,7 @@ fn read_header(fd: c_int, magic: [u8; 8], size_at: usize, crc_at: usize) -> Opti
 ///
 /// # Safety
 /// `ops` must point to a valid `ModelOps`, and `s` must be valid for `ops.write_state_regions`.
-pub unsafe extern "C" fn state_file_write(
+pub unsafe fn state_file_write(
     ops: *const ModelOps,
     s: *mut ModelState,
     from: c_int,
@@ -865,7 +857,7 @@ impl Part {
 /// # Safety
 /// `ops` must point to a valid `ModelOps`, `s` must be valid for `ops.write_state_regions`, and
 /// `fds` must point to `count` open file descriptors when `count > 0`.
-pub unsafe extern "C" fn state_file_read_from(
+pub unsafe fn state_file_read_from(
     ops: *const ModelOps,
     s: *mut ModelState,
     keep: c_int,
@@ -1044,7 +1036,7 @@ pub unsafe extern "C" fn state_file_read_from(
 /// # Safety
 /// `ops` must point to a valid `ModelOps`, `s` must be valid for `ops.write_state_regions`, and
 /// `fds` must point to `count` open file descriptors when `count > 0`.
-pub unsafe extern "C" fn state_file_read(
+pub unsafe fn state_file_read(
     ops: *const ModelOps,
     s: *mut ModelState,
     positions: c_int,
@@ -1067,7 +1059,7 @@ fn parts_bytes(parts: &[SnapshotPart]) -> u64 {
 ///
 /// # Safety
 /// `ops` must point to a valid `ModelOps`, and `x` or `s` must be valid for `ops.write_snapshot_parts`.
-pub unsafe extern "C" fn snapshot_file_write(
+pub unsafe fn snapshot_file_write(
     ops: *const ModelOps,
     x: *mut ModelSnapshot,
     s: *mut ModelState,
@@ -1186,7 +1178,7 @@ pub unsafe extern "C" fn snapshot_file_write(
 ///
 /// # Safety
 /// `ops` must point to a valid `ModelOps` whose snapshot callbacks match the model family.
-pub unsafe extern "C" fn snapshot_file_read(ops: *const ModelOps, fd: c_int) -> *mut ModelSnapshot {
+pub unsafe fn snapshot_file_read(ops: *const ModelOps, fd: c_int) -> *mut ModelSnapshot {
     if ops.is_null() {
         return ptr::null_mut();
     }

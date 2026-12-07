@@ -5,6 +5,7 @@ use core::ffi::{c_char, c_double, c_float, c_int, c_void};
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::AtomicI32;
 
+use crate::bytes::{RouteRowMut, RoutedGeometry};
 use crate::engine::expert_store::ExpertStoreCounts;
 use crate::engine::media::Media;
 use crate::engine::pass::{Pass, PassWait};
@@ -240,6 +241,16 @@ pub struct ModelCounters {
     pub experts: c_int,
     /// Count of uncached routed experts.
     pub uncached: c_int,
+}
+
+impl ModelCounters {
+    /// Populates `routed_layers`, `experts_per_layer`, and `experts_per_row`
+    /// from one validated [`RoutedGeometry`].
+    pub fn set_routed_geometry(&mut self, geometry: RoutedGeometry) {
+        self.routed_layers = geometry.routed_layers().get() as c_int;
+        self.experts_per_layer = geometry.experts_per_layer().get() as c_int;
+        self.experts_per_row = geometry.slots_per_row().get() as c_int;
+    }
 }
 
 /// Summary of the most recent prefill chunking and pruning plan.
@@ -580,8 +591,7 @@ pub type AlignAudioFn = unsafe extern "C" fn(
     usize,
 ) -> c_int;
 
-/// Full strongly typed 61-field model family operations table matching `ModelOps`.
-#[repr(C)]
+/// Full strongly typed model family operations table.
 pub struct ModelOps {
     /// Human-readable family name for logs.
     pub family: *const c_char,
@@ -743,8 +753,10 @@ pub struct ModelOps {
     pub can_align_audio: Option<unsafe extern "C" fn(*const c_char) -> c_int>,
     /// Aligns transcript text to audio clip bytes with word-level timestamps.
     pub align_audio: Option<AlignAudioFn>,
-    /// Reads routed expert IDs and locations for decode `row`.
-    pub read_routes: Option<unsafe extern "C" fn(c_int, *mut u16, *mut u8) -> c_int>,
+    /// Reads routed expert IDs and locations for decode `row` into bounded slices.
+    pub read_routes: Option<fn(usize, RouteRowMut<'_>) -> bool>,
+    /// Static MoE routing geometry (`Some` for MoE families, `None` for dense models).
+    pub routed_geometry: Option<RoutedGeometry>,
     /// Renders one CLI chat user turn with placeholders and thinking option.
     pub render_chat_turn:
         Option<unsafe extern "C" fn(*mut c_char, usize, *const c_char, c_int, c_int)>,
@@ -822,6 +834,7 @@ impl ModelOps {
             can_align_audio: None,
             align_audio: None,
             read_routes: None,
+            routed_geometry: None,
             render_chat_turn: None,
             run_bench: None,
             pass_new: None,
@@ -946,7 +959,6 @@ const _: () = {
     assert!(size_of::<VideoRequest>() == 152);
     assert!(size_of::<VideoResult>() == 312);
     assert!(size_of::<VideoLimits>() == 120);
-    assert!(size_of::<ModelOps>() == 488);
     assert!(size_of::<Model>() == 240);
     assert!(offset_of!(Model, memory) == 24);
     assert!(offset_of!(Model, work) == 120);

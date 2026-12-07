@@ -2291,6 +2291,7 @@ pub static minimax_h3_image_ops: ModelOps = ModelOps {
     can_align_audio: None,
     align_audio: None,
     read_routes: None,
+    routed_geometry: None,
     render_chat_turn: None,
     run_bench: None,
     pass_new: Some(minimax_h3_image_pass_new),
