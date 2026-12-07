@@ -15,9 +15,9 @@ use crate::bytes::{
     StateBytes, TokenId, TokenPos, VocabSize,
 };
 use crate::engine::expert_store::{
-    ExpertStore, expert_store_bytes, expert_store_minimum_bytes, expert_store_pass_minimum_bytes,
-    expert_store_preload_if_fits, expert_store_set_pass_rows, expert_store_set_request_running,
-    expert_store_start,
+    ExpertStore, expert_store_age_and_resize, expert_store_bytes, expert_store_eviction_generation,
+    expert_store_minimum_bytes, expert_store_pass_minimum_bytes, expert_store_preload_if_fits,
+    expert_store_set_pass_rows, expert_store_set_request_running, expert_store_start,
 };
 use crate::engine::pass::pass_current;
 use crate::engine::weights::{
@@ -30,9 +30,9 @@ use crate::model::abi::Options;
 use crate::traits::{
     ActiveRequestTarget, AdmissionMode, AdmittedPass, CausalLmModel, ConcurrentCommandEncoder,
     ExpertStoreBackend, ExpertStoreCell, LoadError, LoadedWeights, ModelFamily, ModelMemorySummary,
-    MoeModel, PassError, PinTarget, PrefillArgs, ResidencyMode, ResizableWorkspace,
-    SpeculativeModel, StateAllocator, StoreBudget, UnstartedExpertStore, WeightGroupBackend,
-    WeightGroupHandle,
+    MoeModel, MoeResidencyPolicy, PassError, PinTarget, PrefillArgs, ResidencyMode,
+    ResizableWorkspace, SpeculativeModel, StateAllocator, StoreBudget, UnstartedExpertStore,
+    WeightGroupBackend, WeightGroupHandle,
 };
 
 use super::DEEPSEEK_ROUTED_GEOMETRY;
@@ -190,6 +190,16 @@ impl ExpertStoreBackend for DeepSeekStore {
             ops::expert_store_resize_when_idle(self.raw.as_ptr());
             ops::expert_store_slot_count(self.raw.as_ptr()).max(0) as usize
         }
+    }
+
+    fn age_and_resize(&mut self) {
+        // SAFETY: `self.raw` points to the live started `experts_store`.
+        unsafe { expert_store_age_and_resize(self.raw.as_ptr()) };
+    }
+
+    fn eviction_generation(&self) -> u64 {
+        // SAFETY: `self.raw` points to the live `experts_store`.
+        unsafe { expert_store_eviction_generation(self.raw.as_ptr()) }
     }
 
     fn hold_layer(&self, layer: usize) {
@@ -529,6 +539,7 @@ impl ModelFamily for DeepSeekModel {
 impl MoeModel for DeepSeekModel {
     type Store = DeepSeekStore;
     const ROUTED_GEOMETRY: RoutedGeometry = DEEPSEEK_ROUTED_GEOMETRY;
+    const RESIDENCY_POLICY: MoeResidencyPolicy = MoeResidencyPolicy::OnDemandStreaming;
 
     fn expert_store(&self) -> &ExpertStoreCell<Self::Store> {
         &self.store

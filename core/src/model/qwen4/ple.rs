@@ -7,7 +7,6 @@
 //! shards stream cleanly via coalesced uncached reads (`io_read_rows`).
 
 use core::ffi::{c_int, c_void};
-use core::ptr;
 use std::sync::Mutex;
 
 use crate::base::{die_msg, is_shutdown_requested};
@@ -15,7 +14,7 @@ use crate::bytes::{AlignedIoBytes, IO_SECTOR_BYTES, LogicalBytes};
 use crate::engine::io::io_read_rows;
 use crate::engine::safetensors::{Tensor, TensorIndex};
 use crate::memory::{
-    ClaimedHostBuf, MemoryAccount, MemoryAdmission, MemoryKind, MemoryRole, MemorySlot,
+    BackboneSlotRef, ClaimedHostBuf, MemoryAccount, MemoryKind, MemoryRole, MemorySlot,
     memory_shrink, memory_slot_init, memory_slot_remove, memory_slot_set_role, memory_touch,
 };
 
@@ -342,11 +341,17 @@ unsafe extern "C" fn evict_ple_cache(ctx: *mut c_void) {
 }
 
 impl PleCache {
-    /// Allocates a heap-pinned [`PleCache`] and registers its evictable slot inside `account`.
+    /// Allocates a heap-pinned [`PleCache`] and registers its evictable slot
+    /// inside `account` as a dependent child of `backbone`.
     ///
     /// # Safety
-    /// `account` must point to a live initialized [`MemoryAccount`] that outlives the returned box.
-    pub unsafe fn new(meta: PleMetadata, account: *mut MemoryAccount) -> Box<Self> {
+    /// `account` and `backbone` must point to live initialized memory nodes that
+    /// outlive the returned box.
+    pub unsafe fn new(
+        meta: PleMetadata,
+        account: *mut MemoryAccount,
+        backbone: BackboneSlotRef,
+    ) -> Box<Self> {
         let count = meta.shards.len();
         let mut slots = Vec::with_capacity(count);
         for _ in 0..count {
@@ -365,7 +370,7 @@ impl PleCache {
                 &raw mut boxed.slot,
                 account,
                 MemoryKind::Model,
-                ptr::null_mut(),
+                backbone.as_ptr(),
                 c"qwen4 ple cache".as_ptr(),
                 Some(evict_ple_cache),
                 self_ptr,
@@ -412,10 +417,12 @@ impl PleCache {
         }
     }
 
-    /// Greedily caches PLE shards in `MemoryAdmission::Cache` mode until the first refusal.
+    /// Optionally caches PLE shards using `ClaimedHostBuf::alloc_optional`
+    /// (`MemoryAdmission::Speculative`) until the first refusal or pressure signal.
     ///
-    /// Stops immediately when `ClaimedHostBuf::alloc` returns `None`, when `stop_on_quit`
-    /// observes shutdown, or when an I/O read fails, leaving uncached shards streaming from SSD.
+    /// Stops immediately when `ClaimedHostBuf::alloc_optional` returns `None`,
+    /// when `stop_on_quit` observes shutdown, or when an I/O read fails, leaving
+    /// uncached shards streaming from SSD.
     pub fn try_preload_shards(&self, stop_on_quit: bool) -> usize {
         let slot = self.slot_ptr();
         let mut loaded = 0usize;
@@ -431,10 +438,8 @@ impl PleCache {
                 }
             }
             let cap = AlignedIoBytes::region_for(LogicalBytes::new(span.len));
-            // SAFETY: `slot` belongs to a live `Memory` and outlives the `ClaimedHostBuf`.
-            let Some(mut buf) =
-                (unsafe { ClaimedHostBuf::alloc(slot, cap, MemoryAdmission::Cache) })
-            else {
+            // SAFETY: `slot` belongs to a live `Memory`, depends on `backbone`, and outlives `buf`.
+            let Some(mut buf) = (unsafe { ClaimedHostBuf::alloc_optional(slot, cap) }) else {
                 break;
             };
             let Ok(head_off) = pread_shard_sectors(span.fd, span.off, span.len, &mut buf) else {
@@ -554,6 +559,7 @@ impl Drop for PleCache {
 mod tests {
     use super::*;
     use crate::memory::{memory_account_init, memory_free, memory_new, memory_set_limit};
+    use core::ptr;
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::os::unix::io::AsRawFd;
@@ -687,8 +693,20 @@ mod tests {
             memory_set_limit(mem, limit);
             let mut account = MemoryAccount::default();
             memory_account_init(mem, &raw mut account, c"ple-test".as_ptr(), limit);
+            let mut backbone = MemorySlot::default();
+            memory_slot_init(
+                &raw mut backbone,
+                &raw mut account,
+                MemoryKind::Model,
+                ptr::null_mut(),
+                c"backbone".as_ptr(),
+                None,
+                ptr::null_mut(),
+            );
+            let dep = BackboneSlotRef::new(&raw mut backbone).expect("non-null backbone");
 
-            let cache = PleCache::new(meta, &raw mut account);
+            let cache = PleCache::new(meta, &raw mut account, dep);
+            assert_eq!((*cache.slot_ptr()).dependency, dep.as_ptr());
             let cached = cache.try_preload_shards(false);
             assert!(
                 cached <= 2,
@@ -726,6 +744,105 @@ mod tests {
             assert_eq!((*cache.slot_ptr()).bytes, 0);
 
             drop(cache);
+            memory_free(mem);
+        }
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ple_cache_depends_on_backbone_and_refuses_preload_under_warning_pressure() {
+        use crate::memory::{memory_set_policy, memory_set_reserve};
+        use crate::platform::memory_policy::{
+            PlatformMemoryMacosConfig, platform_memory_free, platform_memory_new_macos,
+        };
+        use crate::platform::system_memory::{SystemMemoryCounters, SystemMemoryPressure};
+
+        extern "C" fn sim_counters() -> SystemMemoryCounters {
+            SystemMemoryCounters {
+                free: 32u64 << 30,
+                file: 4u64 << 30,
+                total: 128u64 << 30,
+                ..SystemMemoryCounters::default()
+            }
+        }
+        extern "C" fn sim_warning() -> SystemMemoryPressure {
+            SystemMemoryPressure::Warning
+        }
+        extern "C" fn sim_compressed(_peak: c_int) -> u64 {
+            0
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("eremite-ple-pressure-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file_path = dir.join("shards.bin");
+        let rows_per_shard = 512usize;
+        let shard_bytes = rows_per_shard * Q4_PLE_HEAD_DIM;
+        let payload = vec![0x5au8; shard_bytes];
+        std::fs::write(&file_path, &payload).expect("write shard");
+        let f = OpenOptions::new()
+            .read(true)
+            .open(&file_path)
+            .expect("open");
+        let meta = synthetic_meta(
+            vec![PleShardSpan {
+                fd: f.as_raw_fd(),
+                off: 0,
+                len: shard_bytes as u64,
+            }],
+            rows_per_shard as u64,
+        );
+
+        unsafe {
+            let cfg = PlatformMemoryMacosConfig {
+                enable_occupy: 0,
+                chunk_bytes: 64 << 20,
+                hysteresis_bytes: 256 << 20,
+                max_occupy_bytes: 0,
+                read_counters: Some(sim_counters),
+                read_pressure: Some(sim_warning),
+                read_compressed: Some(sim_compressed),
+                alloc_chunk: None,
+                free_chunk: None,
+            };
+            let pm = platform_memory_new_macos(&raw const cfg);
+            let mem = memory_new();
+            memory_set_limit(mem, 64u64 << 30);
+            memory_set_reserve(mem, 2u64 << 30, None, None);
+            memory_set_policy(mem, pm);
+
+            let mut account = MemoryAccount::default();
+            memory_account_init(mem, &raw mut account, c"ple-pressure".as_ptr(), 0);
+            let mut backbone = MemorySlot::default();
+            memory_slot_init(
+                &raw mut backbone,
+                &raw mut account,
+                MemoryKind::Model,
+                ptr::null_mut(),
+                c"backbone".as_ptr(),
+                None,
+                ptr::null_mut(),
+            );
+            let dep = BackboneSlotRef::new(&raw mut backbone).expect("non-null backbone");
+            let cache = PleCache::new(meta, &raw mut account, dep);
+            assert_eq!(
+                (*cache.slot_ptr()).dependency,
+                dep.as_ptr(),
+                "PLE cache slot must depend on the model's backbone weight slot"
+            );
+            assert_eq!(
+                cache.try_preload_shards(false),
+                0,
+                "PLE cache preload must refuse under OS Warning pressure"
+            );
+
+            let mut out = vec![0u8; Q4_PLE_HEAD_DIM];
+            cache.gather_rows(&[17], &mut out);
+            assert!(out.iter().all(|&b| b == 0x5a));
+
+            drop(cache);
+            platform_memory_free(pm);
             memory_free(mem);
         }
         drop(f);

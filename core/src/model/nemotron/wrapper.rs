@@ -19,8 +19,9 @@ use crate::memory::MemorySlot;
 use crate::model::abi::{AudioWord, ModelSnapshot, ModelState, Options};
 use crate::traits::{
     AdmissionMode, AdmittedPass, AudioAlignModel, CausalLmModel, ExpertStoreCell, LoadError,
-    LoadedWeights, ModelFamily, ModelMemorySummary, MoeModel, PassError, PrefillArgs,
-    ResidencyMode, ResizableWorkspace, SpeculativeModel, StateAllocator, WeightGroupHandle,
+    LoadedWeights, ModelFamily, ModelMemorySummary, MoeModel, MoeResidencyPolicy, PassError,
+    PrefillArgs, ResidencyMode, ResizableWorkspace, SpeculativeModel, StateAllocator,
+    WeightGroupHandle,
 };
 
 use super::params::{
@@ -242,6 +243,7 @@ impl ModelFamily for NemotronModel {
 impl MoeModel for NemotronModel {
     type Store = ExpertStoreHandle;
     const ROUTED_GEOMETRY: RoutedGeometry = NEMO_ROUTED_GEOMETRY;
+    const RESIDENCY_POLICY: MoeResidencyPolicy = MoeResidencyPolicy::PreloadIfFits;
 
     fn expert_store(&self) -> &ExpertStoreCell<Self::Store> {
         self.store

@@ -94,6 +94,15 @@ pub enum ResidencyMode {
     Streaming,
 }
 
+/// Residency strategy applied when an MoE model loads its expert store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MoeResidencyPolicy {
+    /// Start streaming immediately and fault experts into the cache on demand.
+    OnDemandStreaming,
+    /// Attempt to preload all scored experts when headroom and margins allow.
+    PreloadIfFits,
+}
+
 /// Reason a model load failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LoadError {
@@ -414,6 +423,10 @@ pub trait ExpertStoreBackend: ActiveRequestTarget {
     fn preload_if_fits(&mut self) -> ResidencyMode;
     /// Resizes the expert cache while idle and returns remaining slot count.
     fn resize_when_idle(&mut self) -> usize;
+    /// Ages expert selection scores and resizes slot and map caps after one pass.
+    fn age_and_resize(&mut self);
+    /// Returns the monotonic eviction and unmap generation counter.
+    fn eviction_generation(&self) -> u64;
     /// Holds every resident expert in `layer` against eviction.
     fn hold_layer(&self, layer: usize);
     /// Releases one hold on `layer`.
@@ -494,6 +507,16 @@ impl<B: ExpertStoreBackend> RunningExpertStore<B> {
     /// Resizes the expert cache while idle.
     pub fn resize_when_idle(&mut self) -> usize {
         self.inner.resize_when_idle()
+    }
+
+    /// Ages expert selection scores and resizes slot and map caps after one pass.
+    pub fn age_and_resize(&mut self) {
+        self.inner.age_and_resize();
+    }
+
+    /// Returns the monotonic eviction and unmap generation counter.
+    pub fn eviction_generation(&self) -> u64 {
+        self.inner.eviction_generation()
     }
 
     /// Pins every resident expert of `layer` until the returned [`LayerHold`] drops.
@@ -658,6 +681,65 @@ impl<B: ExpertStoreBackend> ExpertStoreCell<B> {
         match self.state.as_ref() {
             Some(ExpertStoreSlot::Running(r)) => Some(r),
             _ => None,
+        }
+    }
+
+    /// Returns the store's monotonic eviction and unmap generation, or `0` before start.
+    pub fn eviction_generation(&self) -> u64 {
+        self.running()
+            .map_or(0, RunningExpertStore::eviction_generation)
+    }
+}
+
+/// RAII proof token for an admitted MoE forward pass.
+///
+/// Wraps the admitted [`AdmittedPass`] row count and runs
+/// [`RunningExpertStore::age_and_resize`] on drop so no MoE forward path can
+/// skip end-of-pass score aging and pressure resizing.
+pub struct MoePassGuard<'a, B: ExpertStoreBackend> {
+    /// Admitted pass row count, prompt flag, and workspace estimate.
+    pass: AdmittedPass<'a>,
+    /// Expert-store cell aged and resized when this guard drops.
+    store: &'a mut ExpertStoreCell<B>,
+}
+
+impl<'a, B: ExpertStoreBackend> MoePassGuard<'a, B> {
+    /// Returns the admitted row count for this pass.
+    pub fn rows(&self) -> PassRows {
+        self.pass.rows()
+    }
+
+    /// Returns whether this pass is a prompt prefill chunk.
+    pub fn is_prompt(&self) -> bool {
+        self.pass.is_prompt()
+    }
+
+    /// Returns the workspace byte budget reserved for this pass.
+    pub fn budget(&self) -> ModelBytes {
+        self.pass.budget()
+    }
+
+    /// Records a workspace allocation inside this pass, returning an error if
+    /// cumulative workspace bytes exceed the declared `estimate_workspace(rows)`.
+    pub fn account_workspace_claim(&self, bytes: ModelBytes) -> Result<(), PassError> {
+        self.pass.account_workspace_claim(bytes)
+    }
+
+    /// Borrows the underlying [`AdmittedPass`] proof token.
+    pub const fn as_admitted(&self) -> &AdmittedPass<'a> {
+        &self.pass
+    }
+
+    /// Mutably borrows the underlying [`AdmittedPass`] proof token.
+    pub fn as_admitted_mut(&mut self) -> &mut AdmittedPass<'a> {
+        &mut self.pass
+    }
+}
+
+impl<B: ExpertStoreBackend> Drop for MoePassGuard<'_, B> {
+    fn drop(&mut self) {
+        if let Some(running) = self.store.running_mut() {
+            running.age_and_resize();
         }
     }
 }
@@ -853,6 +935,8 @@ pub trait MoeModel: ModelFamily {
     type Store: ExpertStoreBackend;
     /// Static MoE routing geometry (`routed_layers`, `topk`, and `experts_per_layer`).
     const ROUTED_GEOMETRY: RoutedGeometry;
+    /// Residency strategy applied when loading the expert store.
+    const RESIDENCY_POLICY: MoeResidencyPolicy = MoeResidencyPolicy::OnDemandStreaming;
 
     /// Returns the typestate expert-store cell (shared).
     fn expert_store(&self) -> &ExpertStoreCell<Self::Store>;
@@ -1292,7 +1376,10 @@ impl<M: MoeModel> EngineModel<M> {
         }
         let residency = {
             let running = guard.0.expert_store_mut().ensure_started(budget, layers);
-            running.preload_if_fits()
+            match M::RESIDENCY_POLICY {
+                MoeResidencyPolicy::OnDemandStreaming => ResidencyMode::Streaming,
+                MoeResidencyPolicy::PreloadIfFits => running.preload_if_fits(),
+            }
         };
         guard.0.after_store_ready(residency);
 
@@ -1325,14 +1412,15 @@ impl<M: MoeModel> EngineModel<M> {
         })
     }
 
-    /// Admits a forward pass for an MoE model, updating `set_pass_rows` and
-    /// halving prompt chunks down to `1` when memory is tight.
+    /// Admits a forward pass for an MoE model, updating `set_pass_rows`,
+    /// halving prompt chunks down to `1` when memory is tight, and returning an
+    /// RAII [`MoePassGuard`] that ages and resizes the expert store on drop.
     pub fn prepare_moe_pass(
         &mut self,
         admission: &mut impl AccountAdmission,
         requested: PassRows,
         is_prompt: bool,
-    ) -> Result<AdmittedPass<'_>, PassError> {
+    ) -> Result<MoePassGuard<'_, M::Store>, PassError> {
         let layers = self.model.total_expert_layers();
         let mut candidate = if is_prompt {
             requested.min(self.model.prefill_chunk_rows())
@@ -1355,7 +1443,10 @@ impl<M: MoeModel> EngineModel<M> {
                 AdmissionMode::Required
             };
             if admission.set_minimum(required, mode) {
-                return Ok(AdmittedPass::new(candidate, is_prompt, work_est));
+                return Ok(MoePassGuard {
+                    pass: AdmittedPass::new(candidate, is_prompt, work_est),
+                    store: self.model.expert_store_mut(),
+                });
             }
             if !is_prompt || candidate == PassRows::ONE {
                 return Err(PassError::OutOfMemory { needed: required });
@@ -1548,6 +1639,17 @@ mod tests {
         fn resize_when_idle(&mut self) -> usize {
             64
         }
+        fn age_and_resize(&mut self) {
+            self.trace.borrow_mut().events.push("age_and_resize".into());
+        }
+        fn eviction_generation(&self) -> u64 {
+            self.trace
+                .borrow()
+                .events
+                .iter()
+                .filter(|e| e.as_str() == "age_and_resize")
+                .count() as u64
+        }
         fn hold_layer(&self, _layer: usize) {
             self.held_layers.set(self.held_layers.get() + 1);
         }
@@ -1642,6 +1744,7 @@ mod tests {
             crate::bytes::ActiveExpertsPerLayer::exact::<2>(),
             crate::bytes::ExpertsPerLayer::exact::<8>(),
         );
+        const RESIDENCY_POLICY: MoeResidencyPolicy = MoeResidencyPolicy::PreloadIfFits;
         fn expert_store(&self) -> &ExpertStoreCell<MockStore> {
             &self.store
         }
@@ -1751,18 +1854,93 @@ mod tests {
     #[test]
     fn prepare_moe_pass_halves_prompt_rows_and_enforces_budget_cap() {
         // dense(1000) + fixed(200) + rows*(50 + 400). Limit 4800 allows rows <= 8.
-        let (mut engine, mut adm, _) = make_mock_moe(4_800);
-        let pass = engine
-            .prepare_moe_pass(&mut adm, PassRows::exact::<64>(), true)
-            .unwrap();
-        assert_eq!(pass.rows().get(), 8);
-        assert_eq!(pass.budget().get(), 400);
-        assert!(pass.account_workspace_claim(ModelBytes::new(250)).is_ok());
-        assert!(pass.account_workspace_claim(ModelBytes::new(150)).is_ok());
-        assert!(matches!(
-            pass.account_workspace_claim(ModelBytes::new(1)),
-            Err(PassError::WorkspaceBudgetExceeded { .. })
-        ));
+        let (mut engine, mut adm, trace) = make_mock_moe(100_000);
+        let _ = engine.load_moe(&mut adm, StoreBudget::Auto).unwrap();
+        trace.borrow_mut().limit = 4_800;
+        {
+            let pass = engine
+                .prepare_moe_pass(&mut adm, PassRows::exact::<64>(), true)
+                .unwrap();
+            assert_eq!(pass.rows().get(), 8);
+            assert_eq!(pass.budget().get(), 400);
+            assert!(pass.account_workspace_claim(ModelBytes::new(250)).is_ok());
+            assert!(pass.account_workspace_claim(ModelBytes::new(150)).is_ok());
+            assert!(matches!(
+                pass.account_workspace_claim(ModelBytes::new(1)),
+                Err(PassError::WorkspaceBudgetExceeded { .. })
+            ));
+        }
+        assert!(
+            trace.borrow().events.iter().any(|e| e == "age_and_resize"),
+            "MoePassGuard drop must run age_and_resize"
+        );
+        assert_eq!(engine.model().expert_store().eviction_generation(), 1);
+    }
+
+    #[test]
+    fn moe_load_skips_preload_under_on_demand_streaming_policy() {
+        struct MockStreamingMoe(MockMoe);
+        impl ModelFamily for MockStreamingMoe {
+            type Options = ();
+            type Weights = MockWeights;
+            type Workspace = MockWorkspace;
+            const FAMILY: &'static str = "mock-stream-moe";
+            const MODEL_TYPES: &'static [&'static str] = &["mock_stream_moe"];
+            const MAX_DRAFTS: MaxDrafts = MaxDrafts::exact::<0>();
+            fn open(_dir: &Path, _options: &()) -> Result<Self, LoadError> {
+                unreachable!()
+            }
+            fn backbone(&self) -> &WeightGroupHandle<MockWeights> {
+                self.0.backbone()
+            }
+            fn backbone_mut(&mut self) -> &mut WeightGroupHandle<MockWeights> {
+                self.0.backbone_mut()
+            }
+            fn workspace(&self) -> &MockWorkspace {
+                self.0.workspace()
+            }
+            fn workspace_mut(&mut self) -> &mut MockWorkspace {
+                self.0.workspace_mut()
+            }
+            fn estimate_workspace(&self, rows: PassRows) -> ModelBytes {
+                self.0.estimate_workspace(rows)
+            }
+            fn minimum_pass_rows(&self) -> PassRows {
+                self.0.minimum_pass_rows()
+            }
+            fn prefill_chunk_rows(&self) -> PassRows {
+                self.0.prefill_chunk_rows()
+            }
+            fn memory_summary(&self) -> ModelMemorySummary {
+                self.0.memory_summary()
+            }
+        }
+        impl MoeModel for MockStreamingMoe {
+            type Store = MockStore;
+            const ROUTED_GEOMETRY: RoutedGeometry = MockMoe::ROUTED_GEOMETRY;
+            const RESIDENCY_POLICY: MoeResidencyPolicy = MoeResidencyPolicy::OnDemandStreaming;
+            fn expert_store(&self) -> &ExpertStoreCell<MockStore> {
+                self.0.expert_store()
+            }
+            fn expert_store_mut(&mut self) -> &mut ExpertStoreCell<MockStore> {
+                self.0.expert_store_mut()
+            }
+            fn total_expert_layers(&self) -> LayerCount {
+                self.0.total_expert_layers()
+            }
+            fn read_routes(&self, row: usize, out: RouteRowMut<'_>) -> bool {
+                self.0.read_routes(row, out)
+            }
+        }
+
+        let (inner, mut adm, trace) = make_mock_moe(100_000);
+        let mut streaming = EngineModel::from_model(MockStreamingMoe(inner.model));
+        let summary = streaming.load_moe(&mut adm, StoreBudget::Auto).unwrap();
+        assert_eq!(summary.residency, Some(ResidencyMode::Streaming));
+        assert!(
+            !trace.borrow().events.iter().any(|e| e == "preload"),
+            "OnDemandStreaming must never invoke preload_if_fits"
+        );
     }
 
     #[test]

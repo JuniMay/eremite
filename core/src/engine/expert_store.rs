@@ -1119,6 +1119,8 @@ pub struct ExpertStore {
     ready_unmaps: *mut u64,
     /// Cumulative unmap operations performed during residency trimming.
     unmaps: u64,
+    /// Monotonic counter incremented on every slot eviction, release, or unmap.
+    eviction_gen: u64,
     /// Non-zero when at least one mapped slot has not yet been committed.
     any_fresh: c_int,
     /// Slot indices marked fresh since the last residency-set commit.
@@ -1558,6 +1560,7 @@ unsafe fn release(st: *mut ExpertStore, i: c_int) {
         (*st).nfree += 1;
         (*st).nslots -= 1;
         (*st).stats.evictions += 1;
+        (*st).eviction_gen = (*st).eviction_gen.wrapping_add(1);
     }
 }
 
@@ -1610,6 +1613,7 @@ unsafe extern "C" fn pool_evict(context: *mut c_void) {
             (*m).expert = -1;
             (*m).buf_size = 0;
             sys::free_buf(&raw mut (*slot).b);
+            (*st).eviction_gen = (*st).eviction_gen.wrapping_add(1);
         } else {
             release(st, index);
         }
@@ -2369,6 +2373,7 @@ unsafe fn take(st: *mut ExpertStore, layer: c_int, expert: c_int, optional: bool
                 (*st).cancelled_empty -= 1;
             }
             (*st).stats.evictions += 1;
+            (*st).eviction_gen = (*st).eviction_gen.wrapping_add(1);
             if (*s).mapped != 0 {
                 sys::set_resident(&raw const (*s).b, 0);
                 (*s).mapped = 0;
@@ -2890,6 +2895,7 @@ unsafe fn resize(st: *mut ExpertStore, below: c_int) {
             (*st).nmapped -= 1;
             (*st).mapped_bytes -= (*s).b.size as u64;
             (*st).unmaps += 1;
+            (*st).eviction_gen = (*st).eviction_gen.wrapping_add(1);
         }
         sys::commit_residency((*st).gpu);
 
@@ -3023,6 +3029,18 @@ pub unsafe extern "C" fn expert_store_new(
     NSTORES.store(cur + 1, Ordering::Release);
     drop(reg_guard);
     st
+}
+
+/// Returns the monotonic eviction and unmap generation counter for `st`.
+///
+/// # Safety
+/// `st` may be null or point to a live `ExpertStore`.
+pub unsafe extern "C" fn expert_store_eviction_generation(st: *const ExpertStore) -> u64 {
+    if st.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller passes a live `ExpertStore`.
+    unsafe { (*st).eviction_gen }
 }
 
 /// Returns a pointer to the store's cumulative counter block.
@@ -4843,6 +4861,16 @@ impl ExpertStoreBackend for ExpertStoreHandle {
         }
     }
 
+    fn age_and_resize(&mut self) {
+        // SAFETY: `self.raw` is a live started `ExpertStore`.
+        unsafe { expert_store_age_and_resize(self.raw.as_ptr()) };
+    }
+
+    fn eviction_generation(&self) -> u64 {
+        // SAFETY: `self.raw` is a live `ExpertStore`.
+        unsafe { expert_store_eviction_generation(self.raw.as_ptr()) }
+    }
+
     fn hold_layer(&self, layer: usize) {
         let l = self.check_layer(layer);
         // SAFETY: `self.raw` is a live `ExpertStore` and `l` is in range.
@@ -5478,6 +5506,49 @@ mod tests {
                 );
                 assert_eq!((*st).nslots, 4, "must stop after layer 0 batch");
             }
+        }
+    }
+
+    #[test]
+    fn eviction_generation_advances_on_release_and_unmap() {
+        let mut h = TestHarness::new(false);
+        let lens = [64u64; 4];
+        let layout = OwnedLayout::single_span(h.zero_fd, 4, 4, 1, 0, &lens);
+        // SAFETY: Valid layout kept alive for this test.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 4);
+            assert_eq!(expert_store_eviction_generation(st), 0);
+            assert_eq!(expert_store_preload_if_fits(st), 1);
+            let after_preload = expert_store_eviction_generation(st);
+            assert_eq!(after_preload, 0);
+
+            // Shrink mcap via GPU residency pressure and confirm unmapping bumps generation.
+            {
+                let mut env = MOCK_ENV.lock().unwrap();
+                env.working_set = 4 << 30;
+                env.gpu_driver = 8 << 30;
+                env.now += 10.0;
+            }
+            expert_store_age_and_resize(st);
+            let after_unmap = expert_store_eviction_generation(st);
+            assert!(
+                after_unmap > after_preload,
+                "unmapping slots during resize must advance eviction_generation"
+            );
+
+            // Trigger OS Critical pressure and confirm slot release bumps generation again.
+            {
+                let mut env = MOCK_ENV.lock().unwrap();
+                env.pressure = SystemMemoryPressure::Critical;
+                env.now += 10.0;
+            }
+            expert_store_age_and_resize(st);
+            assert!(
+                expert_store_eviction_generation(st) > after_unmap,
+                "releasing slots under pressure must advance eviction_generation"
+            );
         }
     }
 

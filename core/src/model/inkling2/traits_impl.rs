@@ -23,8 +23,9 @@ use crate::memory::{MemorySlot, memory_pin};
 use crate::model::abi::{ModelSnapshot, ModelState, Options};
 use crate::traits::{
     AdmittedPass, CausalLmModel, ExpertStoreCell, LoadError, LoadedWeights, ModelFamily,
-    ModelMemorySummary, MoeModel, PassError, PinTarget, PrefillArgs, ResidencyMode,
-    ResizableWorkspace, SpeculativeModel, StateAllocator, WeightGroupBackend, WeightGroupHandle,
+    ModelMemorySummary, MoeModel, MoeResidencyPolicy, PassError, PinTarget, PrefillArgs,
+    ResidencyMode, ResizableWorkspace, SpeculativeModel, StateAllocator, WeightGroupBackend,
+    WeightGroupHandle,
 };
 
 use super::mtp::{INK2_MTP_MAX_DRAFTS, inkling2_mtp_active_drafts, inkling2_mtp_prepare_weights};
@@ -349,6 +350,7 @@ impl ModelFamily for Inkling2Model {
 impl MoeModel for Inkling2Model {
     type Store = ExpertStoreHandle;
     const ROUTED_GEOMETRY: RoutedGeometry = INK2_ROUTED_GEOMETRY;
+    const RESIDENCY_POLICY: MoeResidencyPolicy = MoeResidencyPolicy::PreloadIfFits;
 
     fn expert_store(&self) -> &ExpertStoreCell<Self::Store> {
         &self.store
