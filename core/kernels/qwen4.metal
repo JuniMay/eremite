@@ -46,6 +46,33 @@ constant constexpr uint Q4_KV_PAGE_GROUPS_SHIFT = Q4_KV_PAGE_SHIFT - 2u;
 constant constexpr uint Q4_KV_PAGE_GROUPS_MASK = (1u << Q4_KV_PAGE_GROUPS_SHIFT) - 1u;
 constant constexpr uint Q4_KV_V_OFF = Q4_KV_PAGE_TOKENS * Q4_ATTN_KVH * Q4_ATTN_HD;
 constant constexpr uint Q4_KV_IK_OFF = Q4_KV_V_OFF * 2u;
+// Packed FP8 E4M3 KV page geometry (280,576 B raw, rounded to 18 x 16 KiB GPU pages):
+// 128 KiB 256-byte-aligned K codes, 128 KiB 256-byte-aligned V codes,
+// 16 KiB BF16 IK, and 2 KiB L1-resident half2(k_scale, v_scale) per-head scales.
+constant constexpr uint Q4_KV_FP8_ROW_BYTES = Q4_ATTN_KVH * Q4_ATTN_HD;
+constant constexpr uint Q4_KV_FP8_V_BYTE_OFF = Q4_KV_PAGE_TOKENS * Q4_KV_FP8_ROW_BYTES;
+constant constexpr uint Q4_KV_FP8_IK_BYTE_OFF = Q4_KV_FP8_V_BYTE_OFF * 2u;
+constant constexpr uint Q4_KV_FP8_IK_BF_OFF = Q4_KV_FP8_IK_BYTE_OFF / 2u;
+constant constexpr uint Q4_KV_FP8_SCALES_BYTE_OFF =
+    Q4_KV_FP8_IK_BYTE_OFF + (Q4_KV_PAGE_TOKENS / Q4_IDX_GROUP) * Q4_IDX_HD * 2u;
+constant constexpr uint Q4_KV_FP8_LOAD_WORDS = Q4_ATTN_HD / 4u;
+// Bit layout and range constants for finite FP8 E4M3 KV quantization.
+constant constexpr uint Q4_FP8_SIGN_SHIFT = 24u;
+constant constexpr uint Q4_FP8_SIGN_MASK = 0x80u;
+constant constexpr uint Q4_FP8_MAX_CODE = 0x7Eu;
+constant constexpr uint Q4_FP8_EXP_BIAS = 7u;
+constant constexpr uint Q4_FP8_MANT_BITS = 3u;
+constant constexpr uint Q4_FP8_MANT_BASE = 8u;
+constant constexpr uint Q4_F32_EXP_SHIFT = 23u;
+constant constexpr uint Q4_F32_EXP_MASK = 0xFFu;
+constant constexpr uint Q4_F32_EXP_BIAS = 127u;
+constant constexpr float Q4_FP8_KV_SCALE = 256.0f;                 // cancels raw E4M3 2^-8 factor
+constant constexpr float Q4_FP8_MAX_VAL = 448.0f;                  // largest finite E4M3 magnitude
+constant constexpr float Q4_FP8_MIN_NORMAL = 0.015625f;            // 2^-6 smallest normal E4M3
+constant constexpr float Q4_FP8_SUBNORMAL_INV = 512.0f;            // 2^9 subnormal quantum reciprocal
+constant constexpr float Q4_FP8_SCALE_RATIO = 256.0f / 448.0f;     // (1 / 448) * 256
+constant constexpr float Q4_HALF_MIN_NORMAL = 6.103515625e-5f;     // 2^-14 smallest normal FP16
+constant constexpr float Q4_HALF_MAX_VAL = 65504.0f;               // largest finite FP16 magnitude
 constant constexpr uint Q4_SIMD = 32u;
 constant constexpr uint Q4_RADIX_BINS = 256u;
 constant constexpr uint Q4_MOE_MM_TILE = 64u;
@@ -74,6 +101,50 @@ inline float q4_tg_sum(float v, threadgroup float *tmp, uint t, uint nt) {
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   return tmp[0];
+}
+
+// Threadgroup pairwise max across up to 8 simdgroups (`nt` threads, power of 32).
+inline float2 q4_tg_max2(float a, float b, threadgroup float2 *tmp, uint t, uint nt) {
+  a = simd_max(a);
+  b = simd_max(b);
+  uint lane = t & 31u, sg = t >> 5u;
+  if (lane == 0u) tmp[sg] = float2(a, b);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    uint nsg = nt >> 5u;
+    float2 cur = lane < nsg ? tmp[lane] : float2(0.0f);
+    float ma = simd_max(cur.x);
+    float mb = simd_max(cur.y);
+    if (lane == 0u) tmp[0] = float2(ma, mb);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return tmp[0];
+}
+
+// Encodes one float into a finite FP8 E4M3 byte with round-to-nearest-even,
+// clamped to [-448, 448] so NaN codes are never emitted.
+inline uchar q4_fp8_encode(float v) {
+  uint sign = (as_type<uint>(v) >> Q4_FP8_SIGN_SHIFT) & Q4_FP8_SIGN_MASK;
+  float a = min(fabs(v), Q4_FP8_MAX_VAL);
+  if (a < Q4_FP8_MIN_NORMAL) return uchar(sign | uint(rint(a * Q4_FP8_SUBNORMAL_INV)));
+  int e = int((as_type<uint>(a) >> Q4_F32_EXP_SHIFT) & Q4_F32_EXP_MASK) - int(Q4_F32_EXP_BIAS);
+  float scaled = a * as_type<float>(uint(int(Q4_FP8_MANT_BITS) - e + int(Q4_F32_EXP_BIAS)) << Q4_F32_EXP_SHIFT);
+  uint q = uint(rint(scaled));
+  uint code = (uint(e + int(Q4_FP8_EXP_BIAS)) << Q4_FP8_MANT_BITS) + (q - Q4_FP8_MANT_BASE);
+  return uchar(sign | min(code, Q4_FP8_MAX_CODE));
+}
+
+// Computes the FP16 per-head scale (multiplied by 256 to cancel the raw E4M3
+// 2^-8 shift) from a head's maximum absolute magnitude.
+inline half q4_fp8_head_scale256(float amax) {
+  if (!(amax > 0.0f)) return half(0.0f);
+  return half(clamp(amax * Q4_FP8_SCALE_RATIO, Q4_HALF_MIN_NORMAL, Q4_HALF_MAX_VAL));
+}
+
+// Decodes four packed unscaled FP8 E4M3 codes (true values times 2^-8) into exact half4.
+inline half4 q4_fp8x4_raw_h(uint u) {
+  ushort4 b = ushort4(u & 0xFFu, (u >> 8u) & 0xFFu, (u >> 16u) & 0xFFu, u >> 24u);
+  return as_type<half4>(((b & 0x7Fu) << 7) | ((b & 0x80u) << 8));
 }
 
 // Computes interleaved 3D M-RoPE angle for frequency index `fi` in `0..32`
@@ -177,12 +248,14 @@ struct Q4IdxPrepParam {
   uint is_batch;
   float eps;
   uint write_tail;
+  uint ik_bf_off;
 };
 
 struct Q4IdxScoreParam {
   uint rows;
   uint max_groups;
   uint is_batch;
+  uint ik_bf_off;
 };
 
 struct Q4IdxTopkParam {
@@ -1105,6 +1178,97 @@ kernel void q4_qsa_qk_store(device const float *qg_raw [[buffer(0)]],
   page[Q4_KV_V_OFF + off] = bfloat(vv);
 }
 
+// FP8 E4M3 variant of QSA Q/K/V prep and paged KV store: writes packed per-head
+// FP8 E4M3 codes plus FP16 scales into `K` and `V` regions of each KV page.
+// Grid: (16 + 2, rows), threadgroup: 256.
+kernel void q4_qsa_qk_store_fp8(device const float *qg_raw [[buffer(0)]],
+                                device const float *k_raw [[buffer(1)]],
+                                device const float *v_raw [[buffer(2)]],
+                                device const ushort *q_norm_w [[buffer(3)]],
+                                device const ushort *k_norm_w [[buffer(4)]],
+                                device const float *inv_freq [[buffer(5)]],
+                                device const int4 *mrope_pos [[buffer(6)]],
+                                device const int *positions [[buffer(7)]],
+                                device const ulong *page_tables [[buffer(8)]],
+                                device bfloat *q_out [[buffer(9)]],
+                                device bfloat *gate_out [[buffer(10)]],
+                                constant Q4QsaStoreParam &p [[buffer(11)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                uint t [[thread_index_in_threadgroup]]) {
+  threadgroup float tmp[8];
+  threadgroup float2 amax_tmp[8];
+  threadgroup float sh[Q4_ROPE_DIM];
+  uint kind_h = tg.x, row = tg.y;
+  if (row >= p.rows) return;
+  int4 mpos = mrope_pos[row];
+
+  if (kind_h < Q4_ATTN_QH) {
+    uint h = kind_h;
+    ulong src_base = (ulong)row * (Q4_ATTN_QH * Q4_ATTN_HD * 2u) + h * (Q4_ATTN_HD * 2u);
+    float qv = qg_raw[src_base + t];
+    float gv = qg_raw[src_base + Q4_ATTN_HD + t];
+    float inv = rsqrt(q4_tg_sum(qv * qv, tmp, t, 256u) / float(Q4_ATTN_HD) + p.eps);
+    float qn = bf(qv * inv * (1.0f + bf16f(q_norm_w[t])));
+    if (t < Q4_ROPE_DIM) sh[t] = qn;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float qr = qn;
+    if (t < Q4_ROPE_HALF) {
+      float angle = q4_mrope_pos_for_freq(mpos, t) * inv_freq[t];
+      float cs = bf(cos(angle)), sn = bf(sin(angle));
+      qr = bf(sh[t] * cs - sh[t + Q4_ROPE_HALF] * sn);
+    } else if (t < Q4_ROPE_DIM) {
+      uint fi = t - Q4_ROPE_HALF;
+      float angle = q4_mrope_pos_for_freq(mpos, fi) * inv_freq[fi];
+      float cs = bf(cos(angle)), sn = bf(sin(angle));
+      qr = bf(sh[t] * cs + sh[fi] * sn);
+    }
+    ulong dst_idx = (ulong)row * (Q4_ATTN_QH * Q4_ATTN_HD) + h * Q4_ATTN_HD + t;
+    q_out[dst_idx] = bfloat(qr);
+    gate_out[dst_idx] = bfloat(gv);
+    return;
+  }
+
+  uint kvh = kind_h - Q4_ATTN_QH;
+  if (kvh >= Q4_ATTN_KVH || p.write_kv == 0u) return;
+  ulong kbase = (ulong)row * (Q4_ATTN_KVH * Q4_ATTN_HD) + kvh * Q4_ATTN_HD;
+  float kv = k_raw[kbase + t];
+  float vv = v_raw[kbase + t];
+  float inv = rsqrt(q4_tg_sum(kv * kv, tmp, t, 256u) / float(Q4_ATTN_HD) + p.eps);
+  float kn = bf(kv * inv * (1.0f + bf16f(k_norm_w[t])));
+  if (t < Q4_ROPE_DIM) sh[t] = kn;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float kr = kn;
+  if (t < Q4_ROPE_HALF) {
+    float angle = q4_mrope_pos_for_freq(mpos, t) * inv_freq[t];
+    float cs = bf(cos(angle)), sn = bf(sin(angle));
+    kr = bf(sh[t] * cs - sh[t + Q4_ROPE_HALF] * sn);
+  } else if (t < Q4_ROPE_DIM) {
+    uint fi = t - Q4_ROPE_HALF;
+    float angle = q4_mrope_pos_for_freq(mpos, fi) * inv_freq[fi];
+    float cs = bf(cos(angle)), sn = bf(sin(angle));
+    kr = bf(sh[t] * cs + sh[fi] * sn);
+  }
+
+  float2 amax = q4_tg_max2(fabs(kr), fabs(vv), amax_tmp, t, 256u);
+  half k_s256 = q4_fp8_head_scale256(amax.x);
+  half v_s256 = q4_fp8_head_scale256(amax.y);
+  uchar k_code = amax.x > 0.0f ? q4_fp8_encode(kr * (Q4_FP8_KV_SCALE / float(k_s256))) : 0u;
+  uchar v_code = amax.y > 0.0f ? q4_fp8_encode(vv * (Q4_FP8_KV_SCALE / float(v_s256))) : 0u;
+
+  uint seq_idx = p.is_batch != 0u ? row : 0u;
+  uint pos = uint(positions[row]);
+  device const ulong *pt = (device const ulong *)page_tables[seq_idx];
+  device uchar *page = (device uchar *)pt[pos >> Q4_KV_PAGE_SHIFT];
+  uint lo = pos & Q4_KV_PAGE_MASK;
+  ulong off = (ulong)(lo * Q4_ATTN_KVH + kvh) * Q4_ATTN_HD + t;
+  page[off] = k_code;
+  page[Q4_KV_FP8_V_BYTE_OFF + off] = v_code;
+  if (t == 0u) {
+    ((device half2 *)(page + Q4_KV_FP8_SCALES_BYTE_OFF))[lo * Q4_ATTN_KVH + kvh] =
+        half2(k_s256, v_s256);
+  }
+}
+
 // Splits `index_qk_proj` `[rows, 640]` into `iq [rows, 4, 128]` (normed +
 // rotated) and un-normed `ik [128]`. Accumulates `ik` into each sequence's
 // 4-token compression tail (`[4, 128]` BF16 + `int4` group-start M-RoPE pos),
@@ -1218,7 +1382,7 @@ kernel void q4_idx_k_compress(device const float *qk_raw [[buffer(0)]],
       uint g = pos >> 2u;
       device bfloat *page = (device bfloat *)pt[g >> Q4_KV_PAGE_GROUPS_SHIFT];
       uint glo = g & Q4_KV_PAGE_GROUPS_MASK;
-      page[Q4_KV_IK_OFF + glo * Q4_IDX_HD + t] = bfloat(kr);
+      page[p.ik_bf_off + glo * Q4_IDX_HD + t] = bfloat(kr);
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
@@ -1256,7 +1420,7 @@ kernel void q4_idx_score(device const bfloat *iq [[buffer(0)]],
   device const ulong *pt = (device const ulong *)page_tables[seq_idx];
   device const bfloat *page = (device const bfloat *)pt[g >> Q4_KV_PAGE_GROUPS_SHIFT];
   uint glo = g & Q4_KV_PAGE_GROUPS_MASK;
-  float4 kv = float4(((device const bfloat4 *)(page + Q4_KV_IK_OFF + glo * Q4_IDX_HD))[lane]);
+  float4 kv = float4(((device const bfloat4 *)(page + p.ik_bf_off + glo * Q4_IDX_HD))[lane]);
   device const bfloat4 *qb = (device const bfloat4 *)(iq + (ulong)row * (Q4_IDX_QH * Q4_IDX_HD));
   float s0 = simd_sum(dot(float4(qb[0u * 32u + lane]), kv));
   float s1 = simd_sum(dot(float4(qb[1u * 32u + lane]), kv));
@@ -1489,6 +1653,110 @@ kernel void q4_qsa_attend_part(device const bfloat *q [[buffer(0)]],
   }
 }
 
+// FP8 E4M3 KV split-K GQA FlashAttention (stage 1) sharing dequantized KV
+// across all 8 Q heads per KV head in threadgroup memory.
+// Grid: (nparts * 2, rows), threadgroup: 256.
+kernel void q4_qsa_attend_part_fp8(device const bfloat *q [[buffer(0)]],
+                                   device const int *positions [[buffer(1)]],
+                                   device const ulong *page_tables [[buffer(2)]],
+                                   device const int *sel_groups [[buffer(3)]],
+                                   device float *part_o [[buffer(4)]],
+                                   device float2 *part_ml [[buffer(5)]],
+                                   constant Q4AttendDecodeParam &p [[buffer(6)]],
+                                   uint2 tg [[threadgroup_position_in_grid]],
+                                   uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half4 k_sh4[Q4_ATTN_HD / 4u];
+  threadgroup half4 v_sh4[Q4_ATTN_HD / 4u];
+  threadgroup float2 kv_sc_sh;
+
+  uint row = tg.y;
+  if (row >= p.rows) return;
+  uint kvh = tg.x / p.nparts;
+  uint part = tg.x % p.nparts;
+  uint qh = kvh * Q4_ATTN_GQA + sg;
+  uint t = sg * 32u + lane;
+
+  uint pos = uint(positions[row]);
+  uint total_kv = pos + 1u;
+  uint n_groups = total_kv >> 2u;
+  uint tail_count = total_kv & 3u;
+  bool sparse = (p.has_sel != 0u) && (n_groups > Q4_IDX_BUDGET_GROUPS);
+  uint n_items = sparse ? (Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP + tail_count) : total_kv;
+
+  uint chunk = (n_items + p.nparts - 1u) / p.nparts;
+  uint i_start = part * chunk;
+  uint i_end = min(i_start + chunk, n_items);
+
+  ulong q_base = (ulong)row * (Q4_ATTN_QH * Q4_ATTN_HD) + qh * Q4_ATTN_HD;
+  const float scale_log2 = rsqrt(float(Q4_ATTN_HD)) * M_LOG2E_F;
+  float4 q0 = float4(((device const bfloat4 *)(q + q_base))[lane * 2u]) * scale_log2;
+  float4 q1 = float4(((device const bfloat4 *)(q + q_base))[lane * 2u + 1u]) * scale_log2;
+
+  float4 o0 = float4(0.0f);
+  float4 o1 = float4(0.0f);
+  float rmax = -INFINITY;
+  float rsum = 0.0f;
+
+  uint seq_idx = p.is_batch != 0u ? row : 0u;
+  device const ulong *pt = (device const ulong *)page_tables[seq_idx];
+  device const int *sel = sparse ? (sel_groups + (ulong)row * Q4_IDX_BUDGET_GROUPS) : nullptr;
+
+  for (uint it = i_start; it < i_end; it++) {
+    int kv_pos;
+    if (!sparse) {
+      kv_pos = int(it);
+    } else if (it < Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP) {
+      int grp = sel[it >> 2u];
+      kv_pos = grp >= 0 ? (grp * int(Q4_IDX_GROUP) + int(it & 3u)) : -1;
+    } else {
+      kv_pos = int(n_groups * Q4_IDX_GROUP + (it - Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP));
+    }
+    if (kv_pos < 0) continue;
+
+    uint up = uint(kv_pos);
+    device const uchar *page = (device const uchar *)pt[up >> Q4_KV_PAGE_SHIFT];
+    uint lo = up & Q4_KV_PAGE_MASK;
+    ulong head_off = (ulong)(lo * Q4_ATTN_KVH + kvh) * Q4_ATTN_HD;
+    if (t < Q4_KV_FP8_LOAD_WORDS) {
+      k_sh4[t] = q4_fp8x4_raw_h(((device const uint *)(page + head_off))[t]);
+    } else if (t < Q4_KV_FP8_LOAD_WORDS * 2u) {
+      uint idx = t - Q4_KV_FP8_LOAD_WORDS;
+      v_sh4[idx] =
+          q4_fp8x4_raw_h(((device const uint *)(page + Q4_KV_FP8_V_BYTE_OFF + head_off))[idx]);
+    } else if (t == Q4_KV_FP8_LOAD_WORDS * 2u) {
+      kv_sc_sh = float2(
+          ((device const half2 *)(page + Q4_KV_FP8_SCALES_BYTE_OFF))[lo * Q4_ATTN_KVH + kvh]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 sc = kv_sc_sh;
+    float4 k0 = float4(k_sh4[lane * 2u]);
+    float4 k1 = float4(k_sh4[lane * 2u + 1u]);
+    float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * sc.x;
+
+    float new_max = max(rmax, score);
+    float alpha = (rmax == -INFINITY) ? 0.0f : exp2(rmax - new_max);
+    float w = exp2(score - new_max);
+    rsum = rsum * alpha + w;
+    rmax = new_max;
+
+    float wv = w * sc.y;
+    float4 v0 = float4(v_sh4[lane * 2u]);
+    float4 v1 = float4(v_sh4[lane * 2u + 1u]);
+    o0 = o0 * alpha + v0 * wv;
+    o1 = o1 * alpha + v1 * wv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  ulong o_base = (((ulong)row * p.nparts + part) * Q4_ATTN_QH + qh) * Q4_ATTN_HD;
+  ((device float4 *)(part_o + o_base))[lane * 2u] = o0;
+  ((device float4 *)(part_o + o_base))[lane * 2u + 1u] = o1;
+  if (lane == 0u) {
+    part_ml[((ulong)row * p.nparts + part) * Q4_ATTN_QH + qh] = float2(rmax, rsum);
+  }
+}
+
 // Split-K GQA FlashAttention (stage 2) + fused output gate `* sigmoid(gate)`.
 // Grid: (16, rows), threadgroup: 256.
 kernel void q4_qsa_attend_combine(device const float *part_o [[buffer(0)]],
@@ -1597,6 +1865,103 @@ kernel void q4_qsa_attend_prefill(device const bfloat *q [[buffer(0)]],
     float4 v1 = float4(((threadgroup const bfloat4 *)v_sh)[lane * 2u + 1u]);
     o0 = o0 * alpha + v0 * w;
     o1 = o1 * alpha + v1 * w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  float inv = rsum > 0.0f ? (1.0f / rsum) : 0.0f;
+  float4 g0 = float4(((device const bfloat4 *)(gate + q_base))[lane * 2u]);
+  float4 g1 = float4(((device const bfloat4 *)(gate + q_base))[lane * 2u + 1u]);
+  float4 r0 = float4(bf(bf(o0.x * inv) * sigm(g0.x)), bf(bf(o0.y * inv) * sigm(g0.y)),
+                     bf(bf(o0.z * inv) * sigm(g0.z)), bf(bf(o0.w * inv) * sigm(g0.w)));
+  float4 r1 = float4(bf(bf(o1.x * inv) * sigm(g1.x)), bf(bf(o1.y * inv) * sigm(g1.y)),
+                     bf(bf(o1.z * inv) * sigm(g1.z)), bf(bf(o1.w * inv) * sigm(g1.w)));
+  ((device float4 *)(out + q_base))[lane * 2u] = r0;
+  ((device float4 *)(out + q_base))[lane * 2u + 1u] = r1;
+}
+
+// FP8 E4M3 KV prefill single-pass GQA FlashAttention with fused output gate
+// `* sigmoid(gate)`. Handles dense causal or sparse (`sel_groups + tail`).
+// Grid: (2, rows), threadgroup: 256.
+kernel void q4_qsa_attend_prefill_fp8(device const bfloat *q [[buffer(0)]],
+                                      device const bfloat *gate [[buffer(1)]],
+                                      device const ulong *page_table [[buffer(2)]],
+                                      device const int *sel_groups [[buffer(3)]],
+                                      device float *out [[buffer(4)]],
+                                      constant Q4AttendPrefillParam &p [[buffer(5)]],
+                                      uint2 tg [[threadgroup_position_in_grid]],
+                                      uint sg [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half4 k_sh4[Q4_ATTN_HD / 4u];
+  threadgroup half4 v_sh4[Q4_ATTN_HD / 4u];
+  threadgroup float2 kv_sc_sh;
+
+  uint kvh = tg.x, row = tg.y;
+  if (kvh >= Q4_ATTN_KVH || row >= p.rows) return;
+  uint qh = kvh * Q4_ATTN_GQA + sg;
+  uint t = sg * 32u + lane;
+
+  uint pos = p.start_pos + row;
+  uint total_kv = pos + 1u;
+  uint n_groups = total_kv >> 2u;
+  uint tail_count = total_kv & 3u;
+  bool sparse = (p.use_sparse != 0u) && (n_groups > Q4_IDX_BUDGET_GROUPS);
+  uint n_items = sparse ? (Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP + tail_count) : total_kv;
+
+  ulong q_base = (ulong)row * (Q4_ATTN_QH * Q4_ATTN_HD) + qh * Q4_ATTN_HD;
+  const float scale_log2 = rsqrt(float(Q4_ATTN_HD)) * M_LOG2E_F;
+  float4 q0 = float4(((device const bfloat4 *)(q + q_base))[lane * 2u]) * scale_log2;
+  float4 q1 = float4(((device const bfloat4 *)(q + q_base))[lane * 2u + 1u]) * scale_log2;
+
+  float4 o0 = float4(0.0f);
+  float4 o1 = float4(0.0f);
+  float rmax = -INFINITY;
+  float rsum = 0.0f;
+  device const int *sel = sparse ? (sel_groups + (ulong)row * Q4_IDX_BUDGET_GROUPS) : nullptr;
+
+  for (uint it = 0u; it < n_items; it++) {
+    int kv_pos;
+    if (!sparse) {
+      kv_pos = int(it);
+    } else if (it < Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP) {
+      int grp = sel[it >> 2u];
+      kv_pos = grp >= 0 ? (grp * int(Q4_IDX_GROUP) + int(it & 3u)) : -1;
+    } else {
+      kv_pos = int(n_groups * Q4_IDX_GROUP + (it - Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP));
+    }
+    if (kv_pos < 0) continue;
+
+    uint up = uint(kv_pos);
+    device const uchar *page = (device const uchar *)page_table[up >> Q4_KV_PAGE_SHIFT];
+    uint lo = up & Q4_KV_PAGE_MASK;
+    ulong head_off = (ulong)(lo * Q4_ATTN_KVH + kvh) * Q4_ATTN_HD;
+    if (t < Q4_KV_FP8_LOAD_WORDS) {
+      k_sh4[t] = q4_fp8x4_raw_h(((device const uint *)(page + head_off))[t]);
+    } else if (t < Q4_KV_FP8_LOAD_WORDS * 2u) {
+      uint idx = t - Q4_KV_FP8_LOAD_WORDS;
+      v_sh4[idx] =
+          q4_fp8x4_raw_h(((device const uint *)(page + Q4_KV_FP8_V_BYTE_OFF + head_off))[idx]);
+    } else if (t == Q4_KV_FP8_LOAD_WORDS * 2u) {
+      kv_sc_sh = float2(
+          ((device const half2 *)(page + Q4_KV_FP8_SCALES_BYTE_OFF))[lo * Q4_ATTN_KVH + kvh]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 sc = kv_sc_sh;
+    float4 k0 = float4(k_sh4[lane * 2u]);
+    float4 k1 = float4(k_sh4[lane * 2u + 1u]);
+    float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * sc.x;
+
+    float new_max = max(rmax, score);
+    float alpha = (rmax == -INFINITY) ? 0.0f : exp2(rmax - new_max);
+    float w = exp2(score - new_max);
+    rsum = rsum * alpha + w;
+    rmax = new_max;
+
+    float wv = w * sc.y;
+    float4 v0 = float4(v_sh4[lane * 2u]);
+    float4 v1 = float4(v_sh4[lane * 2u + 1u]);
+    o0 = o0 * alpha + v0 * wv;
+    o1 = o1 * alpha + v1 * wv;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 

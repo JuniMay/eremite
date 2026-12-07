@@ -271,6 +271,9 @@ pub struct Options {
     pub draft: i32,
     /// The most context-copy proposals that a pass verifies; 0: none.
     pub lookup: i32,
+    /// Whether a state stores KV caches in approximate FP8 E4M3 with per-head
+    /// scales instead of BF16 (Inkling-2-Mini and Qwen4-35B-A3B); None: unset (off).
+    pub fp8_kv: Option<bool>,
     /// The family's own settings.
     pub backend: BackendOptions,
 }
@@ -283,8 +286,6 @@ pub enum BackendOptions {
     Unspecified,
     /// DeepSeek's settings.
     DeepSeek(DeepSeekOptions),
-    /// Inkling-2-Mini's settings.
-    Inkling2(Inkling2Options),
     /// MiniMax-H3 image or video checkpoint paths and sampling defaults.
     MinimaxH3(MinimaxH3Options),
 }
@@ -373,19 +374,18 @@ impl DeepSeekOptions {
     }
 }
 
-/// Inkling-2-Mini's own settings.
-#[derive(Default, Clone, Debug, PartialEq)]
-pub struct Inkling2Options {
-    /// Whether a state stores global, sliding-window and draft-head KV caches
-    /// as approximate FP8 E4M3 with per-head scales instead of BF16.
-    pub fp8_kv: bool,
-}
-
 impl Options {
     /// Sets the family's own settings to the checkpoint's family. Returns an
     /// error if they were set for another family, or if required media paths
     /// are missing, or for a decision/image/video model with drafts or lookup.
     pub fn configure(&mut self, architecture: Architecture) -> Result<(), String> {
+        let allows_fp8_kv = matches!(architecture, Architecture::Inkling2 | Architecture::Qwen4);
+        if self.fp8_kv.is_some() && !allows_fp8_kv {
+            return Err(format!(
+                "{}: fp8_kv applies to Inkling-2-Mini and Qwen4-35B-A3B models only",
+                self.model
+            ));
+        }
         self.backend = match (&self.backend, architecture) {
             (BackendOptions::Unspecified, Architecture::DeepSeek) => {
                 BackendOptions::DeepSeek(DeepSeekOptions::default())
@@ -393,24 +393,13 @@ impl Options {
             (BackendOptions::DeepSeek(d), Architecture::DeepSeek) => {
                 BackendOptions::DeepSeek(d.clone())
             }
-            (BackendOptions::Inkling2(_), Architecture::DeepSeek) => {
-                return Err(format!(
-                    "{}: Inkling-2-Mini's settings do not apply to DeepSeek",
-                    self.model
-                ));
-            }
             (BackendOptions::MinimaxH3(_), Architecture::DeepSeek) => {
                 return Err(format!(
                     "{}: MiniMax-H3 checkpoint paths do not apply to DeepSeek",
                     self.model
                 ));
             }
-            (BackendOptions::Unspecified, Architecture::Inkling2) => {
-                BackendOptions::Inkling2(Inkling2Options::default())
-            }
-            (BackendOptions::Inkling2(ik), Architecture::Inkling2) => {
-                BackendOptions::Inkling2(ik.clone())
-            }
+            (BackendOptions::Unspecified, Architecture::Inkling2) => BackendOptions::Unspecified,
             (BackendOptions::DeepSeek(_), Architecture::Inkling2) => {
                 return Err(format!(
                     "{}: DeepSeek's settings do not apply to Inkling-2-Mini",
@@ -435,12 +424,6 @@ impl Options {
             (BackendOptions::DeepSeek(_), Architecture::D1) => {
                 return Err(format!(
                     "{}: DeepSeek's settings for a decision model",
-                    self.model
-                ));
-            }
-            (BackendOptions::Inkling2(_), Architecture::D1) => {
-                return Err(format!(
-                    "{}: Inkling-2-Mini's settings for a decision model",
                     self.model
                 ));
             }
@@ -483,12 +466,6 @@ impl Options {
                     self.model
                 ));
             }
-            (BackendOptions::Inkling2(_), Architecture::MinimaxH3Image) => {
-                return Err(format!(
-                    "{}: Inkling-2-Mini's settings for an image model",
-                    self.model
-                ));
-            }
             (BackendOptions::MinimaxH3(h3), Architecture::MinimaxH3Video) => {
                 if self.draft != 0 || self.lookup != 0 {
                     return Err(format!(
@@ -520,24 +497,12 @@ impl Options {
                     self.model
                 ));
             }
-            (BackendOptions::Inkling2(_), Architecture::MinimaxH3Video) => {
-                return Err(format!(
-                    "{}: Inkling-2-Mini's settings for a video model",
-                    self.model
-                ));
-            }
             (BackendOptions::Unspecified, Architecture::NemotronTranscribe) => {
                 BackendOptions::Unspecified
             }
             (BackendOptions::DeepSeek(_), Architecture::NemotronTranscribe) => {
                 return Err(format!(
                     "{}: DeepSeek's settings do not apply to Nemotron-3.5-Transcribe",
-                    self.model
-                ));
-            }
-            (BackendOptions::Inkling2(_), Architecture::NemotronTranscribe) => {
-                return Err(format!(
-                    "{}: Inkling-2-Mini's settings do not apply to Nemotron-3.5-Transcribe",
                     self.model
                 ));
             }
@@ -554,12 +519,6 @@ impl Options {
                     self.model
                 ));
             }
-            (BackendOptions::Inkling2(_), Architecture::Qwen4) => {
-                return Err(format!(
-                    "{}: Inkling-2-Mini's settings do not apply to Qwen4-35B-A3B",
-                    self.model
-                ));
-            }
             (BackendOptions::MinimaxH3(_), Architecture::Qwen4) => {
                 return Err(format!(
                     "{}: MiniMax-H3 checkpoint paths do not apply to Qwen4-35B-A3B",
@@ -570,57 +529,48 @@ impl Options {
         Ok(())
     }
 
+    /// Returns whether approximate FP8 KV cache storage is enabled.
+    pub fn fp8_kv(&self) -> bool {
+        self.fp8_kv.unwrap_or(false)
+    }
+
+    /// Sets the FP8 KV switch. Rejects combining it with DeepSeek or MiniMax-H3 settings.
+    pub fn set_fp8_kv(&mut self, on: bool) -> Result<(), String> {
+        match &self.backend {
+            BackendOptions::Unspecified => {
+                self.fp8_kv = Some(on);
+                Ok(())
+            }
+            BackendOptions::DeepSeek(_) => {
+                Err("fp8_kv cannot be combined with DeepSeek's settings".into())
+            }
+            BackendOptions::MinimaxH3(_) => {
+                Err("fp8_kv cannot be combined with MiniMax-H3 paths".into())
+            }
+        }
+    }
+
     /// Returns DeepSeek's settings, or None for another family.
     pub fn deepseek(&self) -> Option<&DeepSeekOptions> {
         match &self.backend {
             BackendOptions::DeepSeek(d) => Some(d),
-            BackendOptions::Unspecified
-            | BackendOptions::Inkling2(_)
-            | BackendOptions::MinimaxH3(_) => None,
+            BackendOptions::Unspecified | BackendOptions::MinimaxH3(_) => None,
         }
     }
 
     /// Returns DeepSeek's settings to change. Settings not set yet become
     /// DeepSeek's.
     pub fn deepseek_mut(&mut self) -> Result<&mut DeepSeekOptions, String> {
+        if self.fp8_kv.is_some() {
+            return Err("DeepSeek's settings cannot be combined with fp8_kv".into());
+        }
         if matches!(self.backend, BackendOptions::Unspecified) {
             self.backend = BackendOptions::DeepSeek(DeepSeekOptions::default());
         }
         match &mut self.backend {
             BackendOptions::DeepSeek(d) => Ok(d),
-            BackendOptions::Inkling2(_) => {
-                Err("DeepSeek's settings cannot be combined with Inkling-2-Mini's settings".into())
-            }
             BackendOptions::MinimaxH3(_) => {
                 Err("DeepSeek's settings cannot be combined with MiniMax-H3 paths".into())
-            }
-            BackendOptions::Unspecified => unreachable!("set above"),
-        }
-    }
-
-    /// Returns Inkling-2-Mini's settings, or None for another family.
-    pub fn inkling2(&self) -> Option<&Inkling2Options> {
-        match &self.backend {
-            BackendOptions::Inkling2(ik) => Some(ik),
-            BackendOptions::Unspecified
-            | BackendOptions::DeepSeek(_)
-            | BackendOptions::MinimaxH3(_) => None,
-        }
-    }
-
-    /// Returns Inkling-2-Mini's settings to change. Settings not set yet become
-    /// Inkling-2-Mini's.
-    pub fn inkling2_mut(&mut self) -> Result<&mut Inkling2Options, String> {
-        if matches!(self.backend, BackendOptions::Unspecified) {
-            self.backend = BackendOptions::Inkling2(Inkling2Options::default());
-        }
-        match &mut self.backend {
-            BackendOptions::Inkling2(ik) => Ok(ik),
-            BackendOptions::DeepSeek(_) => {
-                Err("Inkling-2-Mini's settings cannot be combined with DeepSeek's settings".into())
-            }
-            BackendOptions::MinimaxH3(_) => {
-                Err("Inkling-2-Mini's settings cannot be combined with MiniMax-H3 paths".into())
             }
             BackendOptions::Unspecified => unreachable!("set above"),
         }
@@ -630,15 +580,16 @@ impl Options {
     pub fn minimax_h3(&self) -> Option<&MinimaxH3Options> {
         match &self.backend {
             BackendOptions::MinimaxH3(h3) => Some(h3),
-            BackendOptions::Unspecified
-            | BackendOptions::DeepSeek(_)
-            | BackendOptions::Inkling2(_) => None,
+            BackendOptions::Unspecified | BackendOptions::DeepSeek(_) => None,
         }
     }
 
     /// Returns MiniMax-H3's settings to change. Settings not set yet become
     /// MiniMax-H3's.
     pub fn minimax_h3_mut(&mut self) -> Result<&mut MinimaxH3Options, String> {
+        if self.fp8_kv.is_some() {
+            return Err("MiniMax-H3 paths cannot be combined with fp8_kv".into());
+        }
         if matches!(self.backend, BackendOptions::Unspecified) {
             self.backend = BackendOptions::MinimaxH3(MinimaxH3Options::default());
         }
@@ -646,9 +597,6 @@ impl Options {
             BackendOptions::MinimaxH3(h3) => Ok(h3),
             BackendOptions::DeepSeek(_) => {
                 Err("MiniMax-H3 paths cannot be combined with DeepSeek's settings".into())
-            }
-            BackendOptions::Inkling2(_) => {
-                Err("MiniMax-H3 paths cannot be combined with Inkling-2-Mini's settings".into())
             }
             BackendOptions::Unspecified => unreachable!("set above"),
         }
@@ -819,7 +767,7 @@ impl Model {
             return None;
         }
         let deepseek = o.deepseek().cloned().unwrap_or_default();
-        let inkling2 = o.inkling2().cloned().unwrap_or_default();
+        let fp8_kv = o.fp8_kv();
         let minimax_h3 = o.minimax_h3().cloned().unwrap_or_default();
         let model = c_string(&o.model);
         let state_tag = o.state_tag.as_deref().map(c_string);
@@ -850,7 +798,7 @@ impl Model {
                 unpacked_state_rows: 0,
             },
             inkling2: RawInkling2Config {
-                fp8_kv: inkling2.fp8_kv.into(),
+                fp8_kv: fp8_kv.into(),
             },
             minimax_h3: if is_image {
                 RawMinimaxH3Config {
@@ -2414,18 +2362,15 @@ mod tests {
             ..Default::default()
         };
         options.configure(Architecture::Inkling2).unwrap();
-        assert_eq!(
-            options.backend,
-            BackendOptions::Inkling2(Inkling2Options::default())
-        );
+        assert_eq!(options.backend, BackendOptions::Unspecified);
+        assert!(!options.fp8_kv());
 
         let mut fp8 = Options::default();
-        fp8.inkling2_mut().unwrap().fp8_kv = true;
+        fp8.set_fp8_kv(true).unwrap();
         fp8.configure(Architecture::Inkling2).unwrap();
-        assert_eq!(fp8.inkling2().map(|ik| ik.fp8_kv), Some(true));
+        assert!(fp8.fp8_kv());
         for arch in [
             Architecture::DeepSeek,
-            Architecture::Qwen4,
             Architecture::D1,
             Architecture::MinimaxH3Image,
             Architecture::MinimaxH3Video,
@@ -2438,12 +2383,12 @@ mod tests {
 
         let mut ds = Options::default();
         ds.deepseek_mut().unwrap().ced = 512;
-        assert!(ds.inkling2_mut().is_err());
+        assert!(ds.set_fp8_kv(true).is_err());
         assert!(ds.configure(Architecture::Inkling2).is_err());
 
         let mut h3 = Options::default();
         h3.minimax_h3_mut().unwrap().dit = Some("/m/dit.safetensors".into());
-        assert!(h3.inkling2_mut().is_err());
+        assert!(h3.set_fp8_kv(true).is_err());
         assert!(h3.configure(Architecture::Inkling2).is_err());
     }
 
@@ -2467,7 +2412,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_allows_drafts_and_lookup_and_rejects_other_family_settings() {
+    fn qwen4_allows_drafts_lookup_fp8_kv_and_rejects_other_family_settings() {
         let mut options = Options {
             draft: 8,
             lookup: 15,
@@ -2475,14 +2420,16 @@ mod tests {
         };
         options.configure(Architecture::Qwen4).unwrap();
         assert_eq!(options.backend, BackendOptions::Unspecified);
+        assert!(!options.fp8_kv());
+
+        let mut fp8 = Options::default();
+        fp8.set_fp8_kv(true).unwrap();
+        fp8.configure(Architecture::Qwen4).unwrap();
+        assert!(fp8.fp8_kv());
 
         let mut ds = Options::default();
         ds.deepseek_mut().unwrap().ced = 512;
         assert!(ds.configure(Architecture::Qwen4).is_err());
-
-        let mut ik = Options::default();
-        ik.inkling2_mut().unwrap().fp8_kv = true;
-        assert!(ik.configure(Architecture::Qwen4).is_err());
 
         let mut h3 = Options::default();
         h3.minimax_h3_mut().unwrap().dit = Some("/m/dit.safetensors".into());

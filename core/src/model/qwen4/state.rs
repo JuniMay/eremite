@@ -21,9 +21,11 @@ use crate::memory::{MemorySlot, memory_host_alloc_required, memory_host_free};
 
 use super::params::{
     Q4_GDN_CONV_DIM, Q4_GDN_HD, Q4_GDN_LAYERS, Q4_GDN_STATE_K, Q4_GDN_VH, Q4_HC_HIDDEN,
-    Q4_IDX_GROUP, Q4_IDX_HD, Q4_IK_ROW_BYTES, Q4_KV_IK_BYTE_OFF, Q4_KV_PAGE_BYTES,
-    Q4_KV_PAGE_GROUPS, Q4_KV_PAGE_TOKENS, Q4_KV_ROW_BYTES, Q4_KV_V_BYTE_OFF, Q4_PLE_CONTEXT_LEN,
-    Q4_PLE_STATE_LEN, Q4_QSA_LAYERS, Q4_VOCAB,
+    Q4_IDX_GROUP, Q4_IDX_HD, Q4_IK_ROW_BYTES, Q4_KV_FP8_IK_BYTE_OFF, Q4_KV_FP8_PAGE_BYTES,
+    Q4_KV_FP8_ROW_BYTES, Q4_KV_FP8_SCALES_BYTE_OFF, Q4_KV_FP8_SCALES_ROW_BYTES,
+    Q4_KV_FP8_V_BYTE_OFF, Q4_KV_IK_BYTE_OFF, Q4_KV_PAGE_BYTES, Q4_KV_PAGE_GROUPS,
+    Q4_KV_PAGE_TOKENS, Q4_KV_ROW_BYTES, Q4_KV_V_BYTE_OFF, Q4_PLE_CONTEXT_LEN, Q4_PLE_STATE_LEN,
+    Q4_QSA_LAYERS, Q4_VOCAB,
 };
 
 /// Initial page-table array capacity per QSA layer (4 pages = 1,024 tokens).
@@ -71,6 +73,8 @@ pub struct Qwen4State {
     pub ple_ctx: [i32; Q4_PLE_CONTEXT_LEN],
     /// Non-zero when MTP KV and hidden buffers are allocated on this state.
     pub has_mtp: c_int,
+    /// Non-zero when paged `K` and `V` rows use packed FP8 E4M3 with per-head FP16 scales.
+    pub fp8_kv: c_int,
     /// Paged copy-on-write combined `K + V + IK` tables for the 10 QSA layers.
     pub kv: [KvPageTable; Q4_QSA_LAYERS],
     /// Resident BF16 Gated DeltaNet causal convolution histories (`[30, 3, 8192]`).
@@ -119,7 +123,7 @@ pub struct Qwen4Snapshot {
 }
 
 /// Builds the combined `K + V + IK` packed `KvPageLayout` for `max_ctx` tokens.
-pub fn kv_layout(max_ctx: c_int) -> KvPageLayout {
+pub fn kv_layout(max_ctx: c_int, fp8_kv: bool) -> KvPageLayout {
     let max_pages = (max_ctx.max(Q4_KV_PAGE_TOKENS as c_int) as u32)
         .div_ceil(Q4_KV_PAGE_TOKENS as u32) as c_int;
     let growth = StateGrowthPolicy {
@@ -129,7 +133,12 @@ pub fn kv_layout(max_ctx: c_int) -> KvPageLayout {
         align: KV_TABLE_ALIGN_PAGES,
         max_cap: max_pages.max(1),
     };
-    KvPageLayout::packed(Q4_KV_PAGE_TOKENS as c_int, Q4_KV_PAGE_BYTES, growth)
+    let page_bytes = if fp8_kv {
+        Q4_KV_FP8_PAGE_BYTES
+    } else {
+        Q4_KV_PAGE_BYTES
+    };
+    KvPageLayout::packed(Q4_KV_PAGE_TOKENS as c_int, page_bytes, growth)
 }
 
 /// Returns the rounded byte size of all fixed rolling GPU buffers inside one `Qwen4State`.
@@ -192,6 +201,7 @@ pub unsafe fn alloc_state(
     max_ctx: c_int,
     eos_token_id: i32,
     has_mtp: bool,
+    fp8_kv: bool,
 ) -> *mut Qwen4State {
     // SAFETY: Allocates zeroed struct, initializes page tables and resident GPU state buffers.
     unsafe {
@@ -199,11 +209,12 @@ pub unsafe fn alloc_state(
         ptr::write_bytes(s, 0, 1);
         (*s).ple_ctx = [eos_token_id; Q4_PLE_CONTEXT_LEN];
         (*s).has_mtp = c_int::from(has_mtp);
+        (*s).fp8_kv = c_int::from(fp8_kv);
         (*s).backup_pos = -1;
         (*s).backup_ple_ctx = [eos_token_id; Q4_PLE_CONTEXT_LEN];
 
         let backend = kv_page_backend_gpu(gpu, slot);
-        let layout = kv_layout(max_ctx);
+        let layout = kv_layout(max_ctx, fp8_kv);
         for l in 0..Q4_QSA_LAYERS {
             kv_page_table_init(&raw mut (*s).kv[l], backend, &raw const layout);
         }
@@ -284,17 +295,18 @@ pub unsafe fn state_bytes(
     slot: *mut MemorySlot,
     max_ctx: c_int,
     has_mtp: bool,
+    fp8_kv: bool,
     s: *const Qwen4State,
     positions: c_int,
 ) -> usize {
     let backend: KvPageBackend = kv_page_backend_gpu(gpu, slot);
-    let layout = kv_layout(max_ctx);
-    let mtp = if s.is_null() {
-        has_mtp
+    let (mtp, use_fp8) = if s.is_null() {
+        (has_mtp, fp8_kv)
     } else {
         // SAFETY: Non-null `s` is valid per caller contract.
-        unsafe { (*s).has_mtp != 0 }
+        unsafe { ((*s).has_mtp != 0, (*s).fp8_kv != 0) }
     };
+    let layout = kv_layout(max_ctx, use_fp8);
     let mut total = rolling_gpu_bytes(mtp);
     // SAFETY: `kv_page_table_bytes` accepts null `t` when estimating a fresh state.
     unsafe {
@@ -659,23 +671,33 @@ pub unsafe fn alloc_empty_snapshot(
     }
 }
 
-/// Exports paged `K`, `V`, and block-4 compressed `IK` `StateRegion` descriptors for `state`.
+/// Exports paged `K`, `V`, block-4 compressed `IK`, and (for FP8 KV) paired scale `StateRegion`s.
 ///
 /// # Safety
-/// `out` must hold at least `3 * (Q4_QSA_LAYERS + 1)` writable `StateRegion` entries.
+/// `out` must hold at least `4 * (Q4_QSA_LAYERS + 1)` writable `StateRegion` entries.
 pub unsafe fn write_state_regions(
     raw_state: *mut ModelState,
     positions: c_int,
     prepare: c_int,
     has_mtp_global: bool,
+    fp8_kv_global: bool,
     out: *mut StateRegion,
 ) -> c_int {
     let s = raw_state.cast::<Qwen4State>();
-    let has_mtp = if s.is_null() {
-        has_mtp_global
+    let (has_mtp, fp8_kv) = if s.is_null() {
+        (has_mtp_global, fp8_kv_global)
     } else {
         // SAFETY: Non-null `s` is live per caller contract.
-        unsafe { (*s).has_mtp != 0 }
+        unsafe { ((*s).has_mtp != 0, (*s).fp8_kv != 0) }
+    };
+    let (kv_row_bytes, v_byte_off, ik_byte_off) = if fp8_kv {
+        (
+            Q4_KV_FP8_ROW_BYTES,
+            Q4_KV_FP8_V_BYTE_OFF,
+            Q4_KV_FP8_IK_BYTE_OFF,
+        )
+    } else {
+        (Q4_KV_ROW_BYTES, Q4_KV_V_BYTE_OFF, Q4_KV_IK_BYTE_OFF)
     };
     // SAFETY: Caller passes writable `out` and synced `s` when `prepare != 0`.
     unsafe {
@@ -699,7 +721,7 @@ pub unsafe fn write_state_regions(
             };
             *dst.add(*idx) = StateRegion {
                 data: ptrs,
-                unit: Q4_KV_ROW_BYTES as u32,
+                unit: kv_row_bytes as u32,
                 ratio: 1,
                 guard: 0,
                 lag: 0,
@@ -709,12 +731,12 @@ pub unsafe fn write_state_regions(
             *idx += 1;
             *dst.add(*idx) = StateRegion {
                 data: ptrs,
-                unit: Q4_KV_ROW_BYTES as u32,
+                unit: kv_row_bytes as u32,
                 ratio: 1,
                 guard: 0,
                 lag: 0,
                 page_rows: Q4_KV_PAGE_TOKENS as u32,
-                page_offset: Q4_KV_V_BYTE_OFF,
+                page_offset: v_byte_off,
             };
             *idx += 1;
             *dst.add(*idx) = StateRegion {
@@ -724,9 +746,21 @@ pub unsafe fn write_state_regions(
                 guard: 0,
                 lag: 0,
                 page_rows: Q4_KV_PAGE_GROUPS as u32,
-                page_offset: Q4_KV_IK_BYTE_OFF,
+                page_offset: ik_byte_off,
             };
             *idx += 1;
+            if fp8_kv {
+                *dst.add(*idx) = StateRegion {
+                    data: ptrs,
+                    unit: Q4_KV_FP8_SCALES_ROW_BYTES as u32,
+                    ratio: 1,
+                    guard: 0,
+                    lag: 0,
+                    page_rows: Q4_KV_PAGE_TOKENS as u32,
+                    page_offset: Q4_KV_FP8_SCALES_BYTE_OFF,
+                };
+                *idx += 1;
+            }
         };
         for l in 0..Q4_QSA_LAYERS {
             let tbl = if s.is_null() {

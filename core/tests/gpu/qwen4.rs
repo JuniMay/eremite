@@ -67,6 +67,29 @@ const KV_PAGE_ELEMS: usize = KV_PAGE_TOKENS * ATTN_KVH * ATTN_HD * 2 + KV_PAGE_G
 const KV_V_OFF: usize = KV_PAGE_TOKENS * ATTN_KVH * ATTN_HD;
 /// Byte offset element index of `IK` inside one KV page.
 const KV_IK_OFF: usize = KV_V_OFF * 2;
+/// Byte width of one FP8 E4M3 KV code row (`2` KV heads × `256` dims = `512 B`).
+const KV_FP8_ROW_BYTES: usize = ATTN_KVH * ATTN_HD;
+/// Byte width of one token's paired FP16 `(K, V)` scale row (`4 x half = 8 B`).
+const KV_FP8_SCALES_ROW_BYTES: usize = ATTN_KVH * 2 * size_of::<u16>();
+/// Byte offset of FP8 `V` codes inside one FP8 combined KV page (`128 KiB`).
+const KV_FP8_V_BYTE_OFF: usize = KV_PAGE_TOKENS * KV_FP8_ROW_BYTES;
+/// Byte offset of BF16 `IK` inside one FP8 combined KV page (`256 KiB`).
+const KV_FP8_IK_BYTE_OFF: usize = KV_FP8_V_BYTE_OFF * 2;
+/// BF16 element offset of `IK` inside one FP8 combined KV page (`131,072` bfloats).
+const KV_FP8_IK_BF_OFF: usize = KV_FP8_IK_BYTE_OFF / size_of::<u16>();
+/// Byte offset of paired FP16 `(K, V)` per-head scales inside one FP8 combined KV page (`272 KiB`).
+const KV_FP8_SCALES_BYTE_OFF: usize =
+    KV_FP8_IK_BYTE_OFF + KV_PAGE_GROUPS * IDX_HD * size_of::<u16>();
+/// Total byte length of one FP8 combined `K + V + IK + scales` KV page (`274 KiB`).
+const KV_FP8_PAGE_BYTES: usize = KV_FP8_SCALES_BYTE_OFF + KV_PAGE_TOKENS * KV_FP8_SCALES_ROW_BYTES;
+/// Scale factor folded into FP8 KV FP16 per-head scales (`2^8`).
+const FP8_KV_SCALE_FACTOR: f32 = 256.0;
+/// Largest finite FP8 E4M3 magnitude (`448.0`).
+const FP8_KV_MAX_VAL: f32 = 448.0;
+/// Smallest positive normal FP16 magnitude (`2^-14`).
+const FP16_MIN_NORMAL: f32 = 6.103_515_6e-5;
+/// Largest finite FP16 magnitude (`65504.0`).
+const FP16_MAX_VAL: f32 = 65_504.0;
 /// Number of routed experts per MoE layer.
 const EXPERTS: usize = 256;
 /// Active routed experts selected per token.
@@ -143,6 +166,97 @@ fn fp8_to_f32(b: u8) -> f32 {
     } else {
         sign * (1.0 + mant / 8.0) * 2.0_f32.powi(exp - 7)
     }
+}
+
+/// Decodes one IEEE 754 binary16 bit pattern to `f32`.
+fn fp16_to_f32(bits: u16) -> f32 {
+    let sign = if (bits & 0x8000) != 0 {
+        -1.0_f32
+    } else {
+        1.0_f32
+    };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let mant = (bits & 0x03ff) as f32;
+    if exp == 0 {
+        sign * (mant / 1024.0) * 2.0_f32.powi(-14)
+    } else if exp == 31 {
+        if mant == 0.0 {
+            sign * f32::INFINITY
+        } else {
+            f32::NAN
+        }
+    } else {
+        sign * (1.0 + mant / 1024.0) * 2.0_f32.powi(exp - 15)
+    }
+}
+
+/// Encodes one finite positive normal `f32` to IEEE 754 binary16 (round-to-nearest-even).
+fn f32_to_fp16(v: f32) -> u16 {
+    if v == 0.0 {
+        return 0;
+    }
+    let u = v.to_bits();
+    let sign = ((u >> 16) & 0x8000) as u16;
+    let exp = ((u >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = u & 0x007f_ffff;
+    if exp <= 0 {
+        return sign;
+    }
+    if exp >= 31 {
+        return sign | 0x7bff;
+    }
+    let round_bit = 1u32 << 12;
+    let lsb = (mant >> 13) & 1;
+    let rounded = mant + (round_bit - 1) + lsb;
+    let m10 = rounded >> 13;
+    if m10 >= 1024 {
+        sign | (((exp + 1) as u16) << 10)
+    } else {
+        sign | ((exp as u16) << 10) | (m10 as u16)
+    }
+}
+
+/// Encodes one `f32` into a finite FP8 E4M3 code byte matching `q4_fp8_encode`.
+fn f32_to_fp8(v: f32) -> u8 {
+    let sign = ((v.to_bits() >> 24) & 0x80) as u8;
+    let a = v.abs().min(FP8_KV_MAX_VAL);
+    if a < 0.015_625 {
+        return sign | ((a * 512.0).round_ties_even() as u8);
+    }
+    let e = (((a.to_bits() >> 23) & 0xff) as i32) - 127;
+    let scaled = a * f32::from_bits(((3 - e + 127) as u32) << 23);
+    let q = scaled.round_ties_even() as u32;
+    let code = (((e + 7) as u32) << 3) + (q - 8);
+    sign | (code.min(0x7e) as u8)
+}
+
+/// Packs one 256-dim KV head into a page's aligned `K` or `V` FP8 code region and paired scale table.
+fn fp8_kv_pack_head(page: &mut [u8], slot: usize, kvh: usize, is_v: bool, src: &[f32; ATTN_HD]) {
+    let amax = src.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+    let (hscale, inv) = if amax > 0.0 {
+        let s256 =
+            (amax * (FP8_KV_SCALE_FACTOR / FP8_KV_MAX_VAL)).clamp(FP16_MIN_NORMAL, FP16_MAX_VAL);
+        let h = f32_to_fp16(s256);
+        (h, FP8_KV_SCALE_FACTOR / fp16_to_f32(h))
+    } else {
+        (0u16, 0.0_f32)
+    };
+    let sc_off = KV_FP8_SCALES_BYTE_OFF + ((slot * ATTN_KVH + kvh) * 2 + usize::from(is_v)) * 2;
+    page[sc_off..sc_off + 2].copy_from_slice(&hscale.to_ne_bytes());
+    let base = if is_v { KV_FP8_V_BYTE_OFF } else { 0 } + (slot * ATTN_KVH + kvh) * ATTN_HD;
+    let dst = &mut page[base..base + ATTN_HD];
+    for (slot_b, &val) in dst.iter_mut().zip(src.iter()) {
+        *slot_b = if amax > 0.0 { f32_to_fp8(val * inv) } else { 0 };
+    }
+}
+
+/// Decodes one element from a page's aligned FP8 E4M3 `K` or `V` region and paired scale table.
+fn fp8_kv_get(page: &[u8], slot: usize, kvh: usize, is_v: bool, d: usize) -> f32 {
+    let sc_off = KV_FP8_SCALES_BYTE_OFF + ((slot * ATTN_KVH + kvh) * 2 + usize::from(is_v)) * 2;
+    let hscale = u16::from_ne_bytes([page[sc_off], page[sc_off + 1]]);
+    let scale = fp16_to_f32(hscale) / FP8_KV_SCALE_FACTOR;
+    let base = if is_v { KV_FP8_V_BYTE_OFF } else { 0 } + (slot * ATTN_KVH + kvh) * ATTN_HD;
+    fp8_to_f32(page[base + d]) * scale
 }
 
 /// Logistic sigmoid in `f32`.
@@ -377,6 +491,8 @@ struct IdxPrepParam {
     eps: f32,
     /// Non-zero to persist unfinished group tail keys.
     write_tail: u32,
+    /// BF16 element offset of compressed `IK` inside one KV page.
+    ik_bf_off: u32,
 }
 
 /// Parameter block for `q4_idx_score`.
@@ -388,6 +504,8 @@ struct IdxScoreParam {
     max_groups: u32,
     /// Non-zero for batched single-token decode mode.
     is_batch: u32,
+    /// BF16 element offset of compressed `IK` inside one KV page.
+    ik_bf_off: u32,
 }
 
 /// Parameter block for `q4_idx_topk_512`.
@@ -1413,6 +1531,7 @@ fn gpu_qwen4_qsa_and_indexer() {
             is_batch: 0,
             eps: RMS_EPS,
             write_tail: 1,
+            ik_bf_off: KV_IK_OFF as u32,
         };
         gpu_select_kernel(&raw mut cmd, k_iq);
         gpu_bind_buffer(&raw mut cmd, 0, &raw const iqk_raw, 0);
@@ -1448,6 +1567,7 @@ fn gpu_qwen4_qsa_and_indexer() {
                 rows: LAST_M as u32,
                 max_groups: max_g as u32,
                 is_batch: 0,
+                ik_bf_off: KV_IK_OFF as u32,
             },
         );
         gpu_run_kernel(
@@ -1612,6 +1732,510 @@ fn gpu_qwen4_qsa_and_indexer() {
             scores, pos_buf, sel, pt_buf, pts_buf, inv_freq, qn_w, kn_w, iqn_w, ikn_w, tail_k,
             tail_pos, tk_ptr, tp_ptr, qg_raw, k_raw, v_raw, iqk_raw, q_out, g_out, iq_out, mpos,
             poss, sc2, sel2, part_o, part_ml, out_dec, out_pf,
+        ] {
+            gpu_free(&raw mut b);
+        }
+        env.close();
+    }
+}
+
+/// Verifies FP8 E4M3 QSA KV store, parameterized BF16 `IK` indexing, and split-K/prefill attention
+/// in both dense and sparse modes against an FP32 CPU reference.
+#[test]
+#[ignore = "requires Metal GPU"]
+fn gpu_qwen4_qsa_fp8_kv() {
+    // SAFETY: All GPU page tables and buffers remain valid across command execution.
+    unsafe {
+        let env = GpuEnv::open();
+        let mut rng = Rng::new(SEED ^ 0x5157_4650);
+
+        const TOTAL_TOK: usize = 2307;
+        const NPAGES: usize = TOTAL_TOK.div_ceil(KV_PAGE_TOKENS);
+        const LAST_M: usize = 7;
+        const START: usize = TOTAL_TOK - LAST_M;
+        const NPARTS: usize = 8;
+
+        let mut pages = Vec::with_capacity(NPAGES);
+        for _ in 0..NPAGES {
+            pages.push(env.alloc(KV_FP8_PAGE_BYTES));
+        }
+        let pt_buf = env.alloc(NPAGES * size_of::<u64>());
+        for (i, pg) in pages.iter().enumerate() {
+            *pt_buf.ptr.cast::<u64>().add(i) = pg.address;
+        }
+        let pts_buf = env.alloc(size_of::<u64>());
+        *pts_buf.ptr.cast::<u64>() = pt_buf.address;
+
+        let inv_freq = env.alloc(ROPE_HALF * size_of::<f32>());
+        for i in 0..ROPE_HALF {
+            let v = 1.0 / ROPE_THETA.powf((2 * i) as f64 / (ROPE_DIM as f64));
+            *inv_freq.ptr.cast::<f32>().add(i) = v as f32;
+        }
+        let qn_w = env.alloc(ATTN_HD * size_of::<u16>());
+        let kn_w = env.alloc(ATTN_HD * size_of::<u16>());
+        let iqn_w = env.alloc(IDX_HD * size_of::<u16>());
+        let ikn_w = env.alloc(IDX_HD * size_of::<u16>());
+        core::slice::from_raw_parts_mut(qn_w.ptr.cast::<u16>(), ATTN_HD).fill(0);
+        core::slice::from_raw_parts_mut(kn_w.ptr.cast::<u16>(), ATTN_HD).fill(0);
+        core::slice::from_raw_parts_mut(iqn_w.ptr.cast::<u16>(), IDX_HD).fill(0);
+        core::slice::from_raw_parts_mut(ikn_w.ptr.cast::<u16>(), IDX_HD).fill(0);
+
+        // Populate pre-existing aligned FP8 K/V codes, paired FP16 scales, and BF16 IK rows across all pages.
+        let mut head_tmp = [0.0_f32; ATTN_HD];
+        for pg in &pages {
+            let bytes = core::slice::from_raw_parts_mut(pg.ptr, KV_FP8_PAGE_BYTES);
+            for slot in 0..KV_PAGE_TOKENS {
+                for is_v in [false, true] {
+                    for kvh in 0..ATTN_KVH {
+                        for v in &mut head_tmp {
+                            *v = rng.next_f32() * 0.25;
+                        }
+                        fp8_kv_pack_head(bytes, slot, kvh, is_v, &head_tmp);
+                    }
+                }
+            }
+            let ik = core::slice::from_raw_parts_mut(
+                pg.ptr.add(KV_FP8_IK_BYTE_OFF).cast::<u16>(),
+                KV_PAGE_GROUPS * IDX_HD,
+            );
+            for v in ik.iter_mut() {
+                *v = f32_to_bf16(rng.next_f32() * 0.25);
+            }
+        }
+
+        let tail_k = env.alloc(4 * IDX_HD * size_of::<u16>());
+        let tail_pos = env.alloc(4 * size_of::<i32>());
+        let tk_ptr = env.alloc(size_of::<u64>());
+        let tp_ptr = env.alloc(size_of::<u64>());
+        *tk_ptr.ptr.cast::<u64>() = tail_k.address;
+        *tp_ptr.ptr.cast::<u64>() = tail_pos.address;
+        core::slice::from_raw_parts_mut(tail_k.ptr.cast::<u16>(), 4 * IDX_HD).fill(0);
+        core::slice::from_raw_parts_mut(tail_pos.ptr.cast::<i32>(), 4).fill(0);
+
+        let qg_raw = env.alloc(LAST_M * ATTN_QH * ATTN_HD * 2 * size_of::<f32>());
+        let k_raw = env.alloc(LAST_M * ATTN_KVH * ATTN_HD * size_of::<f32>());
+        let v_raw = env.alloc(LAST_M * ATTN_KVH * ATTN_HD * size_of::<f32>());
+        let iqk_raw = env.alloc(LAST_M * (IDX_QH + 1) * IDX_HD * size_of::<f32>());
+        let q_out = env.alloc(LAST_M * ATTN_QH * ATTN_HD * size_of::<u16>());
+        let g_out = env.alloc(LAST_M * ATTN_QH * ATTN_HD * size_of::<u16>());
+        let iq_out = env.alloc(LAST_M * IDX_QH * IDX_HD * size_of::<u16>());
+        let mpos = env.alloc(LAST_M * 4 * size_of::<i32>());
+        let poss = env.alloc(LAST_M * size_of::<i32>());
+        for v in core::slice::from_raw_parts_mut(
+            qg_raw.ptr.cast::<f32>(),
+            LAST_M * ATTN_QH * ATTN_HD * 2,
+        ) {
+            *v = bf(rng.next_f32() * 0.5);
+        }
+        let k_sl =
+            core::slice::from_raw_parts_mut(k_raw.ptr.cast::<f32>(), LAST_M * ATTN_KVH * ATTN_HD);
+        for v in k_sl.iter_mut() {
+            *v = bf(rng.next_f32() * 0.5);
+        }
+        let v_sl =
+            core::slice::from_raw_parts_mut(v_raw.ptr.cast::<f32>(), LAST_M * ATTN_KVH * ATTN_HD);
+        for v in v_sl.iter_mut() {
+            *v = bf(rng.next_f32() * 0.5);
+        }
+        // Leave row 0, KV head 1 value all-zero to test the zero-amax scale path.
+        v_sl[ATTN_HD..2 * ATTN_HD].fill(0.0);
+        for v in core::slice::from_raw_parts_mut(
+            iqk_raw.ptr.cast::<f32>(),
+            LAST_M * (IDX_QH + 1) * IDX_HD,
+        ) {
+            *v = bf(rng.next_f32() * 0.5);
+        }
+        for r in 0..LAST_M {
+            let p = (START + r) as i32;
+            *poss.ptr.cast::<i32>().add(r) = p;
+            let mp = mpos.ptr.cast::<i32>().add(r * 4);
+            *mp = p;
+            *mp.add(1) = p;
+            *mp.add(2) = p;
+            *mp.add(3) = 0;
+        }
+
+        let max_g = TOTAL_TOK / IDX_GROUP;
+        let sc2 = env.alloc(LAST_M * max_g * size_of::<f32>());
+        let sel2 = env.alloc(LAST_M * IDX_BUDGET_GROUPS * size_of::<i32>());
+        let part_o = env.alloc(LAST_M * NPARTS * ATTN_QH * ATTN_HD * size_of::<f32>());
+        let part_ml = env.alloc(LAST_M * NPARTS * ATTN_QH * 2 * size_of::<f32>());
+        let out_dec = env.alloc(LAST_M * ATTN_QH * ATTN_HD * size_of::<f32>());
+        let out_pf = env.alloc(LAST_M * ATTN_QH * ATTN_HD * size_of::<f32>());
+        let out_dense_dec = env.alloc(LAST_M * ATTN_QH * ATTN_HD * size_of::<f32>());
+        let out_dense_pf = env.alloc(LAST_M * ATTN_QH * ATTN_HD * size_of::<f32>());
+
+        let k_store = env.kernel(c"q4_qsa_qk_store_fp8");
+        let k_iq = env.kernel(c"q4_idx_q_prep");
+        let k_ik = env.kernel(c"q4_idx_k_compress");
+        let k_isc = env.kernel(c"q4_idx_score");
+        let k_topk = env.kernel(c"q4_idx_topk_512");
+        let k_ap = env.kernel(c"q4_qsa_attend_part_fp8");
+        let k_ac = env.kernel(c"q4_qsa_attend_combine");
+        let k_apf = env.kernel(c"q4_qsa_attend_prefill_fp8");
+
+        let mut cmd = env.begin();
+        gpu_select_kernel(&raw mut cmd, k_store);
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const qg_raw, 0);
+        gpu_bind_buffer(&raw mut cmd, 1, &raw const k_raw, 0);
+        gpu_bind_buffer(&raw mut cmd, 2, &raw const v_raw, 0);
+        gpu_bind_buffer(&raw mut cmd, 3, &raw const qn_w, 0);
+        gpu_bind_buffer(&raw mut cmd, 4, &raw const kn_w, 0);
+        gpu_bind_buffer(&raw mut cmd, 5, &raw const inv_freq, 0);
+        gpu_bind_buffer(&raw mut cmd, 6, &raw const mpos, 0);
+        gpu_bind_buffer(&raw mut cmd, 7, &raw const poss, 0);
+        gpu_bind_buffer(&raw mut cmd, 8, &raw const pts_buf, 0);
+        gpu_bind_buffer(&raw mut cmd, 9, &raw const q_out, 0);
+        gpu_bind_buffer(&raw mut cmd, 10, &raw const g_out, 0);
+        bind_val(
+            &raw mut cmd,
+            11,
+            &QsaStoreParam {
+                rows: LAST_M as u32,
+                is_batch: 0,
+                eps: RMS_EPS,
+                write_kv: 1,
+            },
+        );
+        gpu_run_kernel(
+            &raw mut cmd,
+            (ATTN_QH + ATTN_KVH) as u32,
+            LAST_M as u32,
+            1,
+            256,
+            1,
+            1,
+        );
+
+        let ip = IdxPrepParam {
+            rows: LAST_M as u32,
+            is_batch: 0,
+            eps: RMS_EPS,
+            write_tail: 1,
+            ik_bf_off: KV_FP8_IK_BF_OFF as u32,
+        };
+        gpu_select_kernel(&raw mut cmd, k_iq);
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const iqk_raw, 0);
+        gpu_bind_buffer(&raw mut cmd, 1, &raw const iqn_w, 0);
+        gpu_bind_buffer(&raw mut cmd, 2, &raw const inv_freq, 0);
+        gpu_bind_buffer(&raw mut cmd, 3, &raw const mpos, 0);
+        gpu_bind_buffer(&raw mut cmd, 4, &raw const iq_out, 0);
+        bind_val(&raw mut cmd, 5, &ip);
+        gpu_run_kernel(&raw mut cmd, IDX_QH as u32, LAST_M as u32, 1, 128, 1, 1);
+
+        gpu_select_kernel(&raw mut cmd, k_ik);
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const iqk_raw, 0);
+        gpu_bind_buffer(&raw mut cmd, 1, &raw const ikn_w, 0);
+        gpu_bind_buffer(&raw mut cmd, 2, &raw const inv_freq, 0);
+        gpu_bind_buffer(&raw mut cmd, 3, &raw const mpos, 0);
+        gpu_bind_buffer(&raw mut cmd, 4, &raw const poss, 0);
+        gpu_bind_buffer(&raw mut cmd, 5, &raw const pts_buf, 0);
+        gpu_bind_buffer(&raw mut cmd, 6, &raw const tk_ptr, 0);
+        gpu_bind_buffer(&raw mut cmd, 7, &raw const tp_ptr, 0);
+        bind_val(&raw mut cmd, 8, &ip);
+        gpu_run_kernel(&raw mut cmd, 1, 1, 1, 128, 1, 1);
+        gpu_barrier(&raw mut cmd);
+
+        gpu_select_kernel(&raw mut cmd, k_isc);
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const iq_out, 0);
+        gpu_bind_buffer(&raw mut cmd, 1, &raw const poss, 0);
+        gpu_bind_buffer(&raw mut cmd, 2, &raw const pts_buf, 0);
+        gpu_bind_buffer(&raw mut cmd, 3, &raw const sc2, 0);
+        bind_val(
+            &raw mut cmd,
+            4,
+            &IdxScoreParam {
+                rows: LAST_M as u32,
+                max_groups: max_g as u32,
+                is_batch: 0,
+                ik_bf_off: KV_FP8_IK_BF_OFF as u32,
+            },
+        );
+        gpu_run_kernel(
+            &raw mut cmd,
+            max_g.div_ceil(8) as u32,
+            LAST_M as u32,
+            1,
+            256,
+            1,
+            1,
+        );
+        gpu_barrier(&raw mut cmd);
+
+        gpu_select_kernel(&raw mut cmd, k_topk);
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const sc2, 0);
+        gpu_bind_buffer(&raw mut cmd, 1, &raw const poss, 0);
+        gpu_bind_buffer(&raw mut cmd, 2, &raw const sel2, 0);
+        bind_val(
+            &raw mut cmd,
+            3,
+            &IdxTopkParam {
+                rows: LAST_M as u32,
+                score_stride: max_g as u32,
+                is_batch: 0,
+            },
+        );
+        gpu_run_kernel(&raw mut cmd, LAST_M as u32, 1, 1, 256, 1, 1);
+        gpu_barrier(&raw mut cmd);
+
+        // Sparse FP8 split-K decode and prefill.
+        let adp_sparse = AttendDecodeParam {
+            rows: LAST_M as u32,
+            nparts: NPARTS as u32,
+            is_batch: 0,
+            has_sel: 1,
+        };
+        gpu_select_kernel(&raw mut cmd, k_ap);
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const q_out, 0);
+        gpu_bind_buffer(&raw mut cmd, 1, &raw const poss, 0);
+        gpu_bind_buffer(&raw mut cmd, 2, &raw const pts_buf, 0);
+        gpu_bind_buffer(&raw mut cmd, 3, &raw const sel2, 0);
+        gpu_bind_buffer(&raw mut cmd, 4, &raw const part_o, 0);
+        gpu_bind_buffer(&raw mut cmd, 5, &raw const part_ml, 0);
+        bind_val(&raw mut cmd, 6, &adp_sparse);
+        gpu_run_kernel(
+            &raw mut cmd,
+            (NPARTS * ATTN_KVH) as u32,
+            LAST_M as u32,
+            1,
+            256,
+            1,
+            1,
+        );
+        gpu_barrier(&raw mut cmd);
+
+        gpu_select_kernel(&raw mut cmd, k_ac);
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const part_o, 0);
+        gpu_bind_buffer(&raw mut cmd, 1, &raw const part_ml, 0);
+        gpu_bind_buffer(&raw mut cmd, 2, &raw const g_out, 0);
+        gpu_bind_buffer(&raw mut cmd, 3, &raw const out_dec, 0);
+        bind_val(&raw mut cmd, 4, &adp_sparse);
+        gpu_run_kernel(&raw mut cmd, ATTN_QH as u32, LAST_M as u32, 1, 256, 1, 1);
+
+        gpu_select_kernel(&raw mut cmd, k_apf);
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const q_out, 0);
+        gpu_bind_buffer(&raw mut cmd, 1, &raw const g_out, 0);
+        gpu_bind_buffer(&raw mut cmd, 2, &raw const pt_buf, 0);
+        gpu_bind_buffer(&raw mut cmd, 3, &raw const sel2, 0);
+        gpu_bind_buffer(&raw mut cmd, 4, &raw const out_pf, 0);
+        bind_val(
+            &raw mut cmd,
+            5,
+            &AttendPrefillParam {
+                rows: LAST_M as u32,
+                start_pos: START as u32,
+                use_sparse: 1,
+            },
+        );
+        gpu_run_kernel(&raw mut cmd, ATTN_KVH as u32, LAST_M as u32, 1, 256, 1, 1);
+        gpu_barrier(&raw mut cmd);
+
+        // Dense FP8 split-K decode and prefill (attending over all 2300..2306 tokens).
+        let adp_dense = AttendDecodeParam {
+            rows: LAST_M as u32,
+            nparts: NPARTS as u32,
+            is_batch: 0,
+            has_sel: 0,
+        };
+        gpu_select_kernel(&raw mut cmd, k_ap);
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const q_out, 0);
+        gpu_bind_buffer(&raw mut cmd, 1, &raw const poss, 0);
+        gpu_bind_buffer(&raw mut cmd, 2, &raw const pts_buf, 0);
+        gpu_bind_buffer(&raw mut cmd, 3, &raw const sel2, 0);
+        gpu_bind_buffer(&raw mut cmd, 4, &raw const part_o, 0);
+        gpu_bind_buffer(&raw mut cmd, 5, &raw const part_ml, 0);
+        bind_val(&raw mut cmd, 6, &adp_dense);
+        gpu_run_kernel(
+            &raw mut cmd,
+            (NPARTS * ATTN_KVH) as u32,
+            LAST_M as u32,
+            1,
+            256,
+            1,
+            1,
+        );
+        gpu_barrier(&raw mut cmd);
+
+        gpu_select_kernel(&raw mut cmd, k_ac);
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const part_o, 0);
+        gpu_bind_buffer(&raw mut cmd, 1, &raw const part_ml, 0);
+        gpu_bind_buffer(&raw mut cmd, 2, &raw const g_out, 0);
+        gpu_bind_buffer(&raw mut cmd, 3, &raw const out_dense_dec, 0);
+        bind_val(&raw mut cmd, 4, &adp_dense);
+        gpu_run_kernel(&raw mut cmd, ATTN_QH as u32, LAST_M as u32, 1, 256, 1, 1);
+
+        gpu_select_kernel(&raw mut cmd, k_apf);
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const q_out, 0);
+        gpu_bind_buffer(&raw mut cmd, 1, &raw const g_out, 0);
+        gpu_bind_buffer(&raw mut cmd, 2, &raw const pt_buf, 0);
+        gpu_bind_buffer(&raw mut cmd, 3, &raw const sel2, 0);
+        gpu_bind_buffer(&raw mut cmd, 4, &raw const out_dense_pf, 0);
+        bind_val(
+            &raw mut cmd,
+            5,
+            &AttendPrefillParam {
+                rows: LAST_M as u32,
+                start_pos: START as u32,
+                use_sparse: 0,
+            },
+        );
+        gpu_run_kernel(&raw mut cmd, ATTN_KVH as u32, LAST_M as u32, 1, 256, 1, 1);
+        gpu_commit(&raw mut cmd);
+        gpu_sync(env.gpu);
+
+        // Verify stored FP8 V quantization accuracy and zero-head handling on row 0 (pos = START).
+        let p0_slot = START % KV_PAGE_TOKENS;
+        let p0_bytes =
+            core::slice::from_raw_parts(pages[START / KV_PAGE_TOKENS].ptr, KV_FP8_PAGE_BYTES);
+        let p0_vbase = KV_FP8_V_BYTE_OFF + p0_slot * KV_FP8_ROW_BYTES;
+        assert!(
+            p0_bytes[p0_vbase..p0_vbase + ATTN_KVH * ATTN_HD]
+                .iter()
+                .all(|&b| (b & 0x7f) != 0x7f),
+            "FP8 KV store must never emit NaN codes"
+        );
+        let v0_amax = v_sl[..ATTN_HD]
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        for (d, &want_v) in v_sl.iter().enumerate().take(ATTN_HD) {
+            let err =
+                (fp8_kv_get(p0_bytes, p0_slot, 0, true, d) - want_v).abs() / v0_amax.max(1e-6);
+            assert!(err <= 0.08, "FP8 V head 0 dim {d} relative error {err}");
+            assert_eq!(
+                fp8_kv_get(p0_bytes, p0_slot, 1, true, d),
+                0.0,
+                "zero V head must decode to exact zero"
+            );
+        }
+
+        // Verify split-K vs prefill parity in both sparse and dense FP8 modes.
+        let od = core::slice::from_raw_parts(out_dec.ptr.cast::<f32>(), LAST_M * ATTN_QH * ATTN_HD);
+        let op = core::slice::from_raw_parts(out_pf.ptr.cast::<f32>(), LAST_M * ATTN_QH * ATTN_HD);
+        let sparse_diff = od
+            .iter()
+            .zip(op)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            sparse_diff <= 0.01,
+            "sparse FP8 QSA split-K vs prefill diff {sparse_diff}"
+        );
+        let odd = core::slice::from_raw_parts(
+            out_dense_dec.ptr.cast::<f32>(),
+            LAST_M * ATTN_QH * ATTN_HD,
+        );
+        let odp =
+            core::slice::from_raw_parts(out_dense_pf.ptr.cast::<f32>(), LAST_M * ATTN_QH * ATTN_HD);
+        let dense_diff = odd
+            .iter()
+            .zip(odp)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            dense_diff <= 0.01,
+            "dense FP8 QSA split-K vs prefill diff {dense_diff}"
+        );
+
+        // Cross-check both KV heads (`qh = 0` -> `kvh = 0` and `qh = 8` -> `kvh = 1`) on the final row against CPU FP32 reference.
+        let r = LAST_M - 1;
+        let sel_r = core::slice::from_raw_parts(
+            sel2.ptr.cast::<i32>().add(r * IDX_BUDGET_GROUPS),
+            IDX_BUDGET_GROUPS,
+        );
+        let mut sparse_kv = Vec::with_capacity(IDX_BUDGET_GROUPS * 4 + 3);
+        for &grp in sel_r {
+            for off in 0..4 {
+                sparse_kv.push((grp as usize) * 4 + off);
+            }
+        }
+        sparse_kv.extend([2304usize, 2305, 2306]);
+        let dense_kv: Vec<usize> = (0..TOTAL_TOK).collect();
+        let scale = (ATTN_HD as f32).sqrt().recip();
+
+        for (label, kv_list, gpu_out) in [
+            ("sparse", sparse_kv.as_slice(), od),
+            ("dense", dense_kv.as_slice(), odd),
+        ] {
+            for (qh, kvh) in [(0usize, 0usize), (8usize, 1usize)] {
+                let q_sl = core::slice::from_raw_parts(
+                    q_out.ptr.cast::<u16>().add((r * ATTN_QH + qh) * ATTN_HD),
+                    ATTN_HD,
+                );
+                let g_sl = core::slice::from_raw_parts(
+                    g_out.ptr.cast::<u16>().add((r * ATTN_QH + qh) * ATTN_HD),
+                    ATTN_HD,
+                );
+                let mut logits = Vec::with_capacity(kv_list.len());
+                for &kp in kv_list {
+                    let pg = core::slice::from_raw_parts(
+                        pages[kp / KV_PAGE_TOKENS].ptr,
+                        KV_FP8_PAGE_BYTES,
+                    );
+                    let lo = kp % KV_PAGE_TOKENS;
+                    let dot: f32 = (0..ATTN_HD)
+                        .map(|d| bf16_to_f32(q_sl[d]) * fp8_kv_get(pg, lo, kvh, false, d))
+                        .sum();
+                    logits.push(dot * scale);
+                }
+                let lmax = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = logits.iter().map(|&v| (v - lmax).exp()).collect();
+                let esum: f32 = exps.iter().sum();
+                let mut cpu_diff = 0.0_f32;
+                for d in 0..ATTN_HD {
+                    let mut acc = 0.0_f32;
+                    for (&kp, &w) in kv_list.iter().zip(&exps) {
+                        let pg = core::slice::from_raw_parts(
+                            pages[kp / KV_PAGE_TOKENS].ptr,
+                            KV_FP8_PAGE_BYTES,
+                        );
+                        let lo = kp % KV_PAGE_TOKENS;
+                        acc += w * fp8_kv_get(pg, lo, kvh, true, d);
+                    }
+                    let want = bf(bf(acc / esum) * sigmoid(bf16_to_f32(g_sl[d])));
+                    let got = gpu_out[(r * ATTN_QH + qh) * ATTN_HD + d];
+                    cpu_diff = cpu_diff.max((got - want).abs());
+                }
+                assert!(
+                    cpu_diff <= 0.01,
+                    "{label} FP8 QSA qh={qh} vs CPU ref diff {cpu_diff}"
+                );
+            }
+        }
+
+        for mut pg in pages {
+            gpu_free(&raw mut pg);
+        }
+        for mut b in [
+            pt_buf,
+            pts_buf,
+            inv_freq,
+            qn_w,
+            kn_w,
+            iqn_w,
+            ikn_w,
+            tail_k,
+            tail_pos,
+            tk_ptr,
+            tp_ptr,
+            qg_raw,
+            k_raw,
+            v_raw,
+            iqk_raw,
+            q_out,
+            g_out,
+            iq_out,
+            mpos,
+            poss,
+            sc2,
+            sel2,
+            part_o,
+            part_ml,
+            out_dec,
+            out_pf,
+            out_dense_dec,
+            out_dense_pf,
         ] {
             gpu_free(&raw mut b);
         }

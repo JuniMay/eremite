@@ -45,6 +45,14 @@ pub struct Inkling2Options {
     pub fp8_kv: c_int,
 }
 
+/// Qwen4-35B-A3B family-specific runtime options.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Qwen4Options {
+    /// Non-zero stores QSA and MTP KV caches as FP8 E4M3 with per-head scales instead of BF16.
+    pub fp8_kv: c_int,
+}
+
 /// MiniMax-H3-Image checkpoint file paths.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -102,6 +110,8 @@ pub union FamilyOptions {
     pub deepseek: DeepSeekOptions,
     /// Inkling-2-Mini options.
     pub inkling2: Inkling2Options,
+    /// Qwen4-35B-A3B options.
+    pub qwen4: Qwen4Options,
     /// MiniMax-H3-Image options.
     pub minimax_h3_image: MinimaxH3ImageOptions,
     /// MiniMax-H3-Video options.
@@ -920,6 +930,7 @@ pub unsafe fn regions_copy(dst: &[StateRegion], src: &[StateRegion], positions: 
 const _: () = {
     assert!(size_of::<DeepSeekOptions>() == 32);
     assert!(size_of::<Inkling2Options>() == 4);
+    assert!(size_of::<Qwen4Options>() == 4);
     assert!(size_of::<MinimaxH3ImageOptions>() == 24);
     assert!(size_of::<MinimaxH3VideoOptions>() == 72);
     assert!(size_of::<Options>() == 96);

@@ -36,8 +36,10 @@ Measured on 2026-12-06 on an Apple M5 Max with 128 GiB of unified memory
 | Mode | Prefill | Decode | Drafts kept / pass | Footprint |
 |---|---|---|---|---|
 | Plain (`draft` 0, `lookup` off) | 1,354.6 token/s (8.87 s) | 66.4 token/s (3.85 s) | — | 55.8 GiB |
+| FP8 KV (`draft` 0, `lookup` off, `fp8_kv`) | 1,331.3 token/s (9.02 s) | 65.6 token/s (3.90 s) | — | 55.7 GiB |
 | Lookup (`draft` 0, `lookup` 15) | 1,358.2 token/s (8.84 s) | 65.9 token/s (3.88 s) | 1.00 (1 pass, 1/15) | 56.0 GiB |
 | MTP (`draft` 5, `lookup` off) | 1,350.7 token/s (8.89 s) | 85.8 token/s (2.98 s) | 0.86 (132 passes) | 56.9 GiB |
+| FP8 KV + MTP (`draft` 5, `lookup` off, `fp8_kv`) | 1,314.1 token/s (9.14 s) | 72.7 token/s (3.52 s) | 0.69 (140 passes) | 56.8 GiB |
 | MTP + lookup (`draft` 5, `lookup` 15) | 1,345.3 token/s (8.93 s) | 86.3 token/s (2.97 s) | 0.95 (126 passes) | 57.1 GiB |
 
 - Standalone raw prefill of `core/src/engine/kv_pages.rs` (11,999 tokens,
@@ -68,6 +70,35 @@ Measured on 2026-12-06 on an Apple M5 Max with 128 GiB of unified memory
   and 22.25 GB (1.11 s) from SSD, respectively, with 1,059 and 7,137 expert
   evictions and 0 system swapouts.
 - All six short-context runs produced byte-identical 256-token greedy output.
+
+## FP8 KV cache (`fp8_kv`)
+
+- `fp8_kv` is approximate: each 256-token QSA or MTP KV page stores 128 KiB of
+  256-byte-aligned FP8 E4M3 `K` codes, 128 KiB of FP8 E4M3 `V` codes, 16 KiB of
+  BF16 block-4 compressed indexer keys (`IK`), and 2 KiB of paired FP16
+  `(K, V)` per-head scales (274 KiB raw, 51.9% of BF16's 528 KiB on disk;
+  288 KiB GPU-page-rounded, 54.5% of BF16 GPU KV memory). Keeping `IK` in BF16
+  preserves exact sparse top-512 group selection.
+- Fixed rolling recurrent state (Gated DeltaNet convolution and matrix state,
+  PLE convolution history, and unfinished indexer tails, about 40 MiB) stays in
+  FP32 and BF16.
+- At 4,096 tokens with MTP enabled, KV page growth drops from 95,158,272 B
+  (BF16) to 52,084,736 B (FP8 KV). At 128k tokens, KV page GPU memory drops
+  from 2.64 GiB to 1.44 GiB (2.90 GiB to 1.58 GiB with MTP).
+- Perplexity on `core/src/engine/kv_pages.rs` (`--perplexity --prefill 10500`,
+  1,499 scored tokens, `draft` 0, `lookup` off): BF16 `1.4268` (1,341/1,499
+  top-1) vs `fp8_kv` `1.4248` (1,338/1,499 top-1).
+- In back-to-back cool 12,009-token runs on the same machine (`draft` 0,
+  `lookup` off), `fp8_kv` prefilled in 9.02 s (1,331.3 token/s) and decoded at
+  65.6 token/s vs BF16's 10.62 s (1,130.7 token/s) and 65.8 token/s.
+- `--check-batch --draft 5 --fp8-kv` on `core/src/engine/kv_pages.rs` (12,009
+  tokens): 0 of 248,320 paired logits differ, and 0 of 248,320 first-row verify
+  logits differ against single-token decode.
+- Checkpoint integration test (`qwen4::qwen4_checkpoint_fp8_kv_suite`):
+  state-copy plus snapshot-restore matches mid-prompt capture with 0.000000
+  maximum absolute logit difference, verify row 0 matches single-row decode
+  with 0.000000 maximum difference, and native MTP greedy output matches plain
+  FP8 KV decode identically.
 
 ## Parity and verification checks
 
