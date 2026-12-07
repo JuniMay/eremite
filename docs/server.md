@@ -257,15 +257,19 @@ reclaimable file cache growing above the floor counts as available. On macOS
 unified memory, the server also holds released and idle headroom above
 `reserve` (and within `memory`) in a releasable guard pool of incompressible
 anonymous pages so OS file cache cannot grow into it. The guard pool grows in
-bounded 128 MiB slices paced by measured slice duration when idle so freeing a
-large KV cache or unloading a model does not stall the system, and probes each
+bounded 128 MiB slices paced by measured slice duration only while the worker is
+idle (while requests run, periodic reserve maintenance only yields under
+pressure) so active inference and large releases do not stall the system, and
+probes each
 64 MiB chunk against live counters—reverting immediately and raising the kept
 file-cache floor if the chunk compresses memory, swaps, or drains free pages
 without reclaiming file cache. It yields chunks synchronously when physical
 allocations would cross `memory` or `reserve`, sheds the shortfall when another
 program pushes available memory below `reserve`, sheds ahead of live expert
-cache slots (with post-squeeze growth backoff to prevent oscillation) when
-eremite's own pages compress or free pages run low under heavy VM compression,
+cache slots (with post-squeeze growth backoff to prevent oscillation) and blocks
+speculative cache growth when
+eremite's own pages compress, kernel swap-outs rise, or free pages run low under
+heavy VM compression,
 and empties asynchronously via a macOS memory-pressure listener when macOS
 signals warning or critical pressure. The memory view shows the kept floor as
 file cache, the rest as reclaimable file cache, and active guard memory as

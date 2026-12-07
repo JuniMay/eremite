@@ -23,7 +23,8 @@ use eremite_core::engine::runtime::{
     MediaHandle, ModelHandle, SamplerHandle, StreamHandle, eremite_count_stop_requests,
     eremite_drain, eremite_idle_work_interval_seconds, eremite_is_stopping,
     eremite_maintain_memory, eremite_read_memory, eremite_reclaim, eremite_refresh_stats,
-    eremite_request_stop, eremite_set_memory_limit, eremite_wake, init_process, log_line,
+    eremite_request_stop, eremite_set_memory_limit, eremite_wake,
+    eremite_yield_memory_if_pressured, init_process, log_line,
     read_image_size as runtime_read_image_size, run_streams as runtime_run_streams,
 };
 pub use eremite_core::engine::runtime::{
@@ -153,6 +154,12 @@ pub fn refresh_stats() {
 /// unbounded). Returns occupied bytes afterward.
 pub fn maintain_memory(max_grow_bytes: u64) -> u64 {
     eremite_maintain_memory(max_grow_bytes)
+}
+
+/// Yields guard-pool memory when pressured or below reserve without growing the
+/// guard pool. Returns the bytes freed.
+pub fn yield_memory_if_pressured() -> u64 {
+    eremite_yield_memory_if_pressured()
 }
 
 /// Evicts idle memory until `bytes` are freed or none is left. Returns the

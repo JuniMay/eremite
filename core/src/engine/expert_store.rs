@@ -3469,6 +3469,54 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
     }
 }
 
+/// Returns whether live OS pressure, swapouts, local compression, RAM margin,
+/// and GPU residency headroom permit preloading `needed_bytes` more expert slots.
+unsafe fn preload_headroom_ok(
+    st: *mut ExpertStore,
+    needed_bytes: u64,
+    start_swapouts: u64,
+    start_own_comp: u64,
+) -> bool {
+    // SAFETY: Reads live counters and GPU driver residency via raw `st`.
+    unsafe {
+        let mem = CACHE_MEMORY.load(Ordering::Acquire);
+        if !mem.is_null() {
+            let _ = memory_yield_if_pressured(mem);
+        }
+        let mut avail = 0u64;
+        let counters = read_counters_mem(&mut avail);
+        if sys::os_pressure() >= SystemMemoryPressure::Warning {
+            return false;
+        }
+        if counters.swapouts > start_swapouts {
+            return false;
+        }
+        if sys::os_compressed(false).saturating_sub(start_own_comp) >= SELF_COMPRESS_THRESHOLD {
+            return false;
+        }
+        let settings = load_settings();
+        let res = RESERVE.load(Ordering::Relaxed);
+        let growth_margin = (settings.expert_cache_growth_margin_gib * GIB) as u64;
+        let ram_floor = res
+            .saturating_add(growth_margin)
+            .saturating_add(needed_bytes);
+        if avail <= ram_floor {
+            return false;
+        }
+        let target = gpu_target(st);
+        if target != i64::MAX {
+            let driver = i64::try_from(sys::os_gpu_driver()).unwrap_or(i64::MAX);
+            let room = target.saturating_sub(driver);
+            let gpu_margin = (settings.gpu_memory_limit_margin_gib * GIB) as i64;
+            let gpu_need = i64::try_from(needed_bytes).unwrap_or(i64::MAX);
+            if room <= gpu_margin.saturating_add(gpu_need) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Preloads, maps, and commits every missing scored expert when all fit without eviction.
 ///
 /// Returns `1` when every scored expert is resident and committed, or `0` when streaming.
@@ -3531,6 +3579,13 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
             return 0;
         }
 
+        let mut start_avail = 0u64;
+        let start_swapouts = read_counters_mem(&mut start_avail).swapouts;
+        let start_own_comp = sys::os_compressed(false);
+        if !preload_headroom_ok(st, missing_bytes, start_swapouts, start_own_comp) {
+            return 0;
+        }
+
         let mut loaded_all = true;
         let mut batch = [0 as c_int; PRELOAD_BATCH];
         for l in 0..(*st).scored_layers {
@@ -3544,6 +3599,10 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
             let rounded = sys::round_pages(need as usize) as u64;
             let mut e = 0;
             while e < (*st).experts && loaded_all {
+                if !preload_headroom_ok(st, rounded, start_swapouts, start_own_comp) {
+                    loaded_all = false;
+                    break;
+                }
                 let mut nb = 0usize;
                 while e < (*st).experts && nb < PRELOAD_BATCH {
                     if is_shutdown_requested() {
@@ -3607,9 +3666,15 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
                     map_slot(st, slot_idx);
                 }
             }
+            if (*st).any_fresh != 0 {
+                sys::commit_residency((*st).gpu);
+                clear_fresh_slots(st);
+            }
         }
-        sys::commit_residency((*st).gpu);
-        clear_fresh_slots(st);
+        if (*st).any_fresh != 0 {
+            sys::commit_residency((*st).gpu);
+            clear_fresh_slots(st);
+        }
         c_int::from(loaded_all)
     }
 }
@@ -4819,6 +4884,8 @@ mod tests {
         file: u64,
         /// Synthetic cumulative system compressions.
         compressions: u64,
+        /// Synthetic cumulative kernel swap-out page count.
+        swapouts: u64,
         /// Synthetic OS pressure level.
         pressure: SystemMemoryPressure,
         /// Synthetic process physical footprint in bytes.
@@ -4845,6 +4912,7 @@ mod tests {
                 free: 48 << 30,
                 file: 20 << 30,
                 compressions: 0,
+                swapouts: 0,
                 pressure: SystemMemoryPressure::Normal,
                 footprint: 8 << 30,
                 compressed: 0,
@@ -4872,7 +4940,7 @@ mod tests {
             free: e.free,
             file: e.file,
             compressor: 0,
-            swapouts: 0,
+            swapouts: e.swapouts,
             compressions: e.compressions,
             total: 128 << 30,
         }
@@ -5279,6 +5347,137 @@ mod tests {
         unsafe {
             assert_eq!(*(*raw_ptr).layer_holds, 0);
             assert_eq!((*raw_ptr).cache_busy, 0);
+        }
+    }
+
+    #[test]
+    fn preload_if_fits_stops_on_pressure_swapouts_compression_and_growth_margin() {
+        let mut h = TestHarness::new(false);
+        let lens = [64u64, 64u64];
+
+        // 1. OS Warning pressure must refuse preloading before allocating any slot.
+        {
+            let layout = OwnedLayout::single_span(h.zero_fd, 2, 4, 2, 0, &lens);
+            // SAFETY: Valid layout kept alive inside this block.
+            unsafe {
+                let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+                expert_store_start(st, 0, 2);
+                MOCK_ENV.lock().unwrap().pressure = SystemMemoryPressure::Warning;
+                assert_eq!(
+                    expert_store_preload_if_fits(st),
+                    0,
+                    "preload must stop under OS Warning pressure"
+                );
+                assert_eq!((*st).nslots, 0, "Warning pressure must load zero slots");
+            }
+        }
+
+        // 2. Available RAM above reserve (10 GiB) but inside reserve + growth margin (14 GiB) refuses preload.
+        {
+            *MOCK_ENV.lock().unwrap() = MockEnv::spacious();
+            let layout = OwnedLayout::single_span(h.zero_fd, 2, 4, 2, 0, &lens);
+            // SAFETY: Valid layout kept alive inside this block.
+            unsafe {
+                let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+                expert_store_start(st, 0, 2);
+                {
+                    let mut env = MOCK_ENV.lock().unwrap();
+                    env.free = 12 << 30;
+                    env.file = 0;
+                }
+                assert_eq!(
+                    expert_store_preload_if_fits(st),
+                    0,
+                    "preload must respect reserve + expert_cache_growth_margin_gib"
+                );
+                assert_eq!((*st).nslots, 0);
+            }
+        }
+
+        // 3. GPU working-set room inside gpu_memory_limit_margin_gib (2 GiB) must refuse preloading.
+        {
+            *MOCK_ENV.lock().unwrap() = MockEnv::spacious();
+            let layout = OwnedLayout::single_span(h.zero_fd, 2, 4, 2, 0, &lens);
+            // SAFETY: Valid layout kept alive inside this block.
+            unsafe {
+                let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+                expert_store_start(st, 0, 2);
+                {
+                    let mut env = MOCK_ENV.lock().unwrap();
+                    env.working_set = 64 << 30;
+                    env.gpu_driver = 63 << 30;
+                }
+                assert_eq!(
+                    expert_store_preload_if_fits(st),
+                    0,
+                    "preload must respect gpu_memory_limit_margin_gib"
+                );
+                assert_eq!((*st).nslots, 0);
+            }
+        }
+
+        // 4. Mid-preload swapout growth stops before layer 1 and commits layer 0 progressively.
+        {
+            unsafe extern "C" fn bump_swapouts(
+                _ctx: *mut c_void,
+                layer: c_int,
+                expert: c_int,
+                _dst: *mut u8,
+                _at: *const u32,
+                _bytes: u64,
+            ) {
+                if layer == 0 && expert == 0 {
+                    MOCK_ENV.lock().unwrap().swapouts += 64;
+                }
+            }
+            *MOCK_ENV.lock().unwrap() = MockEnv::spacious();
+            let mut layout = OwnedLayout::single_span(h.zero_fd, 2, 4, 2, 0, &lens);
+            layout.layout.transform = Some(bump_swapouts);
+            // SAFETY: Valid layout kept alive inside this block.
+            unsafe {
+                let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+                expert_store_start(st, 0, 2);
+                assert_eq!(
+                    expert_store_preload_if_fits(st),
+                    0,
+                    "mid-preload swapouts must abort before loading all layers"
+                );
+                assert_eq!((*st).nslots, 4, "must stop after layer 0 batch");
+                assert!(
+                    MOCK_ENV.lock().unwrap().residency_commits >= 1,
+                    "layer 0 residency must be committed progressively"
+                );
+            }
+        }
+
+        // 5. Mid-preload process compression growth (>= 16 MiB) stops before layer 1.
+        {
+            unsafe extern "C" fn bump_compressed(
+                _ctx: *mut c_void,
+                layer: c_int,
+                expert: c_int,
+                _dst: *mut u8,
+                _at: *const u32,
+                _bytes: u64,
+            ) {
+                if layer == 0 && expert == 0 {
+                    MOCK_ENV.lock().unwrap().compressed += 32 << 20;
+                }
+            }
+            *MOCK_ENV.lock().unwrap() = MockEnv::spacious();
+            let mut layout = OwnedLayout::single_span(h.zero_fd, 2, 4, 2, 0, &lens);
+            layout.layout.transform = Some(bump_compressed);
+            // SAFETY: Valid layout kept alive inside this block.
+            unsafe {
+                let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+                expert_store_start(st, 0, 2);
+                assert_eq!(
+                    expert_store_preload_if_fits(st),
+                    0,
+                    "mid-preload compression spike must abort before loading all layers"
+                );
+                assert_eq!((*st).nslots, 4, "must stop after layer 0 batch");
+            }
         }
     }
 

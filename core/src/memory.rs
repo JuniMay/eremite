@@ -379,6 +379,8 @@ pub struct Memory {
     read_used: u64,
     /// Unwritten counted bytes captured during the last reading.
     read_pending: u64,
+    /// Non-zero when the last system reading observed active pressure, swapouts, or squeeze.
+    read_pressured: u8,
     /// Monotonic timestamp of the last OS reading.
     read_at: f64,
     /// Monotonic timestamp of the last slot eviction.
@@ -611,22 +613,39 @@ unsafe fn read_usable(memory: *mut Memory, out: Option<&mut PlatformMemoryState>
     }
 }
 
-/// Refreshes the cached system reading when elapsed time or request size warrants it.
-unsafe fn refresh_system_reading(memory: *mut Memory, adding: u64) {
+/// Refreshes the cached system reading when elapsed time, request size, or `force` warrants it.
+unsafe fn refresh_system_reading_mode(memory: *mut Memory, adding: u64, force: bool) {
     // SAFETY: Uses raw `*mut Memory` across reader and unwritten callbacks.
     unsafe {
         let t = clock_now();
         let times = (*memory).times;
-        if (t - (*memory).released_at >= times.freed_memory_delay
-            || t - (*memory).read_at >= times.available_memory_reading_max_age)
-            && (adding >= IMMEDIATE_READ_THRESHOLD
-                || t - (*memory).read_at >= times.available_memory_reading_interval)
-        {
+        let should_read = force
+            || ((t - (*memory).released_at >= times.freed_memory_delay
+                || t - (*memory).read_at >= times.available_memory_reading_max_age)
+                && (adding >= IMMEDIATE_READ_THRESHOLD
+                    || t - (*memory).read_at >= times.available_memory_reading_interval));
+        if should_read {
             let mut state = PlatformMemoryState::default();
-            (*memory).read_bytes = read_usable(memory, Some(&mut state));
+            let mut usable = read_usable(memory, Some(&mut state));
+            let mut active_squeeze = false;
+            if !(*memory).policy.is_null() {
+                let comp_delta = own_compressed_growth(&mut *memory, state.process_compressed);
+                let freed = yield_guard_pool(
+                    &mut *memory,
+                    &state,
+                    comp_delta,
+                    None,
+                    Some(&mut active_squeeze),
+                );
+                if freed > 0 {
+                    usable = read_usable(memory, Some(&mut state));
+                }
+            }
+            (*memory).read_bytes = usable;
             (*memory).read_free = FreeBytes::new(state.free);
             (*memory).read_occupied = GuardPoolBytes::new(state.occupied);
             (*memory).read_used = (*memory).usage.allocated;
+            (*memory).read_pressured = u8::from(active_squeeze);
             (*memory).read_at = t;
             (*memory).read_pending = match (*memory).read_unwritten {
                 Some(reader) => reader(),
@@ -634,6 +653,12 @@ unsafe fn refresh_system_reading(memory: *mut Memory, adding: u64) {
             };
         }
     }
+}
+
+/// Refreshes the cached system reading when elapsed time or request size warrants it.
+unsafe fn refresh_system_reading(memory: *mut Memory, adding: u64) {
+    // SAFETY: Caller supplies a live `Memory`.
+    unsafe { refresh_system_reading_mode(memory, adding, false) };
 }
 
 /// Returns estimated total usable memory adjusted for allocations since the last reading.
@@ -785,27 +810,30 @@ const fn observe_system_compressor(memory: &mut Memory, s: &PlatformMemoryState)
 }
 
 /// Releases guard-pool bytes required by OS pressure, local compression growth,
-/// low free RAM under heavy system compression, or external availability below reserve.
+/// swap-out growth, low free RAM under heavy compression, or availability below reserve.
 unsafe fn yield_guard_pool(
     memory: &mut Memory,
     s: &PlatformMemoryState,
     comp_delta: u64,
     pressured: Option<&mut bool>,
+    active_squeeze: Option<&mut bool>,
 ) -> u64 {
     let (sys_comp_delta, swap_grew) = observe_system_compressor(memory, s);
     let comp_squeezed = comp_delta >= OWN_COMPRESSED_DELTA;
     let compressor_high = s.total > 0 && s.compressor >= s.total / HIGH_COMPRESSOR_SHARE_DENOM;
     let low_free_squeeze = s.free < LOW_FREE_YIELD_BYTES
         && (compressor_high || sys_comp_delta >= OWN_COMPRESSED_DELTA || swap_grew);
+    let squeezed = comp_squeezed || low_free_squeeze || swap_grew;
+    let active = s.pressure >= SystemMemoryPressure::Warning || squeezed;
+    if let Some(flag) = active_squeeze {
+        *flag = active;
+    }
     if let Some(flag) = pressured {
-        *flag = s.pressure >= SystemMemoryPressure::Warning
-            || comp_squeezed
-            || low_free_squeeze
-            || compressor_high;
+        *flag = active || compressor_high;
     }
 
     let mut ext_avail = s.available;
-    if comp_squeezed || low_free_squeeze {
+    if squeezed {
         // SAFETY: Called only when `memory.policy` is non-null.
         unsafe { raise_kept_file_cache(memory, s.file_cache) };
         ext_avail = s.free;
@@ -821,7 +849,7 @@ unsafe fn yield_guard_pool(
         if ext_avail < memory.reserve {
             shed = memory.reserve - ext_avail;
         }
-        if comp_squeezed || low_free_squeeze {
+        if squeezed {
             let mut delta = if comp_squeezed { comp_delta } else { 0 };
             if low_free_squeeze && sys_comp_delta > delta {
                 delta = sys_comp_delta;
@@ -842,7 +870,7 @@ unsafe fn yield_guard_pool(
     let freed = unsafe { platform_memory_release_occupied(memory.policy, drop_bytes) };
     if freed > 0 {
         memory.read_at = LONG_AGO;
-        if comp_squeezed || low_free_squeeze {
+        if squeezed {
             bump_squeeze_backoff(memory, freed);
         }
     }
@@ -1205,6 +1233,13 @@ unsafe fn admit(
     unsafe {
         let mut evicted = false;
         let mut extra = growth(&*memory, wanted, sizes);
+        if mode == MemoryAdmission::Speculative && !(*memory).policy.is_null() {
+            refresh_system_reading_mode(memory, extra, true);
+            if (*memory).read_pressured != 0 {
+                (*memory).usage.refusals += 1;
+                return false;
+            }
+        }
         let probe = if mode == MemoryAdmission::Speculative && extra <= u64::MAX / 2 {
             2 * extra
         } else {
@@ -1698,7 +1733,7 @@ pub unsafe extern "C" fn memory_yield_if_pressured(memory: *mut Memory) -> u64 {
         let s = platform_memory_read(m.policy);
         m.kept_file_cache = s.file_cache_kept;
         let comp_delta = own_compressed_growth(m, s.process_compressed);
-        yield_guard_pool(m, &s, comp_delta, None)
+        yield_guard_pool(m, &s, comp_delta, None, None)
     }
 }
 
@@ -1747,7 +1782,7 @@ pub unsafe extern "C" fn memory_maintain(memory: *mut Memory, max_grow_bytes: u6
         m.kept_file_cache = s.file_cache_kept;
         let comp_delta = own_compressed_growth(m, s.process_compressed);
         let mut pressured = false;
-        let freed = yield_guard_pool(m, &s, comp_delta, Some(&mut pressured));
+        let freed = yield_guard_pool(m, &s, comp_delta, Some(&mut pressured), None);
         if freed > 0 || pressured || s.available < m.reserve {
             return platform_memory_occupied_bytes(m.policy);
         }
@@ -1781,7 +1816,7 @@ pub unsafe extern "C" fn memory_maintain(memory: *mut Memory, max_grow_bytes: u6
                 if after_s.file_cache_kept > s.file_cache_kept || after < s.occupied {
                     bump_squeeze_backoff(m, hyst);
                     let after_delta = own_compressed_growth(m, after_s.process_compressed);
-                    let _ = yield_guard_pool(m, &after_s, after_delta, None);
+                    let _ = yield_guard_pool(m, &after_s, after_delta, None, None);
                 } else if after > s.occupied {
                     m.squeeze_backoff /= SQUEEZE_BACKOFF_DECAY_DIV;
                 }
@@ -3831,6 +3866,94 @@ mod tests {
             drop(lines);
             drop(cache_slots);
             memory_free(m6);
+        }
+    }
+
+    #[test]
+    fn memory_claim_yields_guard_pool_and_refuses_speculative_under_pressure_and_swap() {
+        let _guard = CALLBACK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clock = SimClockGuard::install();
+        reset_sim_host();
+        unsafe {
+            let cfg = sim_policy_config(0);
+            let pm = platform_memory_new_macos(&raw const cfg);
+            let mem = memory_new();
+            memory_set_limit(mem, 64 * GIB);
+            memory_set_reserve(mem, 2 * GIB, None, None);
+            memory_set_policy(mem, pm);
+
+            let mut acc = Box::new(MemoryAccount::default());
+            memory_account_init(mem, &raw mut *acc, c"qwen4".as_ptr(), 0);
+            let mut slot = Box::new(MemorySlot::default());
+            memory_slot_init(
+                &raw mut *slot,
+                &raw mut *acc,
+                MemoryKind::Model,
+                ptr::null_mut(),
+                c"optional cache".as_ptr(),
+                None,
+                ptr::null_mut(),
+            );
+            slot.automatic = 1;
+
+            // Establish baseline with abundant free RAM and 10 GiB guard pool.
+            {
+                let mut h = SIM_HOST.lock().unwrap();
+                h.free = 20 * GIB;
+                h.file = 2 * GIB;
+                h.swapouts = 10;
+                h.own_compressed = 0;
+                h.pressure = SystemMemoryPressure::Normal;
+            }
+            assert_eq!(memory_maintain(mem, 10 * GIB), 10 * GIB);
+
+            // 1. OS Warning pressure must refuse Speculative claims and shed the guard pool.
+            SIM_HOST.lock().unwrap().pressure = SystemMemoryPressure::Warning;
+            assert_eq!(
+                memory_claim(&raw mut *slot, 64 * MIB, MemoryAdmission::Speculative),
+                0,
+                "Speculative claim must fail under OS Warning pressure"
+            );
+            assert_eq!(
+                memory_occupied(mem),
+                0,
+                "Warning pressure observed during claim must shed the guard pool"
+            );
+
+            // 2. Swapout growth under Normal pressure must refuse Speculative claims.
+            SIM_HOST.lock().unwrap().pressure = SystemMemoryPressure::Normal;
+            SIM_NOW.with(|c| c.set(c.get() + 2.0));
+            assert_eq!(memory_maintain(mem, 4 * GIB), 4 * GIB);
+            SIM_HOST.lock().unwrap().swapouts += 512;
+            SIM_NOW.with(|c| c.set(c.get() + 2.0));
+            assert_eq!(
+                memory_claim(&raw mut *slot, 64 * MIB, MemoryAdmission::Speculative),
+                0,
+                "Speculative claim must fail when swapouts increased"
+            );
+            assert!(
+                memory_occupied(mem) < 4 * GIB,
+                "swapout growth during claim must shed guard pool"
+            );
+
+            // 3. Process-local compression growth (>= 16 MiB) must refuse Speculative and shed guard pool.
+            SIM_NOW.with(|c| c.set(c.get() + 2.0));
+            let before_occ = memory_maintain(mem, 4 * GIB);
+            assert!(before_occ >= 4 * GIB);
+            SIM_HOST.lock().unwrap().own_compressed += 32 * MIB;
+            SIM_NOW.with(|c| c.set(c.get() + 2.0));
+            assert_eq!(
+                memory_claim(&raw mut *slot, 64 * MIB, MemoryAdmission::Speculative),
+                0,
+                "Speculative claim must fail on process compression growth"
+            );
+            assert!(
+                memory_occupied(mem) < before_occ,
+                "process compression growth during claim must shed guard pool"
+            );
+
+            platform_memory_free(pm);
+            memory_free(mem);
         }
     }
 }
