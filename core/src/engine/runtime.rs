@@ -54,6 +54,7 @@ use crate::memory::{
     memory_current_limit, memory_kept_file_cache, memory_maintain, memory_new, memory_occupied,
     memory_read_system, memory_ready, memory_reclaim, memory_set_eviction_callback,
     memory_set_limit, memory_set_policy, memory_times, memory_unload, memory_usage,
+    memory_yield_if_pressured,
 };
 use crate::model::abi::{
     AudioWord, DeepSeekOptions, IMAGE_ERROR_BYTES, ImageBackground, ImageFormat, ImageInput,
@@ -4637,6 +4638,19 @@ pub extern "C" fn eremite_maintain_memory(max_grow_bytes: u64) -> u64 {
             0
         } else {
             memory_maintain(mem, max_grow_bytes)
+        }
+    }
+}
+
+/// Yields guard-pool bytes when memory is pressured or below reserve without growing the pool.
+pub extern "C" fn eremite_yield_memory_if_pressured() -> u64 {
+    // SAFETY: Guards null `MEMORY` before calling `memory_yield_if_pressured`.
+    unsafe {
+        let mem = ptr::read(&raw const MEMORY);
+        if mem.is_null() {
+            0
+        } else {
+            memory_yield_if_pressured(mem)
         }
     }
 }

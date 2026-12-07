@@ -2834,6 +2834,15 @@ fn crossed_snapshot_interval(
 /// occupying freed headroom quickly when paced during idle periods.
 const GUARD_POOL_STEP_BYTES: u64 = 128u64 << 20;
 
+/// Guard-pool action permitted during periodic reserve maintenance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GuardPoolAction {
+    /// Active requests are running: only yield guard memory if pressured.
+    YieldOnly,
+    /// Worker is idle: yield if pressured or grow one bounded slice into headroom.
+    MaintainSlice,
+}
+
 /// Paces guard-pool refill slices while the worker is idle using each slice's
 /// measured duration (50% duty cycle) so large releases never stall the system.
 struct GuardPoolPacer {
@@ -2875,6 +2884,39 @@ impl GuardPoolPacer {
     fn wait_until_next_step(&self, now: Instant) -> Option<Duration> {
         self.refilling
             .then(|| self.next_step_at.saturating_duration_since(now))
+    }
+
+    /// Chooses whether periodic reserve maintenance yields only or grows a slice.
+    const fn periodic_action(has_active_requests: bool) -> GuardPoolAction {
+        if has_active_requests {
+            GuardPoolAction::YieldOnly
+        } else {
+            GuardPoolAction::MaintainSlice
+        }
+    }
+
+    /// Runs one periodic reserve-tick guard-pool step: yields only while requests
+    /// are active, or maintains one bounded slice when idle.
+    fn run_periodic_step(
+        &mut self,
+        has_active_requests: bool,
+        before: u64,
+        now: Instant,
+        yield_if_pressured: impl FnOnce() -> u64,
+        maintain_slice: impl FnOnce(u64) -> (u64, Duration),
+    ) -> GuardPoolAction {
+        let action = Self::periodic_action(has_active_requests);
+        match action {
+            GuardPoolAction::YieldOnly => {
+                let freed = yield_if_pressured();
+                self.occupied = before.saturating_sub(freed);
+            }
+            GuardPoolAction::MaintainSlice => {
+                let (after, elapsed) = maintain_slice(GUARD_POOL_STEP_BYTES);
+                self.record_step(before, after, elapsed, now);
+            }
+        }
+        action
     }
 }
 
@@ -3144,6 +3186,13 @@ impl Worker {
         }
     }
 
+    /// Returns whether any model currently has running or admitted requests.
+    fn has_active_requests(&self) -> bool {
+        self.models.iter().any(|worker_model| {
+            worker_model.runs_requests() || worker_model.has_admitted_requests()
+        })
+    }
+
     /// Runs one bounded guard-pool maintenance step and updates the pacer with
     /// the measured duration of the step.
     fn step_guard_pool(&mut self) {
@@ -3192,9 +3241,21 @@ impl Worker {
         }
         // Maintain the platform guard pool after model idle checks so a guard
         // growth slice cannot trigger expert-cache eviction on the same tick.
-        // Still runs when no models are loaded to shed on pressure or occupy
-        // clean idle headroom in bounded slices.
-        self.step_guard_pool();
+        // While requests are active, only yield under pressure; grow only when
+        // idle so active inference never competes with guard-pool expansion.
+        let before = self.current_guard_pool_bytes();
+        let active = self.has_active_requests();
+        self.guard_pool.run_periodic_step(
+            active,
+            before,
+            Instant::now(),
+            engine::yield_memory_if_pressured,
+            |step_bytes| {
+                let started = Instant::now();
+                let after = engine::maintain_memory(step_bytes);
+                (after, started.elapsed())
+            },
+        );
         engine::refresh_stats();
         self.publish_counters();
         self.reserve_kept_free_at = Instant::now();
@@ -7218,6 +7279,54 @@ mod tests {
         let t3 = t2 + Duration::from_secs(1);
         pacer.request_refill(t3);
         assert_eq!(pacer.wait_until_next_step(t3), Some(Duration::ZERO));
+    }
+
+    /// Periodic reserve maintenance yields guard memory only while requests are
+    /// active and grows slices only when the worker is idle.
+    #[test]
+    fn guard_pool_periodic_step_yields_only_while_requests_active() {
+        let now = Instant::now();
+        let mut pacer = GuardPoolPacer::new(now);
+        pacer.occupied = 4 * GUARD_POOL_STEP_BYTES;
+
+        let mut yield_calls = 0usize;
+        let mut maintain_calls = 0usize;
+        let action = pacer.run_periodic_step(
+            true,
+            4 * GUARD_POOL_STEP_BYTES,
+            now,
+            || {
+                yield_calls += 1;
+                GUARD_POOL_STEP_BYTES
+            },
+            |_| {
+                maintain_calls += 1;
+                (5 * GUARD_POOL_STEP_BYTES, Duration::from_millis(5))
+            },
+        );
+        assert_eq!(action, GuardPoolAction::YieldOnly);
+        assert_eq!(yield_calls, 1);
+        assert_eq!(maintain_calls, 0);
+        assert_eq!(pacer.occupied, 3 * GUARD_POOL_STEP_BYTES);
+
+        let idle_action = pacer.run_periodic_step(
+            false,
+            pacer.occupied,
+            now + Duration::from_secs(1),
+            || {
+                yield_calls += 1;
+                0
+            },
+            |step_bytes| {
+                maintain_calls += 1;
+                assert_eq!(step_bytes, GUARD_POOL_STEP_BYTES);
+                (4 * GUARD_POOL_STEP_BYTES, Duration::from_millis(8))
+            },
+        );
+        assert_eq!(idle_action, GuardPoolAction::MaintainSlice);
+        assert_eq!(yield_calls, 1);
+        assert_eq!(maintain_calls, 1);
+        assert_eq!(pacer.occupied, 4 * GUARD_POOL_STEP_BYTES);
     }
 
     /// Snapshot policy helpers implement OFF, interval-only, prefill-only, and
