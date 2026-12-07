@@ -122,17 +122,28 @@ fn check_probabilities(answer: &Value, expected: &[f64]) {
     check_probabilities_within(answer, expected, PROBABILITY_BOUND);
 }
 
+/// Returns the default served model id for a decision checkpoint folder.
+fn checkpoint_id(checkpoint: &str) -> String {
+    Path::new(checkpoint)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the checkpoint's folder")
+        .to_lowercase()
+}
+
 #[test]
 fn a_decision_model_answers_as_liquidais_code_answers() {
     let Ok(checkpoint) = std::env::var("EREMITE_D1_CHECKPOINT") else {
         eprintln!("skipped: set EREMITE_D1_CHECKPOINT");
         return;
     };
+    let id = checkpoint_id(&checkpoint);
     let _one = one_model();
     let server = start_server(&checkpoint);
     // A text input with a predicate, a choice and a score. The expected
     // probabilities are those of LiquidAI's own code in FP32.
     let ticket = json!({
+        "model": id,
         "input": "I was charged twice and my parcel never arrived. Please refund one charge.",
         "questions": [
             {"type": "predicate", "name": "refund",
@@ -170,6 +181,7 @@ fn a_decision_model_answers_as_liquidais_code_answers() {
 
     // A JSON input in one user message.
     let order = json!({
+        "model": id,
         "input": [{"role": "user", "content": [{"type": "input_json", "data": {
             "ticket": {"body": "Please refund the duplicate charge."},
             "order": {"charges": [49, 49.5], "paid": true, "note": null}}}]}],
@@ -192,7 +204,7 @@ fn a_decision_model_answers_as_liquidais_code_answers() {
         &server,
         "POST",
         "/v1/decisions",
-        Some(&json!({"input": "Hi", "questions": []})),
+        Some(&json!({"model": id, "input": "Hi", "questions": []})),
     );
     assert_eq!(code, 400, "{refused}");
     assert_eq!(server.get("/v1/decisions").0, 405);
@@ -208,12 +220,14 @@ fn a_decision_model_answers_about_images_as_liquidais_code_answers() {
         eprintln!("skipped: set EREMITE_D1_CHECKPOINT");
         return;
     };
+    let id = checkpoint_id(&checkpoint);
     let _one = one_model();
     let server = start_server(&checkpoint);
     // A text state after a 400 x 208 image, with a predicate, a choice and a
     // score. The expected probabilities are those of LiquidAI's own code in
     // FP32.
     let card = json!({
+        "model": id,
         "input": [{"role": "user", "content": [
             image_part(400, 208),
             {"type": "input_text", "text": "A test card: color ramps and a striped blue texture."}]}],
@@ -260,6 +274,7 @@ fn a_decision_model_answers_about_images_as_liquidais_code_answers() {
 
     // A 200 x 150 image alone: the question follows it.
     let alone = json!({
+        "model": id,
         "input": [{"role": "user", "content": [image_part(200, 150)]}],
         "questions": [{"type": "predicate", "instructions": "Does the picture show a person?"}]
     });
@@ -276,6 +291,7 @@ fn a_decision_model_answers_about_images_as_liquidais_code_answers() {
 
     // An image that does not decode gets 400.
     let broken = json!({
+        "model": id,
         "input": [{"role": "user", "content": [
             {"type": "input_image", "image_url": "data:image/png;base64,aGk="}]}],
         "questions": [{"type": "predicate", "instructions": "?"}]
@@ -286,7 +302,7 @@ fn a_decision_model_answers_about_images_as_liquidais_code_answers() {
 }
 
 #[test]
-fn requests_without_a_known_name_go_to_the_model_of_their_endpoint() {
+fn requests_require_a_served_model_id_and_run_concurrently_by_endpoint() {
     let (Ok(d1), Ok(deepseek)) = (
         std::env::var("EREMITE_D1_CHECKPOINT"),
         std::env::var("EREMITE_CHECKPOINT"),
@@ -325,23 +341,34 @@ fn requests_without_a_known_name_go_to_the_model_of_their_endpoint() {
     println!("serving {ids:?}");
     let (decision_model, chat_model) = (ids[1].to_string(), ids[0].to_string());
     let question = json!([{"type": "predicate", "instructions": "Is this a greeting?"}]);
+    // Omitted or unknown model names get 404 instead of silently routing.
     for name in [None, Some("gpt-6-luna")] {
         let mut body = json!({"input": "Hello there!", "questions": question});
         if let Some(name) = name {
             body["model"] = name.into();
         }
-        let (code, decision) = ask(&server, "POST", "/v1/decisions", Some(&body));
-        assert_eq!(code, 200, "{name:?}: {decision}");
-        assert_eq!(decision["model"], decision_model.as_str(), "{name:?}");
+        let (code, refused) = ask(&server, "POST", "/v1/decisions", Some(&body));
+        assert_eq!(code, 404, "{name:?}: {refused}");
+        let mut chat_bad =
+            json!({"messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 4});
+        if let Some(name) = name {
+            chat_bad["model"] = name.into();
+        }
+        let (code, refused) = ask(&server, "POST", "/v1/chat/completions", Some(&chat_bad));
+        assert_eq!(code, 404, "{name:?}: {refused}");
     }
-    let chat = json!({"messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 4});
+    let body = json!({"model": decision_model, "input": "Hello there!", "questions": question});
+    let (code, decision) = ask(&server, "POST", "/v1/decisions", Some(&body));
+    assert_eq!(code, 200, "{decision}");
+    assert_eq!(decision["model"], decision_model.as_str());
+    let chat = json!({"model": chat_model, "messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 4});
     let (code, reply) = ask(&server, "POST", "/v1/chat/completions", Some(&chat));
     assert_eq!(code, 200, "{reply}");
     assert_eq!(reply["model"], chat_model.as_str());
     // A decision while the other model writes a long reply: it waits for
     // nothing but the GPU's turns.
     let (port, key) = (server.port, server.key.clone());
-    let long = json!({"messages": [{"role": "user", "content": "Count to 300, one number a line."}],
+    let long = json!({"model": chat_model, "messages": [{"role": "user", "content": "Count to 300, one number a line."}],
                       "max_tokens": 600});
     let writer =
         std::thread::spawn(move || http(port, &key, "POST", "/v1/chat/completions", Some(&long)).0);
@@ -351,7 +378,7 @@ fn requests_without_a_known_name_go_to_the_model_of_their_endpoint() {
             .as_array()
             .is_some_and(|requests| requests.iter().any(|r| r["status"] == "decoding"))
     {}
-    let body = json!({"input": "Hello there!", "questions": question});
+    let body = json!({"model": decision_model, "input": "Hello there!", "questions": question});
     let asked = std::time::Instant::now();
     let (code, decision) = ask(&server, "POST", "/v1/decisions", Some(&body));
     println!(

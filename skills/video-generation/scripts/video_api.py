@@ -41,6 +41,9 @@ DEFAULT_OUTPUT_DIR = Path("output/videos")
 # Default output path for create-and-poll when --download has no --out.
 DEFAULT_OUTPUT = DEFAULT_OUTPUT_DIR / "video.mp4"
 
+# Default served video model id sent when --model is not given.
+DEFAULT_MODEL = "minimax-h3-video"
+
 # Default per-request HTTP timeout in seconds (allows uploading up to 256 MiB).
 DEFAULT_REQUEST_TIMEOUT = 120.0
 
@@ -280,10 +283,10 @@ def build_submission(options, prompt):
         fields["shift_audio"] = check_positive_float(options.shift_audio, "shift_audio")
     if options.seed is not None:
         fields["seed"] = check_int(options.seed, "seed", 0)
-    if options.model is not None:
-        if not isinstance(options.model, str) or not options.model.strip():
-            raise VideoError("model must be a nonempty string")
-        fields["model"] = options.model.strip()
+    model = DEFAULT_MODEL if options.model is None else options.model
+    if not isinstance(model, str) or not model.strip():
+        raise VideoError("model must be a nonempty string")
+    fields["model"] = model.strip()
 
     ref_image_size = None
     if options.ref_image_size is not None:
@@ -923,7 +926,11 @@ def add_creation_options(parser, include_prompt_and_media=True):
     if include_prompt_and_media:
         parser.add_argument("--prompt", help="the full structured audiovisual prompt")
         parser.add_argument("--prompt-file", help="UTF-8 text file holding the prompt")
-    parser.add_argument("--model", help="target video model when the server serves several")
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"served video model id (default {DEFAULT_MODEL})",
+    )
     parser.add_argument("--size", default="auto", help="auto or WIDTHxHEIGHT (up to 2048x1152 area)")
     parser.add_argument("--seconds", type=int, help="clip length in whole seconds (1 to 15)")
     parser.add_argument("--frames", type=int, help="explicit frame count (1 to 362)")

@@ -66,7 +66,7 @@ file and pass `--prompt-file`, so that the shell leaves it as it is.
 - `--min-generation-area AREA`: minimum generation canvas area in pixels
   (1024 to 16777216; server default 4194304). Pass `1024` to disable automatic
   2048x2048 upscaling on smaller `--size` calls.
-- `--model ID`: target image model when the server serves more than one.
+- `--model ID`: served image model id (default `minimax-h3-image`).
 - `--out FILE`, by default `output/images/image.png`, or `--out-dir DIR` for
   `image_1`, `image_2` and so on (do not pass both). `--force` replaces
   existing files, which the script otherwise refuses.

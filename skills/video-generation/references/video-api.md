@@ -53,7 +53,7 @@ line breaks.
 
 - `--prompt TEXT` or `--prompt-file FILE`: required prompt, passed verbatim
   (truncated at 4,096 tokens by the model).
-- `--model ID`: target video model when the server serves more than one.
+- `--model ID`: served video model id (default `minimax-h3-video`).
 - `--size auto|WIDTHxHEIGHT`: output resolution (`auto` by default). Each side
   is 1 to 2048 pixels, total area at most 2,359,296 pixels (2048 by 1152),
   rounded to multiples of 32.

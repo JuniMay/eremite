@@ -171,36 +171,43 @@ fn transcribes_audio(model: &Served) -> bool {
     matches!(model.format, Format::NemotronTranscribe { .. })
 }
 
-/// Finds the index of the model named `name` (in any case). For an unknown
-/// name or None, returns the only model accepted by `answers`, or else the
-/// only served model. Otherwise returns an error message.
-fn find_model_index_by_name(
-    shared: &Shared,
+/// Model id hardcoded by Codex's `image_gen` tool when calling image endpoints.
+const CODEX_IMAGE_MODEL_ALIAS: &str = "gpt-image-2";
+
+/// Error returned while reading or matching a request's `model` field.
+#[derive(Debug, PartialEq, Eq)]
+enum ModelLookupError {
+    /// The request body was not a valid JSON object or `model` was not a string.
+    BadRequest(String),
+    /// The request omitted `model` or named a model that is not served.
+    NotFound(String),
+}
+
+/// Selects the index of the served model matching `name` from
+/// `(id, answers_endpoint)` pairs. Only an exact ASCII case-insensitive match
+/// succeeds, except `gpt-image-2` on image endpoints when one image model is
+/// served.
+fn select_model_index(
+    models: &[(&str, bool)],
     name: Option<&str>,
-    answers: fn(&Served) -> bool,
+    allow_codex_image_alias: bool,
 ) -> Result<usize, String> {
-    if let Some(name) = name
-        && let Some(index) = shared
-            .models
+    if let Some(name) = name {
+        if let Some(index) = models
             .iter()
-            .position(|model| name.eq_ignore_ascii_case(&model.id))
-    {
-        return Ok(index);
+            .position(|(id, _)| name.eq_ignore_ascii_case(id))
+        {
+            return Ok(index);
+        }
+        if allow_codex_image_alias && name.eq_ignore_ascii_case(CODEX_IMAGE_MODEL_ALIAS) {
+            let answering: Vec<usize> =
+                (0..models.len()).filter(|&index| models[index].1).collect();
+            if let [index] = answering[..] {
+                return Ok(index);
+            }
+        }
     }
-    let answering: Vec<usize> = (0..shared.models.len())
-        .filter(|&index| answers(&shared.models[index]))
-        .collect();
-    if let [index] = answering[..] {
-        return Ok(index);
-    }
-    if shared.models.len() == 1 {
-        return Ok(0);
-    }
-    let known: Vec<&str> = shared
-        .models
-        .iter()
-        .map(|model| model.id.as_str())
-        .collect();
+    let known: Vec<&str> = models.iter().map(|(id, _)| *id).collect();
     Err(match name {
         Some(name) => format!(
             "no model {name:?} here; the models are {}",
@@ -213,23 +220,47 @@ fn find_model_index_by_name(
     })
 }
 
+/// Finds the index of the served model named `name` (ASCII case-insensitively),
+/// allowing Codex's `gpt-image-2` alias on image endpoints when a single image
+/// model is served. Refuses omitted or unknown names with an error message.
+fn find_model_index_by_name(
+    shared: &Shared,
+    name: Option<&str>,
+    answers: fn(&Served) -> bool,
+) -> Result<usize, String> {
+    let entries: Vec<(&str, bool)> = shared
+        .models
+        .iter()
+        .map(|model| (model.id.as_str(), answers(model)))
+        .collect();
+    let allow_codex_image_alias =
+        std::ptr::fn_addr_eq(answers, generates_images as fn(&Served) -> bool);
+    select_model_index(&entries, name, allow_codex_image_alias)
+}
+
+/// Reads an optional string `model` field from a JSON object request body.
+fn extract_json_model_name(body: &[u8]) -> Result<Option<String>, String> {
+    let value: Value =
+        serde_json::from_slice(body).map_err(|error| format!("invalid JSON body: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "request body must be a JSON object".to_string())?;
+    match object.get("model") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => Ok(Some(name.clone())),
+        Some(_) => Err("model must be a string".to_string()),
+    }
+}
+
 /// Finds the index of the model that the request's JSON `body` names, in any
 /// case.
 fn find_model_index(
     shared: &Shared,
     body: &[u8],
     answers: fn(&Served) -> bool,
-) -> Result<usize, String> {
-    /// The part of a request's body that names its model.
-    #[derive(serde::Deserialize)]
-    struct Named {
-        /// The model's name.
-        model: Option<String>,
-    }
-    let name = serde_json::from_slice::<Named>(body)
-        .ok()
-        .and_then(|named| named.model);
-    find_model_index_by_name(shared, name.as_deref(), answers)
+) -> Result<usize, ModelLookupError> {
+    let name = extract_json_model_name(body).map_err(ModelLookupError::BadRequest)?;
+    find_model_index_by_name(shared, name.as_deref(), answers).map_err(ModelLookupError::NotFound)
 }
 
 /// The handlers' state: what they share.
@@ -740,7 +771,10 @@ async fn answer_decisions(
     ));
     let index = match find_model_index(&shared, &body, makes_decisions) {
         Ok(index) => index,
-        Err(message) => {
+        Err(ModelLookupError::BadRequest(message)) => {
+            return refuse_request(&peer, chat::Error::new_bad_request(message));
+        }
+        Err(ModelLookupError::NotFound(message)) => {
             return chat::build_error_response(
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
@@ -871,7 +905,10 @@ async fn answer_generation(
     ));
     let index = match find_model_index(&shared, &body, generates_text) {
         Ok(index) => index,
-        Err(message) => {
+        Err(ModelLookupError::BadRequest(message)) => {
+            return refuse_request(&peer, chat::Error::new_bad_request(message));
+        }
+        Err(ModelLookupError::NotFound(message)) => {
             return chat::build_error_response(
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
@@ -962,8 +999,9 @@ enum Prepared {
     Qwen4(Box<qwen4::PreparedRequest>),
 }
 
-/// Finds the served image model named `name` (or the default image model) and
-/// returns its index and engine-reported limits, or an HTTP status and message.
+/// Finds the served image model named `name` (or Codex's `gpt-image-2` alias
+/// when one image model is served) and returns its index and engine-reported
+/// limits, or an HTTP status and message.
 fn resolve_image_model(
     shared: &Shared,
     name: Option<&str>,
@@ -1009,7 +1047,10 @@ async fn answer_image_generations(
     ));
     let index = match find_model_index(&shared, &body, generates_images) {
         Ok(index) => index,
-        Err(message) => {
+        Err(ModelLookupError::BadRequest(message)) => {
+            return refuse_image_model(&peer, StatusCode::BAD_REQUEST, message);
+        }
+        Err(ModelLookupError::NotFound(message)) => {
             return refuse_image_model(&peer, StatusCode::NOT_FOUND, message);
         }
     };
@@ -1235,8 +1276,8 @@ async fn stream_image_events(
         .expect("a valid response")
 }
 
-/// Finds the served video model named `name` (or the default video model) and
-/// returns its index and engine-reported limits, or an HTTP status and message.
+/// Finds the served video model named `name` and returns its index and
+/// engine-reported limits, or an HTTP status and message.
 fn resolve_video_model(
     shared: &Shared,
     name: Option<&str>,
@@ -1512,8 +1553,8 @@ async fn delete_video(State(shared): App, Path(id): Path<String>) -> Response {
     )
 }
 
-/// Finds the served audio transcription model named `name` (or the default
-/// audio model) and returns its index, or an HTTP status and message.
+/// Finds the served audio transcription model named `name` and returns its
+/// index, or an HTTP status and message.
 fn resolve_audio_model(shared: &Shared, name: Option<&str>) -> Result<usize, (StatusCode, String)> {
     let index = find_model_index_by_name(shared, name, transcribes_audio)
         .map_err(|message| (StatusCode::NOT_FOUND, message))?;
@@ -2258,5 +2299,80 @@ mod tests {
         let busy =
             build_session_lookup_error("model-a", 7, Some(worker::SessionTokensError::Unavailable));
         assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// An explicit unknown model id is refused instead of silently routing to
+    /// the sole served model.
+    #[test]
+    fn explicit_unknown_model_is_refused_without_silent_fallback() {
+        let models = [("deepseek-v4.1-flash", true)];
+        assert_eq!(
+            select_model_index(&models, Some("deepseek-v4.1-flash"), false),
+            Ok(0)
+        );
+        assert_eq!(
+            select_model_index(&models, Some("DeepSeek-V4.1-Flash"), false),
+            Ok(0)
+        );
+        let err = select_model_index(&models, Some("qwen4-35b-a3b"), false).unwrap_err();
+        assert!(
+            err.contains("qwen4-35b-a3b") && err.contains("deepseek-v4.1-flash"),
+            "{err}"
+        );
+    }
+
+    /// Omitted, null, and empty model fields are refused even when only one
+    /// model answers the endpoint.
+    #[test]
+    fn omitted_null_and_empty_model_names_are_refused() {
+        let models = [("deepseek-v4.1-flash", true)];
+        let missing = select_model_index(&models, None, false).unwrap_err();
+        assert!(
+            missing.contains("names no model") && missing.contains("deepseek-v4.1-flash"),
+            "{missing}"
+        );
+        let empty = select_model_index(&models, Some(""), false).unwrap_err();
+        assert!(empty.contains("deepseek-v4.1-flash"), "{empty}");
+        assert_eq!(extract_json_model_name(br#"{"messages":[]}"#), Ok(None));
+        assert_eq!(
+            extract_json_model_name(br#"{"model":null,"messages":[]}"#),
+            Ok(None)
+        );
+    }
+
+    /// Codex's `gpt-image-2` alias routes only on image endpoints with a single
+    /// served image model and never falls back for other endpoints or names.
+    #[test]
+    fn codex_gpt_image_2_alias_routes_only_on_single_image_endpoint() {
+        let single_image = [("deepseek-v4.1-flash", false), ("minimax-h3-image", true)];
+        assert_eq!(
+            select_model_index(&single_image, Some(CODEX_IMAGE_MODEL_ALIAS), true),
+            Ok(1)
+        );
+        assert_eq!(
+            select_model_index(&single_image, Some("GPT-IMAGE-2"), true),
+            Ok(1)
+        );
+        // Non-image endpoint must not apply the Codex image alias.
+        assert!(select_model_index(&single_image, Some(CODEX_IMAGE_MODEL_ALIAS), false).is_err());
+        // Other unknown names on the image endpoint are still refused.
+        assert!(select_model_index(&single_image, Some("dall-e-3"), true).is_err());
+        // Omitted model on the image endpoint is also refused.
+        assert!(select_model_index(&single_image, None, true).is_err());
+        // Two served image models make the alias ambiguous and refuse it.
+        let two_images = [("image-a", true), ("image-b", true)];
+        assert!(select_model_index(&two_images, Some(CODEX_IMAGE_MODEL_ALIAS), true).is_err());
+        // Zero served image models refuse the alias instead of routing to chat.
+        let no_image = [("deepseek-v4.1-flash", false)];
+        assert!(select_model_index(&no_image, Some(CODEX_IMAGE_MODEL_ALIAS), true).is_err());
+    }
+
+    /// Invalid JSON bodies and non-string model fields return a bad-request
+    /// error instead of looking like an omitted model.
+    #[test]
+    fn malformed_json_and_non_string_model_return_bad_request() {
+        assert!(extract_json_model_name(b"{bad json").is_err());
+        assert!(extract_json_model_name(b"[]").is_err());
+        assert!(extract_json_model_name(br#"{"model":123}"#).is_err());
     }
 }

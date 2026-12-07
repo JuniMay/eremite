@@ -118,8 +118,10 @@ The server ignores the header's value. When Codex calls `image_gen`:
   its first image.
 - It sends `background` as `transparent` or `opaque`, sends edits as JSON with
   base64 data URLs, and sends no mask.
-- It names the model `gpt-image-2`, which no served model uses, so eremite
-  routes the request to the served image model when the server serves only one.
+- It names the model `gpt-image-2`, which eremite accepts as a dedicated alias
+  on `POST /v1/images/generations` and `POST /v1/images/edits` when the server
+  serves only one image model. All other unknown or omitted `model` names
+  return HTTP 404.
 - Its `gif` option sends `output_format: "gif"`, which gets HTTP 400: eremite
   makes no GIFs.
 
