@@ -21,6 +21,15 @@
 //!     slot: core::ptr::null_mut(),
 //! };
 //! ```
+//!
+//! External callers cannot forge a [`BackboneSlotRef`] directly:
+//!
+//! ```compile_fail
+//! use core::ptr::NonNull;
+//! use eremite_core::memory::BackboneSlotRef;
+//!
+//! let _dep = BackboneSlotRef { raw: NonNull::dangling() };
+//! ```
 
 use core::ffi::{CStr, c_char, c_double, c_int, c_uint, c_void};
 use core::ptr::{self, NonNull};
@@ -30,7 +39,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds, say_msg, sleep_secs};
 use crate::bytes::{
     AlignedIoBytes, ExternalAvailableBytes, FileCacheBytes, FreeBytes, GuardPoolBytes,
-    IO_SECTOR_BYTES, KeptFileCacheBytes, ReserveBytes,
+    IO_SECTOR_BYTES, KeptFileCacheBytes, ModelBytes, ReserveBytes,
 };
 use crate::platform::memory_policy::{
     PlatformMemory, PlatformMemoryState, platform_memory_hysteresis_bytes,
@@ -39,6 +48,7 @@ use crate::platform::memory_policy::{
     platform_memory_set_occupied,
 };
 use crate::platform::system_memory::{SystemMemoryCounters, SystemMemoryPressure};
+use crate::traits::{AccountAdmission, AdmissionMode};
 
 /// Sentinel timestamp representing a moment before any reading or release.
 const LONG_AGO: f64 = -1e9;
@@ -397,6 +407,71 @@ pub struct Memory {
     shared: MemorySlot,
 }
 
+/// Non-null proof token referencing a model's root backbone [`MemorySlot`].
+///
+/// Optional host caches require a [`BackboneSlotRef`] so they cannot register as
+/// independent root slots.
+#[derive(Clone, Copy)]
+pub struct BackboneSlotRef {
+    /// Non-null pointer to the parent backbone weight slot.
+    raw: NonNull<MemorySlot>,
+}
+
+impl BackboneSlotRef {
+    /// Wraps a non-null backbone [`MemorySlot`] pointer.
+    ///
+    /// # Safety
+    /// `slot` must point to a live, initialized root weight slot that outlives
+    /// all dependent slots registered against it.
+    pub unsafe fn new(slot: *mut MemorySlot) -> Option<Self> {
+        NonNull::new(slot).map(|raw| Self { raw })
+    }
+
+    /// Returns the raw parent backbone slot pointer.
+    pub const fn as_ptr(self) -> *mut MemorySlot {
+        self.raw.as_ptr()
+    }
+}
+
+/// Live [`AccountAdmission`] adapter backed by a model's [`MemoryAccount`].
+pub struct MemoryAccountAdmission {
+    /// Non-null account whose minimum reservation is adjusted during loads and passes.
+    account: NonNull<MemoryAccount>,
+}
+
+impl MemoryAccountAdmission {
+    /// Wraps a live [`MemoryAccount`] for [`crate::traits::EngineModel`] admission calls.
+    ///
+    /// # Safety
+    /// `account` must point to a live, initialized [`MemoryAccount`] for the
+    /// lifetime of the returned adapter.
+    pub unsafe fn new(account: *mut MemoryAccount) -> Option<Self> {
+        NonNull::new(account).map(|account| Self { account })
+    }
+}
+
+impl AccountAdmission for MemoryAccountAdmission {
+    fn set_minimum(&mut self, bytes: ModelBytes, mode: AdmissionMode) -> bool {
+        let raw_mode = match mode {
+            AdmissionMode::Required => MemoryAdmission::Required,
+            AdmissionMode::Cache => MemoryAdmission::Cache,
+            AdmissionMode::Speculative => MemoryAdmission::Speculative,
+            AdmissionMode::Workspace => MemoryAdmission::Workspace,
+        };
+        // SAFETY: `self.account` points to a live `MemoryAccount`.
+        unsafe { memory_set_minimum(self.account.as_ptr(), bytes.get(), raw_mode) != 0 }
+    }
+
+    fn wait_for_minimum(&mut self, bytes: ModelBytes) -> bool {
+        // SAFETY: `self.account` points to a live `MemoryAccount`.
+        unsafe { memory_wait_for_minimum(self.account.as_ptr(), bytes.get()) != 0 }
+    }
+
+    fn shutdown_requested(&self) -> bool {
+        is_shutdown_requested()
+    }
+}
+
 /// Owned, sector-aligned host buffer whose bytes are admitted, guard-released,
 /// and automatically released back to its [`MemorySlot`] on drop.
 ///
@@ -447,6 +522,22 @@ impl ClaimedHostBuf {
                 unsafe { memory_release(slot, capacity.get()) };
                 None
             }
+        }
+    }
+
+    /// Claims `capacity` in a backbone-dependent optional cache slot using
+    /// `MemoryAdmission::Speculative`, refusing unattached root slots and active
+    /// memory pressure or swap-out growth.
+    ///
+    /// # Safety
+    /// `slot` must be initialized inside a live [`Memory`] and outlive the returned buffer.
+    pub unsafe fn alloc_optional(slot: *mut MemorySlot, capacity: AlignedIoBytes) -> Option<Self> {
+        // SAFETY: Checks non-null before reading `dependency` and delegating to `alloc`.
+        unsafe {
+            if slot.is_null() || (*slot).dependency.is_null() {
+                return None;
+            }
+            Self::alloc(slot, capacity, MemoryAdmission::Speculative)
         }
     }
 
@@ -3953,6 +4044,60 @@ mod tests {
             );
 
             platform_memory_free(pm);
+            memory_free(mem);
+        }
+    }
+
+    #[test]
+    fn memory_account_admission_and_optional_host_buf_enforce_backbone_dependency() {
+        unsafe {
+            let mem = memory_new();
+            memory_set_limit(mem, 64 * MIB);
+            let mut acc = Box::new(MemoryAccount::default());
+            memory_account_init(mem, &raw mut *acc, c"qwen4".as_ptr(), 0);
+
+            let mut root = Box::new(MemorySlot::default());
+            memory_slot_init(
+                &raw mut *root,
+                &raw mut *acc,
+                MemoryKind::Model,
+                ptr::null_mut(),
+                c"backbone".as_ptr(),
+                None,
+                ptr::null_mut(),
+            );
+            let dep = BackboneSlotRef::new(&raw mut *root).expect("non-null backbone");
+
+            let mut child = Box::new(MemorySlot::default());
+            memory_slot_init(
+                &raw mut *child,
+                &raw mut *acc,
+                MemoryKind::Model,
+                dep.as_ptr(),
+                c"optional child".as_ptr(),
+                None,
+                ptr::null_mut(),
+            );
+            child.automatic = 1;
+
+            let cap = AlignedIoBytes::round_up_sector(LogicalBytes::new(4096));
+            // Root slot without a dependency must be rejected by `alloc_optional`.
+            assert!(ClaimedHostBuf::alloc_optional(&raw mut *root, cap).is_none());
+            // Backbone-dependent slot succeeds cleanly under `alloc_optional`.
+            let buf = ClaimedHostBuf::alloc_optional(&raw mut *child, cap)
+                .expect("dependent optional slot succeeds");
+            assert_eq!(child.payload, cap.get());
+            drop(buf);
+            assert_eq!(child.payload, 0);
+
+            // Live `MemoryAccountAdmission` updates `account.minimum` and respects limits.
+            let mut adm = MemoryAccountAdmission::new(&raw mut *acc).expect("non-null account");
+            assert!(adm.set_minimum(ModelBytes::new(16 * MIB), AdmissionMode::Workspace));
+            assert_eq!(acc.minimum, 16 * MIB);
+            assert!(!adm.set_minimum(ModelBytes::new(128 * MIB), AdmissionMode::Workspace));
+            assert!(adm.wait_for_minimum(ModelBytes::new(32 * MIB)));
+            assert_eq!(acc.minimum, 32 * MIB);
+
             memory_free(mem);
         }
     }

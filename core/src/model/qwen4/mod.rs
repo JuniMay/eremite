@@ -4,22 +4,24 @@
 use core::ffi::{CStr, c_char, c_double, c_float, c_int, c_void};
 use core::mem::size_of;
 use core::ptr::{self, NonNull};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds};
-use crate::bytes::{LayerCount, ModelBytes};
+use crate::bytes::{ModelBytes, PassRows};
 use crate::engine::expert_store::{
     EXPERT_STORE_PASS_VARIABLES, ExpertLayout, ExpertPlace, ExpertStore, ExpertStoreCounts,
-    ExpertStoreHandle, FileSpan, expert_store_age_and_resize, expert_store_bytes,
-    expert_store_bytes_without_slot, expert_store_cancel_read_aheads, expert_store_count_use,
-    expert_store_counts, expert_store_credit_near_misses, expert_store_get_buffer,
+    ExpertStoreHandle, FileSpan, expert_store_bytes, expert_store_bytes_without_slot,
+    expert_store_cancel_read_aheads, expert_store_count_use, expert_store_counts,
+    expert_store_credit_near_misses, expert_store_eviction_generation, expert_store_get_buffer,
     expert_store_hold, expert_store_locate, expert_store_mapped_count, expert_store_minimum_bytes,
     expert_store_new, expert_store_read_ahead, expert_store_release, expert_store_resize_in_prompt,
     expert_store_resize_when_idle, expert_store_set_backbone, expert_store_set_other_passes,
-    expert_store_set_pass_rows, expert_store_set_prompt_layer, expert_store_set_request_running,
-    expert_store_slot_bytes, expert_store_slot_count, expert_store_slot_limit,
-    expert_store_slot_maximum, expert_store_start_reads, expert_store_unprotect_read_aheads,
-    expert_store_wait_for_reads, expert_store_write_pass_variables,
+    expert_store_set_prompt_layer, expert_store_set_request_running, expert_store_slot_bytes,
+    expert_store_slot_count, expert_store_slot_limit, expert_store_slot_maximum,
+    expert_store_start_reads, expert_store_unprotect_read_aheads, expert_store_wait_for_reads,
+    expert_store_write_pass_variables,
 };
 use crate::engine::media::Media;
 use crate::engine::pass::{Pass, PassVariable, PassWait, pass_new, pass_set_variables, pass_wait};
@@ -28,8 +30,7 @@ use crate::engine::sampling::{Sampler, sample_greedy};
 use crate::engine::tokenizer::MEDIA_MARK_BYTE;
 use crate::engine::weights::{
     OwnedWeightGroup, WeightGroup, weight_group_add_generated, weight_group_add_tensor,
-    weight_group_load, weight_group_new, weight_group_required_bytes, weight_group_resident_bytes,
-    weight_group_set_resident, weight_group_slot,
+    weight_group_new, weight_group_required_bytes, weight_group_resident_bytes, weight_group_slot,
 };
 use crate::gpu::{
     Buf, Gpu, GpuCommandBuffer, MetalConcurrentBackend, gpu_alloc, gpu_bind_buffer,
@@ -38,15 +39,15 @@ use crate::gpu::{
     gpu_times, gpu_try_alloc_required, gpu_wait_until_finished,
 };
 use crate::memory::{
-    MemoryKind, MemoryRole, MemorySlot, memory_pin, memory_ready, memory_room, memory_slot_init,
-    memory_slot_set_role, memory_wait_for_minimum,
+    BackboneSlotRef, MemoryAccountAdmission, MemoryKind, MemoryRole, MemorySlot, memory_ready,
+    memory_slot_init, memory_slot_set_role,
 };
 use crate::model::abi::{
     ModelCounters, ModelOps, ModelPlan, ModelSnapshot, ModelState, Options, SnapshotPart,
     StateRegion,
 };
 use crate::traits::{
-    ConcurrentCommandEncoder, ExpertStoreCell, ModelMemorySummary, ResidencyMode, StoreBudget,
+    ConcurrentCommandEncoder, EngineModel, ExpertStoreCell, ModelMemorySummary, StoreBudget,
     WeightGroupHandle,
 };
 
@@ -867,8 +868,12 @@ static mut QUIET: bool = false;
 static mut ACTIVE_DRAFTS: usize = 0;
 /// True when QSA and MTP KV caches store approximate FP8 E4M3 rows with per-head FP16 scales.
 static mut FP8_KV: bool = false;
-/// True once `preload_if_fits()` succeeded and `ALL_RESIDENT_ADDRS` is populated.
+/// True once `LAYER_ADDR_BUFS` holds every resident expert at `ALL_RESIDENT_GEN`.
 static mut ALL_RESIDENT: bool = false;
+/// `ExpertStore` eviction/unmap generation at which `LAYER_ADDR_BUFS` was populated.
+static mut ALL_RESIDENT_GEN: u64 = 0;
+/// Live [`EngineModel`] instance executing `load_moe`, `prepare_moe_pass`, and `run_idle_work`.
+static mut LIVE_ENGINE_MODEL: Option<EngineModel<Qwen4Model>> = None;
 /// Parsed checkpoint configuration.
 static mut CONFIG: Option<Qwen4Config> = None;
 /// Open safetensors index keeping shard file descriptors alive for `ExpertStore` and `PleCache`.
@@ -1047,6 +1052,13 @@ impl EncExt for ConcurrentCommandEncoder<MetalConcurrentBackend> {
 unsafe fn static_ref<T>(slot: *const T) -> &'static T {
     // SAFETY: Caller guarantees `slot` points to a static initialized on the engine thread.
     unsafe { &*slot }
+}
+
+/// Mutably dereferences a raw pointer to a process-lifetime `static mut T`.
+#[inline]
+unsafe fn static_mut<T>(slot: *mut T) -> &'static mut T {
+    // SAFETY: Caller guarantees exclusive engine-thread access to the pointed static.
+    unsafe { &mut *slot }
 }
 
 /// Copies a plain parameter struct inline into Metal argument binding `idx`.
@@ -1766,7 +1778,9 @@ pub(super) unsafe fn init_model_metadata(
 
         let owned_wg = OwnedWeightGroup::from_raw(NonNull::new_unchecked(wg));
         let ple_meta = PleMetadata::load(index, cfg.eos_token_id);
-        let ple_cache = PleCache::new(ple_meta, account);
+        let backbone_dep = BackboneSlotRef::new(weight_group_slot(wg))
+            .unwrap_or_else(|| die_msg("qwen4: backbone weight slot is null"));
+        let ple_cache = PleCache::new(ple_meta, account, backbone_dep);
 
         WEIGHTS = Some(weights_box);
         SCALE_TENSORS = Some(scale_box);
@@ -1884,18 +1898,22 @@ unsafe fn build_expert_addr(
     }
 }
 
-/// Populates all-resident GPU expert address tables and preloads PLE shards into spare RAM.
-pub(super) unsafe fn refresh_after_load(all_resident_hint: bool) {
+/// Populates `LAYER_ADDR_BUFS[0..40]` when every routed expert is resident and mapped,
+/// recording the store's eviction generation so any later eviction invalidates the fast path.
+unsafe fn populate_all_resident_tables(store: *mut ExpertStore) -> bool {
     // SAFETY: Executed on the engine thread after backbone load and `ExpertStore` start.
     unsafe {
-        let store = EXPERT_STORE_RAW;
+        if store.is_null() {
+            ALL_RESIDENT = false;
+            return false;
+        }
+        let gen_before = expert_store_eviction_generation(store);
+        let need = TOTAL_BACKBONE_EXPERTS as c_int;
         let mut missing = 0 as c_int;
-        let mut all_ok = all_resident_hint
-            && !store.is_null()
-            && expert_store_slot_count(store) == TOTAL_BACKBONE_EXPERTS as c_int
+        let mut all_ok = expert_store_slot_count(store) == need
+            && expert_store_mapped_count(store) == need
             && expert_store_bytes_without_slot(store, &raw mut missing) == 0
             && missing == 0;
-
         if all_ok {
             let mut any_fresh = false;
             let base = (&raw mut LAYER_ADDR_BUFS).cast::<Buf>();
@@ -1931,7 +1949,25 @@ pub(super) unsafe fn refresh_after_load(all_resident_hint: bool) {
                 gpu_commit_residency(GPU);
             }
         }
-        ALL_RESIDENT = all_ok;
+        let gen_after = expert_store_eviction_generation(store);
+        ALL_RESIDENT = all_ok && gen_after == gen_before;
+        ALL_RESIDENT_GEN = gen_after;
+        ALL_RESIDENT
+    }
+}
+
+/// Refreshes MTP address tables, keeps PLE streaming from SSD, and updates required-memory counters.
+pub(super) unsafe fn refresh_after_load(all_resident_hint: bool) {
+    // SAFETY: Executed on the engine thread after backbone load and `ExpertStore` start.
+    unsafe {
+        let store = EXPERT_STORE_RAW;
+        let all_ok = if all_resident_hint {
+            populate_all_resident_tables(store)
+        } else {
+            ALL_RESIDENT = false;
+            ALL_RESIDENT_GEN = expert_store_eviction_generation(store);
+            false
+        };
 
         if ACTIVE_DRAFTS > 0 && !MTP_ADDR_BUF.obj.is_null() {
             let wb = static_ref(&raw const WEIGHTS)
@@ -1957,25 +1993,17 @@ pub(super) unsafe fn refresh_after_load(all_resident_hint: bool) {
             }
         }
 
-        // Preload PLE shards via guard-pool-accounted `ClaimedHostBuf` only when
-        // every routed expert is already resident. In streaming mode, leave the
-        // entire remaining budget for `ExpertStore` and stream 2 KiB/token PLE
-        // rows directly from SSD via coalesced uncached `io_read_rows`.
+        // Stream 2 KiB/token PLE rows on demand from SSD (matching DeepSeek Engram)
+        // instead of preloading 19.08 GiB of PLE shards into host RAM on load.
         if let Some(ple) = static_ref(&raw const PLE_CACHE).as_ref() {
-            let cached = if all_ok {
-                ple.try_preload_shards(true)
-            } else {
-                ple.evict_all();
-                0
-            };
+            ple.evict_all();
             if !QUIET {
                 let mode = if all_ok { "all-resident" } else { "streaming" };
                 eprintln!(
-                    "qwen4: experts {mode} ({} / {} slots), PLE cached {cached} / {} shards ({:.2} GiB)",
+                    "qwen4: experts {mode} ({} / {} slots), PLE streaming from SSD (0 / {} shards cached)",
                     expert_store_slot_count(store),
                     TOTAL_BACKBONE_EXPERTS,
                     ple.meta.shards.len(),
-                    (ple.cached_bytes() as f64) / (1024.0 * 1024.0 * 1024.0),
                 );
             }
         }
@@ -1990,20 +2018,44 @@ pub(super) unsafe fn refresh_after_load(all_resident_hint: bool) {
     }
 }
 
+/// Returns whether an `ALL_RESIDENT` snapshot remains valid at `current_gen`.
+#[inline]
+const fn all_resident_generation_valid(
+    all_resident: bool,
+    recorded_gen: u64,
+    current_gen: u64,
+) -> bool {
+    all_resident && recorded_gen == current_gen
+}
+
 /// Returns whether all 40 × 256 routed experts remain resident and mapped for zero-sync GPU decode.
 #[inline]
 unsafe fn can_run_all_resident() -> bool {
-    // SAFETY: Reads static flag and immutable store metrics on the engine thread.
+    // SAFETY: Reads static flags and store metrics on the engine thread.
     unsafe {
-        if !ALL_RESIDENT || EXPERT_STORE_RAW.is_null() {
+        if EXPERT_STORE_RAW.is_null() {
             return false;
+        }
+        let current_gen = expert_store_eviction_generation(EXPERT_STORE_RAW);
+        if ALL_RESIDENT
+            && !all_resident_generation_valid(ALL_RESIDENT, ALL_RESIDENT_GEN, current_gen)
+        {
+            ALL_RESIDENT = false;
         }
         let need = TOTAL_BACKBONE_EXPERTS as c_int;
         let mut missing = 0 as c_int;
-        expert_store_slot_count(EXPERT_STORE_RAW) == need
+        let full = expert_store_slot_count(EXPERT_STORE_RAW) == need
             && expert_store_mapped_count(EXPERT_STORE_RAW) == need
             && expert_store_bytes_without_slot(EXPERT_STORE_RAW, &raw mut missing) == 0
-            && missing == 0
+            && missing == 0;
+        if !full {
+            ALL_RESIDENT = false;
+            return false;
+        }
+        if !ALL_RESIDENT {
+            return populate_all_resident_tables(EXPERT_STORE_RAW);
+        }
+        true
     }
 }
 
@@ -3231,9 +3283,9 @@ unsafe fn run_forward(
         );
 
         // Build per-layer indirect address arrays for states using small inline stack buffers.
-        // Because the all-resident path runs in ONE command buffer without CPU sync, we copy
-        // per-layer pointer arrays inline with `gpu_copy_bytes` (<= 64 bytes per dispatch!).
-        let fast_all_resident = can_run_all_resident() && m < MOE_MM_MIN_ROWS;
+        // Restrict zero-sync single-command-buffer decode to decode/verify passes so prompt
+        // passes always run `expert_store_resize_in_prompt` safely between committed layers.
+        let fast_all_resident = is_decode_stat && can_run_all_resident() && m < MOE_MM_MIN_ROWS;
         let before_counts = if !store.is_null() {
             *expert_store_counts(store)
         } else {
@@ -3283,9 +3335,7 @@ unsafe fn run_forward(
                 PREFILL_LAYER_NOW = (l + 1) as c_int;
                 if !store.is_null() {
                     expert_store_set_prompt_layer(store, l as c_int);
-                    if !fast_all_resident {
-                        expert_store_resize_in_prompt(store, l as c_int);
-                    }
+                    expert_store_resize_in_prompt(store, l as c_int);
                 }
             }
 
@@ -4439,9 +4489,6 @@ unsafe fn run_forward(
                 expert_store_set_prompt_layer(store, -1);
                 PREFILL_LAYER_NOW = 0;
             }
-            if !fast_all_resident {
-                expert_store_age_and_resize(store);
-            }
             let after_counts = *expert_store_counts(store);
             let dst_counts = if is_decode_stat {
                 &raw mut DECODE_STORE_COUNTS
@@ -4454,59 +4501,36 @@ unsafe fn run_forward(
     }
 }
 
-/// Loads the Qwen4-35B-A3B checkpoint, starts `ExpertStore`, preloads if it fits, and preloads PLE cache.
+/// Loads the Qwen4-35B-A3B checkpoint through [`EngineModel::load_moe`], keeping experts and PLE streaming.
 unsafe extern "C" fn q4_load(
     gpu: *mut Gpu,
     work_mem: *mut MemorySlot,
     dir: *const c_char,
     options: *const Options,
 ) -> c_int {
-    // SAFETY: Mirrors the engine's `EngineModel::load_moe` pin/admit/start/preload order.
+    if gpu.is_null() || work_mem.is_null() || dir.is_null() || options.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller supplies live `gpu`, `work_mem`, `dir`, and `options` on the engine thread.
     unsafe {
-        init_model_metadata(gpu, work_mem, dir, options);
-
-        let wg = TEXT_WEIGHTS_RAW;
-        let store = EXPERT_STORE_RAW;
-        let slot = weight_group_slot(wg);
-        memory_pin(slot, 1);
-        expert_store_set_request_running(store, 1);
-        if WORK.cap_rows > Q4_MAX_BATCH_ROWS {
-            model_sync();
-            free_work(&raw mut WORK);
+        let slot = static_mut(&raw mut LIVE_ENGINE_MODEL);
+        if slot.is_none() {
+            let path = Path::new(OsStr::from_bytes(CStr::from_ptr(dir).to_bytes()));
+            let open_opts = wrapper::Qwen4OpenOptions {
+                gpu,
+                work: work_mem,
+                options: *options,
+            };
+            let Ok(em) = EngineModel::<Qwen4Model>::open(path, &open_opts) else {
+                return 0;
+            };
+            *slot = Some(em);
         }
-        expert_store_set_pass_rows(store, 1);
-        let fixed = (*WORK_SLOT)
-            .payload
-            .saturating_sub(work_resizable_bytes(&raw const WORK));
-        let minimum = weight_group_required_bytes(wg)
-            + fixed
-            + estimate_work_bytes_pub(Q4_MAX_BATCH_ROWS)
-            + expert_store_minimum_bytes(store, Q4_LAYERS as c_int);
-        if memory_wait_for_minimum((*slot).account, minimum) == 0 || weight_group_load(wg) == 0 {
-            memory_pin(slot, 0);
-            expert_store_set_request_running(store, 0);
+        let em = slot.as_mut().expect("qwen4 live engine model opened");
+        let Some(mut admission) = MemoryAccountAdmission::new((*work_mem).account) else {
             return 0;
-        }
-        weight_group_set_resident(wg, 1);
-        gpu_commit_residency(GPU);
-
-        let mut cell = ptr::replace(&raw mut EXPERT_STORE_CELL, None)
-            .unwrap_or_else(|| die_msg("qwen4: expert store handle is currently borrowed"));
-        if !cell.is_running() {
-            allocate_expert_tables();
-        }
-        let running = cell.ensure_started(StoreBudget::Auto, LayerCount::new(Q4_LAYERS));
-        let residency = running.preload_if_fits();
-        let _ = ptr::replace(&raw mut EXPERT_STORE_CELL, Some(cell));
-
-        if is_shutdown_requested() {
-            memory_pin(slot, 0);
-            expert_store_set_request_running(store, 0);
-            return 0;
-        }
-
-        refresh_after_load(residency == ResidencyMode::AllResident);
-        1
+        };
+        c_int::from(em.load_moe(&mut admission, StoreBudget::Auto).is_ok())
     }
 }
 
@@ -4828,23 +4852,6 @@ unsafe extern "C" fn q4_set_history(ms: *mut ModelState, tokens: *const c_int, p
     }
 }
 
-/// Picks the largest feasible prefill chunk `<= limit` fitting available memory room.
-unsafe fn pick_prefill_chunk(limit: usize) -> usize {
-    // SAFETY: Reads available memory room on the engine thread.
-    unsafe {
-        let account = (*WORK_SLOT).account;
-        let room = memory_room(account) + work_resizable_bytes(&raw const WORK);
-        let mut chunk = limit.clamp(1, Q4_PREFILL_CHUNK);
-        while chunk > Q4_MAX_BATCH_ROWS && estimate_work_bytes_pub(chunk) > room {
-            chunk = (chunk / 2).max(Q4_MAX_BATCH_ROWS);
-        }
-        while chunk > 1 && estimate_work_bytes_pub(chunk) > room {
-            chunk = (chunk / 2).max(1);
-        }
-        chunk
-    }
-}
-
 /// Runs chunked prompt prefill over `tokens[from..n]` and returns logits for token `n - 1`.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe extern "C" fn q4_prefill(
@@ -4919,9 +4926,23 @@ pub(super) unsafe extern "C" fn q4_prefill(
                     limit = cap_end - cursor;
                 }
             }
-            let mut step = pick_prefill_chunk(limit);
+            let mut want = limit.clamp(1, Q4_PREFILL_CHUNK);
             let mut ran = false;
             loop {
+                let Some(em) = static_mut(&raw mut LIVE_ENGINE_MODEL).as_mut() else {
+                    PREFILL_ROWS_NOW = 0;
+                    return ptr::null();
+                };
+                let Some(mut admission) = MemoryAccountAdmission::new((*WORK_SLOT).account) else {
+                    PREFILL_ROWS_NOW = 0;
+                    return ptr::null();
+                };
+                let want_rows = PassRows::new(want).expect("non-zero prefill chunk");
+                let Ok(pass_guard) = em.prepare_moe_pass(&mut admission, want_rows, true) else {
+                    PREFILL_ROWS_NOW = 0;
+                    return ptr::null();
+                };
+                let step = pass_guard.rows().get();
                 let chunk_end = cursor + step;
                 let is_last = chunk_end == end_all;
                 let is_cap = want_capture && chunk_end == capture_at as usize;
@@ -4932,9 +4953,6 @@ pub(super) unsafe extern "C" fn q4_prefill(
                 } else {
                     LOGITS_NONE
                 };
-                if !EXPERT_STORE_RAW.is_null() {
-                    expert_store_set_pass_rows(EXPERT_STORE_RAW, step as c_int);
-                }
                 pos_buf.clear();
                 for p in cursor..chunk_end {
                     pos_buf.push(p as c_int);
@@ -4942,7 +4960,7 @@ pub(super) unsafe extern "C" fn q4_prefill(
                 let chunk_mrope = full_mrope
                     .as_deref()
                     .map(|all| &all[cursor - (from as usize)..chunk_end - (from as usize)]);
-                if run_forward(
+                let ok = run_forward(
                     &[s],
                     &tok_slice[cursor..chunk_end],
                     &pos_buf,
@@ -4954,7 +4972,10 @@ pub(super) unsafe extern "C" fn q4_prefill(
                     false,
                     chunk_mrope,
                     media,
-                ) {
+                );
+                // Dropping `pass_guard` unconditionally runs `age_and_resize()` on `ExpertStore`.
+                drop(pass_guard);
+                if ok {
                     if !all_logits_out.is_null() {
                         ptr::copy_nonoverlapping(
                             WORK.logits.ptr.cast::<f32>(),
@@ -5016,7 +5037,7 @@ pub(super) unsafe extern "C" fn q4_prefill(
                 if step <= 1 {
                     break;
                 }
-                step = (step / 2).max(1);
+                want = (step / 2).max(1);
             }
             if !ran {
                 PREFILL_ROWS_NOW = 0;
@@ -5086,6 +5107,17 @@ pub(super) unsafe extern "C" fn q4_decode_rows(
                 return ptr::null();
             }
         }
+        let Some(em) = static_mut(&raw mut LIVE_ENGINE_MODEL).as_mut() else {
+            return ptr::null();
+        };
+        let Some(mut admission) = MemoryAccountAdmission::new((*WORK_SLOT).account) else {
+            return ptr::null();
+        };
+        let req_rows = PassRows::new(m_u).expect("non-zero decode batch");
+        let Ok(_pass_guard) = em.prepare_moe_pass(&mut admission, req_rows, false) else {
+            return ptr::null();
+        };
+
         if ACTIVE_DRAFTS > 0 {
             if !ensure_work(m_u, m_u) {
                 return ptr::null();
@@ -5107,9 +5139,6 @@ pub(super) unsafe extern "C" fn q4_decode_rows(
                     );
                 }
             }
-        }
-        if !EXPERT_STORE_RAW.is_null() {
-            expert_store_set_pass_rows(EXPERT_STORE_RAW, m);
         }
 
         let t0 = monotonic_seconds();
@@ -5171,9 +5200,16 @@ pub(super) unsafe extern "C" fn q4_verify(
         if !state_prepare_kv_write(s, pos, m) {
             return ptr::null();
         }
-        if !EXPERT_STORE_RAW.is_null() {
-            expert_store_set_pass_rows(EXPERT_STORE_RAW, m);
-        }
+        let Some(em) = static_mut(&raw mut LIVE_ENGINE_MODEL).as_mut() else {
+            return ptr::null();
+        };
+        let Some(mut admission) = MemoryAccountAdmission::new((*WORK_SLOT).account) else {
+            return ptr::null();
+        };
+        let req_rows = PassRows::new(m_u).expect("non-zero verify batch");
+        let Ok(_pass_guard) = em.prepare_moe_pass(&mut admission, req_rows, false) else {
+            return ptr::null();
+        };
         let tokens = core::slice::from_raw_parts(tokens_raw, m_u);
         let mut positions = [0 as c_int; Q4_MAX_VERIFY];
         for (i, slot) in positions[..m_u].iter_mut().enumerate() {
@@ -6079,13 +6115,16 @@ pub(super) unsafe extern "C" fn q4_propose_drafts(
 
 /// Runs periodic idle cache maintenance and returns resident expert slot count.
 unsafe extern "C" fn q4_run_idle_work() -> c_int {
-    // SAFETY: Queries initialized `ExpertStore`.
+    // SAFETY: Delegates through live `EngineModel` or falls back to raw store when unboxed.
     unsafe {
-        if EXPERT_STORE_RAW.is_null() {
-            return 0;
+        if let Some(em) = static_mut(&raw mut LIVE_ENGINE_MODEL).as_mut() {
+            em.run_idle_work() as c_int
+        } else if !EXPERT_STORE_RAW.is_null() {
+            expert_store_resize_when_idle(EXPERT_STORE_RAW);
+            expert_store_slot_count(EXPERT_STORE_RAW)
+        } else {
+            0
         }
-        expert_store_resize_when_idle(EXPERT_STORE_RAW);
-        expert_store_slot_count(EXPERT_STORE_RAW)
     }
 }
 
@@ -6515,5 +6554,25 @@ mod tests {
             assert_eq!(regions[3].unit, Q4_KV_FP8_SCALES_ROW_BYTES as u32);
             assert_eq!(regions[3].page_offset, Q4_KV_FP8_SCALES_BYTE_OFF);
         }
+    }
+
+    /// Verifies Qwen4 shares DeepSeek's on-demand streaming residency policy and
+    /// invalidates its all-resident fast-path guard whenever eviction generation advances.
+    #[test]
+    fn q4_residency_policy_matches_deepseek_and_invalidates_on_eviction_generation() {
+        use crate::model::deepseek::DeepSeekModel;
+        use crate::traits::{MoeModel, MoeResidencyPolicy};
+
+        assert_eq!(
+            Qwen4Model::RESIDENCY_POLICY,
+            MoeResidencyPolicy::OnDemandStreaming
+        );
+        assert_eq!(
+            Qwen4Model::RESIDENCY_POLICY,
+            DeepSeekModel::RESIDENCY_POLICY
+        );
+        assert!(all_resident_generation_valid(true, 7, 7));
+        assert!(!all_resident_generation_valid(true, 7, 8));
+        assert!(!all_resident_generation_valid(false, 7, 7));
     }
 }

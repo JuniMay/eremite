@@ -18,8 +18,8 @@ use crate::memory::MemorySlot;
 use crate::model::abi::{ModelSnapshot, ModelState, Options};
 use crate::traits::{
     AdmissionMode, AdmittedPass, CausalLmModel, ExpertStoreCell, LoadError, LoadedWeights,
-    ModelFamily, ModelMemorySummary, MoeModel, PassError, PrefillArgs, ResidencyMode,
-    ResizableWorkspace, SpeculativeModel, StateAllocator, WeightGroupHandle,
+    ModelFamily, ModelMemorySummary, MoeModel, MoeResidencyPolicy, PassError, PrefillArgs,
+    ResidencyMode, ResizableWorkspace, SpeculativeModel, StateAllocator, WeightGroupHandle,
 };
 
 use super::params::{
@@ -237,6 +237,7 @@ impl ModelFamily for Qwen4Model {
 impl MoeModel for Qwen4Model {
     type Store = ExpertStoreHandle;
     const ROUTED_GEOMETRY: RoutedGeometry = Q4_ROUTED_GEOMETRY;
+    const RESIDENCY_POLICY: MoeResidencyPolicy = MoeResidencyPolicy::OnDemandStreaming;
 
     fn expert_store(&self) -> &ExpertStoreCell<Self::Store> {
         self.store.as_ref().expect("qwen4 expert store populated")

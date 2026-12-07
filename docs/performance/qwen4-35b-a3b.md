@@ -13,12 +13,19 @@ Measured on 2026-12-06 on an Apple M5 Max with 128 GiB of unified memory
   1 shared expert), 128 per-layer embedding (PLE) shards (19.08 GiB total),
   a lazy BF16 vision tower, and a built-in 1-layer multi-token prediction
   (MTP) draft head loaded when `draft` is nonzero.
-- All-resident runs use `memory` 72 GiB and `reserve` 2 GiB, keeping all
-  10,240 routed experts (30.6 GiB) and all 128 PLE shards (19.08 GiB) in
-  memory. Total process footprint is 55.4 to 57.1 GiB.
-- Streaming runs cap `memory` at 32 GiB or 24 GiB (`reserve` 2 GiB) from a
-  cold cache, keeping 0 of 128 PLE shards cached and streaming uncached
-  experts and PLE rows on demand from SSD.
+- Loading starts in on-demand streaming mode for routed experts (`ExpertStore`
+  faults experts into GPU memory as tokens select them) and streams layer-1
+  PLE rows (2 KiB/token) directly from SSD without eager preload on load.
+  When all 10,240 experts become resident and mapped without eviction, decode
+  promotes automatically to the zero-sync all-resident fast path and falls back
+  to streaming immediately if any slot is evicted or unmapped.
+- The 2026-12-06 all-resident rows below were measured with `memory` 72 GiB and
+  `reserve` 2 GiB with all 10,240 routed experts (30.6 GiB) and all 128 PLE
+  shards (19.08 GiB) resident in memory (total process footprint 55.4 to
+  57.1 GiB).
+- The 2026-12-06 streaming rows cap `memory` at 32 GiB or 24 GiB (`reserve`
+  2 GiB) from a cold cache, keeping 0 of 128 PLE shards cached and streaming
+  uncached experts and PLE rows on demand from SSD.
 - Command-line runs use `build/eremite` with greedy decoding (`-t 0`),
   `--think 0` (unless `--raw`), one model process at a time, and thermal
   cooldown intervals (30 s after short runs, 45 s after long-context runs).
