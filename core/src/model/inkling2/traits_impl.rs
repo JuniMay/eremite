@@ -383,7 +383,6 @@ impl MoeModel for Inkling2Model {
         // SAFETY: Expert store has started and `work_slot` / `text_weights` are live.
         unsafe {
             let g = global();
-            (*g).store_started = 1;
             let load_fixed = (*(*g).work_slot)
                 .payload
                 .saturating_sub(work_resizable_bytes());
@@ -395,8 +394,6 @@ impl MoeModel for Inkling2Model {
                     PREFILL_CHUNK,
                     INK2_PHYS_LAYERS,
                 );
-            (*g).prepare_prev_rows = 0;
-            (*g).prepare_prev_payload = 0;
         }
     }
 }

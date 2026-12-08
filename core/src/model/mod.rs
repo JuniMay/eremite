@@ -143,6 +143,9 @@ pub trait LiveEngineFamily: ModelFamily + 'static {
     /// Builds family open options from the runtime GPU, workspace slot, and options struct.
     fn open_options(gpu: *mut Gpu, work: *mut MemorySlot, options: &Options) -> Self::Options;
 
+    /// Updates runtime options on an already-opened live model before reloading.
+    fn refresh_options(&mut self, _options: &Options) {}
+
     /// Returns the engine-thread singleton slot storing this family's live [`EngineModel`].
     ///
     /// # Safety
@@ -168,6 +171,8 @@ unsafe fn ensure_live_engine_model<M: LiveEngineFamily>(
                 Err(LoadError::Checkpoint(msg)) => die_msg(&msg),
                 Err(_) => return None,
             }
+        } else if let Some(em) = slot.as_mut() {
+            em.model_mut().refresh_options(&*options);
         }
         slot.as_mut()
     }
@@ -521,6 +526,9 @@ pub unsafe fn model_load(model: *mut Model, options: *const Options) -> c_int {
             .unwrap_or_else(|| die_msg("model family missing load callback"));
         let loaded = load((*model).gpu, &raw mut (*model).work, (*model).dir, options);
         weight_group_set_stop_on_quit(0);
+        if loaded != 0 {
+            model_set_request_running(model, 1);
+        }
         loaded
     }
 }
@@ -610,16 +618,23 @@ mod tests {
         let found = unsafe { model_find_family(c_dir.as_ptr()) };
         assert_eq!(found, ptr::from_ref(&deepseek::deepseek_ops));
 
+        static STUB_RUNNING: AtomicI32 = AtomicI32::new(-1);
+        unsafe extern "C" fn running_stub(active: c_int) {
+            STUB_RUNNING.store(active, Ordering::Relaxed);
+        }
+
         let stub_types: [*const c_char; 2] = [c"deepseek_v41".as_ptr(), ptr::null()];
         let stub_ops = ModelOps {
             family: c"DeepSeek".as_ptr(),
             model_types: stub_types.as_ptr(),
             load: Some(load_stub),
+            set_request_running: Some(running_stub),
             ..// SAFETY: All-zero `ModelOps` initializes every optional callback to `None`.
             unsafe { core::mem::zeroed() }
         };
         STUB_LOADS.store(0, Ordering::Relaxed);
         STUB_LOADED_DIR.store(0, Ordering::Relaxed);
+        STUB_RUNNING.store(-1, Ordering::Relaxed);
         // SAFETY: Allocates a fresh `Memory` and `Model` record pointing to `stub_ops`.
         unsafe {
             let mem = memory_new();
@@ -630,12 +645,13 @@ mod tests {
             let opts: Options = core::mem::zeroed();
             assert_eq!(model_load(model, &raw const opts), 1);
             assert_eq!(STUB_LOADS.load(Ordering::Relaxed), 1);
+            assert_eq!(STUB_RUNNING.load(Ordering::Relaxed), 1);
             assert_eq!(
                 STUB_LOADED_DIR.load(Ordering::Relaxed),
                 c_dir.as_ptr() as usize
             );
-            model_set_request_running(model, 1);
             model_set_request_running(model, 0);
+            assert_eq!(STUB_RUNNING.load(Ordering::Relaxed), 0);
             libc::free(model.cast::<c_void>());
             memory_free(mem);
         }
