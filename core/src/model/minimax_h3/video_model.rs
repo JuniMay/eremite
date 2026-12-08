@@ -18,9 +18,8 @@ use crate::engine::resample::image_resize_rgb_lanczos;
 use crate::engine::weights::{WeightGroup, weight_group_slot};
 use crate::gpu::{Buf, Gpu, gpu_free};
 use crate::memory::{
-    MemoryAccount, MemoryAdmission, MemorySlot, memory_ceiling, memory_pin, memory_ready,
-    memory_release, memory_set_minimum, memory_shrink, memory_wait_for_claim,
-    memory_wait_for_minimum,
+    MemoryAccount, MemorySlot, memory_ceiling, memory_pin, memory_ready, memory_release,
+    memory_shrink, memory_wait_for_claim,
 };
 use crate::platform::image::{image_decode_rgb, image_read_size};
 use crate::video::{
@@ -33,13 +32,14 @@ use super::super::abi::{
     ModelCounters, ModelOps, Options, VIDEO_ERROR_BYTES, VideoLimits, VideoMediaInput,
     VideoRequest, VideoResult, VideoStage, VideoVariant,
 };
+use super::super::{engine_idle_dense, engine_load_dense};
 use super::audio_vae::{
     MINIMAX_H3_AUDIO_HOP_LENGTH, MINIMAX_H3_AUDIO_LATENT_CHANNELS, MINIMAX_H3_AUDIO_SAMPLE_RATE,
     MINIMAX_H3_AUDIO_STEREO_CHANNELS, MinimaxH3AudioVae, minimax_h3_audio_vae_decode,
     minimax_h3_audio_vae_decode_workspace_bytes, minimax_h3_audio_vae_encode,
     minimax_h3_audio_vae_encode_workspace_bytes, minimax_h3_audio_vae_encoded_frames,
     minimax_h3_audio_vae_encoder_required_bytes, minimax_h3_audio_vae_encoder_resident_bytes,
-    minimax_h3_audio_vae_encoder_weights, minimax_h3_audio_vae_load, minimax_h3_audio_vae_open,
+    minimax_h3_audio_vae_encoder_weights, minimax_h3_audio_vae_open,
     minimax_h3_audio_vae_required_bytes, minimax_h3_audio_vae_resident_bytes,
     minimax_h3_audio_vae_weights,
 };
@@ -48,8 +48,8 @@ use super::dit::{
     MINIMAX_H3_VIDEO_REF_AUDIO, MINIMAX_H3_VIDEO_REF_IMAGE, MINIMAX_H3_VIDEO_REF_VIDEO,
     MINIMAX_H3_VIDEO_REF_VIDEO_AUDIO, MINIMAX_H3_VIDEO_SIGMA_SHIFT, MinimaxH3Dit,
     MinimaxH3PackedLayout, MinimaxH3VideoKeyframe, MinimaxH3VideoRef, MinimaxH3VideoSampleParams,
-    minimax_h3_dit_has_audio, minimax_h3_dit_load, minimax_h3_dit_open,
-    minimax_h3_dit_required_bytes, minimax_h3_dit_resident_bytes, minimax_h3_dit_sample_video,
+    minimax_h3_dit_has_audio, minimax_h3_dit_open, minimax_h3_dit_required_bytes,
+    minimax_h3_dit_resident_bytes, minimax_h3_dit_sample_video,
     minimax_h3_dit_video_workspace_bytes, minimax_h3_dit_weights, minimax_h3_packed_layout_build,
     minimax_h3_packed_layout_free, minimax_h3_video_align_frames, minimax_h3_video_audio_t,
     minimax_h3_video_latent_t,
@@ -61,7 +61,7 @@ use super::image_model::{
 };
 use super::image_vae::{MINIMAX_H3_VAE_LATENT_CHANNELS, MINIMAX_H3_VAE_SPATIAL_RATIO};
 use super::lora::{
-    MinimaxH3Lora, minimax_h3_lora_load, minimax_h3_lora_open, minimax_h3_lora_required_bytes,
+    MinimaxH3Lora, minimax_h3_lora_open, minimax_h3_lora_required_bytes,
     minimax_h3_lora_resident_bytes, minimax_h3_lora_weights,
 };
 use super::quant::{MINIMAX_H3_RGB_CHANNELS, MinimaxH3RunHooks, c_alloc_zeroed};
@@ -72,12 +72,13 @@ use super::text_encoder::{
     minimax_h3_text_encoder_tokenizer, minimax_h3_text_encoder_weights,
     minimax_h3_text_encoder_workspace_bytes,
 };
+use super::traits_impl::MinimaxH3VideoModel;
 use super::video_vae::{
     MinimaxH3VideoVae, minimax_h3_video_vae_decode, minimax_h3_video_vae_decode_plan,
     minimax_h3_video_vae_decode_workspace_bytes, minimax_h3_video_vae_encode,
     minimax_h3_video_vae_encode_latent_t, minimax_h3_video_vae_encode_workspace_bytes,
     minimax_h3_video_vae_encoder_required_bytes, minimax_h3_video_vae_encoder_resident_bytes,
-    minimax_h3_video_vae_encoder_weights, minimax_h3_video_vae_load, minimax_h3_video_vae_open,
+    minimax_h3_video_vae_encoder_weights, minimax_h3_video_vae_open,
     minimax_h3_video_vae_required_bytes, minimax_h3_video_vae_resident_bytes,
     minimax_h3_video_vae_weights,
 };
@@ -1216,55 +1217,48 @@ pub(super) unsafe fn generate_raw(
     unsafe { minimax_h3_video_generate(req, wait, cancelled, out) }
 }
 
-/// Opens MiniMax-H3 Video sub-models on first call and loads core weights in full-residence mode,
-/// falling back to staged loading when memory is tight.
-unsafe extern "C" fn minimax_h3_video_load(
-    gpu: *mut Gpu,
-    work: *mut MemorySlot,
-    dir: *const c_char,
-    o: *const Options,
-) -> c_int {
+/// Loads MiniMax-H3 Video in staged mode (text encoder only) after full-residence OOM.
+///
+/// # Safety
+/// Must run on the engine thread after `open_submodels` succeeds.
+pub(super) unsafe fn load_staged_fallback(
+    admission: &mut dyn crate::traits::AccountAdmission,
+    dir_label: &str,
+    full_bytes: u64,
+    staged_bytes: u64,
+) -> Result<crate::traits::LoadSummary, crate::traits::LoadError> {
     let st = &raw mut STATE;
-    // SAFETY: Called by the engine loader with valid `gpu`, `work`, `dir`, and `o`.
+    // SAFETY: `STATE.v_text_enc` is live after `open_submodels`.
     unsafe {
-        let (full_bytes, staged_bytes) = open_submodels(gpu, work, dir, o);
-        let account = (*(*st).video_work_slot).account;
-
-        pin_core_groups(1);
-        if memory_wait_for_minimum(account, full_bytes) != 0
-            && minimax_h3_text_encoder_load((*st).v_text_enc) != 0
-            && minimax_h3_dit_load((*st).v_dit) != 0
-            && minimax_h3_lora_load((*st).v_lora) != 0
-            && minimax_h3_video_vae_load((*st).v_video_vae) != 0
-            && minimax_h3_audio_vae_load((*st).v_audio_vae) != 0
-        {
-            (*st).full_resident = 1;
-            return 1;
-        }
-        pin_core_groups(0);
-        let _ = memory_set_minimum(account, 0, MemoryAdmission::Required);
-        if is_shutdown_requested() {
-            return 0;
-        }
-
         let text_slot = weight_group_slot(minimax_h3_text_encoder_weights((*st).v_text_enc));
         memory_pin(text_slot, 1);
-        if memory_wait_for_minimum(account, staged_bytes) == 0
-            || minimax_h3_text_encoder_load((*st).v_text_enc) == 0
-        {
-            memory_pin(text_slot, 0);
-            let _ = memory_set_minimum(account, 0, MemoryAdmission::Required);
-            return 0;
-        }
+        let staged = crate::bytes::ModelBytes::new(staged_bytes);
+        let ok = admission.wait_for_minimum(staged)
+            && minimax_h3_text_encoder_load((*st).v_text_enc) != 0;
         memory_pin(text_slot, 0);
+        if !ok {
+            let _ = admission.set_minimum(
+                crate::bytes::ModelBytes::ZERO,
+                crate::traits::AdmissionMode::Required,
+            );
+            return Err(if admission.shutdown_requested() {
+                crate::traits::LoadError::Shutdown
+            } else {
+                crate::traits::LoadError::OutOfMemory { needed: staged }
+            });
+        }
         (*st).full_resident = 0;
-        let dir_text = c_str_or_fallback(dir, "");
         say_msg(&format!(
-            "{dir_text}: full residence ({:.1} GiB) did not fit; running staged ({:.1} GiB)",
+            "{dir_label}: full residence ({:.1} GiB) did not fit; running staged ({:.1} GiB)",
             (full_bytes as f64) / BYTES_PER_GIB,
             (staged_bytes as f64) / BYTES_PER_GIB,
         ));
-        1
+        Ok(crate::traits::LoadSummary {
+            minimum_reserved: staged,
+            prefill_required: staged,
+            was_loaded: false,
+            residency: None,
+        })
     }
 }
 
@@ -1368,11 +1362,6 @@ unsafe extern "C" fn minimax_h3_video_read_counters(c: *mut ModelCounters) {
 /// Returns the Qwen3-VL tokenizer vocabulary size.
 unsafe extern "C" fn minimax_h3_video_vocab_size() -> c_int {
     MINIMAX_H3_IMAGE_VOCAB
-}
-
-/// Returns `0` because MiniMax-H3 Video has no routed expert cache.
-unsafe extern "C" fn minimax_h3_video_run_idle_work() -> c_int {
-    0
 }
 
 /// Writes MiniMax-H3 Video input and output limits into `out`.
@@ -2907,7 +2896,7 @@ pub static minimax_h3_video_ops: ModelOps = ModelOps {
     model_types: (&raw const MINIMAX_H3_VIDEO_TYPES).cast::<*const c_char>(),
     media_token: ptr::null(),
     max_drafts: 0,
-    load: Some(minimax_h3_video_load),
+    load: Some(engine_load_dense::<MinimaxH3VideoModel>()),
     dense_weight_slot: Some(minimax_h3_video_weight_slot),
     is_loaded: Some(minimax_h3_video_is_loaded),
     set_request_running: Some(minimax_h3_video_set_request_running),
@@ -2948,7 +2937,7 @@ pub static minimax_h3_video_ops: ModelOps = ModelOps {
     verify: None,
     accept: None,
     set_history: None,
-    run_idle_work: Some(minimax_h3_video_run_idle_work),
+    run_idle_work: Some(engine_idle_dense::<MinimaxH3VideoModel>()),
     print_report: None,
     prepare_media: None,
     encode_media: None,
@@ -2973,8 +2962,8 @@ mod tests {
     use std::sync::Mutex;
 
     use crate::memory::{
-        MemoryKind, memory_account_init, memory_free, memory_new, memory_set_limit,
-        memory_slot_init,
+        MemoryAdmission, MemoryKind, memory_account_init, memory_free, memory_new,
+        memory_set_limit, memory_set_minimum, memory_slot_init,
     };
     use crate::model::minimax_h3::image_model::{
         MINIMAX_H3_ADMITTED, MINIMAX_H3_NEVER_FITS, MINIMAX_H3_NOT_NOW,

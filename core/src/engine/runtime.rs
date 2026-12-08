@@ -5130,7 +5130,7 @@ impl ModelHandle {
                 read_fn(&raw mut c);
             }
             let before = c.cache_slots;
-            let after = ops.run_idle_work.map_or(0, |idle_fn| idle_fn());
+            let after = ops.run_idle_work.map_or(0, |idle| idle.call());
             if after < before {
                 say_msg(&format!(
                     "idle: memory short, expert cache {before} -> {after} slots"
