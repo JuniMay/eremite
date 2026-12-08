@@ -16,13 +16,15 @@ use crate::engine::weights::{
 };
 use crate::gpu::{Gpu, gpu_commit_residency};
 use crate::memory::{MemorySlot, memory_pin, memory_shrink};
+use crate::model::LiveEngineFamily;
 use crate::model::abi::{
     ImageLimits, ImageRequest, ImageResult, ModelCounters, Options, VideoLimits, VideoRequest,
     VideoResult,
 };
 use crate::traits::{
-    ImageModel, LoadError, LoadedWeights, MinimumGuard, ModelFamily, ModelMemorySummary, PassError,
-    PinTarget, ResizableWorkspace, VideoModel, WeightGroupBackend, WeightGroupHandle,
+    AccountAdmission, EngineModel, ImageModel, LoadError, LoadSummary, LoadedWeights, MinimumGuard,
+    ModelFamily, ModelMemorySummary, PassError, PinTarget, ResizableWorkspace, VideoModel,
+    WeightGroupBackend, WeightGroupHandle,
 };
 
 use super::image_model;
@@ -202,6 +204,12 @@ pub struct OwnedImageOutput {
     pub image_seconds: c_double,
 }
 
+/// Live [`EngineModel`] singleton executing MiniMax-H3-Image `load_dense` and idle maintenance.
+static mut LIVE_IMAGE_MODEL: Option<EngineModel<MinimaxH3ImageModel>> = None;
+
+/// Live [`EngineModel`] singleton executing MiniMax-H3-Video `load_dense` and idle maintenance.
+static mut LIVE_VIDEO_MODEL: Option<EngineModel<MinimaxH3VideoModel>> = None;
+
 /// Typed MiniMax-H3-Image wrapper implementing [`ModelFamily`] and [`ImageModel`].
 pub struct MinimaxH3ImageModel {
     /// Core text-to-image weight-group handle (text encoder, DiT, VAE decoder).
@@ -210,8 +218,30 @@ pub struct MinimaxH3ImageModel {
     workspace: MinimaxH3TransientWorkspace,
     /// Peak default-canvas workspace above the core weight bytes.
     peak_workspace_bytes: u64,
+    /// Full-residence requirement reported at open (for staged-fallback logs).
+    full_required_bytes: u64,
     /// Staged-fallback baseline requirement reported at open.
     staged_required_bytes: u64,
+    /// Display path label used in staged-fallback status messages.
+    dir_label: String,
+}
+
+impl LiveEngineFamily for MinimaxH3ImageModel {
+    fn open_options(
+        gpu: *mut Gpu,
+        work_slot: *mut MemorySlot,
+        options: &Options,
+    ) -> MinimaxH3ImageOpenOptions {
+        MinimaxH3ImageOpenOptions {
+            gpu,
+            work_slot,
+            options: *options,
+        }
+    }
+
+    unsafe fn live_model_slot() -> *mut Option<EngineModel<Self>> {
+        &raw mut LIVE_IMAGE_MODEL
+    }
 }
 
 impl MinimaxH3ImageModel {
@@ -261,7 +291,9 @@ impl ModelFamily for MinimaxH3ImageModel {
                 backbone,
                 workspace: MinimaxH3TransientWorkspace::new(image_model::work_slot_ptr()),
                 peak_workspace_bytes,
+                full_required_bytes: full_bytes,
                 staged_required_bytes: staged_bytes,
+                dir_label: dir.to_string_lossy().into_owned(),
             })
         }
     }
@@ -302,6 +334,22 @@ impl ModelFamily for MinimaxH3ImageModel {
         // SAFETY: `EngineModel::load_dense` just loaded and committed all core weight groups.
         unsafe { image_model::set_full_resident(true) };
         Ok(())
+    }
+
+    fn on_load_oom(
+        &mut self,
+        admission: &mut dyn AccountAdmission,
+        _needed: ModelBytes,
+    ) -> Result<LoadSummary, LoadError> {
+        // SAFETY: Runs on the engine thread after `open_submodels` succeeded.
+        unsafe {
+            image_model::load_staged_fallback(
+                admission,
+                &self.dir_label,
+                self.full_required_bytes,
+                self.staged_required_bytes,
+            )
+        }
     }
 
     fn memory_summary(&self) -> ModelMemorySummary {
@@ -421,8 +469,30 @@ pub struct MinimaxH3VideoModel {
     workspace: MinimaxH3TransientWorkspace,
     /// Peak default-clip workspace above the core weight bytes.
     peak_workspace_bytes: u64,
+    /// Full-residence requirement reported at open (for staged-fallback logs).
+    full_required_bytes: u64,
     /// Staged-fallback baseline requirement reported at open.
     staged_required_bytes: u64,
+    /// Display path label used in staged-fallback status messages.
+    dir_label: String,
+}
+
+impl LiveEngineFamily for MinimaxH3VideoModel {
+    fn open_options(
+        gpu: *mut Gpu,
+        work_slot: *mut MemorySlot,
+        options: &Options,
+    ) -> MinimaxH3VideoOpenOptions {
+        MinimaxH3VideoOpenOptions {
+            gpu,
+            work_slot,
+            options: *options,
+        }
+    }
+
+    unsafe fn live_model_slot() -> *mut Option<EngineModel<Self>> {
+        &raw mut LIVE_VIDEO_MODEL
+    }
 }
 
 impl MinimaxH3VideoModel {
@@ -476,7 +546,9 @@ impl ModelFamily for MinimaxH3VideoModel {
                 backbone,
                 workspace: MinimaxH3TransientWorkspace::new(video_model::work_slot_ptr()),
                 peak_workspace_bytes,
+                full_required_bytes: full_bytes,
                 staged_required_bytes: staged_bytes,
+                dir_label: dir.to_string_lossy().into_owned(),
             })
         }
     }
@@ -517,6 +589,22 @@ impl ModelFamily for MinimaxH3VideoModel {
         // SAFETY: `EngineModel::load_dense` just loaded and committed all core weight groups.
         unsafe { video_model::set_full_resident(true) };
         Ok(())
+    }
+
+    fn on_load_oom(
+        &mut self,
+        admission: &mut dyn AccountAdmission,
+        _needed: ModelBytes,
+    ) -> Result<LoadSummary, LoadError> {
+        // SAFETY: Runs on the engine thread after `open_submodels` succeeded.
+        unsafe {
+            video_model::load_staged_fallback(
+                admission,
+                &self.dir_label,
+                self.full_required_bytes,
+                self.staged_required_bytes,
+            )
+        }
     }
 
     fn memory_summary(&self) -> ModelMemorySummary {

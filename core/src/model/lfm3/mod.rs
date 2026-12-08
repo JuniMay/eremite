@@ -7,7 +7,7 @@
 //! directions. Sliding attention layers and gated short convolutions are causal. Vision tower
 //! and projector weights load lazily on the first encoded image.
 
-use core::ffi::{CStr, c_char, c_float, c_int, c_void};
+use core::ffi::{c_char, c_float, c_int, c_void};
 use core::mem::{ManuallyDrop, size_of};
 use core::ptr;
 use std::ffi::CString;
@@ -38,11 +38,12 @@ use crate::gpu::{
     gpu_round_up_to_pages, gpu_run_kernel, gpu_select_kernel, gpu_set_resident, gpu_sync,
     gpu_try_alloc_required, gpu_wait_until_finished,
 };
-use crate::memory::{MemorySlot, memory_host_alloc_required, memory_pin, memory_wait_for_minimum};
+use crate::memory::{MemorySlot, memory_host_alloc_required, memory_pin};
 use crate::model::abi::{ModelCounters, ModelOps, Options};
+use crate::model::{LiveEngineFamily, engine_idle_dense, engine_load_dense};
 use crate::traits::{
-    AdmittedPass, DecisionModel, LoadError, LoadedWeights, ModelFamily, ModelMemorySummary,
-    PassError, ResizableWorkspace, WeightGroupHandle,
+    AdmittedPass, DecisionModel, EngineModel, LoadError, LoadedWeights, ModelFamily,
+    ModelMemorySummary, PassError, ResizableWorkspace, WeightGroupHandle,
 };
 
 /// Image decoding, resizing, and BF16 patch packing for LFM3-VL.
@@ -181,8 +182,8 @@ const EMPTY_LIN: Lin = Lin {
     k: 0,
 };
 
-/// Active C-ABI singleton model state, allocated on first `lfm3_load`.
-static mut GLOBAL_STATE: *mut Lfm3State = ptr::null_mut();
+/// Live [`EngineModel`] singleton executing `load_dense` and `run_dense_idle_work`.
+static mut LIVE_ENGINE_MODEL: Option<EngineModel<Lfm3Model>> = None;
 /// Last command buffer number committed by the active cooperative pass (`0` for none).
 static mut LAST_COMMITTED: u64 = 0;
 /// Active pass's C-heap logit buffer from its most recent `lfm3_decide` call.
@@ -3102,8 +3103,8 @@ pub struct Lfm3DecisionRequest<'a> {
 
 /// Typed LFM3-VL (`d1`) model wrapper implementing [`ModelFamily`] and [`DecisionModel`].
 pub struct Lfm3Model {
-    /// Owned checkpoint, kernel table, weight groups, and stable descriptor block.
-    state: Lfm3State,
+    /// Heap-stable checkpoint, kernel table, weight groups, and descriptor block.
+    state: Box<Lfm3State>,
     /// Per-pass transient workspace tracker.
     workspace: Lfm3Workspace,
 }
@@ -3118,14 +3119,40 @@ impl Lfm3Model {
     }
 
     /// Returns cumulative sequence rows scored across completed decisions.
-    pub const fn decision_rows(&self) -> u64 {
+    pub fn decision_rows(&self) -> u64 {
         self.state.decision_rows
+    }
+
+    /// Returns the stable heap address of the owned [`Lfm3State`].
+    fn state_ptr(&mut self) -> *mut Lfm3State {
+        ptr::from_mut(self.state.as_mut())
     }
 
     /// Encodes `im`'s prepared patches into BF16 token rows, lazily loading vision weights.
     pub fn encode_image(&mut self, im: &mut Media) -> bool {
         // SAFETY: Both `self.state` and `im` are live and exclusively borrowed.
-        unsafe { encode_image_with_state(&raw mut self.state, im) }
+        unsafe { encode_image_with_state(self.state_ptr(), im) }
+    }
+}
+
+impl LiveEngineFamily for Lfm3Model {
+    fn open_options(gpu: *mut Gpu, work_slot: *mut MemorySlot, _options: &Options) -> Lfm3Options {
+        Lfm3Options { gpu, work_slot }
+    }
+
+    unsafe fn live_model_slot() -> *mut Option<EngineModel<Self>> {
+        &raw mut LIVE_ENGINE_MODEL
+    }
+}
+
+/// Returns a raw pointer to the live singleton [`Lfm3State`], or null before first load.
+unsafe fn live_state_ptr() -> *mut Lfm3State {
+    let slot = &raw mut LIVE_ENGINE_MODEL;
+    // SAFETY: Accessed exclusively on the single engine thread; releases borrow immediately.
+    unsafe {
+        (*slot)
+            .as_mut()
+            .map_or(ptr::null_mut(), |em| em.model_mut().state_ptr())
     }
 }
 
@@ -3143,7 +3170,7 @@ impl ModelFamily for Lfm3Model {
         let state = unsafe { Lfm3State::open(dir, options.gpu, options.work_slot) }
             .map_err(LoadError::Checkpoint)?;
         Ok(Self {
-            state,
+            state: Box::new(state),
             workspace: Lfm3Workspace::default(),
         })
     }
@@ -3226,7 +3253,7 @@ impl DecisionModel for Lfm3Model {
         let mut out = vec![0.0_f32; request.query_rows.len()];
         // SAFETY: Weights are proved loaded by `_weights`; query bounds were validated above.
         let run = unsafe {
-            execute_decision(&raw mut self.state, &request, state_i32, |buffers, bufs| {
+            execute_decision(self.state_ptr(), &request, state_i32, |buffers, bufs| {
                 read_logits(
                     bufs,
                     buffers,
@@ -3288,8 +3315,8 @@ unsafe extern "C" fn lfm3_decide(
             die_msg(&format!("a decision's logit at row {row} of token {id}"));
         }
     }
-    // SAFETY: Reads singleton pointer without creating a Rust reference.
-    let st = unsafe { ptr::read(&raw const GLOBAL_STATE) };
+    // SAFETY: Reads stable heap pointer from live singleton without keeping a borrow across yields.
+    let st = unsafe { live_state_ptr() };
     if st.is_null() {
         return ptr::null();
     }
@@ -3359,7 +3386,7 @@ unsafe extern "C" fn lfm3_encode_image(im: *mut Media) -> c_int {
         if !(*im).rows.is_null() {
             return 1;
         }
-        let st = ptr::read(&raw const GLOBAL_STATE);
+        let st = live_state_ptr();
         if st.is_null() {
             return 0;
         }
@@ -3379,46 +3406,11 @@ unsafe extern "C" fn lfm3_prepare_image(
     unsafe { lfm3_image_open(im, data, len, error) }
 }
 
-/// C-ABI `load` callback opening the singleton checkpoint once, pinning, and loading weights.
-unsafe extern "C" fn lfm3_load(
-    model_gpu: *mut Gpu,
-    work: *mut MemorySlot,
-    dir: *const c_char,
-    _options: *const Options,
-) -> c_int {
-    // SAFETY: Single-threaded model load; keeps backbone pinned on success and unpins on refusal.
-    unsafe {
-        let mut st = ptr::read(&raw const GLOBAL_STATE);
-        if st.is_null() {
-            let dir_str = CStr::from_ptr(dir).to_string_lossy();
-            let opened = Lfm3State::open(Path::new(dir_str.as_ref()), model_gpu, work)
-                .unwrap_or_else(|msg| die_msg(&msg));
-            st = Box::into_raw(Box::new(opened));
-            ptr::write(&raw mut GLOBAL_STATE, st);
-        }
-        let text_group = (*st).text_weights.inner().as_ptr();
-        let slot = (*st).text_weights.inner().slot_ptr();
-        memory_pin(slot, 1);
-        let minimum = (*st)
-            .text_weights
-            .required_bytes()
-            .saturating_add(count_pass_bytes(1, MIN_DECISION_QUESTIONS))
-            .get();
-        if memory_wait_for_minimum((*slot).account, minimum) == 0
-            || weight_group_load(text_group) == 0
-        {
-            memory_pin(slot, 0);
-            return 0;
-        }
-        1
-    }
-}
-
 /// C-ABI `dense_weight_slot` callback returning the language model weight slot or null.
 unsafe extern "C" fn lfm3_weight_slot() -> *mut MemorySlot {
-    // SAFETY: Reads singleton pointer via raw load.
+    // SAFETY: Reads stable heap pointer from live singleton.
     unsafe {
-        let st = ptr::read(&raw const GLOBAL_STATE);
+        let st = live_state_ptr();
         if st.is_null() {
             ptr::null_mut()
         } else {
@@ -3431,7 +3423,7 @@ unsafe extern "C" fn lfm3_weight_slot() -> *mut MemorySlot {
 unsafe extern "C" fn lfm3_read_counters(counters: *mut ModelCounters) {
     // SAFETY: Caller provides a writable `ModelCounters` pointer.
     unsafe {
-        let st = ptr::read(&raw const GLOBAL_STATE);
+        let st = live_state_ptr();
         let (prefill_rows, dense_bytes, required_bytes) = if st.is_null() {
             (0, 0, 0)
         } else {
@@ -3454,11 +3446,6 @@ unsafe extern "C" fn lfm3_read_counters(counters: *mut ModelCounters) {
 /// C-ABI `vocab_size` callback returning `LFM3_VOCAB`.
 unsafe extern "C" fn lfm3_vocab_size() -> c_int {
     LFM3_VOCAB as c_int
-}
-
-/// C-ABI `run_idle_work` callback returning `0` (dense model with no expert cache).
-unsafe extern "C" fn lfm3_run_idle_work() -> c_int {
-    0
 }
 
 /// C-ABI `pass_new` callback registering the per-pass swapped command number and logit buffer.
@@ -3502,7 +3489,7 @@ unsafe extern "C" fn lfm3_pass_begin() {
 unsafe extern "C" fn lfm3_pass_end() {
     // SAFETY: Drains this pass's GPU work, then frees its C-heap logit buffer once.
     unsafe {
-        let st = ptr::read(&raw const GLOBAL_STATE);
+        let st = live_state_ptr();
         let gpu = if st.is_null() {
             ptr::null_mut()
         } else {
@@ -3533,7 +3520,7 @@ pub static lfm3_ops: ModelOps = ModelOps {
     model_types: (&raw const LFM3_TYPES).cast::<*const c_char>(),
     media_token: c"<|image|>".as_ptr(),
     max_drafts: 0,
-    load: Some(lfm3_load),
+    load: Some(engine_load_dense::<Lfm3Model>()),
     dense_weight_slot: Some(lfm3_weight_slot),
     is_loaded: None,
     set_request_running: None,
@@ -3574,7 +3561,7 @@ pub static lfm3_ops: ModelOps = ModelOps {
     verify: None,
     accept: None,
     set_history: None,
-    run_idle_work: Some(lfm3_run_idle_work),
+    run_idle_work: Some(engine_idle_dense::<Lfm3Model>()),
     print_report: None,
     prepare_media: Some(lfm3_prepare_image),
     encode_media: Some(lfm3_encode_image),
@@ -3596,6 +3583,7 @@ pub static lfm3_ops: ModelOps = ModelOps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::ffi::CStr;
     use std::path::PathBuf;
 
     /// Builds a valid `d1` LFM3-VL `config.json` payload matching all expected dimensions.
@@ -3700,7 +3688,15 @@ mod tests {
             assert_eq!(CStr::from_ptr(*lfm3_ops.model_types), c"lfm3_vl");
             assert!((*lfm3_ops.model_types.add(1)).is_null());
             assert_eq!((lfm3_ops.vocab_size.unwrap())(), LFM3_VOCAB as c_int);
-            assert_eq!((lfm3_ops.run_idle_work.unwrap())(), 0);
+            assert_eq!(lfm3_ops.run_idle_work.unwrap().call(), 0);
+            assert_eq!(
+                lfm3_ops.load.unwrap().kind(),
+                crate::model::EngineLoadKind::Dense
+            );
+            assert_eq!(
+                lfm3_ops.run_idle_work.unwrap().kind(),
+                crate::model::EngineLoadKind::Dense
+            );
             let mut counters = ModelCounters::default();
             (lfm3_ops.read_counters.unwrap())(&raw mut counters);
             assert_eq!(counters.layers, LFM3_LAYERS as c_int);

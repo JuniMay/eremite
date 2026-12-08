@@ -17,6 +17,8 @@ pub use crate::engine::state_file::{
 use crate::gpu::Gpu;
 use crate::memory::{MemoryAccount, MemorySlot};
 
+use super::{EngineIdleEntry, EngineLoadEntry};
+
 /// Capacity in bytes of [`ImageResult::error`], including its NUL terminator.
 pub const IMAGE_ERROR_BYTES: usize = 256;
 /// Capacity in bytes of [`VideoResult::error`], including its NUL terminator.
@@ -601,10 +603,8 @@ pub struct ModelOps {
     pub media_token: *const c_char,
     /// Maximum draft proposals per pass (`0` without a draft head).
     pub max_drafts: c_int,
-    /// Loads the model from `dir` onto `gpu` using workspace slot `work`.
-    pub load: Option<
-        unsafe extern "C" fn(*mut Gpu, *mut MemorySlot, *const c_char, *const Options) -> c_int,
-    >,
+    /// Loads the model from `dir` onto `gpu` using workspace slot `work` via [`EngineModel`].
+    pub load: Option<EngineLoadEntry>,
     /// Returns the dense weights slot.
     pub dense_weight_slot: Option<unsafe extern "C" fn() -> *mut MemorySlot>,
     /// Returns non-zero when every required weight group is resident.
@@ -731,8 +731,8 @@ pub struct ModelOps {
     pub accept: Option<unsafe extern "C" fn(*mut ModelState, *const c_int, c_int, c_int)>,
     /// Updates token history at `pos` for models that track it.
     pub set_history: Option<unsafe extern "C" fn(*mut ModelState, *const c_int, c_int)>,
-    /// Runs periodic idle maintenance and returns active expert slots (`0` if dense).
-    pub run_idle_work: Option<unsafe extern "C" fn() -> c_int>,
+    /// Runs periodic idle maintenance via [`EngineModel`] and returns active expert slots (`0` if dense).
+    pub run_idle_work: Option<EngineIdleEntry>,
     /// Prints family-specific CLI benchmark/report lines.
     pub print_report: Option<unsafe extern "C" fn(*mut libc::FILE, c_int, c_int)>,
     /// Decodes and preprocesses raw uploaded media into `im`.

@@ -37,6 +37,7 @@ use super::super::abi::{
     IMAGE_ERROR_BYTES, ImageBackground, ImageFormat, ImageLimits, ImageRequest, ImageResult,
     ImageStage, ModelCounters, ModelOps, Options,
 };
+use super::super::{engine_idle_dense, engine_load_dense};
 use super::dit::{
     MinimaxH3Dit, MinimaxH3RefLatent, minimax_h3_dit_load, minimax_h3_dit_open,
     minimax_h3_dit_pdd_steps, minimax_h3_dit_required_bytes, minimax_h3_dit_resident_bytes,
@@ -60,6 +61,7 @@ use super::text_encoder::{
     minimax_h3_text_encoder_required_bytes, minimax_h3_text_encoder_resident_bytes,
     minimax_h3_text_encoder_weights, minimax_h3_text_encoder_workspace_bytes,
 };
+use super::traits_impl::MinimaxH3ImageModel;
 use super::vision_encoder::{
     MinimaxH3RefImage, MinimaxH3RefTokens, MinimaxH3VisionEncoder,
     minimax_h3_encode_multimodal_prompt, minimax_h3_multimodal_prompt_peak_bytes,
@@ -1059,53 +1061,48 @@ pub(super) unsafe fn generate_raw(
     unsafe { minimax_h3_image_generate(req, wait, cancelled, out) }
 }
 
-/// Opens MiniMax-H3-Image sub-models on first call and loads core T2I weights in full-residence
-/// mode, falling back to staged loading when memory is short.
-unsafe extern "C" fn minimax_h3_image_load(
-    gpu: *mut Gpu,
-    work: *mut MemorySlot,
-    dir: *const c_char,
-    o: *const Options,
-) -> c_int {
+/// Loads MiniMax-H3-Image in staged mode (text encoder only) after full-residence OOM.
+///
+/// # Safety
+/// Must run on the engine thread after `open_submodels` succeeds.
+pub(super) unsafe fn load_staged_fallback(
+    admission: &mut dyn crate::traits::AccountAdmission,
+    dir_label: &str,
+    full_bytes: u64,
+    staged_bytes: u64,
+) -> Result<crate::traits::LoadSummary, crate::traits::LoadError> {
     let st = &raw mut STATE;
-    // SAFETY: Called by the engine loader with valid `gpu`, `work`, `dir`, and `o`.
+    // SAFETY: `STATE.text_enc` is live after `open_submodels`.
     unsafe {
-        let (full_bytes, staged_bytes) = open_submodels(gpu, work, dir, o);
-        let account = (*(*st).work_slot).account;
-
-        pin_core_groups(1);
-        if memory_wait_for_minimum(account, full_bytes) != 0
-            && minimax_h3_text_encoder_load((*st).text_enc) != 0
-            && minimax_h3_dit_load((*st).dit) != 0
-            && minimax_h3_image_vae_load((*st).vae) != 0
-        {
-            (*st).full_resident = 1;
-            return 1;
-        }
-        pin_core_groups(0);
-        let _ = memory_set_minimum(account, 0, MemoryAdmission::Required);
-        if is_shutdown_requested() {
-            return 0;
-        }
-
         let text_slot = weight_group_slot(minimax_h3_text_encoder_weights((*st).text_enc));
         memory_pin(text_slot, 1);
-        if memory_wait_for_minimum(account, staged_bytes) == 0
-            || minimax_h3_text_encoder_load((*st).text_enc) == 0
-        {
-            memory_pin(text_slot, 0);
-            let _ = memory_set_minimum(account, 0, MemoryAdmission::Required);
-            return 0;
-        }
+        let staged = crate::bytes::ModelBytes::new(staged_bytes);
+        let ok =
+            admission.wait_for_minimum(staged) && minimax_h3_text_encoder_load((*st).text_enc) != 0;
         memory_pin(text_slot, 0);
+        if !ok {
+            let _ = admission.set_minimum(
+                crate::bytes::ModelBytes::ZERO,
+                crate::traits::AdmissionMode::Required,
+            );
+            return Err(if admission.shutdown_requested() {
+                crate::traits::LoadError::Shutdown
+            } else {
+                crate::traits::LoadError::OutOfMemory { needed: staged }
+            });
+        }
         (*st).full_resident = 0;
-        let dir_text = c_str_or_fallback(dir, "");
         say_msg(&format!(
-            "{dir_text}: full residence ({:.1} GiB) did not fit; running staged ({:.1} GiB)",
+            "{dir_label}: full residence ({:.1} GiB) did not fit; running staged ({:.1} GiB)",
             (full_bytes as f64) / BYTES_PER_GIB,
             (staged_bytes as f64) / BYTES_PER_GIB,
         ));
-        1
+        Ok(crate::traits::LoadSummary {
+            minimum_reserved: staged,
+            prefill_required: staged,
+            was_loaded: false,
+            residency: None,
+        })
     }
 }
 
@@ -1192,11 +1189,6 @@ unsafe extern "C" fn minimax_h3_image_read_counters(c: *mut ModelCounters) {
 /// Returns the Qwen3-VL tokenizer vocabulary size.
 unsafe extern "C" fn minimax_h3_image_vocab_size() -> c_int {
     MINIMAX_H3_IMAGE_VOCAB
-}
-
-/// Returns `0` because MiniMax-H3-Image has no routed expert cache.
-unsafe extern "C" fn minimax_h3_image_run_idle_work() -> c_int {
-    0
 }
 
 /// Writes a runtime failure message matching cancellation, shutdown, or memory exhaustion.
@@ -2242,7 +2234,7 @@ pub static minimax_h3_image_ops: ModelOps = ModelOps {
     model_types: (&raw const MINIMAX_H3_IMAGE_TYPES).cast::<*const c_char>(),
     media_token: ptr::null(),
     max_drafts: 0,
-    load: Some(minimax_h3_image_load),
+    load: Some(engine_load_dense::<MinimaxH3ImageModel>()),
     dense_weight_slot: Some(minimax_h3_image_weight_slot),
     is_loaded: Some(minimax_h3_image_is_loaded),
     set_request_running: Some(minimax_h3_image_set_request_running),
@@ -2283,7 +2275,7 @@ pub static minimax_h3_image_ops: ModelOps = ModelOps {
     verify: None,
     accept: None,
     set_history: None,
-    run_idle_work: Some(minimax_h3_image_run_idle_work),
+    run_idle_work: Some(engine_idle_dense::<MinimaxH3ImageModel>()),
     print_report: None,
     prepare_media: None,
     encode_media: None,

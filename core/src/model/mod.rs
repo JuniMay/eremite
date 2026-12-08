@@ -21,6 +21,27 @@
 //!     run: unimplemented!(),
 //! };
 //! ```
+//!
+//! ```compile_fail
+//! use core::ffi::{c_char, c_int};
+//! use eremite_core::gpu::Gpu;
+//! use eremite_core::memory::MemorySlot;
+//! use eremite_core::model::{ModelOps, Options};
+//!
+//! unsafe extern "C" fn raw_loader(
+//!     _: *mut Gpu,
+//!     _: *mut MemorySlot,
+//!     _: *const c_char,
+//!     _: *const Options,
+//! ) -> c_int {
+//!     1
+//! }
+//!
+//! let _ops = ModelOps {
+//!     load: Some(raw_loader),
+//!     ..ModelOps::empty()
+//! };
+//! ```
 
 use core::ffi::{CStr, c_char, c_int};
 use core::ptr;
@@ -102,9 +123,13 @@ impl EngineLoadEntry {
         unsafe { (self.run)(gpu, work, dir, options) }
     }
 
-    /// Returns the monomorphized trampoline pointer for families migrating to `EngineModel`.
-    pub(in crate::model) const fn raw_fn(&self) -> RawLoadFn {
-        self.run
+    /// Wraps a synthetic loader callback for unit tests inside `core::model`.
+    #[cfg(test)]
+    const fn test_stub(run: RawLoadFn) -> Self {
+        Self {
+            kind: EngineLoadKind::Dense,
+            run,
+        }
     }
 }
 
@@ -130,11 +155,6 @@ impl EngineIdleEntry {
     pub unsafe fn call(&self) -> c_int {
         // SAFETY: `self.run` was created by `engine_idle_dense` or `engine_idle_moe`.
         unsafe { (self.run)() }
-    }
-
-    /// Returns the monomorphized idle trampoline pointer for families migrating to `EngineModel`.
-    pub(in crate::model) const fn raw_fn(&self) -> RawIdleFn {
-        self.run
     }
 }
 
@@ -318,9 +338,18 @@ const fn validate_family_metadata<M: ModelFamily>() {
     }
 }
 
-/// Registers a non-MoE family operations table, requiring `M` to implement [`ModelFamily`].
-const fn register_family<M: ModelFamily>(ops: &'static ModelOps) -> RegisteredFamily {
+/// Registers a non-MoE family operations table, verifying [`LiveEngineFamily`]
+/// and dense [`EngineLoadEntry`] / [`EngineIdleEntry`] wiring at compile time.
+const fn register_family<M: LiveEngineFamily>(ops: &'static ModelOps) -> RegisteredFamily {
     validate_family_metadata::<M>();
+    assert!(
+        matches!(ops.load, Some(entry) if matches!(entry.kind(), EngineLoadKind::Dense)),
+        "non-MoE family ModelOps::load must be constructed via engine_load_dense"
+    );
+    assert!(
+        matches!(ops.run_idle_work, Some(entry) if matches!(entry.kind(), EngineLoadKind::Dense)),
+        "non-MoE family ModelOps::run_idle_work must be constructed via engine_idle_dense"
+    );
     assert!(
         ops.routed_geometry.is_none(),
         "non-MoE family ModelOps must not set routed_geometry"
@@ -338,10 +367,21 @@ const fn register_family<M: ModelFamily>(ops: &'static ModelOps) -> RegisteredFa
     }
 }
 
-/// Registers an MoE family operations table, checking [`MoeModel::ROUTED_GEOMETRY`]
+/// Registers an MoE family operations table, checking [`LiveEngineFamily`],
+/// MoE [`EngineLoadEntry`] / [`EngineIdleEntry`] wiring, [`MoeModel::ROUTED_GEOMETRY`],
 /// and `read_routes` presence at compile time.
-const fn register_moe_family<M: MoeModel>(ops: &'static ModelOps) -> RegisteredFamily {
+const fn register_moe_family<M: LiveEngineFamily + MoeModel>(
+    ops: &'static ModelOps,
+) -> RegisteredFamily {
     validate_family_metadata::<M>();
+    assert!(
+        matches!(ops.load, Some(entry) if matches!(entry.kind(), EngineLoadKind::Moe)),
+        "MoE family ModelOps::load must be constructed via engine_load_moe"
+    );
+    assert!(
+        matches!(ops.run_idle_work, Some(entry) if matches!(entry.kind(), EngineLoadKind::Moe)),
+        "MoE family ModelOps::run_idle_work must be constructed via engine_idle_moe"
+    );
     match ops.routed_geometry {
         Some(geom) => assert!(
             geom.equals(M::ROUTED_GEOMETRY),
@@ -524,7 +564,7 @@ pub unsafe fn model_load(model: *mut Model, options: *const Options) -> c_int {
         let load = (*(*model).ops)
             .load
             .unwrap_or_else(|| die_msg("model family missing load callback"));
-        let loaded = load((*model).gpu, &raw mut (*model).work, (*model).dir, options);
+        let loaded = load.call((*model).gpu, &raw mut (*model).work, (*model).dir, options);
         weight_group_set_stop_on_quit(0);
         if loaded != 0 {
             model_set_request_running(model, 1);
@@ -627,10 +667,9 @@ mod tests {
         let stub_ops = ModelOps {
             family: c"DeepSeek".as_ptr(),
             model_types: stub_types.as_ptr(),
-            load: Some(load_stub),
+            load: Some(EngineLoadEntry::test_stub(load_stub)),
             set_request_running: Some(running_stub),
-            ..// SAFETY: All-zero `ModelOps` initializes every optional callback to `None`.
-            unsafe { core::mem::zeroed() }
+            ..ModelOps::empty()
         };
         STUB_LOADS.store(0, Ordering::Relaxed);
         STUB_LOADED_DIR.store(0, Ordering::Relaxed);
@@ -767,11 +806,36 @@ mod tests {
 
     #[test]
     fn sealed_engine_load_and_idle_entries_match_family_kind() {
-        let q4_load = engine_load_moe::<qwen4::Qwen4Model>();
-        let q4_idle = engine_idle_moe::<qwen4::Qwen4Model>();
-        assert_eq!(q4_load.kind(), EngineLoadKind::Moe);
-        assert_eq!(q4_idle.kind(), EngineLoadKind::Moe);
-        // SAFETY: Safe no-op on unopened singleton.
-        assert_eq!(unsafe { q4_idle.call() }, 0);
+        for entry in registered_families() {
+            let expected = if entry.routed_geometry.is_some() {
+                EngineLoadKind::Moe
+            } else {
+                EngineLoadKind::Dense
+            };
+            let load = entry.ops.load.expect("registered family must set load");
+            let idle = entry
+                .ops
+                .run_idle_work
+                .expect("registered family must set run_idle_work");
+            assert_eq!(
+                load.kind(),
+                expected,
+                "{}: load kind mismatch",
+                entry.family
+            );
+            assert_eq!(
+                idle.kind(),
+                expected,
+                "{}: idle kind mismatch",
+                entry.family
+            );
+            // SAFETY: Safe no-op returning `0` on every unopened family singleton.
+            assert_eq!(
+                unsafe { idle.call() },
+                0,
+                "{}: unopened idle must return 0",
+                entry.family
+            );
+        }
     }
 }
