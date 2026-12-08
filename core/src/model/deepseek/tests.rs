@@ -53,12 +53,11 @@ use super::state::{
     outer_work_demand, parked, pass_own_vars, pass_request_buffer_ptrs, pass_work_demand_cap,
     pass_work_demand_count, pass_work_demands, pass_work_rows, pending_rows, phase_s,
     prefill_chunk, prefill_layer, prefill_n, prefill_prune_active, prefill_prune_end, prefill_rows,
-    prefill_stats, prefix_capture, prev_prepare_payload, prev_prepare_rows, prompt_pass,
-    read_wait_per_read, remember_state_layout, replay_first, replay_keep, replay_margin, replaying,
-    request_capacity, request_rows, ring_rows, route_steps, row_pos, row_state, saved_bytes,
-    sc_rows, state_compressors, state_drafts, state_prepare_write, state_rings, state_slot,
-    step_layer_fast, taken, verify_history, verifying, work_buffer_ptrs, work_capacity, work_rows,
-    work_slot,
+    prefill_stats, prefix_capture, prompt_pass, read_wait_per_read, remember_state_layout,
+    replay_first, replay_keep, replay_margin, replaying, request_capacity, request_rows, ring_rows,
+    route_steps, row_pos, row_state, saved_bytes, sc_rows, state_compressors, state_drafts,
+    state_prepare_write, state_rings, state_slot, step_layer_fast, taken, verify_history,
+    verifying, work_buffer_ptrs, work_capacity, work_rows, work_slot,
 };
 use super::types::{
     AHEAD, AttTarget, BATCH_ROWS, BLOCK, CACHE_LAYERS, CHUNK, DIM, DRAFTS, DS_KV_PAGE_TOKENS,
@@ -99,8 +98,6 @@ unsafe fn reset_model_globals() {
         request_rows = 0;
         work_rows = 0;
         pass_work_rows = 0;
-        prev_prepare_rows = 0;
-        prev_prepare_payload = 0;
         prefill_chunk = CHUNK;
         other_passes = 0;
         read_wait_per_read = 0.0;
@@ -728,10 +725,25 @@ fn deepseek_decode_path() {
         DEC.slot_count = 1000;
         DEC.mapped_count = EXPERTS - 1;
         DEC.layers_reachable = 0;
-        step_rows(&raw mut cmd, &raw const tok, 1, 0);
+        {
+            let mut store_cell = crate::traits::ExpertStoreCell::new_running_for_test(
+                super::traits_impl::DeepSeekStore::from_raw_for_test(core::ptr::NonNull::dangling()),
+            );
+            let mut guard = crate::traits::MoePassGuard::for_test(
+                crate::traits::AdmittedPass::new(
+                    crate::bytes::PassRows::ONE,
+                    false,
+                    crate::bytes::ModelBytes::ZERO,
+                ),
+                &mut store_cell,
+            );
+            step_rows(&raw mut cmd, &raw const tok, 1, 0, Some(&mut guard));
+            check_eq(DEC.age_calls, 1);
+            check_eq(DEC.commits_at_age, 1);
+            check_eq(DEC.reachable_calls, 0);
+        }
+        // Dropping `guard` after mid-pass overlapped aging must not age a second time.
         check_eq(DEC.age_calls, 1);
-        check_eq(DEC.commits_at_age, 1);
-        check_eq(DEC.reachable_calls, 0);
 
         // Partial cache: layer 0 commits before aging, then layers 1..LAYERS-1 are scanned.
         DEC.commits = 0;
@@ -741,7 +753,7 @@ fn deepseek_decode_path() {
         DEC.slot_count = LAYERS * EXPERTS - 1;
         DEC.mapped_count = EXPERTS;
         DEC.layers_reachable = 0;
-        step_rows(&raw mut cmd, &raw const tok, 1, 1);
+        step_rows(&raw mut cmd, &raw const tok, 1, 1, None);
         check_eq(DEC.commits_at_age, 1);
         check_eq(DEC.reachable_calls, LAYERS - 1);
 
@@ -753,10 +765,24 @@ fn deepseek_decode_path() {
         DEC.slot_count = LAYERS * EXPERTS;
         DEC.mapped_count = LAYERS * EXPERTS;
         DEC.layers_reachable = 1;
-        step_rows(&raw mut cmd, &raw const tok, 1, 2);
+        {
+            let mut store_cell = crate::traits::ExpertStoreCell::new_running_for_test(
+                super::traits_impl::DeepSeekStore::from_raw_for_test(core::ptr::NonNull::dangling()),
+            );
+            let mut guard = crate::traits::MoePassGuard::for_test(
+                crate::traits::AdmittedPass::new(
+                    crate::bytes::PassRows::ONE,
+                    false,
+                    crate::bytes::ModelBytes::ZERO,
+                ),
+                &mut store_cell,
+            );
+            step_rows(&raw mut cmd, &raw const tok, 1, 2, Some(&mut guard));
+            check_eq(DEC.age_calls, 1);
+            check_eq(DEC.commits_at_age, 0);
+            check_eq(DEC.commits, 3);
+        }
         check_eq(DEC.age_calls, 1);
-        check_eq(DEC.commits_at_age, 0);
-        check_eq(DEC.commits, 3);
 
         // Single-row server decoding uses direct kernels; nrows == 2 uses batched kernels.
         K_kv_window = 1;
@@ -2468,4 +2494,21 @@ fn top_near_misses_ranks_ties_and_ignores_used_and_nan() {
     assert_eq!(out[2], 20);
     assert!(!out[..nt].contains(&5));
     assert!(!out[..nt].contains(&40));
+}
+
+#[test]
+fn deepseek_sealed_engine_entries_and_idle_before_load() {
+    assert_eq!(
+        crate::model::engine_load_moe::<super::DeepSeekModel>().kind(),
+        crate::model::EngineLoadKind::Moe
+    );
+    assert_eq!(
+        crate::model::engine_idle_moe::<super::DeepSeekModel>().kind(),
+        crate::model::EngineLoadKind::Moe
+    );
+    // SAFETY: Idle callback safely returns `0` before any live model is opened.
+    assert_eq!(
+        unsafe { crate::model::engine_idle_moe::<super::DeepSeekModel>().call() },
+        0
+    );
 }

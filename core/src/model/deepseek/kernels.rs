@@ -8,6 +8,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds};
+use crate::bytes::PassRows;
 use crate::engine::expert_store::{
     EXPERT_STORE_PARTS, ExpertPlace, ExpertStoreCounts, expert_store_has_slot,
     expert_store_read_and_wait, expert_store_resize_in_prompt,
@@ -15,9 +16,11 @@ use crate::engine::expert_store::{
 use crate::engine::pass::{PassWait, pass_wait, pass_wait_group};
 use crate::gpu::{Buf, GpuCommandBuffer, gpu_times};
 use crate::memory::{
-    memory_host_alloc_required, memory_host_free, memory_release, memory_wait_for_claim,
+    MemoryAccountAdmission, memory_host_alloc_required, memory_host_free, memory_release,
+    memory_wait_for_claim,
 };
 use crate::platform::threads::ThreadsPriority;
+use crate::traits::MoePassGuard;
 
 use super::ops;
 use super::prefill::{PrefillPrune, PruneParams, prefill_prune_plan};
@@ -44,12 +47,13 @@ use super::state::{
     main_proj, markov_embed, markov_head, model_commit, model_sync, model_wait_signal, ngram,
     nrows, opt, other_passes, pending_rows, phase_s, prefill_chunk, prefill_layer, prefill_n,
     prefill_prune_active, prefill_prune_end, prefill_rows, prefill_stats, prefix_capture,
-    prefix_drings, prefix_taps, prepare_rows, prompt_pass, read_wait_per_read, replay_first,
-    replay_keep, replay_margin, replaying, request_capacity, ring_rows, route_from, route_id,
-    route_step, route_steps, row_pos, row_scratch, row_state, saved_bytes, sc_rows, small_rows,
+    prefix_drings, prefix_taps, prompt_pass, read_wait_per_read, replay_first, replay_keep,
+    replay_margin, replaying, request_capacity, ring_rows, route_from, route_id, route_step,
+    route_steps, row_pos, row_scratch, row_state, saved_bytes, sc_rows, small_rows,
     state_prepare_write, state_slot, step_layer_fast, stream_floats, sub_count, sub_layer,
     sub_pass, sub_row, verify_history, verifying, work_capacity, work_slot, zeros,
 };
+use super::traits_impl::{DeepSeekStore, live_engine_model_mut};
 use super::types::{
     AHEAD, ATT_CHUNKS, Att, AttTarget, BATCH_ROWS, BLOCK, BULK_ROWS, Batch, CAND_LAYER, CAND_TOP,
     CopyParams, DECODER_FIRST_LAYER, DIM, DRAFT_EXPERTS, DRAFT_TOPK, DRAFTS, DeepSeekForwardInfo,
@@ -4268,14 +4272,25 @@ unsafe fn record_fast_stats(b: &Batch) {
 
 /// Runs `m <= FEW` decode, batched-decode, or verification rows at positions starting at `pos`.
 ///
+/// Ages and resizes the expert store via `pass_guard`, or via `ops` in standalone unit tests.
+unsafe fn age_pass(pass_guard: &mut Option<&mut MoePassGuard<'_, DeepSeekStore>>) {
+    if let Some(guard) = pass_guard.as_deref_mut() {
+        guard.age_and_resize_now();
+    } else {
+        // SAFETY: Isolated unit test path without a live `EngineModel` guard.
+        unsafe { ops::expert_store_age_and_resize(experts_store) };
+    }
+}
+
 /// Selects the 3-commit zero-sync fast path when all `LAYERS` are fully resident and reachable;
-/// otherwise overlaps layer `0` commit before `expert_store_age_and_resize` and pipelines each
+/// otherwise overlaps layer `0` commit before `age_and_resize_now` and pipelines each
 /// layer's detached front command buffer with the current layer's routed experts.
 pub(super) unsafe fn step_rows(
     c: *mut GpuCommandBuffer,
     tokens: *const c_int,
     m: c_int,
     pos: c_int,
+    mut pass_guard: Option<&mut MoePassGuard<'_, DeepSeekStore>>,
 ) {
     // SAFETY: Single engine thread runs pass scheduling, Engram reader lifetime, and GPU submits.
     unsafe {
@@ -4341,7 +4356,7 @@ pub(super) unsafe fn step_rows(
         let fast_ptr = (&raw mut step_layer_fast).cast::<u8>();
         if can_fast && ops::expert_store_slot_count(experts_store) >= LAYERS * EXPERTS {
             ts = monotonic_seconds();
-            ops::expert_store_age_and_resize(experts_store);
+            age_pass(&mut pass_guard);
             *ph.add(5) += monotonic_seconds() - ts;
             aged = true;
             let mut all_fast = true;
@@ -4414,7 +4429,7 @@ pub(super) unsafe fn step_rows(
         let mut next = 0u64;
         if !aged {
             ts = monotonic_seconds();
-            ops::expert_store_age_and_resize(experts_store);
+            age_pass(&mut pass_guard);
             *ph.add(5) += monotonic_seconds() - ts;
             if can_fast && ops::expert_store_mapped_count(experts_store) >= EXPERTS {
                 let mut fast_gen = 0u64;
@@ -4591,13 +4606,19 @@ unsafe fn stats_add(sum: *mut ExpertStoreCounts, before: &ExpertStoreCounts) {
 }
 
 /// Executes [`step_rows`] and credits decode timing and expert cache statistics.
-unsafe fn step(c: *mut GpuCommandBuffer, tokens: *const c_int, m: c_int, pos: c_int) {
+unsafe fn step(
+    c: *mut GpuCommandBuffer,
+    tokens: *const c_int,
+    m: c_int,
+    pos: c_int,
+    pass_guard: Option<&mut MoePassGuard<'_, DeepSeekStore>>,
+) {
     // SAFETY: Single engine thread updates decode statistics around `step_rows`.
     unsafe {
         let c0 = *expert_stats();
         let g0 = gpu_times(gpu).busy_seconds;
         let t0 = monotonic_seconds();
-        step_rows(c, tokens, m, pos);
+        step_rows(c, tokens, m, pos, pass_guard);
         stats_add(&raw mut decode_stats, &c0);
         decode_rows += m as u64;
         decode_gpu_s += gpu_times(gpu).busy_seconds - g0;
@@ -4930,6 +4951,7 @@ unsafe fn prefill(
     n: c_int,
     pos0: c_int,
     wait: *const PassWait,
+    mut pass_guard: Option<&mut MoePassGuard<'_, DeepSeekStore>>,
 ) -> bool {
     // SAFETY: Single engine thread runs layer-by-layer prompt execution and GPU sync.
     unsafe {
@@ -5201,7 +5223,7 @@ unsafe fn prefill(
             draft_keys(c, keep, pos0 + n - keep);
             prompt_pass = 0;
         }
-        ops::expert_store_age_and_resize(experts_store);
+        age_pass(&mut pass_guard);
         stats_add(&raw mut prefill_stats, &c0);
         prefill_rows += n as u64;
         prefill_layer = 0;
@@ -5250,11 +5272,24 @@ unsafe fn forward(c: *mut GpuCommandBuffer, args: ForwardArgs) -> *const f32 {
         prefix_prepare(args.prefix_pos, args.pos, args.prefix_dst);
         let mut done = 0 as c_int;
         while done < args.n {
-            let want = (args.n - done).min(prefill_chunk);
-            let k = prepare_rows(want, args.prompt || args.n > 1);
-            if k == 0 {
+            let want = if opt.dump_fd >= 0 {
+                1
+            } else {
+                (args.n - done).min(prefill_chunk)
+            };
+            let Some(em) = live_engine_model_mut() else {
                 return ptr::null();
-            }
+            };
+            let Some(mut admission) = MemoryAccountAdmission::new((*work_slot).account) else {
+                return ptr::null();
+            };
+            let want_rows = PassRows::new(want as usize).expect("non-zero forward chunk");
+            let Ok(mut pass_guard) =
+                em.prepare_moe_pass(&mut admission, want_rows, args.prompt || args.n > 1)
+            else {
+                return ptr::null();
+            };
+            let k = pass_guard.rows().get() as c_int;
             if (k > 1 || args.prompt) && opt.dump_fd < 0 {
                 let every = all_logits;
                 if !every.is_null() {
@@ -5266,20 +5301,27 @@ unsafe fn forward(c: *mut GpuCommandBuffer, args: ForwardArgs) -> *const f32 {
                     k,
                     args.pos + done,
                     args.wait,
+                    Some(&mut pass_guard),
                 );
                 all_logits = every;
+                drop(pass_guard);
                 if !completed {
                     prefix_capture.at = -1;
                     prefill_prune_active = 0;
                     return ptr::null();
                 }
             } else {
-                for i in done..(done + k) {
-                    step(c, args.tokens.add(i as usize), 1, args.pos + i);
-                    forward_info.chunks += 1;
-                    forward_info.decoder_tokens += 1;
-                    forward_info.decoder_row_layers += LAYERS - DECODER_FIRST_LAYER;
-                }
+                step(
+                    c,
+                    args.tokens.add(done as usize),
+                    1,
+                    args.pos + done,
+                    Some(&mut pass_guard),
+                );
+                drop(pass_guard);
+                forward_info.chunks += 1;
+                forward_info.decoder_tokens += 1;
+                forward_info.decoder_row_layers += LAYERS - DECODER_FIRST_LAYER;
             }
             done += k;
         }
@@ -5436,6 +5478,16 @@ pub unsafe extern "C" fn deepseek_decode_rows(
         if !(1..=BATCH_ROWS).contains(&m) {
             die_msg(&format!("{m} rows of sequences at once: 1 to {BATCH_ROWS}"));
         }
+        let Some(em) = live_engine_model_mut() else {
+            return ptr::null();
+        };
+        let Some(mut admission) = MemoryAccountAdmission::new((*work_slot).account) else {
+            return ptr::null();
+        };
+        let req_rows = PassRows::new(m as usize).expect("non-zero decode batch");
+        let Ok(mut pass_guard) = em.prepare_moe_pass(&mut admission, req_rows, false) else {
+            return ptr::null();
+        };
         let states_dst = (&raw mut row_state).cast::<*mut State>();
         let pos_dst = (&raw mut row_pos).cast::<c_int>();
         for r in 0..m as usize {
@@ -5450,7 +5502,8 @@ pub unsafe extern "C" fn deepseek_decode_rows(
             *pos_dst.add(r) = pr;
         }
         nrows = m;
-        step(&raw mut cmd, tokens, m, *pos);
+        step(&raw mut cmd, tokens, m, *pos, Some(&mut pass_guard));
+        drop(pass_guard);
         nrows = 0;
         history = (*active).history.as_mut_ptr();
         logits.ptr.cast::<f32>()
@@ -5882,13 +5935,24 @@ pub unsafe extern "C" fn deepseek_verify(tokens: *const c_int, m: c_int, pos: c_
         if m < 1 || m > replay_margin() + 1 || m > FEW {
             die_msg("invalid target verification row count");
         }
+        let Some(em) = live_engine_model_mut() else {
+            return ptr::null();
+        };
+        let Some(mut admission) = MemoryAccountAdmission::new((*work_slot).account) else {
+            return ptr::null();
+        };
+        let req_rows = PassRows::new(m as usize).expect("non-zero verify batch");
+        let Ok(mut pass_guard) = em.prepare_moe_pass(&mut admission, req_rows, false) else {
+            return ptr::null();
+        };
         ptr::copy_nonoverlapping(
             history,
             (&raw mut verify_history).cast::<i32>(),
             HISTORY_LEN,
         );
         verifying = 1;
-        step(&raw mut cmd, tokens, m, pos);
+        step(&raw mut cmd, tokens, m, pos, Some(&mut pass_guard));
+        drop(pass_guard);
         verifying = 0;
         logits.ptr.cast::<f32>()
     }

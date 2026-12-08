@@ -615,6 +615,14 @@ impl<B: ExpertStoreBackend> ExpertStoreCell<B> {
         }
     }
 
+    /// Creates a cell already in the running state for isolated unit tests.
+    #[cfg(test)]
+    pub(crate) fn new_running_for_test(inner: B) -> Self {
+        Self {
+            state: Some(ExpertStoreSlot::Running(RunningExpertStore { inner })),
+        }
+    }
+
     /// Starts the store on first call and preserves the running store on all
     /// subsequent reloads.
     pub fn ensure_started(
@@ -707,6 +715,16 @@ pub struct MoePassGuard<'a, B: ExpertStoreBackend> {
 }
 
 impl<'a, B: ExpertStoreBackend> MoePassGuard<'a, B> {
+    /// Creates a [`MoePassGuard`] directly for isolated unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(pass: AdmittedPass<'a>, store: &'a mut ExpertStoreCell<B>) -> Self {
+        Self {
+            pass,
+            store,
+            aged: false,
+        }
+    }
+
     /// Returns the admitted row count for this pass.
     pub fn rows(&self) -> PassRows {
         self.pass.rows()
