@@ -694,13 +694,16 @@ impl<B: ExpertStoreBackend> ExpertStoreCell<B> {
 /// RAII proof token for an admitted MoE forward pass.
 ///
 /// Wraps the admitted [`AdmittedPass`] row count and runs
-/// [`RunningExpertStore::age_and_resize`] on drop so no MoE forward path can
-/// skip end-of-pass score aging and pressure resizing.
+/// [`RunningExpertStore::age_and_resize`] on drop (unless already triggered via
+/// [`Self::age_and_resize_now`]) so no MoE forward path can skip score aging
+/// and pressure resizing while still permitting overlapped aging mid-pass.
 pub struct MoePassGuard<'a, B: ExpertStoreBackend> {
     /// Admitted pass row count, prompt flag, and workspace estimate.
     pass: AdmittedPass<'a>,
-    /// Expert-store cell aged and resized when this guard drops.
+    /// Expert-store cell aged and resized once per pass.
     store: &'a mut ExpertStoreCell<B>,
+    /// True once `age_and_resize` has already run for this pass.
+    aged: bool,
 }
 
 impl<'a, B: ExpertStoreBackend> MoePassGuard<'a, B> {
@@ -734,13 +737,22 @@ impl<'a, B: ExpertStoreBackend> MoePassGuard<'a, B> {
     pub fn as_admitted_mut(&mut self) -> &mut AdmittedPass<'a> {
         &mut self.pass
     }
+
+    /// Runs [`RunningExpertStore::age_and_resize`] immediately (for example
+    /// overlapped behind layer 0 GPU work) and prevents duplicate aging on drop.
+    pub fn age_and_resize_now(&mut self) {
+        if !self.aged {
+            self.aged = true;
+            if let Some(running) = self.store.running_mut() {
+                running.age_and_resize();
+            }
+        }
+    }
 }
 
 impl<B: ExpertStoreBackend> Drop for MoePassGuard<'_, B> {
     fn drop(&mut self) {
-        if let Some(running) = self.store.running_mut() {
-            running.age_and_resize();
-        }
+        self.age_and_resize_now();
     }
 }
 
@@ -829,6 +841,11 @@ pub trait AccountAdmission {
     fn wait_for_minimum(&mut self, bytes: ModelBytes) -> bool;
     /// Returns whether process shutdown has been requested.
     fn shutdown_requested(&self) -> bool;
+    /// Returns the account's current minimum reservation when observable so
+    /// steady-state decode passes can skip redundant admission calls.
+    fn current_minimum(&self) -> Option<ModelBytes> {
+        None
+    }
 }
 
 /// Host/state allocation capability that forbids raw uncounted allocations.
@@ -924,6 +941,20 @@ pub trait ModelFamily: Sized {
         let _ = (was_loaded, weights);
         Ok(())
     }
+
+    /// Optional fallback invoked by [`EngineModel::load_dense`] when full
+    /// residence does not fit in memory (for example staged multi-group loading).
+    fn on_load_oom(
+        &mut self,
+        admission: &mut dyn AccountAdmission,
+        needed: ModelBytes,
+    ) -> Result<LoadSummary, LoadError> {
+        let _ = admission;
+        Err(LoadError::OutOfMemory { needed })
+    }
+
+    /// Optional hook run during periodic idle maintenance before any expert-store resize.
+    fn on_idle_work(&mut self) {}
 
     /// Returns current memory counters for status reporting.
     fn memory_summary(&self) -> ModelMemorySummary;
@@ -1128,6 +1159,8 @@ pub struct EngineModel<M: ModelFamily> {
     model: M,
     /// Last computed full-prefill required byte count.
     required_bytes: ModelBytes,
+    /// Last non-prompt pass row count admitted into the expert store.
+    last_pass_rows: Option<PassRows>,
 }
 
 impl<M: ModelFamily> EngineModel<M> {
@@ -1136,6 +1169,7 @@ impl<M: ModelFamily> EngineModel<M> {
         Ok(Self {
             model: M::open(dir, options)?,
             required_bytes: ModelBytes::ZERO,
+            last_pass_rows: None,
         })
     }
 
@@ -1144,6 +1178,7 @@ impl<M: ModelFamily> EngineModel<M> {
         Self {
             model,
             required_bytes: ModelBytes::ZERO,
+            last_pass_rows: None,
         }
     }
 
@@ -1181,11 +1216,13 @@ impl<M: ModelFamily> EngineModel<M> {
     ///
     /// Order: pin backbone -> shrink oversized workspace -> `wait_for_minimum`
     /// -> load backbone with `(&PinGuard, &MinimumGuard)` -> `on_loaded` ->
-    /// check shutdown. `PinGuard` automatically unpins on any failure or exit.
+    /// check shutdown. On out-of-memory, unpins, clears the minimum reservation,
+    /// and invokes [`ModelFamily::on_load_oom`].
     pub fn load_dense(
         &mut self,
         admission: &mut impl AccountAdmission,
     ) -> Result<LoadSummary, LoadError> {
+        self.last_pass_rows = None;
         let min_rows = self.model.minimum_pass_rows();
         self.model.workspace_mut().shrink_to(min_rows);
 
@@ -1195,7 +1232,25 @@ impl<M: ModelFamily> EngineModel<M> {
             .saturating_add(fixed)
             .saturating_add(self.model.estimate_workspace(min_rows));
         let was_loaded = self.model.backbone().resident_bytes().get() > 0;
-        self.load_dense_pinned(admission, minimum, was_loaded)
+        match self.load_dense_pinned(admission, minimum, was_loaded) {
+            Ok(summary) => Ok(summary),
+            Err(LoadError::OutOfMemory { needed }) => {
+                let _ = admission.set_minimum(ModelBytes::ZERO, AdmissionMode::Required);
+                if admission.shutdown_requested() {
+                    return Err(LoadError::Shutdown);
+                }
+                let summary = self.model.on_load_oom(admission, needed)?;
+                self.required_bytes = summary.prefill_required;
+                Ok(summary)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Runs periodic idle maintenance for a dense (non-MoE) model family.
+    pub fn run_dense_idle_work(&mut self) -> usize {
+        self.model.on_idle_work();
+        0
     }
 
     /// Helper keeping the backbone pinned across `wait_for_minimum`, `load_buffers`,
@@ -1212,6 +1267,7 @@ impl<M: ModelFamily> EngineModel<M> {
                 self.0.backbone().inner().set_pinned(false);
             }
         }
+        self.last_pass_rows = None;
         self.model.backbone().inner().set_pinned(true);
         let guard = UnpinOnDrop(&mut self.model);
 
@@ -1325,6 +1381,7 @@ impl<M: MoeModel> EngineModel<M> {
             }
         }
 
+        self.last_pass_rows = None;
         self.model.backbone().inner().set_pinned(true);
         if let Some(slot) = self.model.expert_store().state.as_ref() {
             match slot {
@@ -1427,6 +1484,23 @@ impl<M: MoeModel> EngineModel<M> {
         } else {
             requested
         };
+        if !is_prompt && self.last_pass_rows == Some(candidate) {
+            let work_est = self.model.estimate_workspace(candidate);
+            let required = self
+                .model
+                .backbone()
+                .required_bytes()
+                .saturating_add(self.model.workspace().fixed_bytes())
+                .saturating_add(work_est)
+                .saturating_add(self.model.expert_store().minimum_bytes(layers));
+            if admission.current_minimum() == Some(required) {
+                return Ok(MoePassGuard {
+                    pass: AdmittedPass::new(candidate, false, work_est),
+                    store: self.model.expert_store_mut(),
+                    aged: false,
+                });
+            }
+        }
         loop {
             self.model.expert_store_mut().set_pass_rows(candidate);
             let work_est = self.model.estimate_workspace(candidate);
@@ -1443,12 +1517,15 @@ impl<M: MoeModel> EngineModel<M> {
                 AdmissionMode::Required
             };
             if admission.set_minimum(required, mode) {
+                self.last_pass_rows = if is_prompt { None } else { Some(candidate) };
                 return Ok(MoePassGuard {
                     pass: AdmittedPass::new(candidate, is_prompt, work_est),
                     store: self.model.expert_store_mut(),
+                    aged: false,
                 });
             }
             if !is_prompt || candidate == PassRows::ONE {
+                self.last_pass_rows = None;
                 return Err(PassError::OutOfMemory { needed: required });
             }
             candidate = candidate.halved();
@@ -1456,8 +1533,9 @@ impl<M: MoeModel> EngineModel<M> {
         }
     }
 
-    /// Runs idle cache resizing when the expert store has been started.
+    /// Runs periodic idle maintenance and resizes the expert store once started.
     pub fn run_idle_work(&mut self) -> usize {
+        self.model.on_idle_work();
         self.model
             .expert_store_mut()
             .running_mut()
@@ -1941,6 +2019,186 @@ mod tests {
             !trace.borrow().events.iter().any(|e| e == "preload"),
             "OnDemandStreaming must never invoke preload_if_fits"
         );
+    }
+
+    #[test]
+    fn moe_pass_guard_overlapped_aging_runs_once_and_skips_redundant_decode_minimum() {
+        struct TrackedAdmission {
+            limit: u64,
+            current: u64,
+            set_calls: usize,
+        }
+        impl AccountAdmission for TrackedAdmission {
+            fn set_minimum(&mut self, bytes: ModelBytes, _mode: AdmissionMode) -> bool {
+                self.set_calls += 1;
+                if bytes.get() <= self.limit {
+                    self.current = bytes.get();
+                    true
+                } else {
+                    false
+                }
+            }
+            fn wait_for_minimum(&mut self, bytes: ModelBytes) -> bool {
+                self.set_minimum(bytes, AdmissionMode::Required)
+            }
+            fn shutdown_requested(&self) -> bool {
+                false
+            }
+            fn current_minimum(&self) -> Option<ModelBytes> {
+                Some(ModelBytes::new(self.current))
+            }
+        }
+
+        let (mut engine, _, trace) = make_mock_moe(100_000);
+        let mut adm = TrackedAdmission {
+            limit: 100_000,
+            current: 0,
+            set_calls: 0,
+        };
+        engine.load_moe(&mut adm, StoreBudget::Auto).unwrap();
+        adm.set_calls = 0;
+
+        {
+            let mut guard = engine
+                .prepare_moe_pass(&mut adm, PassRows::ONE, false)
+                .unwrap();
+            guard.age_and_resize_now();
+            guard.age_and_resize_now();
+        }
+        assert_eq!(adm.set_calls, 1);
+        assert_eq!(
+            trace
+                .borrow()
+                .events
+                .iter()
+                .filter(|e| e.as_str() == "age_and_resize")
+                .count(),
+            1,
+            "age_and_resize_now + drop must age exactly once"
+        );
+
+        {
+            let _guard = engine
+                .prepare_moe_pass(&mut adm, PassRows::ONE, false)
+                .unwrap();
+        }
+        assert_eq!(adm.set_calls, 1);
+        assert_eq!(
+            trace
+                .borrow()
+                .events
+                .iter()
+                .filter(|e| e.as_str() == "age_and_resize")
+                .count(),
+            2
+        );
+
+        adm.current = 0;
+        {
+            let _guard = engine
+                .prepare_moe_pass(&mut adm, PassRows::ONE, false)
+                .unwrap();
+        }
+        assert_eq!(adm.set_calls, 2);
+    }
+
+    #[test]
+    fn load_dense_invokes_on_load_oom_fallback_and_idle_hook() {
+        struct FallbackDense {
+            weights: WeightGroupHandle<MockWeights>,
+            workspace: MockWorkspace,
+            trace: Rc<RefCell<Trace>>,
+            fallback_used: bool,
+            idle_calls: usize,
+        }
+        impl ModelFamily for FallbackDense {
+            type Options = ();
+            type Weights = MockWeights;
+            type Workspace = MockWorkspace;
+            const FAMILY: &'static str = "fallback-dense";
+            const MODEL_TYPES: &'static [&'static str] = &["fallback_dense"];
+            const MAX_DRAFTS: MaxDrafts = MaxDrafts::NONE;
+            fn open(_dir: &Path, _options: &()) -> Result<Self, LoadError> {
+                unreachable!()
+            }
+            fn backbone(&self) -> &WeightGroupHandle<MockWeights> {
+                &self.weights
+            }
+            fn backbone_mut(&mut self) -> &mut WeightGroupHandle<MockWeights> {
+                &mut self.weights
+            }
+            fn workspace(&self) -> &MockWorkspace {
+                &self.workspace
+            }
+            fn workspace_mut(&mut self) -> &mut MockWorkspace {
+                &mut self.workspace
+            }
+            fn estimate_workspace(&self, rows: PassRows) -> ModelBytes {
+                ModelBytes::new((rows.get() * 100) as u64)
+            }
+            fn minimum_pass_rows(&self) -> PassRows {
+                PassRows::ONE
+            }
+            fn prefill_chunk_rows(&self) -> PassRows {
+                PassRows::exact::<4>()
+            }
+            fn on_load_oom(
+                &mut self,
+                admission: &mut dyn AccountAdmission,
+                _needed: ModelBytes,
+            ) -> Result<LoadSummary, LoadError> {
+                let staged = ModelBytes::new(500);
+                assert!(admission.wait_for_minimum(staged));
+                self.fallback_used = true;
+                self.trace
+                    .borrow_mut()
+                    .events
+                    .push("staged_fallback".into());
+                Ok(LoadSummary {
+                    minimum_reserved: staged,
+                    prefill_required: staged,
+                    was_loaded: false,
+                    residency: None,
+                })
+            }
+            fn on_idle_work(&mut self) {
+                self.idle_calls += 1;
+            }
+            fn memory_summary(&self) -> ModelMemorySummary {
+                ModelMemorySummary::default()
+            }
+        }
+
+        let trace = Rc::new(RefCell::new(Trace {
+            limit: 600,
+            ..Trace::default()
+        }));
+        let model = FallbackDense {
+            weights: WeightGroupHandle::new(MockWeights {
+                trace: trace.clone(),
+                required: 2000,
+                resident: 0,
+            }),
+            workspace: MockWorkspace {
+                cap: 4,
+                fixed: 100,
+                trace: trace.clone(),
+            },
+            trace: trace.clone(),
+            fallback_used: false,
+            idle_calls: 0,
+        };
+        let mut engine = EngineModel::from_model(model);
+        let mut adm = MockAdmission(trace.clone());
+        let summary = engine
+            .load_dense(&mut adm)
+            .expect("staged fallback succeeds");
+        assert!(engine.model().fallback_used);
+        assert_eq!(summary.minimum_reserved.get(), 500);
+        assert_eq!(engine.required_bytes().get(), 500);
+        assert!(!trace.borrow().pinned);
+        assert_eq!(engine.run_dense_idle_work(), 0);
+        assert_eq!(engine.model().idle_calls, 1);
     }
 
     #[test]

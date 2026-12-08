@@ -470,6 +470,11 @@ impl AccountAdmission for MemoryAccountAdmission {
     fn shutdown_requested(&self) -> bool {
         is_shutdown_requested()
     }
+
+    fn current_minimum(&self) -> Option<ModelBytes> {
+        // SAFETY: `self.account` points to a live `MemoryAccount`.
+        Some(ModelBytes::new(unsafe { (*self.account.as_ptr()).minimum }))
+    }
 }
 
 /// Owned, sector-aligned host buffer whose bytes are admitted, guard-released,
@@ -4094,9 +4099,11 @@ mod tests {
             let mut adm = MemoryAccountAdmission::new(&raw mut *acc).expect("non-null account");
             assert!(adm.set_minimum(ModelBytes::new(16 * MIB), AdmissionMode::Workspace));
             assert_eq!(acc.minimum, 16 * MIB);
+            assert_eq!(adm.current_minimum(), Some(ModelBytes::new(16 * MIB)));
             assert!(!adm.set_minimum(ModelBytes::new(128 * MIB), AdmissionMode::Workspace));
             assert!(adm.wait_for_minimum(ModelBytes::new(32 * MIB)));
             assert_eq!(acc.minimum, 32 * MIB);
+            assert_eq!(adm.current_minimum(), Some(ModelBytes::new(32 * MIB)));
 
             memory_free(mem);
         }

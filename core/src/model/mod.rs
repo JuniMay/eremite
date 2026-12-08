@@ -1,19 +1,43 @@
 //! Model family registry, checkpoint type lookup, and shared ABI structures.
+//!
+//! External callers cannot forge an [`EngineLoadEntry`] or [`EngineIdleEntry`]
+//! directly without going through [`engine_load_dense`], [`engine_load_moe`],
+//! [`engine_idle_dense`], or [`engine_idle_moe`]:
+//!
+//! ```compile_fail
+//! use eremite_core::model::{EngineLoadEntry, EngineLoadKind};
+//!
+//! let _entry = EngineLoadEntry {
+//!     kind: EngineLoadKind::Dense,
+//!     run: unimplemented!(),
+//! };
+//! ```
+//!
+//! ```compile_fail
+//! use eremite_core::model::{EngineIdleEntry, EngineLoadKind};
+//!
+//! let _entry = EngineIdleEntry {
+//!     kind: EngineLoadKind::Dense,
+//!     run: unimplemented!(),
+//! };
+//! ```
 
 use core::ffi::{CStr, c_char, c_int};
 use core::ptr;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use crate::base::{die_msg, xmalloc};
 use crate::bytes::RoutedGeometry;
 use crate::engine::weights::weight_group_set_stop_on_quit;
 use crate::gpu::Gpu;
 use crate::memory::{
-    Memory, MemoryAccount, MemoryAdmission, MemoryKind, MemorySlot, memory_account_init,
-    memory_pin, memory_set_minimum, memory_slot_init,
+    Memory, MemoryAccount, MemoryAccountAdmission, MemoryAdmission, MemoryKind, MemorySlot,
+    memory_account_init, memory_pin, memory_set_minimum, memory_slot_init,
 };
-use crate::traits::{ModelFamily, MoeModel};
+use crate::traits::{EngineModel, LoadError, ModelFamily, MoeModel, StoreBudget};
 
 /// Canonical `#[repr(C)]` model options, counters, media requests, and `ModelOps`.
 pub mod abi;
@@ -31,6 +55,226 @@ pub mod nemotron;
 pub mod qwen4;
 
 pub use abi::{Model, ModelOps, Options};
+
+/// Raw C-ABI function signature executed when loading a registered family.
+pub(crate) type RawLoadFn =
+    unsafe extern "C" fn(*mut Gpu, *mut MemorySlot, *const c_char, *const Options) -> c_int;
+
+/// Raw C-ABI function signature executed during periodic idle maintenance.
+pub(crate) type RawIdleFn = unsafe extern "C" fn() -> c_int;
+
+/// Lifecycle path bound into a sealed [`EngineLoadEntry`] or [`EngineIdleEntry`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EngineLoadKind {
+    /// Dense or multi-stage family dispatched through [`EngineModel::load_dense`].
+    Dense,
+    /// Mixture-of-experts family dispatched through [`EngineModel::load_moe`].
+    Moe,
+}
+
+/// Sealed loader entry point constructible only via [`engine_load_dense`] or [`engine_load_moe`].
+#[derive(Clone, Copy)]
+pub struct EngineLoadEntry {
+    /// Whether this entry dispatches through `load_dense` or `load_moe`.
+    kind: EngineLoadKind,
+    /// Monomorphized `EngineModel` trampoline function pointer.
+    run: RawLoadFn,
+}
+
+impl EngineLoadEntry {
+    /// Returns whether this loader dispatches through `load_dense` or `load_moe`.
+    pub const fn kind(&self) -> EngineLoadKind {
+        self.kind
+    }
+
+    /// Invokes the underlying `EngineModel` loader trampoline.
+    ///
+    /// # Safety
+    /// Caller supplies live `gpu`, `work`, `dir`, and `options` on the engine thread.
+    pub unsafe fn call(
+        &self,
+        gpu: *mut Gpu,
+        work: *mut MemorySlot,
+        dir: *const c_char,
+        options: *const Options,
+    ) -> c_int {
+        // SAFETY: `self.run` was created by `engine_load_dense` or `engine_load_moe`.
+        unsafe { (self.run)(gpu, work, dir, options) }
+    }
+
+    /// Returns the monomorphized trampoline pointer for families migrating to `EngineModel`.
+    pub(in crate::model) const fn raw_fn(&self) -> RawLoadFn {
+        self.run
+    }
+}
+
+/// Sealed idle-work entry point constructible only via [`engine_idle_dense`] or [`engine_idle_moe`].
+#[derive(Clone, Copy)]
+pub struct EngineIdleEntry {
+    /// Whether this entry dispatches through dense or MoE idle maintenance.
+    kind: EngineLoadKind,
+    /// Monomorphized `EngineModel` idle trampoline function pointer.
+    run: RawIdleFn,
+}
+
+impl EngineIdleEntry {
+    /// Returns whether this idle handler targets a dense or MoE family.
+    pub const fn kind(&self) -> EngineLoadKind {
+        self.kind
+    }
+
+    /// Invokes the underlying `EngineModel` idle maintenance trampoline.
+    ///
+    /// # Safety
+    /// Caller invokes exclusively on the engine thread.
+    pub unsafe fn call(&self) -> c_int {
+        // SAFETY: `self.run` was created by `engine_idle_dense` or `engine_idle_moe`.
+        unsafe { (self.run)() }
+    }
+
+    /// Returns the monomorphized idle trampoline pointer for families migrating to `EngineModel`.
+    pub(in crate::model) const fn raw_fn(&self) -> RawIdleFn {
+        self.run
+    }
+}
+
+/// Singleton engine-thread host binding a [`ModelFamily`] to its live [`EngineModel`] slot.
+pub trait LiveEngineFamily: ModelFamily + 'static {
+    /// Builds family open options from the runtime GPU, workspace slot, and options struct.
+    fn open_options(gpu: *mut Gpu, work: *mut MemorySlot, options: &Options) -> Self::Options;
+
+    /// Returns the engine-thread singleton slot storing this family's live [`EngineModel`].
+    ///
+    /// # Safety
+    /// Accessed exclusively on the single engine thread.
+    unsafe fn live_model_slot() -> *mut Option<EngineModel<Self>>;
+}
+
+/// Opens `M`'s live [`EngineModel`] singleton on first load and returns mutable access.
+unsafe fn ensure_live_engine_model<M: LiveEngineFamily>(
+    gpu: *mut Gpu,
+    work: *mut MemorySlot,
+    dir: *const c_char,
+    options: *const Options,
+) -> Option<&'static mut EngineModel<M>> {
+    // SAFETY: Runs exclusively on the engine thread with valid pointers.
+    unsafe {
+        let slot = &mut *M::live_model_slot();
+        if slot.is_none() {
+            let path = Path::new(OsStr::from_bytes(CStr::from_ptr(dir).to_bytes()));
+            let open_opts = M::open_options(gpu, work, &*options);
+            match EngineModel::<M>::open(path, &open_opts) {
+                Ok(em) => *slot = Some(em),
+                Err(LoadError::Checkpoint(msg)) => die_msg(&msg),
+                Err(_) => return None,
+            }
+        }
+        slot.as_mut()
+    }
+}
+
+/// Monomorphized `EngineModel::load_dense` trampoline for one [`LiveEngineFamily`].
+unsafe extern "C" fn run_engine_load_dense<M: LiveEngineFamily>(
+    gpu: *mut Gpu,
+    work: *mut MemorySlot,
+    dir: *const c_char,
+    options: *const Options,
+) -> c_int {
+    if gpu.is_null() || work.is_null() || dir.is_null() || options.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller supplies live `gpu`, `work`, `dir`, and `options` on the engine thread.
+    unsafe {
+        let Some(em) = ensure_live_engine_model::<M>(gpu, work, dir, options) else {
+            return 0;
+        };
+        let Some(mut admission) = MemoryAccountAdmission::new((*work).account) else {
+            return 0;
+        };
+        match em.load_dense(&mut admission) {
+            Ok(_) => 1,
+            Err(LoadError::Checkpoint(msg)) => die_msg(&msg),
+            Err(_) => 0,
+        }
+    }
+}
+
+/// Monomorphized `EngineModel::load_moe` trampoline for one MoE [`LiveEngineFamily`].
+unsafe extern "C" fn run_engine_load_moe<M: LiveEngineFamily + MoeModel>(
+    gpu: *mut Gpu,
+    work: *mut MemorySlot,
+    dir: *const c_char,
+    options: *const Options,
+) -> c_int {
+    if gpu.is_null() || work.is_null() || dir.is_null() || options.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller supplies live `gpu`, `work`, `dir`, and `options` on the engine thread.
+    unsafe {
+        let Some(em) = ensure_live_engine_model::<M>(gpu, work, dir, options) else {
+            return 0;
+        };
+        let Some(mut admission) = MemoryAccountAdmission::new((*work).account) else {
+            return 0;
+        };
+        match em.load_moe(&mut admission, StoreBudget::Auto) {
+            Ok(_) => 1,
+            Err(LoadError::Checkpoint(msg)) => die_msg(&msg),
+            Err(_) => 0,
+        }
+    }
+}
+
+/// Monomorphized `EngineModel::run_dense_idle_work` trampoline for a dense [`LiveEngineFamily`].
+unsafe extern "C" fn run_engine_idle_dense<M: LiveEngineFamily>() -> c_int {
+    // SAFETY: Accessed exclusively on the engine thread.
+    unsafe {
+        let slot = &mut *M::live_model_slot();
+        slot.as_mut()
+            .map_or(0, |em| em.run_dense_idle_work() as c_int)
+    }
+}
+
+/// Monomorphized `EngineModel::run_idle_work` trampoline for an MoE [`LiveEngineFamily`].
+unsafe extern "C" fn run_engine_idle_moe<M: LiveEngineFamily + MoeModel>() -> c_int {
+    // SAFETY: Accessed exclusively on the engine thread.
+    unsafe {
+        let slot = &mut *M::live_model_slot();
+        slot.as_mut().map_or(0, |em| em.run_idle_work() as c_int)
+    }
+}
+
+/// Constructs a sealed [`EngineLoadEntry`] executing [`EngineModel::load_dense`] for `M`.
+pub const fn engine_load_dense<M: LiveEngineFamily>() -> EngineLoadEntry {
+    EngineLoadEntry {
+        kind: EngineLoadKind::Dense,
+        run: run_engine_load_dense::<M>,
+    }
+}
+
+/// Constructs a sealed [`EngineLoadEntry`] executing [`EngineModel::load_moe`] for `M`.
+pub const fn engine_load_moe<M: LiveEngineFamily + MoeModel>() -> EngineLoadEntry {
+    EngineLoadEntry {
+        kind: EngineLoadKind::Moe,
+        run: run_engine_load_moe::<M>,
+    }
+}
+
+/// Constructs a sealed [`EngineIdleEntry`] executing [`EngineModel::run_dense_idle_work`] for `M`.
+pub const fn engine_idle_dense<M: LiveEngineFamily>() -> EngineIdleEntry {
+    EngineIdleEntry {
+        kind: EngineLoadKind::Dense,
+        run: run_engine_idle_dense::<M>,
+    }
+}
+
+/// Constructs a sealed [`EngineIdleEntry`] executing [`EngineModel::run_idle_work`] for `M`.
+pub const fn engine_idle_moe<M: LiveEngineFamily + MoeModel>() -> EngineIdleEntry {
+    EngineIdleEntry {
+        kind: EngineLoadKind::Moe,
+        run: run_engine_idle_moe::<M>,
+    }
+}
 
 /// Number of compiled-in model families in [`REGISTERED_FAMILIES`].
 const REGISTERED_FAMILY_COUNT: usize = 7;
@@ -503,5 +747,15 @@ mod tests {
                 assert_eq!(c.experts_per_row, 0);
             }
         }
+    }
+
+    #[test]
+    fn sealed_engine_load_and_idle_entries_match_family_kind() {
+        let q4_load = engine_load_moe::<qwen4::Qwen4Model>();
+        let q4_idle = engine_idle_moe::<qwen4::Qwen4Model>();
+        assert_eq!(q4_load.kind(), EngineLoadKind::Moe);
+        assert_eq!(q4_idle.kind(), EngineLoadKind::Moe);
+        // SAFETY: Safe no-op on unopened singleton.
+        assert_eq!(unsafe { q4_idle.call() }, 0);
     }
 }
