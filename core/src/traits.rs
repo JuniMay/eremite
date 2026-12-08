@@ -1478,13 +1478,28 @@ impl<M: MoeModel> EngineModel<M> {
         requested: PassRows,
         is_prompt: bool,
     ) -> Result<MoePassGuard<'_, M::Store>, PassError> {
+        self.prepare_moe_pass_with_extra(admission, requested, is_prompt, ModelBytes::ZERO)
+    }
+
+    /// Admits a forward pass for an MoE model with additional pass-specific
+    /// workspace bytes (such as speculative-verify rollback buffers).
+    pub fn prepare_moe_pass_with_extra(
+        &mut self,
+        admission: &mut impl AccountAdmission,
+        requested: PassRows,
+        is_prompt: bool,
+        extra_workspace: ModelBytes,
+    ) -> Result<MoePassGuard<'_, M::Store>, PassError> {
         let layers = self.model.total_expert_layers();
         let mut candidate = if is_prompt {
             requested.min(self.model.prefill_chunk_rows())
         } else {
             requested
         };
-        if !is_prompt && self.last_pass_rows == Some(candidate) {
+        if !is_prompt
+            && extra_workspace == ModelBytes::ZERO
+            && self.last_pass_rows == Some(candidate)
+        {
             let work_est = self.model.estimate_workspace(candidate);
             let required = self
                 .model
@@ -1503,7 +1518,10 @@ impl<M: MoeModel> EngineModel<M> {
         }
         loop {
             self.model.expert_store_mut().set_pass_rows(candidate);
-            let work_est = self.model.estimate_workspace(candidate);
+            let work_est = self
+                .model
+                .estimate_workspace(candidate)
+                .saturating_add(extra_workspace);
             let required = self
                 .model
                 .backbone()
@@ -1517,7 +1535,11 @@ impl<M: MoeModel> EngineModel<M> {
                 AdmissionMode::Required
             };
             if admission.set_minimum(required, mode) {
-                self.last_pass_rows = if is_prompt { None } else { Some(candidate) };
+                self.last_pass_rows = if is_prompt || extra_workspace.get() > 0 {
+                    None
+                } else {
+                    Some(candidate)
+                };
                 return Ok(MoePassGuard {
                     pass: AdmittedPass::new(candidate, is_prompt, work_est),
                     store: self.model.expert_store_mut(),
@@ -1530,6 +1552,44 @@ impl<M: MoeModel> EngineModel<M> {
             }
             candidate = candidate.halved();
             self.model.workspace_mut().shrink_to(candidate);
+        }
+    }
+
+    /// Reserves minimum account memory for an auxiliary pass on an MoE model
+    /// (such as a resident draft head) without aging the routed expert store.
+    pub fn reserve_moe_minimum(
+        &mut self,
+        admission: &mut impl AccountAdmission,
+        rows: PassRows,
+    ) -> Result<MinimumGuard<'_>, PassError> {
+        let layers = self.model.total_expert_layers();
+        let work_est = self.model.estimate_workspace(rows);
+        if self.last_pass_rows == Some(rows) {
+            let required = self
+                .model
+                .backbone()
+                .required_bytes()
+                .saturating_add(self.model.workspace().fixed_bytes())
+                .saturating_add(work_est)
+                .saturating_add(self.model.expert_store().minimum_bytes(layers));
+            if admission.current_minimum() == Some(required) {
+                return Ok(MinimumGuard::new(required));
+            }
+        }
+        self.model.expert_store_mut().set_pass_rows(rows);
+        let required = self
+            .model
+            .backbone()
+            .required_bytes()
+            .saturating_add(self.model.workspace().fixed_bytes())
+            .saturating_add(work_est)
+            .saturating_add(self.model.expert_store().minimum_bytes(layers));
+        if admission.set_minimum(required, AdmissionMode::Required) {
+            self.last_pass_rows = Some(rows);
+            Ok(MinimumGuard::new(required))
+        } else {
+            self.last_pass_rows = None;
+            Err(PassError::OutOfMemory { needed: required })
         }
     }
 
@@ -2199,6 +2259,78 @@ mod tests {
         assert!(!trace.borrow().pinned);
         assert_eq!(engine.run_dense_idle_work(), 0);
         assert_eq!(engine.model().idle_calls, 1);
+    }
+
+    #[test]
+    fn moe_extra_workspace_and_reserve_minimum_keep_cache_and_aging_exact() {
+        struct TrackedAdmission {
+            limit: u64,
+            current: u64,
+            set_calls: usize,
+        }
+        impl AccountAdmission for TrackedAdmission {
+            fn set_minimum(&mut self, bytes: ModelBytes, _mode: AdmissionMode) -> bool {
+                self.set_calls += 1;
+                if bytes.get() <= self.limit {
+                    self.current = bytes.get();
+                    true
+                } else {
+                    false
+                }
+            }
+            fn wait_for_minimum(&mut self, bytes: ModelBytes) -> bool {
+                self.set_minimum(bytes, AdmissionMode::Required)
+            }
+            fn shutdown_requested(&self) -> bool {
+                false
+            }
+            fn current_minimum(&self) -> Option<ModelBytes> {
+                Some(ModelBytes::new(self.current))
+            }
+        }
+
+        let (mut engine, _, trace) = make_mock_moe(100_000);
+        let mut adm = TrackedAdmission {
+            limit: 100_000,
+            current: 0,
+            set_calls: 0,
+        };
+        engine.load_moe(&mut adm, StoreBudget::Auto).unwrap();
+        trace.borrow_mut().events.clear();
+        adm.set_calls = 0;
+
+        // Prime steady-state decode cache for 1 row.
+        let guard = engine
+            .prepare_moe_pass(&mut adm, PassRows::ONE, false)
+            .unwrap();
+        let baseline = adm.current;
+        drop(guard);
+        assert_eq!(adm.set_calls, 1);
+        assert_eq!(trace.borrow().events, vec!["pass_rows:1", "age_and_resize"]);
+
+        // Auxiliary reserve for 1 row hits the steady-state cache and does not age.
+        trace.borrow_mut().events.clear();
+        let min_guard = engine.reserve_moe_minimum(&mut adm, PassRows::ONE).unwrap();
+        assert_eq!(min_guard.reserved().get(), baseline);
+        assert_eq!(adm.set_calls, 1);
+        assert!(trace.borrow().events.is_empty());
+
+        // Verify pass with extra workspace reserves the added bytes, invalidates the cache, and ages.
+        trace.borrow_mut().events.clear();
+        let verify_guard = engine
+            .prepare_moe_pass_with_extra(&mut adm, PassRows::ONE, false, ModelBytes::new(250))
+            .unwrap();
+        assert_eq!(adm.current, baseline + 250);
+        drop(verify_guard);
+        assert_eq!(adm.set_calls, 2);
+        assert_eq!(trace.borrow().events, vec!["pass_rows:1", "age_and_resize"]);
+
+        // Next auxiliary reserve re-establishes the baseline 1-row minimum without aging.
+        trace.borrow_mut().events.clear();
+        let min_guard = engine.reserve_moe_minimum(&mut adm, PassRows::ONE).unwrap();
+        assert_eq!(min_guard.reserved().get(), baseline);
+        assert_eq!(adm.set_calls, 3);
+        assert_eq!(trace.borrow().events, vec!["pass_rows:1"]);
     }
 
     #[test]

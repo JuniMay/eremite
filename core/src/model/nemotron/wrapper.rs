@@ -29,7 +29,7 @@ use super::params::{
 };
 use super::{
     NEMO_ROUTED_GEOMETRY, PREFILL_CHUNK, active_draft_count, allocate_expert_tables,
-    estimate_work_bytes_pub, init_model_metadata, memory_summary_now, nemo_accept,
+    asr_cache_clear, estimate_work_bytes_pub, init_model_metadata, memory_summary_now, nemo_accept,
     nemo_align_audio, nemo_decode_rows, nemo_is_stop_token, nemo_prefill, nemo_propose_drafts,
     nemo_read_routes, nemo_snapshot_free, nemo_snapshot_logits, nemo_state_free, nemo_state_new,
     nemo_verify, refresh_after_load, restore_handles, shrink_work_to, state_rolling_bytes,
@@ -233,6 +233,13 @@ impl ModelFamily for NemotronModel {
 
     fn prefill_chunk_rows(&self) -> PassRows {
         PassRows::exact::<PREFILL_CHUNK>()
+    }
+
+    fn on_idle_work(&mut self) {
+        if self.backbone().resident_bytes() == ModelBytes::ZERO {
+            // SAFETY: Backbone weights are not resident; safe to drop cached ASR states.
+            unsafe { asr_cache_clear() };
+        }
     }
 
     fn memory_summary(&self) -> ModelMemorySummary {

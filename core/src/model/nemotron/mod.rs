@@ -15,22 +15,20 @@ use std::fs;
 use std::path::Path;
 
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds};
-use crate::bytes::{LayerCount, ModelBytes};
+use crate::bytes::{ModelBytes, PassRows};
 use crate::engine::expert_store::{
     EXPERT_STORE_PARTS, EXPERT_STORE_PASS_VARIABLES, ExpertLayout, ExpertPlace, ExpertStore,
     ExpertStoreCounts, ExpertStoreHandle, FileSpan, PassVariable as EsPassVariable,
-    expert_store_age_and_resize, expert_store_bytes, expert_store_bytes_without_slot,
-    expert_store_cancel_read_aheads, expert_store_count_use, expert_store_counts,
-    expert_store_credit_near_misses, expert_store_get_buffer, expert_store_hold,
-    expert_store_hold_layer, expert_store_layer_is_reachable, expert_store_locate,
-    expert_store_mapped_count, expert_store_minimum_bytes, expert_store_new,
-    expert_store_pass_minimum_bytes, expert_store_read_ahead, expert_store_release,
-    expert_store_release_layer, expert_store_resize_in_prompt, expert_store_resize_when_idle,
-    expert_store_set_backbone, expert_store_set_other_passes, expert_store_set_pass_rows,
-    expert_store_set_prompt_layer, expert_store_set_request_running, expert_store_slot_bytes,
-    expert_store_slot_count, expert_store_slot_limit, expert_store_slot_maximum,
-    expert_store_unprotect_read_aheads, expert_store_wait_for_reads,
-    expert_store_write_pass_variables,
+    expert_store_bytes, expert_store_bytes_without_slot, expert_store_cancel_read_aheads,
+    expert_store_count_use, expert_store_counts, expert_store_credit_near_misses,
+    expert_store_get_buffer, expert_store_hold, expert_store_hold_layer,
+    expert_store_layer_is_reachable, expert_store_locate, expert_store_mapped_count,
+    expert_store_new, expert_store_pass_minimum_bytes, expert_store_read_ahead,
+    expert_store_release, expert_store_release_layer, expert_store_resize_in_prompt,
+    expert_store_set_backbone, expert_store_set_other_passes, expert_store_set_prompt_layer,
+    expert_store_set_request_running, expert_store_slot_bytes, expert_store_slot_count,
+    expert_store_slot_limit, expert_store_slot_maximum, expert_store_unprotect_read_aheads,
+    expert_store_wait_for_reads, expert_store_write_pass_variables,
 };
 use crate::engine::kv_pages::{
     KvPageLayout, KvPageTable, kv_page_backend_gpu, kv_page_layout_init, kv_page_table_bytes,
@@ -49,8 +47,8 @@ use crate::engine::sampling::Sampler;
 use crate::engine::state_growth::StateGrowthPolicy;
 use crate::engine::weights::{
     OwnedWeightGroup, WEIGHT_EXP, WeightGroup, weight_group_add_generated, weight_group_add_tensor,
-    weight_group_add_vector, weight_group_load, weight_group_required_bytes,
-    weight_group_resident_bytes, weight_group_set_resident, weight_group_slot,
+    weight_group_add_vector, weight_group_required_bytes, weight_group_resident_bytes,
+    weight_group_slot,
 };
 use crate::gpu::{
     Buf, Gpu, GpuCommandBuffer, MetalConcurrentBackend, dispatch_in_scope, gpu_alloc, gpu_begin,
@@ -60,16 +58,16 @@ use crate::gpu::{
     gpu_times, gpu_try_alloc_required, gpu_wait_until_finished,
 };
 use crate::memory::{
-    MemoryAdmission, MemoryKind, MemoryRole, MemorySlot, memory_host_alloc,
-    memory_host_alloc_required, memory_host_free, memory_pin, memory_set_minimum, memory_slot_init,
-    memory_wait_for_minimum,
+    MemoryAccountAdmission, MemoryKind, MemoryRole, MemorySlot, memory_host_alloc,
+    memory_host_alloc_required, memory_host_free, memory_slot_init,
 };
 use crate::model::abi::{
     AudioWord, FamilyOptions, MinimaxH3VideoOptions, ModelCounters, ModelOps, ModelSnapshot,
     ModelState, Options, SnapshotPart, StateRegion, VideoVariant,
 };
+use crate::model::{LiveEngineFamily, engine_idle_moe, engine_load_moe};
 use crate::traits::{
-    ConcurrentCommandEncoder, ExpertStoreCell, ModelMemorySummary, StoreBudget, WeightGroupHandle,
+    ConcurrentCommandEncoder, EngineModel, ExpertStoreCell, ModelMemorySummary, WeightGroupHandle,
 };
 use crate::video::{AUDIO_MAX_DECODE_SECONDS, audio_decode_pcm_mono};
 
@@ -908,6 +906,8 @@ static mut TEXT_WEIGHTS_RAW: *mut WeightGroup = ptr::null_mut();
 static mut EXPERT_STORE_CELL: Option<ExpertStoreCell<ExpertStoreHandle>> = None;
 /// Raw routed expert-store pointer mirrored from `EXPERT_STORE_CELL`.
 static mut EXPERT_STORE_RAW: *mut ExpertStore = ptr::null_mut();
+/// Live [`EngineModel`] singleton executing `load_moe`, `prepare_moe_pass`, and `run_idle_work`.
+static mut LIVE_ENGINE_MODEL: Option<EngineModel<NemotronModel>> = None;
 /// Lazily opened audio perception encoder handle.
 static mut AUDIO_ENC: *mut NemoAudioEncoder = ptr::null_mut();
 /// Lazily opened auxiliary CTC word-timestamp aligner handle.
@@ -965,10 +965,6 @@ static mut PREFILL_LAYER_NOW: c_int = 0;
 static mut PREFILL_ROWS_NOW: c_int = 0;
 /// Computed full-chunk prefill memory requirement in bytes.
 static mut REQUIRED_BYTES: u64 = 0;
-/// Cached row count from the most recent non-prompt, non-verify admission.
-static mut PREPARE_PREV_ROWS: usize = 0;
-/// Cached workspace payload bytes from the most recent admission check.
-static mut PREPARE_PREV_PAYLOAD: u64 = 0;
 /// Expert-store counter deltas attributed to decode and verify passes.
 static mut DECODE_STATS: ExpertStoreCounts = EMPTY_COUNTS;
 /// Expert-store counter deltas attributed to prompt prefill passes.
@@ -2210,8 +2206,6 @@ pub(super) unsafe fn refresh_after_load() {
                 PREFILL_CHUNK as c_int,
                 NEMO_MOE_LAYERS as c_int,
             );
-        PREPARE_PREV_ROWS = 0;
-        PREPARE_PREV_PAYLOAD = 0;
     }
 }
 
@@ -2524,58 +2518,11 @@ unsafe fn ensure_verify_work(rows: usize) {
     }
 }
 
-/// Reserves minimum memory for up to `rows` tokens, halving down to 1 on tight prompt prefills.
-unsafe fn prepare_rows(rows: usize, prompt: bool, verify: bool) -> usize {
-    // SAFETY: Holds no Rust references across `memory_set_minimum` or `model_sync`.
-    unsafe {
-        if !prompt
-            && !verify
-            && !WORK_SLOT.is_null()
-            && rows == PREPARE_PREV_ROWS
-            && (*WORK_SLOT).payload == PREPARE_PREV_PAYLOAD
-        {
-            return rows;
-        }
-        if WORK_SLOT.is_null() || TEXT_WEIGHTS_RAW.is_null() || EXPERT_STORE_RAW.is_null() {
-            return rows;
-        }
-        let mut candidate = if prompt && rows > PREFILL_CHUNK {
-            PREFILL_CHUNK
-        } else {
-            rows
-        };
-        loop {
-            let fixed = (*WORK_SLOT).payload.saturating_sub(work_resizable_bytes());
-            expert_store_set_pass_rows(EXPERT_STORE_RAW, candidate as c_int);
-            let required = weight_group_required_bytes(TEXT_WEIGHTS_RAW)
-                + fixed
-                + estimate_work_bytes(candidate)
-                + if verify {
-                    estimate_verify_bytes(candidate)
-                } else {
-                    0
-                }
-                + expert_store_minimum_bytes(EXPERT_STORE_RAW, NEMO_MOE_LAYERS as c_int);
-            let mode = if candidate > 1 && prompt {
-                MemoryAdmission::Workspace
-            } else {
-                MemoryAdmission::Required
-            };
-            if memory_set_minimum((*WORK_SLOT).account, required, mode) != 0 {
-                PREPARE_PREV_ROWS = if prompt || verify { 0 } else { rows };
-                PREPARE_PREV_PAYLOAD = (*WORK_SLOT).payload;
-                return candidate;
-            }
-            if !prompt || candidate == 1 {
-                return 0;
-            }
-            candidate = candidate.div_ceil(2);
-            if WORK.cap_rows > candidate {
-                model_sync();
-                free_work(&raw mut WORK);
-            }
-        }
-    }
+/// Borrows the live [`EngineModel`] singleton mutably on the engine thread.
+unsafe fn live_engine_model_mut() -> Option<&'static mut EngineModel<NemotronModel>> {
+    let slot = &raw mut LIVE_ENGINE_MODEL;
+    // SAFETY: Accessed exclusively on the single engine thread.
+    unsafe { (*slot).as_mut() }
 }
 
 // ---- Expert store holds and address tables ----
@@ -5084,7 +5031,7 @@ unsafe fn asr_cache_free_slot(idx: usize) {
 }
 
 /// Clears every cached BF16 ASR encoder entry.
-unsafe fn asr_cache_clear() {
+pub(super) unsafe fn asr_cache_clear() {
     // SAFETY: Frees all slots inside `ASR_CACHE`.
     unsafe {
         for i in 0..ASR_CACHE_SLOTS {
@@ -5436,60 +5383,31 @@ unsafe extern "C" fn nemo_set_prefill_media(im: *const Media, n: c_int) {
 
 // ---- ModelOps entry points ----
 
-/// Loads the Nemotron checkpoint into GPU memory and starts its routed expert store.
-unsafe extern "C" fn nemo_load(
-    g: *mut Gpu,
-    work_mem: *mut MemorySlot,
-    dir: *const c_char,
-    o: *const Options,
-) -> c_int {
-    // SAFETY: Leaves backbone pin and request-running active on success; clears both on failure.
-    unsafe {
-        init_model_metadata(g, work_mem, dir, o);
+impl LiveEngineFamily for NemotronModel {
+    fn open_options(
+        gpu: *mut Gpu,
+        work: *mut MemorySlot,
+        options: &Options,
+    ) -> wrapper::NemotronOpenOptions {
+        wrapper::NemotronOpenOptions {
+            gpu,
+            work,
+            options: *options,
+        }
+    }
 
-        let wg = TEXT_WEIGHTS_RAW;
-        let store = EXPERT_STORE_RAW;
-        let slot = weight_group_slot(wg);
-        memory_pin(slot, 1);
-        expert_store_set_request_running(store, 1);
-        if WORK.cap_rows > NEMO_MAX_BATCH_ROWS {
-            model_sync();
-            free_work(&raw mut WORK);
+    fn refresh_options(&mut self, options: &Options) {
+        // SAFETY: Runs on the engine thread before reload.
+        unsafe {
+            OPT = *options;
+            if OPT.ctx <= 0 {
+                OPT.ctx = DEFAULT_CTX;
+            }
         }
-        expert_store_set_pass_rows(store, 1);
-        let fixed = (*WORK_SLOT).payload.saturating_sub(work_resizable_bytes());
-        let minimum = weight_group_required_bytes(wg)
-            + fixed
-            + estimate_work_bytes(NEMO_MAX_BATCH_ROWS)
-            + expert_store_minimum_bytes(store, NEMO_MOE_LAYERS as c_int);
-        if memory_wait_for_minimum((*slot).account, minimum) == 0 || weight_group_load(wg) == 0 {
-            memory_pin(slot, 0);
-            expert_store_set_request_running(store, 0);
-            return 0;
-        }
-        weight_group_set_resident(wg, 1);
-        gpu_commit_residency(GPU);
+    }
 
-        let mut cell = ptr::replace(&raw mut EXPERT_STORE_CELL, None)
-            .unwrap_or_else(|| die_msg("nemotron: expert store handle is currently borrowed"));
-        if !cell.is_running() {
-            allocate_expert_tables();
-        }
-        let running = cell.ensure_started(StoreBudget::Auto, LayerCount::new(NEMO_MOE_LAYERS));
-        if ACTIVE_DRAFTS > 0 {
-            refresh_mtp_expert_table();
-        }
-        let _ = running.preload_if_fits();
-        let _ = ptr::replace(&raw mut EXPERT_STORE_CELL, Some(cell));
-
-        if is_shutdown_requested() {
-            memory_pin(slot, 0);
-            expert_store_set_request_running(store, 0);
-            return 0;
-        }
-
-        refresh_after_load();
-        1
+    unsafe fn live_model_slot() -> *mut Option<EngineModel<Self>> {
+        &raw mut LIVE_ENGINE_MODEL
     }
 }
 
@@ -5687,11 +5605,20 @@ pub(super) unsafe extern "C" fn nemo_prefill(
             if capture > pos && pos + rem > capture {
                 rem = capture - pos;
             }
-            let chunk = prepare_rows(rem as usize, true, false);
-            if chunk == 0 {
+            let Some(em) = live_engine_model_mut() else {
                 stopped = true;
                 break;
-            }
+            };
+            let Some(mut admission) = MemoryAccountAdmission::new((*WORK_SLOT).account) else {
+                stopped = true;
+                break;
+            };
+            let want_rows = PassRows::new(rem as usize).expect("non-zero prefill chunk");
+            let Ok(pass_guard) = em.prepare_moe_pass(&mut admission, want_rows, true) else {
+                stopped = true;
+                break;
+            };
+            let chunk = pass_guard.rows().get();
             let chunk_i = chunk as c_int;
             let is_last = pos + chunk_i == n;
             let logits_mode = if !every.is_null() {
@@ -5712,6 +5639,7 @@ pub(super) unsafe extern "C" fn nemo_prefill(
                 capture_verify: false,
                 wait,
             });
+            drop(pass_guard);
             if !ok {
                 stopped = true;
                 break;
@@ -5729,7 +5657,6 @@ pub(super) unsafe extern "C" fn nemo_prefill(
                 *captured = nemo_snapshot_take(ms, capture, ptr::null());
             }
         }
-        expert_store_age_and_resize(EXPERT_STORE_RAW);
         stats_add(&raw mut PREFILL_STATS, &c0);
         PREFILL_LAYER_NOW = 0;
         PREFILL_ROWS_NOW = 0;
@@ -5761,9 +5688,16 @@ pub(super) unsafe extern "C" fn nemo_decode_rows(
     let m_u = m as usize;
     // SAFETY: Caller supplies `m` live states, tokens, and matching sequence positions.
     unsafe {
-        if prepare_rows(m_u, false, false) == 0 {
+        let Some(em) = live_engine_model_mut() else {
             return ptr::null();
-        }
+        };
+        let Some(mut admission) = MemoryAccountAdmission::new((*WORK_SLOT).account) else {
+            return ptr::null();
+        };
+        let req_rows = PassRows::new(m_u).expect("non-zero decode batch");
+        let Ok(pass_guard) = em.prepare_moe_pass(&mut admission, req_rows, false) else {
+            return ptr::null();
+        };
         let c0 = *expert_stats();
         let t0 = monotonic_seconds();
         let g0 = gpu_times(GPU);
@@ -5793,7 +5727,7 @@ pub(super) unsafe extern "C" fn nemo_decode_rows(
             capture_verify: false,
             wait: ptr::null(),
         });
-        expert_store_age_and_resize(EXPERT_STORE_RAW);
+        drop(pass_guard);
         stats_add(&raw mut DECODE_STATS, &c0);
         let g1 = gpu_times(GPU);
         DECODE_ROWS_COUNT += m_u as u64;
@@ -5839,7 +5773,16 @@ pub(super) unsafe extern "C" fn nemo_propose_drafts(
                 "nemotron: MTP propose pos {pos} does not match state pos {cur_pos}"
             ));
         }
-        if prepare_rows(1, false, false) == 0 {
+        let Some(em) = live_engine_model_mut() else {
+            die_msg("nemotron: out of memory preparing MTP draft pass");
+        };
+        let Some(mut admission) = MemoryAccountAdmission::new((*WORK_SLOT).account) else {
+            die_msg("nemotron: out of memory preparing MTP draft pass");
+        };
+        if em
+            .reserve_moe_minimum(&mut admission, PassRows::ONE)
+            .is_err()
+        {
             die_msg("nemotron: out of memory preparing MTP draft pass");
         }
         ensure_work(1, 0);
@@ -6271,9 +6214,18 @@ pub(super) unsafe extern "C" fn nemo_verify(
                 "nemotron: verify pos {pos} does not match Mamba state pos {cur_pos}"
             ));
         }
-        if prepare_rows(count_u, false, true) == 0 {
+        let Some(em) = live_engine_model_mut() else {
             return ptr::null();
-        }
+        };
+        let Some(mut admission) = MemoryAccountAdmission::new((*WORK_SLOT).account) else {
+            return ptr::null();
+        };
+        let req_rows = PassRows::new(count_u).expect("non-zero verify batch");
+        let extra = ModelBytes::new(estimate_verify_bytes(count_u));
+        let Ok(pass_guard) = em.prepare_moe_pass_with_extra(&mut admission, req_rows, false, extra)
+        else {
+            return ptr::null();
+        };
         ensure_work(count_u, count_u);
         ensure_verify_work(count_u);
         model_sync();
@@ -6298,7 +6250,7 @@ pub(super) unsafe extern "C" fn nemo_verify(
             capture_verify: true,
             wait: ptr::null(),
         });
-        expert_store_age_and_resize(EXPERT_STORE_RAW);
+        drop(pass_guard);
         stats_add(&raw mut DECODE_STATS, &c0);
         let g1 = gpu_times(GPU);
         DECODE_ROWS_COUNT += count_u as u64;
@@ -6473,21 +6425,6 @@ pub(super) unsafe extern "C" fn nemo_accept(
     }
 }
 
-/// Clears cached ASR states if backbone weights evicted and resizes the expert store while idle.
-unsafe extern "C" fn nemo_run_idle_work() -> c_int {
-    // SAFETY: Runs on the engine thread during idle maintenance ticks.
-    unsafe {
-        if !TEXT_WEIGHTS_RAW.is_null() && weight_group_resident_bytes(TEXT_WEIGHTS_RAW) == 0 {
-            asr_cache_clear();
-        }
-        if EXPERT_STORE_RAW.is_null() {
-            return 0;
-        }
-        expert_store_resize_when_idle(EXPERT_STORE_RAW);
-        expert_store_slot_count(EXPERT_STORE_RAW)
-    }
-}
-
 /// Updates the count of peer GPU passes tracked by the expert store.
 unsafe extern "C" fn nemo_set_other_passes(passes: c_int) {
     // SAFETY: Forwards count to `EXPERT_STORE_RAW` when initialized.
@@ -6650,7 +6587,7 @@ pub static nemotron_ops: ModelOps = ModelOps {
     model_types: NEMO_MODEL_TYPES.0.as_ptr(),
     media_token: c"<|audio|>".as_ptr(),
     max_drafts: NEMO_MTP_MAX_DRAFTS,
-    load: Some(nemo_load),
+    load: Some(engine_load_moe::<NemotronModel>().raw_fn()),
     dense_weight_slot: Some(nemo_dense_weight_slot),
     is_loaded: None,
     set_request_running: Some(nemo_set_request_running),
@@ -6691,7 +6628,7 @@ pub static nemotron_ops: ModelOps = ModelOps {
     verify: Some(nemo_verify),
     accept: Some(nemo_accept),
     set_history: None,
-    run_idle_work: Some(nemo_run_idle_work),
+    run_idle_work: Some(engine_idle_moe::<NemotronModel>().raw_fn()),
     print_report: None,
     prepare_media: Some(nemo_prepare_media),
     encode_media: Some(nemo_encode_media),
@@ -7075,5 +7012,15 @@ mod tests {
             assert_eq!(M::MAX_DRAFTS, MaxDrafts::exact::<8>());
         }
         assert_traits::<NemotronModel>();
+        assert_eq!(
+            engine_load_moe::<NemotronModel>().kind(),
+            crate::model::EngineLoadKind::Moe
+        );
+        assert_eq!(
+            engine_idle_moe::<NemotronModel>().kind(),
+            crate::model::EngineLoadKind::Moe
+        );
+        // SAFETY: Idle callback safely returns `0` before any model instance is loaded.
+        assert_eq!(unsafe { engine_idle_moe::<NemotronModel>().call() }, 0);
     }
 }

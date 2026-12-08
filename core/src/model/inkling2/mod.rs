@@ -17,21 +17,19 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds};
+use crate::bytes::PassRows;
 use crate::engine::expert_store::{
     EXPERT_STORE_PARTS, EXPERT_STORE_PASS_VARIABLES, ExpertLayout, ExpertPlace, ExpertStore,
-    ExpertStoreCounts, FileSpan, PassVariable as EsPassVariable, expert_store_age_and_resize,
-    expert_store_bytes, expert_store_bytes_without_slot, expert_store_cancel_read_aheads,
-    expert_store_count_use, expert_store_counts, expert_store_credit_near_misses,
-    expert_store_get_buffer, expert_store_hold, expert_store_hold_layer,
-    expert_store_layer_is_reachable, expert_store_locate, expert_store_mapped_count,
-    expert_store_minimum_bytes, expert_store_new, expert_store_pass_minimum_bytes,
-    expert_store_preload_if_fits, expert_store_read_ahead, expert_store_release,
-    expert_store_release_layer, expert_store_resize_in_prompt, expert_store_resize_when_idle,
-    expert_store_set_backbone, expert_store_set_other_passes, expert_store_set_pass_rows,
-    expert_store_set_prompt_layer, expert_store_set_request_running, expert_store_slot_bytes,
-    expert_store_slot_count, expert_store_slot_limit, expert_store_slot_maximum,
-    expert_store_start, expert_store_unprotect_read_aheads, expert_store_wait_for_reads,
-    expert_store_write_pass_variables,
+    ExpertStoreCounts, FileSpan, PassVariable as EsPassVariable, expert_store_bytes,
+    expert_store_bytes_without_slot, expert_store_cancel_read_aheads, expert_store_count_use,
+    expert_store_counts, expert_store_credit_near_misses, expert_store_get_buffer,
+    expert_store_hold, expert_store_hold_layer, expert_store_layer_is_reachable,
+    expert_store_locate, expert_store_mapped_count, expert_store_new, expert_store_read_ahead,
+    expert_store_release, expert_store_release_layer, expert_store_resize_in_prompt,
+    expert_store_set_backbone, expert_store_set_other_passes, expert_store_set_prompt_layer,
+    expert_store_set_request_running, expert_store_slot_bytes, expert_store_slot_count,
+    expert_store_slot_limit, expert_store_slot_maximum, expert_store_unprotect_read_aheads,
+    expert_store_wait_for_reads, expert_store_write_pass_variables,
 };
 use crate::engine::kv_pages::{
     KvPageLayout, KvPageTable, kv_page_backend_gpu, kv_page_layout_init, kv_page_table_bytes,
@@ -50,8 +48,7 @@ use crate::engine::sampling::Sampler;
 use crate::engine::state_growth::StateGrowthPolicy;
 use crate::engine::weights::{
     Tensor as WtTensor, WeightGroup, weight_group_add_generated, weight_group_add_tensor,
-    weight_group_add_vector, weight_group_load, weight_group_new, weight_group_required_bytes,
-    weight_group_resident_bytes, weight_group_set_resident, weight_group_slot,
+    weight_group_add_vector, weight_group_new, weight_group_resident_bytes, weight_group_slot,
 };
 use crate::gpu::{
     Buf, Gpu, GpuCommandBuffer, gpu_alloc, gpu_begin, gpu_bind_buffer, gpu_check_finished,
@@ -61,14 +58,16 @@ use crate::gpu::{
     gpu_times, gpu_try_alloc_required, gpu_wait_until_finished,
 };
 use crate::memory::{
-    MemoryAdmission, MemoryKind, MemoryRole, MemorySlot, memory_host_alloc_required,
-    memory_host_free, memory_pin, memory_set_minimum, memory_slot_init, memory_wait_for_minimum,
+    MemoryAccountAdmission, MemoryKind, MemoryRole, MemorySlot, memory_host_alloc_required,
+    memory_host_free, memory_slot_init,
 };
 use crate::model::abi::{
     FamilyOptions, Inkling2Options, ModelCounters, ModelOps, ModelSnapshot, ModelState, Options,
     SnapshotPart, StateRegion,
 };
+use crate::model::{LiveEngineFamily, engine_idle_moe, engine_load_moe};
 use crate::platform::threads::ThreadsEvent;
+use crate::traits::EngineModel;
 
 mod bench;
 mod dispatch;
@@ -1119,8 +1118,6 @@ pub(super) struct GlobalState {
     pub layer_table: [Buf; INK2_PHYS_LAYERS as usize],
     /// Slot-mapping generation cached in each `layer_table[l]`.
     pub layer_table_gen: [u64; INK2_PHYS_LAYERS as usize],
-    /// Nonzero once `expert_store_start` has executed.
-    pub store_started: c_int,
     /// Active runtime options copied from the latest `load` call.
     pub opt: Options,
     /// End-of-sequence stop token ID read from `config.json`.
@@ -1143,10 +1140,6 @@ pub(super) struct GlobalState {
     pub unembed_w: Buf,
     /// Minimum bytes required for a full `PREFILL_CHUNK` prompt pass.
     pub required_bytes: u64,
-    /// Cached decode row count from the prior `prepare_rows` admission.
-    pub prepare_prev_rows: c_int,
-    /// Cached `work_slot.payload` from the prior `prepare_rows` admission.
-    pub prepare_prev_payload: u64,
     /// Cumulative decoded token rows.
     pub decode_rows_count: u64,
     /// Cumulative prefilled token rows.
@@ -1194,7 +1187,6 @@ impl GlobalState {
             expert_span_counts: [0; INK2_PHYS_LAYERS as usize],
             layer_table: [empty_buf(); INK2_PHYS_LAYERS as usize],
             layer_table_gen: [0; INK2_PHYS_LAYERS as usize],
-            store_started: 0,
             opt: Options {
                 ctx: 0,
                 dump_fd: -1,
@@ -1224,8 +1216,6 @@ impl GlobalState {
             final_norm: empty_buf(),
             unembed_w: empty_buf(),
             required_bytes: 0,
-            prepare_prev_rows: 0,
-            prepare_prev_payload: 0,
             decode_rows_count: 0,
             prefill_rows_count: 0,
             decode_seconds_total: 0.0,
@@ -2798,55 +2788,14 @@ unsafe fn stats_add(sum: *mut ExpertStoreCounts, before: &ExpertStoreCounts) {
     }
 }
 
-/// Reserves account memory for a pass of up to `rows` tokens, halving `rows`
-/// down to `1` for prompt passes when available memory is tight.
-unsafe fn prepare_rows(rows: c_int, prompt: bool) -> c_int {
-    // SAFETY: Accesses global handles via raw pointers across `memory_set_minimum` / `model_sync`.
-    unsafe {
-        let g = global();
-        if !prompt
-            && !(*g).work_slot.is_null()
-            && rows == (*g).prepare_prev_rows
-            && (*(*g).work_slot).payload == (*g).prepare_prev_payload
-        {
-            return rows;
-        }
-        if (*g).work_slot.is_null() || (*g).text_weights.is_null() || (*g).experts_store.is_null() {
-            return rows;
-        }
-        let mut candidate = if prompt && rows > PREFILL_CHUNK {
-            PREFILL_CHUNK
-        } else {
-            rows
-        };
-        loop {
-            let fixed = (*(*g).work_slot).payload - work_resizable_bytes();
-            expert_store_set_pass_rows((*g).experts_store, candidate);
-            let required = weight_group_required_bytes((*g).text_weights)
-                + fixed
-                + estimate_work_bytes(candidate)
-                + expert_store_minimum_bytes((*g).experts_store, INK2_PHYS_LAYERS);
-            let mode = if candidate > 1 && prompt {
-                MemoryAdmission::Workspace
-            } else {
-                MemoryAdmission::Required
-            };
-            if memory_set_minimum((*(*g).work_slot).account, required, mode) != 0 {
-                (*g).prepare_prev_rows = if prompt { 0 } else { rows };
-                (*g).prepare_prev_payload = (*(*g).work_slot).payload;
-                return candidate;
-            }
-            if !prompt || candidate == 1 {
-                return 0;
-            }
-            candidate = (candidate as u32).div_ceil(2) as c_int;
-            let w = &raw mut (*pass_local()).work;
-            if (*w).cap_rows > candidate {
-                model_sync();
-                free_work(w);
-            }
-        }
-    }
+/// Live [`EngineModel`] singleton executing `load_moe`, `prepare_moe_pass`, and `run_idle_work`.
+static mut LIVE_ENGINE_MODEL: Option<EngineModel<Inkling2Model>> = None;
+
+/// Borrows the live [`EngineModel`] singleton mutably on the engine thread.
+unsafe fn live_engine_model_mut() -> Option<&'static mut EngineModel<Inkling2Model>> {
+    let slot = &raw mut LIVE_ENGINE_MODEL;
+    // SAFETY: Accessed exclusively on the single engine thread.
+    unsafe { (*slot).as_mut() }
 }
 
 /// Releases all individual expert holds and whole-layer holds owned by this pass.
@@ -5525,70 +5474,32 @@ pub(super) unsafe fn init_once(
     }
 }
 
-/// Loads the Inkling-2-Mini dense backbone on `model_gpu` and starts its
-/// SSD-backed expert store, preloading all routed experts when memory fits.
-unsafe extern "C" fn ink2_load(
-    model_gpu: *mut Gpu,
-    work_mem: *mut MemorySlot,
-    dir: *const c_char,
-    o: *const Options,
-) -> c_int {
-    // SAFETY: Caller passes valid live GPU, workspace slot, path, and options.
-    unsafe {
-        init_once(model_gpu, work_mem, dir, o);
-        let g = global();
-        let slot = weight_group_slot((*g).text_weights);
-        memory_pin(slot, 1);
-        expert_store_set_request_running((*g).experts_store, 1);
-        let w = &raw mut (*pass_local()).work;
-        if (*w).cap_rows > INK2_MAX_VERIFY {
-            model_sync();
-            free_work(w);
+impl LiveEngineFamily for Inkling2Model {
+    fn open_options(
+        gpu: *mut Gpu,
+        work_slot: *mut MemorySlot,
+        options: &Options,
+    ) -> Inkling2OpenOptions {
+        Inkling2OpenOptions {
+            gpu,
+            work_slot,
+            options: *options,
         }
-        expert_store_set_pass_rows((*g).experts_store, 1);
-        let fixed = (*(*g).work_slot).payload - work_resizable_bytes();
-        let minimum = weight_group_required_bytes((*g).text_weights)
-            + fixed
-            + estimate_work_bytes(INK2_MAX_VERIFY)
-            + expert_store_minimum_bytes((*g).experts_store, INK2_PHYS_LAYERS);
-        let was_loaded = weight_group_resident_bytes((*g).text_weights) > 0;
-        if memory_wait_for_minimum((*slot).account, minimum) == 0
-            || weight_group_load((*g).text_weights) == 0
-        {
-            memory_pin(slot, 0);
-            expert_store_set_request_running((*g).experts_store, 0);
-            return 0;
-        }
-        weight_group_set_resident((*g).text_weights, 1);
-        gpu_commit_residency((*g).gpu);
-        sync_packed_weight_views();
-        if !was_loaded {
-            inkling2_mtp_prepare_weights((*g).gpu, &raw const (*g).unembed_w);
-        }
+    }
 
-        if (*g).store_started == 0 {
-            for l in 0..INK2_PHYS_LAYERS as usize {
-                (*g).layer_table[l] = work_alloc((INK2_EXPERTS as usize) * size_of::<ExpertRef>());
-                (*g).layer_table_gen[l] = u64::MAX;
+    fn refresh_options(&mut self, options: &Options) {
+        // SAFETY: Runs on the engine thread before reload.
+        unsafe {
+            let g = global();
+            (*g).opt = *options;
+            if (*g).opt.ctx <= 0 {
+                (*g).opt.ctx = DEFAULT_CTX;
             }
-            expert_store_start((*g).experts_store, 0, INK2_PHYS_LAYERS);
-            (*g).store_started = 1;
         }
-        expert_store_preload_if_fits((*g).experts_store);
-        if is_shutdown_requested() {
-            memory_pin(slot, 0);
-            expert_store_set_request_running((*g).experts_store, 0);
-            return 0;
-        }
+    }
 
-        let load_fixed = (*(*g).work_slot).payload - work_resizable_bytes();
-        (*g).required_bytes = weight_group_required_bytes((*g).text_weights)
-            + load_fixed
-            + estimate_work_bytes(PREFILL_CHUNK)
-            + expert_store_pass_minimum_bytes((*g).experts_store, PREFILL_CHUNK, INK2_PHYS_LAYERS);
-        (*g).prepare_prev_rows = 0;
-        (*g).prepare_prev_payload = 0;
-        1
+    unsafe fn live_model_slot() -> *mut Option<EngineModel<Self>> {
+        &raw mut LIVE_ENGINE_MODEL
     }
 }
 
@@ -5848,11 +5759,20 @@ pub(super) unsafe extern "C" fn ink2_prefill(
             if capture > pos && pos + rem > capture {
                 rem = capture - pos;
             }
-            let chunk = prepare_rows(rem, true);
-            if chunk == 0 {
+            let Some(em) = live_engine_model_mut() else {
                 stopped = true;
                 break;
-            }
+            };
+            let Some(mut admission) = MemoryAccountAdmission::new((*(*g).work_slot).account) else {
+                stopped = true;
+                break;
+            };
+            let want_rows = PassRows::new(rem as usize).expect("non-zero prefill chunk");
+            let Ok(pass_guard) = em.prepare_moe_pass(&mut admission, want_rows, true) else {
+                stopped = true;
+                break;
+            };
+            let chunk = pass_guard.rows().get() as c_int;
             let mut max_visit = INK2_TOTAL_LAYERS;
             if in_replay {
                 max_visit = 0;
@@ -5887,6 +5807,7 @@ pub(super) unsafe extern "C" fn ink2_prefill(
                 skip_global: c_int::from(in_replay),
                 wait,
             });
+            drop(pass_guard);
             if !ok {
                 stopped = true;
                 break;
@@ -5909,7 +5830,6 @@ pub(super) unsafe extern "C" fn ink2_prefill(
                 *captured = ink2_snapshot_take(ms, capture, ptr::null());
             }
         }
-        expert_store_age_and_resize((*g).experts_store);
         stats_add(&raw mut (*g).prefill_stats, &c0);
         (*g).prefill_layer_now = 0;
         (*g).prefill_rows_now = 0;
@@ -5940,10 +5860,17 @@ pub(super) unsafe extern "C" fn ink2_decode_rows(
     }
     // SAFETY: Caller supplies `m` live states, token IDs, and sequence positions.
     unsafe {
-        if prepare_rows(m, false) == 0 {
-            return ptr::null();
-        }
         let g = global();
+        let Some(em) = live_engine_model_mut() else {
+            return ptr::null();
+        };
+        let Some(mut admission) = MemoryAccountAdmission::new((*(*g).work_slot).account) else {
+            return ptr::null();
+        };
+        let req_rows = PassRows::new(m as usize).expect("non-zero decode batch");
+        let Ok(pass_guard) = em.prepare_moe_pass(&mut admission, req_rows, false) else {
+            return ptr::null();
+        };
         let c0 = *expert_stats();
         let t0 = monotonic_seconds();
         let g0 = gpu_times((*g).gpu);
@@ -5966,7 +5893,7 @@ pub(super) unsafe extern "C" fn ink2_decode_rows(
             skip_global: 0,
             wait: ptr::null(),
         });
-        expert_store_age_and_resize((*g).experts_store);
+        drop(pass_guard);
         stats_add(&raw mut (*g).decode_stats, &c0);
         let g1 = gpu_times((*g).gpu);
         (*g).decode_rows_count += m as u64;
@@ -6021,10 +5948,17 @@ pub(super) unsafe extern "C" fn ink2_verify(
     }
     // SAFETY: Caller supplies a live state and `tokens[..m]`.
     unsafe {
-        if prepare_rows(m, false) == 0 {
-            return ptr::null();
-        }
         let g = global();
+        let Some(em) = live_engine_model_mut() else {
+            return ptr::null();
+        };
+        let Some(mut admission) = MemoryAccountAdmission::new((*(*g).work_slot).account) else {
+            return ptr::null();
+        };
+        let req_rows = PassRows::new(m as usize).expect("non-zero verify batch");
+        let Ok(pass_guard) = em.prepare_moe_pass(&mut admission, req_rows, false) else {
+            return ptr::null();
+        };
         let c0 = *expert_stats();
         let t0 = monotonic_seconds();
         let g0 = gpu_times((*g).gpu);
@@ -6043,7 +5977,7 @@ pub(super) unsafe extern "C" fn ink2_verify(
             skip_global: 0,
             wait: ptr::null(),
         });
-        expert_store_age_and_resize((*g).experts_store);
+        drop(pass_guard);
         stats_add(&raw mut (*g).decode_stats, &c0);
         let g1 = gpu_times((*g).gpu);
         (*g).decode_rows_count += m as u64;
@@ -6061,19 +5995,6 @@ pub(super) unsafe extern "C" fn ink2_accept(
     _n: c_int,
     _pos: c_int,
 ) {
-}
-
-/// Resizes the routed expert cache while idle and returns the remaining slot count.
-unsafe extern "C" fn ink2_run_idle_work() -> c_int {
-    // SAFETY: Returns `0` safely before `experts_store` initialization.
-    unsafe {
-        let store = (*global()).experts_store;
-        if store.is_null() {
-            return 0;
-        }
-        expert_store_resize_when_idle(store);
-        expert_store_slot_count(store)
-    }
 }
 
 /// Informs the expert store how many other passes currently hold GPU work.
@@ -6250,7 +6171,7 @@ pub static inkling2_ops: ModelOps = ModelOps {
     model_types: INK2_MODEL_TYPES.0.as_ptr(),
     media_token: c"<|unused_200054|>".as_ptr(),
     max_drafts: INK2_MTP_MAX_DRAFTS,
-    load: Some(ink2_load),
+    load: Some(engine_load_moe::<Inkling2Model>().raw_fn()),
     dense_weight_slot: Some(ink2_dense_weight_slot),
     is_loaded: None,
     set_request_running: Some(ink2_set_request_running),
@@ -6291,7 +6212,7 @@ pub static inkling2_ops: ModelOps = ModelOps {
     verify: Some(ink2_verify),
     accept: Some(ink2_accept),
     set_history: None,
-    run_idle_work: Some(ink2_run_idle_work),
+    run_idle_work: Some(engine_idle_moe::<Inkling2Model>().raw_fn()),
     print_report: None,
     prepare_media: Some(inkling2_prepare_media),
     encode_media: Some(inkling2_encode_media),
@@ -6783,5 +6704,15 @@ mod tests {
             Inkling2Model::MODEL_TYPES,
             &["inkling2_loop", "inkling2_loop_text"]
         );
+        assert_eq!(
+            engine_load_moe::<Inkling2Model>().kind(),
+            crate::model::EngineLoadKind::Moe
+        );
+        assert_eq!(
+            engine_idle_moe::<Inkling2Model>().kind(),
+            crate::model::EngineLoadKind::Moe
+        );
+        // SAFETY: Idle callback safely returns `0` before any model instance is loaded.
+        assert_eq!(unsafe { engine_idle_moe::<Inkling2Model>().call() }, 0);
     }
 }
