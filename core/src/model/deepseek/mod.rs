@@ -8,7 +8,6 @@
 
 use core::ffi::{CStr, c_char, c_double, c_float, c_int, c_void};
 use core::ptr;
-use std::path::Path;
 
 use crate::base::die_msg;
 use crate::bytes::{ActiveExpertsPerLayer, ExpertsPerLayer, RoutedGeometry, RoutedLayers};
@@ -23,9 +22,10 @@ use crate::engine::sampling::Sampler;
 use crate::engine::state_file::{SnapshotPart, StateRegion};
 use crate::engine::tokenizer::MEDIA_MARK_BYTE;
 use crate::engine::weights::{weight_group_resident_bytes, weight_group_slot};
-use crate::gpu::{Gpu, gpu_times};
+use crate::gpu::gpu_times;
 use crate::memory::MemorySlot;
-use crate::model::abi::{ModelCounters, ModelOps, ModelPlan, ModelSnapshot, ModelState, Options};
+use crate::model::abi::{ModelCounters, ModelOps, ModelPlan, ModelSnapshot, ModelState};
+use crate::model::{engine_idle_moe, engine_load_moe};
 
 /// Engram n-gram tokenizer compression and hash-table layout.
 pub mod engram;
@@ -84,10 +84,9 @@ pub use vision::{deepseek_encode_image, deepseek_run_bench, deepseek_set_prefill
 
 use state::{
     active, all_logits, core_weights, deepseek_pass_release, end_token, expert_stats,
-    experts_store, gpu, opt, other_passes, parked, phase_s, prepare_rows, required_bytes,
-    snapshot_alloc, snapshot_parts, state_regions, vision_weights,
+    experts_store, gpu, opt, other_passes, parked, phase_s, required_bytes, snapshot_alloc,
+    snapshot_parts, state_regions, vision_weights,
 };
-use traits_impl::read_eos_token_id;
 use types::{CHAT_MAX_IMAGES, PHASE_BUCKETS, SyncCStrPtr};
 
 /// Serialized state region and snapshot format version for DeepSeek V4.1.
@@ -109,24 +108,6 @@ static DS_TYPES: [SyncCStrPtr; 2] = [
     SyncCStrPtr(c"deepseek_v41".as_ptr()),
     SyncCStrPtr(ptr::null()),
 ];
-
-/// Parses `eos_token_id` from `dir/config.json` and calls [`deepseek_load`].
-unsafe extern "C" fn ds_load(
-    model_gpu: *mut Gpu,
-    work: *mut MemorySlot,
-    dir: *const c_char,
-    o: *const Options,
-) -> c_int {
-    // SAFETY: Caller supplies valid NUL-terminated `dir` and live handles.
-    unsafe {
-        let dir_str = CStr::from_ptr(dir).to_string_lossy();
-        match read_eos_token_id(Path::new(dir_str.as_ref())) {
-            Ok(eos) => end_token = eos,
-            Err(msg) => die_msg(&msg),
-        }
-        deepseek_load(model_gpu, work, dir, o)
-    }
-}
 
 /// Binds sequence state `s` as the active state when it is not already bound.
 unsafe fn use_state(s: *mut ModelState) {
@@ -365,9 +346,6 @@ unsafe extern "C" fn ds_rows(
     // SAFETY: Caller supplies `m` live states, tokens, and positions.
     unsafe {
         use_state(*states);
-        if m > 1 && prepare_rows(m, false) == 0 {
-            return ptr::null();
-        }
         if m == 1 {
             return deepseek_forward(tokens, 1, *pos);
         }
@@ -399,11 +377,8 @@ unsafe extern "C" fn ds_verify(
     m: c_int,
     pos: c_int,
 ) -> *const c_float {
-    // SAFETY: Admits `m` rows before binding and calling `deepseek_verify`.
+    // SAFETY: Binds `s` and admits/executes `m` verify rows through `deepseek_verify`.
     unsafe {
-        if prepare_rows(m, false) == 0 {
-            return ptr::null();
-        }
         use_state(s);
         deepseek_verify(tokens, m, pos)
     }
@@ -518,15 +493,6 @@ unsafe extern "C" fn ds_plan(p: *mut ModelPlan) {
             prune_applied: f.prune_applied,
             prefix_tokens: f.prefix_tokens,
         };
-    }
-}
-
-/// Runs idle expert-cache resizing and returns the active slot count.
-unsafe extern "C" fn ds_idle() -> c_int {
-    // SAFETY: Called while loaded and idle on the engine thread.
-    unsafe {
-        ops::expert_store_resize_when_idle(experts_store);
-        ops::expert_store_slot_count(experts_store)
     }
 }
 
@@ -675,7 +641,7 @@ pub static deepseek_ops: ModelOps = ModelOps {
     model_types: DS_TYPES.as_ptr().cast::<*const c_char>(),
     media_token: c"<\u{ff5c}deepseek_image\u{ff5c}>".as_ptr(),
     max_drafts: BLOCK,
-    load: Some(ds_load),
+    load: Some(engine_load_moe::<DeepSeekModel>().raw_fn()),
     dense_weight_slot: Some(ds_weight_slot),
     is_loaded: None,
     set_request_running: Some(ds_active),
@@ -716,7 +682,7 @@ pub static deepseek_ops: ModelOps = ModelOps {
     verify: Some(ds_verify),
     accept: Some(ds_accept),
     set_history: Some(ds_seek),
-    run_idle_work: Some(ds_idle),
+    run_idle_work: Some(engine_idle_moe::<DeepSeekModel>().raw_fn()),
     print_report: Some(ds_report),
     prepare_media: Some(ds_prepare_image),
     encode_media: Some(deepseek_encode_image),

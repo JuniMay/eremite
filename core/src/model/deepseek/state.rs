@@ -8,12 +8,12 @@ use core::ptr;
 use core::sync::atomic::AtomicU8;
 use std::ffi::CString;
 
-use crate::base::{die_msg, monotonic_seconds};
+use crate::base::die_msg;
 use crate::engine::expert_store::{
     EXPERT_STORE_PASS_VARIABLES, ExpertLayout, ExpertStore, ExpertStoreCounts, FileSpan,
     PassVariable as StorePassVariable, expert_store_minimum_bytes, expert_store_new,
     expert_store_pass_minimum_bytes, expert_store_set_backbone, expert_store_set_pass_rows,
-    expert_store_set_request_running, expert_store_start, expert_store_write_pass_variables,
+    expert_store_set_request_running, expert_store_write_pass_variables,
 };
 use crate::engine::gguf::{
     GG_Q6_K, GgufTensor, gguf_files_add, gguf_files_find, gguf_files_free, gguf_files_new,
@@ -37,27 +37,28 @@ use crate::engine::state_file::{SnapshotPart, StateRegion};
 use crate::engine::state_growth::StateGrowthPolicy;
 use crate::engine::weights::{
     Tensor as WeightTensor, WeightGroup, weight_group_add_alias, weight_group_add_product,
-    weight_group_add_tensor, weight_group_add_vector, weight_group_load, weight_group_new,
-    weight_group_remove, weight_group_required_bytes, weight_group_resident_bytes,
-    weight_group_slot,
+    weight_group_add_tensor, weight_group_add_vector, weight_group_new, weight_group_remove,
+    weight_group_required_bytes, weight_group_resident_bytes, weight_group_slot,
 };
 use crate::gpu::{
     Buf, Gpu, GpuClockKeeper, GpuCommandBuffer, GpuEvent, gpu_clock_keeper_new,
     gpu_count_uncommitted_in_queue, gpu_find_kernel, gpu_wait_until_finished,
 };
 use crate::memory::{
-    MemoryAdmission, MemoryKind, MemorySlot, memory_host_alloc_required, memory_host_free,
-    memory_pin, memory_set_minimum, memory_slot_init, memory_wait_for_minimum,
+    MemoryKind, MemorySlot, memory_host_alloc_required, memory_host_free, memory_pin,
+    memory_slot_init,
 };
 use crate::model::abi::{DeepSeekOptions, Options};
+use crate::model::engine_load_moe;
 
 use super::engram::{Engram, engram_init};
 use super::ops;
+use super::traits_impl::DeepSeekModel;
 use super::types::{
     ATT_CHUNKS, ATT_ROWS, AttTarget, BATCH_ROWS, BLOCK, CACHE_LAYERS, CED_MAX_TOKENS, CHUNK, DIM,
     DRAFT_EXPERTS, DRAFTS, DS_KV_PAGE_TOKENS, DeepSeekForwardInfo, EMPTY_BUF, EMPTY_FILE_SPAN,
     EMPTY_TENSOR, ENGRAM_DIM, ENGRAM_ROWS, ETAB_STRIDE, EXPERT_S, EXPERT_W, EXPERTS, FEW,
-    GG_CODE_SPECS, GGUF_BLOCK_ELEMS, GGUF_Q6_K_BLOCK_BYTES, GIB, GgKernels, HC, HEAD_DIM, HEADS,
+    GG_CODE_SPECS, GGUF_BLOCK_ELEMS, GGUF_Q6_K_BLOCK_BYTES, GgKernels, HC, HEAD_DIM, HEADS,
     HISTORY_LEN, HeldExperts, IDX_DIM, IDX_HEADS, IDX_TOPK, IMAGE_MARKER_COUNT, INDEX_SOURCES,
     INDIRECT_WORDS_PER_LAYER, INTER, KERNEL_ROWS, KV_SOURCES, KV_TABLE_ALIGN_PAGES,
     KV_TABLE_MAX_GROW_PAGES, KV_TABLE_START_PAGES, KvWinTarget, LAYER_RATIOS, LAYERS, Layer,
@@ -813,16 +814,10 @@ pub(super) static mut state_drafts: [usize; DRAFTS as usize] = [0; DRAFTS as usi
 /// Total byte length of one packed 256-token KV page across all KV sources.
 #[allow(non_upper_case_globals)]
 pub(super) static mut kv_page_bytes: usize = 0;
-/// Checkpoint `eos_token_id` parsed during `ds_load` (`-1` before load).
+/// Checkpoint `eos_token_id` parsed during `DeepSeekModel::open` (`-1` before load).
 #[allow(non_upper_case_globals)]
 pub(super) static mut end_token: c_int = -1;
 
-/// Cached row count for fast-path skip in `prepare_rows`.
-#[allow(non_upper_case_globals)]
-pub(super) static mut prev_prepare_rows: c_int = 0;
-/// Cached workspace payload for fast-path skip in `prepare_rows`.
-#[allow(non_upper_case_globals)]
-pub(super) static mut prev_prepare_payload: u64 = 0;
 /// Thread-owned FP32 conversion scratch used by `stream_floats` for dumps.
 #[allow(non_upper_case_globals)]
 static mut stream_float_buf: *mut f32 = ptr::null_mut();
@@ -2341,6 +2336,9 @@ pub(super) unsafe fn allocate_initial_buffers() {
 
 /// Loads DeepSeek V4.1 Flash from `dir` onto `model_gpu`, counting workspace in `work`.
 ///
+/// Delegates to [`engine_load_moe`] for [`DeepSeekModel`] and keeps weights pinned and
+/// request-running active on success for direct C-ABI test callers.
+///
 /// # Safety
 /// `model_gpu`, `work`, `dir`, and `options` must point to live initialized inputs.
 pub unsafe extern "C" fn deepseek_load(
@@ -2349,53 +2347,18 @@ pub unsafe extern "C" fn deepseek_load(
     dir: *const c_char,
     options: *const Options,
 ) -> c_int {
-    let began = monotonic_seconds();
     // SAFETY: Caller supplies live `model_gpu`, `work`, `dir`, and `options`.
     unsafe {
-        ensure_prepared(model_gpu, work, dir, options);
-        let core = weight_group_slot(core_weights);
-        memory_pin(core, 1);
-        expert_store_set_request_running(experts_store, 1);
-        let small = small_work_rows();
-        expert_store_set_pass_rows(experts_store, 1);
-        let workspace = if model_buffers_ready != 0 {
-            (*work).payload - resizable_bytes() + work_bytes(small) + request_plan(small, false)
-        } else {
-            fixed_plan(false) + work_bytes(small) + request_plan(small, false)
-        };
-        let total_layers = if opt.draft != 0 { CACHE_LAYERS } else { LAYERS };
-        let minimum = weight_group_required_bytes(core_weights)
-            + workspace
-            + expert_store_minimum_bytes(experts_store, total_layers);
-        if memory_wait_for_minimum((*core).account, minimum) == 0 {
-            memory_pin(core, 0);
-            return 0;
+        let loaded = engine_load_moe::<DeepSeekModel>().call(model_gpu, work, dir, options);
+        if loaded != 0 {
+            if !core_weights.is_null() {
+                memory_pin(weight_group_slot(core_weights), 1);
+            }
+            if !experts_store.is_null() {
+                expert_store_set_request_running(experts_store, 1);
+            }
         }
-        if clock_keeper.is_null() {
-            clock_keeper = gpu_clock_keeper_new(gpu, work);
-        }
-        if model_buffers_ready != 0 {
-            request_capacity(1);
-        }
-        if weight_group_load(core_weights) == 0 {
-            memory_pin(core, 0);
-            return 0;
-        }
-        validate_mxfp4_ffn_norms();
-        if model_buffers_ready == 0 {
-            allocate_initial_buffers();
-            expert_store_start(experts_store, 0, total_layers);
-            base_state();
-            model_buffers_ready = 1;
-        }
-        dense_bytes = weight_group_resident_bytes(core_weights);
-        note_required_bytes();
-        eprintln!(
-            "loaded {:.1} GiB of dense weights in {:.1} s",
-            dense_bytes as f64 / GIB,
-            monotonic_seconds() - began
-        );
-        1
+        loaded
     }
 }
 
@@ -2471,50 +2434,6 @@ pub(super) unsafe fn note_required_bytes() {
         let total_layers = if opt.draft != 0 { CACHE_LAYERS } else { LAYERS };
         required_bytes = pass_memory(prefill_chunk, (*work_slot).payload - resizable_bytes())
             + expert_store_pass_minimum_bytes(experts_store, prefill_chunk, total_layers);
-    }
-}
-
-/// Admits memory for a pass of up to `rows` tokens, halving prompt chunks when tight.
-pub(super) unsafe fn prepare_rows(rows: c_int, prompt: bool) -> c_int {
-    // SAFETY: Single engine thread updates `experts_store` minimum slots and account minimum.
-    unsafe {
-        let work = work_slot;
-        if !prompt
-            && !work.is_null()
-            && rows == prev_prepare_rows
-            && (*work).payload == prev_prepare_payload
-        {
-            return rows;
-        }
-        if work.is_null() || core_weights.is_null() {
-            return rows;
-        }
-        let fixed = (*work).payload - resizable_bytes();
-        let mut candidate = if prompt && rows > prefill_chunk {
-            prefill_chunk
-        } else {
-            rows
-        };
-        let total_layers = if opt.draft != 0 { CACHE_LAYERS } else { LAYERS };
-        loop {
-            expert_store_set_pass_rows(experts_store, candidate);
-            let required = pass_memory(candidate, fixed)
-                + expert_store_minimum_bytes(experts_store, total_layers);
-            let mode = if candidate > 1 && prompt {
-                MemoryAdmission::Workspace
-            } else {
-                MemoryAdmission::Required
-            };
-            if memory_set_minimum((*work).account, required, mode) != 0 {
-                prev_prepare_rows = if prompt { 0 } else { rows };
-                prev_prepare_payload = (*work).payload;
-                return candidate;
-            }
-            if !prompt || candidate == 1 {
-                return 0;
-            }
-            candidate = (candidate + 1) / 2;
-        }
     }
 }
 

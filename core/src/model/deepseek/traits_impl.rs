@@ -10,14 +10,15 @@ use std::ffi::CString;
 use std::fs;
 use std::path::Path;
 
+use crate::base::monotonic_seconds;
 use crate::bytes::{
     DraftCount, LayerCount, MaxDrafts, ModelBytes, PassRows, RouteRowMut, RoutedGeometry,
     StateBytes, TokenId, TokenPos, VocabSize,
 };
 use crate::engine::expert_store::{
-    ExpertStore, expert_store_age_and_resize, expert_store_bytes, expert_store_eviction_generation,
-    expert_store_minimum_bytes, expert_store_pass_minimum_bytes, expert_store_preload_if_fits,
-    expert_store_set_pass_rows, expert_store_set_request_running, expert_store_start,
+    ExpertStore, expert_store_bytes, expert_store_eviction_generation, expert_store_minimum_bytes,
+    expert_store_pass_minimum_bytes, expert_store_preload_if_fits, expert_store_set_pass_rows,
+    expert_store_set_request_running, expert_store_start,
 };
 use crate::engine::pass::pass_current;
 use crate::engine::weights::{
@@ -26,13 +27,14 @@ use crate::engine::weights::{
 };
 use crate::gpu::{Gpu, MetalConcurrentBackend};
 use crate::memory::{MemorySlot, memory_pin};
+use crate::model::LiveEngineFamily;
 use crate::model::abi::Options;
 use crate::traits::{
     ActiveRequestTarget, AdmissionMode, AdmittedPass, CausalLmModel, ConcurrentCommandEncoder,
-    ExpertStoreBackend, ExpertStoreCell, LoadError, LoadedWeights, ModelFamily, ModelMemorySummary,
-    MoeModel, MoeResidencyPolicy, PassError, PinTarget, PrefillArgs, ResidencyMode,
-    ResizableWorkspace, SpeculativeModel, StateAllocator, StoreBudget, UnstartedExpertStore,
-    WeightGroupBackend, WeightGroupHandle,
+    EngineModel, ExpertStoreBackend, ExpertStoreCell, LoadError, LoadedWeights, ModelFamily,
+    ModelMemorySummary, MoeModel, MoeResidencyPolicy, PassError, PinTarget, PrefillArgs,
+    ResidencyMode, ResizableWorkspace, SpeculativeModel, StateAllocator, StoreBudget,
+    UnstartedExpertStore, WeightGroupBackend, WeightGroupHandle,
 };
 
 use super::DEEPSEEK_ROUTED_GEOMETRY;
@@ -42,17 +44,17 @@ use super::kernels::{
 };
 use super::ops;
 use super::state::{
-    active, allocate_initial_buffers, core_weights, deepseek_dense_bytes,
+    active, allocate_initial_buffers, base_state, core_weights, deepseek_dense_bytes,
     deepseek_set_state_in_use, deepseek_snapshot_extent, deepseek_snapshot_free,
     deepseek_snapshot_logits, deepseek_snapshot_pos, deepseek_state_bytes, deepseek_state_free,
-    deepseek_state_new, end_token, ensure_prepared, experts_store, fixed_plan, model_buffers_ready,
-    note_required_bytes, opt, parked, pass_memory, pass_work_rows, prefill_chunk, request_capacity,
-    request_rows, required_bytes, resizable_bytes, resize_shared_work, set_shared_work_demand,
-    shared_work_target, small_work_rows, validate_mxfp4_ffn_norms, vision_weights, work_rows,
-    work_slot,
+    deepseek_state_new, dense_bytes, end_token, ensure_prepared, experts_store, fixed_plan,
+    model_buffers_ready, note_required_bytes, opt, parked, pass_memory, pass_work_rows,
+    prefill_chunk, request_capacity, request_rows, required_bytes, resizable_bytes,
+    resize_shared_work, set_shared_work_demand, shared_work_target, small_work_rows,
+    validate_mxfp4_ffn_norms, vision_weights, work_rows, work_slot,
 };
 use super::types::{
-    BATCH_ROWS, BLOCK, CACHE_LAYERS, LAYERS, Snapshot, State, VERIFY_DRAFTS, VOCAB,
+    BATCH_ROWS, BLOCK, CACHE_LAYERS, GIB, LAYERS, Snapshot, State, VERIFY_DRAFTS, VOCAB,
 };
 
 /// Maximum native DSpark speculative draft tokens (`BLOCK = 5`).
@@ -87,6 +89,8 @@ pub struct DeepSeekWeights {
     raw: NonNull<WeightGroup>,
     /// Metal GPU handle committed after residency updates.
     gpu: *mut Gpu,
+    /// Wall-clock duration in seconds of the most recent `load_buffers` call.
+    last_load_seconds: f64,
 }
 
 impl PinTarget for DeepSeekWeights {
@@ -110,8 +114,11 @@ impl WeightGroupBackend for DeepSeekWeights {
     }
 
     fn load_buffers(&mut self) -> bool {
+        let began = monotonic_seconds();
         // SAFETY: `self.raw` points to the live global `core_weights` group.
-        unsafe { weight_group_load(self.raw.as_ptr()) != 0 }
+        let ok = unsafe { weight_group_load(self.raw.as_ptr()) != 0 };
+        self.last_load_seconds = monotonic_seconds() - began;
+        ok
     }
 
     fn commit_residency(&mut self) {
@@ -127,6 +134,14 @@ impl WeightGroupBackend for DeepSeekWeights {
 pub struct DeepSeekStore {
     /// Global `experts_store` pointer managed by the C-ABI runtime.
     raw: NonNull<ExpertStore>,
+}
+
+impl DeepSeekStore {
+    /// Wraps a raw store pointer for isolated unit tests using mocked `ops::` hooks.
+    #[cfg(test)]
+    pub(super) const fn from_raw_for_test(raw: NonNull<ExpertStore>) -> Self {
+        Self { raw }
+    }
 }
 
 impl ActiveRequestTarget for DeepSeekStore {
@@ -194,7 +209,7 @@ impl ExpertStoreBackend for DeepSeekStore {
 
     fn age_and_resize(&mut self) {
         // SAFETY: `self.raw` points to the live started `experts_store`.
-        unsafe { expert_store_age_and_resize(self.raw.as_ptr()) };
+        unsafe { ops::expert_store_age_and_resize(self.raw.as_ptr()) };
     }
 
     fn eviction_generation(&self) -> u64 {
@@ -232,7 +247,7 @@ impl ResizableWorkspace for DeepSeekWorkspace {
     fn fixed_bytes(&self) -> ModelBytes {
         // SAFETY: Single engine thread inspects workspace payload and resizable buffers.
         let bytes = unsafe {
-            if !work_slot.is_null() {
+            if !work_slot.is_null() && model_buffers_ready != 0 {
                 (*work_slot).payload.saturating_sub(resizable_bytes())
             } else {
                 fixed_plan(false)
@@ -245,6 +260,9 @@ impl ResizableWorkspace for DeepSeekWorkspace {
         let target_rows = rows.get() as c_int;
         // SAFETY: Single engine thread shrinks idle per-pass and shared workspaces.
         unsafe {
+            if model_buffers_ready == 0 {
+                return;
+            }
             if request_rows > target_rows || pass_work_rows > target_rows {
                 request_capacity(target_rows);
             }
@@ -335,6 +353,34 @@ impl Drop for DeepSeekSnapshot {
         unsafe {
             deepseek_snapshot_free(self.raw.as_ptr());
         }
+    }
+}
+
+/// Live [`EngineModel`] singleton executing `load_moe`, `prepare_moe_pass`, and `run_idle_work`.
+pub(super) static mut LIVE_ENGINE_MODEL: Option<EngineModel<DeepSeekModel>> = None;
+
+/// Borrows the live [`EngineModel`] singleton mutably on the engine thread.
+pub(super) unsafe fn live_engine_model_mut() -> Option<&'static mut EngineModel<DeepSeekModel>> {
+    let slot = &raw mut LIVE_ENGINE_MODEL;
+    // SAFETY: Accessed exclusively on the single engine thread.
+    unsafe { (*slot).as_mut() }
+}
+
+impl LiveEngineFamily for DeepSeekModel {
+    fn open_options(
+        gpu: *mut Gpu,
+        work: *mut MemorySlot,
+        options: &Options,
+    ) -> DeepSeekModelOptions {
+        DeepSeekModelOptions {
+            gpu,
+            work,
+            options: *options,
+        }
+    }
+
+    unsafe fn live_model_slot() -> *mut Option<EngineModel<Self>> {
+        &raw mut LIVE_ENGINE_MODEL
     }
 }
 
@@ -441,6 +487,7 @@ impl ModelFamily for DeepSeekModel {
             let backbone = WeightGroupHandle::new(DeepSeekWeights {
                 raw: weights_ptr,
                 gpu: options.gpu,
+                last_load_seconds: 0.0,
             });
             let store =
                 ExpertStoreCell::new(UnstartedExpertStore::new(DeepSeekStore { raw: store_ptr }));
@@ -471,10 +518,9 @@ impl ModelFamily for DeepSeekModel {
     }
 
     fn estimate_workspace(&self, rows: PassRows) -> ModelBytes {
-        let fixed = self.workspace.fixed_bytes().get();
-        // SAFETY: Single engine thread computes workspace estimate via `pass_memory`.
+        // SAFETY: Passes `fixed = 0` so `EngineModel` adds `workspace().fixed_bytes()` once.
         let bytes = unsafe {
-            let total = pass_memory(rows.get() as c_int, fixed);
+            let total = pass_memory(rows.get() as c_int, 0);
             let dense = if core_weights.is_null() {
                 0
             } else {
@@ -506,9 +552,6 @@ impl ModelFamily for DeepSeekModel {
         unsafe {
             if !was_loaded {
                 validate_mxfp4_ffn_norms();
-            }
-            if model_buffers_ready == 0 {
-                allocate_initial_buffers();
             }
         }
         Ok(())
@@ -559,10 +602,27 @@ impl MoeModel for DeepSeekModel {
         deepseek_read_routes(row, out)
     }
 
-    fn after_store_ready(&mut self, _residency: ResidencyMode) {
-        // SAFETY: `core_weights`, `experts_store`, and `work_slot` are initialized.
+    fn before_store_start(&mut self) {
+        // SAFETY: Executed once immediately before the routed expert store starts.
         unsafe {
+            allocate_initial_buffers();
+        }
+    }
+
+    fn after_store_ready(&mut self, _residency: ResidencyMode) {
+        // SAFETY: Dense weights are resident and `experts_store` has started.
+        unsafe {
+            if model_buffers_ready == 0 {
+                base_state();
+                model_buffers_ready = 1;
+            }
+            dense_bytes = weight_group_resident_bytes(core_weights);
             note_required_bytes();
+            eprintln!(
+                "loaded {:.1} GiB of dense weights in {:.1} s",
+                dense_bytes as f64 / GIB,
+                self.backbone.inner().last_load_seconds
+            );
         }
     }
 }
