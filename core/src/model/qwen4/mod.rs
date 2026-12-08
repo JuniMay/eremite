@@ -4,8 +4,6 @@
 use core::ffi::{CStr, c_char, c_double, c_float, c_int, c_void};
 use core::mem::size_of;
 use core::ptr::{self, NonNull};
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds};
@@ -17,10 +15,10 @@ use crate::engine::expert_store::{
     expert_store_credit_near_misses, expert_store_eviction_generation, expert_store_get_buffer,
     expert_store_hold, expert_store_locate, expert_store_mapped_count, expert_store_minimum_bytes,
     expert_store_new, expert_store_read_ahead, expert_store_release, expert_store_resize_in_prompt,
-    expert_store_resize_when_idle, expert_store_set_backbone, expert_store_set_other_passes,
-    expert_store_set_prompt_layer, expert_store_set_request_running, expert_store_slot_bytes,
-    expert_store_slot_count, expert_store_slot_limit, expert_store_slot_maximum,
-    expert_store_start_reads, expert_store_unprotect_read_aheads, expert_store_wait_for_reads,
+    expert_store_set_backbone, expert_store_set_other_passes, expert_store_set_prompt_layer,
+    expert_store_set_request_running, expert_store_slot_bytes, expert_store_slot_count,
+    expert_store_slot_limit, expert_store_slot_maximum, expert_store_start_reads,
+    expert_store_unprotect_read_aheads, expert_store_wait_for_reads,
     expert_store_write_pass_variables,
 };
 use crate::engine::media::Media;
@@ -46,9 +44,9 @@ use crate::model::abi::{
     ModelCounters, ModelOps, ModelPlan, ModelSnapshot, ModelState, Options, SnapshotPart,
     StateRegion,
 };
+use crate::model::{LiveEngineFamily, engine_idle_moe, engine_load_moe};
 use crate::traits::{
-    ConcurrentCommandEncoder, EngineModel, ExpertStoreCell, ModelMemorySummary, StoreBudget,
-    WeightGroupHandle,
+    ConcurrentCommandEncoder, EngineModel, ExpertStoreCell, ModelMemorySummary, WeightGroupHandle,
 };
 
 /// Configuration validation, constants, and Metal parameter blocks.
@@ -4501,36 +4499,21 @@ unsafe fn run_forward(
     }
 }
 
-/// Loads the Qwen4-35B-A3B checkpoint through [`EngineModel::load_moe`], keeping experts and PLE streaming.
-unsafe extern "C" fn q4_load(
-    gpu: *mut Gpu,
-    work_mem: *mut MemorySlot,
-    dir: *const c_char,
-    options: *const Options,
-) -> c_int {
-    if gpu.is_null() || work_mem.is_null() || dir.is_null() || options.is_null() {
-        return 0;
-    }
-    // SAFETY: Caller supplies live `gpu`, `work_mem`, `dir`, and `options` on the engine thread.
-    unsafe {
-        let slot = static_mut(&raw mut LIVE_ENGINE_MODEL);
-        if slot.is_none() {
-            let path = Path::new(OsStr::from_bytes(CStr::from_ptr(dir).to_bytes()));
-            let open_opts = wrapper::Qwen4OpenOptions {
-                gpu,
-                work: work_mem,
-                options: *options,
-            };
-            let Ok(em) = EngineModel::<Qwen4Model>::open(path, &open_opts) else {
-                return 0;
-            };
-            *slot = Some(em);
+impl LiveEngineFamily for Qwen4Model {
+    fn open_options(
+        gpu: *mut Gpu,
+        work: *mut MemorySlot,
+        options: &Options,
+    ) -> wrapper::Qwen4OpenOptions {
+        wrapper::Qwen4OpenOptions {
+            gpu,
+            work,
+            options: *options,
         }
-        let em = slot.as_mut().expect("qwen4 live engine model opened");
-        let Some(mut admission) = MemoryAccountAdmission::new((*work_mem).account) else {
-            return 0;
-        };
-        c_int::from(em.load_moe(&mut admission, StoreBudget::Auto).is_ok())
+    }
+
+    unsafe fn live_model_slot() -> *mut Option<EngineModel<Self>> {
+        &raw mut LIVE_ENGINE_MODEL
     }
 }
 
@@ -6113,21 +6096,6 @@ pub(super) unsafe extern "C" fn q4_propose_drafts(
     }
 }
 
-/// Runs periodic idle cache maintenance and returns resident expert slot count.
-unsafe extern "C" fn q4_run_idle_work() -> c_int {
-    // SAFETY: Delegates through live `EngineModel` or falls back to raw store when unboxed.
-    unsafe {
-        if let Some(em) = static_mut(&raw mut LIVE_ENGINE_MODEL).as_mut() {
-            em.run_idle_work() as c_int
-        } else if !EXPERT_STORE_RAW.is_null() {
-            expert_store_resize_when_idle(EXPERT_STORE_RAW);
-            expert_store_slot_count(EXPERT_STORE_RAW)
-        } else {
-            0
-        }
-    }
-}
-
 /// Copies routed expert IDs and source codes recorded for decode `row` into `out`.
 ///
 /// Returns `true` only when every routed layer completed for `row` on the latest decode step.
@@ -6324,7 +6292,7 @@ pub static qwen4_ops: ModelOps = ModelOps {
     model_types: Q4_MODEL_TYPES.0.as_ptr(),
     media_token: c"<|image_pad|>".as_ptr(),
     max_drafts: Q4_MAX_DRAFTS as c_int,
-    load: Some(q4_load),
+    load: Some(engine_load_moe::<Qwen4Model>().raw_fn()),
     dense_weight_slot: Some(q4_dense_weight_slot),
     is_loaded: Some(q4_is_loaded),
     set_request_running: Some(q4_set_request_running),
@@ -6358,7 +6326,7 @@ pub static qwen4_ops: ModelOps = ModelOps {
     verify: Some(q4_verify),
     accept: Some(q4_accept),
     set_history: Some(q4_set_history),
-    run_idle_work: Some(q4_run_idle_work),
+    run_idle_work: Some(engine_idle_moe::<Qwen4Model>().raw_fn()),
     print_report: Some(q4_print_report),
     prepare_media: Some(qwen4_prepare_media),
     encode_media: Some(qwen4_encode_media),
