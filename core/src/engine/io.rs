@@ -1,4 +1,16 @@
 //! Uncached file reads aligned to 16 KiB sectors and coalesced random row reads.
+//!
+//! Destination buffers for split direct reads must carry their length as a
+//! mutable byte slice so no piece can point past the backing allocation:
+//!
+//! ```compile_fail
+//! use eremite_core::engine::io::{IoPiece, io_split_slice};
+//!
+//! let mut pieces = [IoPiece::default(); 2];
+//! let mut raw = [0u8; 32768];
+//! let ptr: *mut u8 = raw.as_mut_ptr();
+//! let _ = io_split_slice(&mut pieces, 0, 0, 16384, ptr);
+//! ```
 
 use core::ffi::{c_int, c_void};
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
@@ -168,10 +180,11 @@ pub unsafe extern "C" fn io_read_piece(pieces: *mut c_void, i: usize) {
             )
         };
         if r < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            die_msg(&format!("read failed at offset {}", piece.off + got));
+            die_msg(&format!("read failed at offset {}: {err}", piece.off + got));
         }
         if r == 0 {
             if got < piece.min_len {
@@ -201,6 +214,76 @@ fn aligned_bounds(off: u64, len: u64) -> (u64, u64, u64) {
         .unwrap_or_else(|| die_msg("io_split: sector alignment overflow"));
     let end = padded_end & !(IO_SECTOR - 1);
     (start, end, payload_end)
+}
+
+/// Failure returned when a destination slice or piece slice is too small for a split read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IoSplitError {
+    /// Destination buffer holds fewer bytes than the sector-aligned read span requires.
+    BufferTooSmall {
+        /// Aligned byte span required for the read.
+        need: usize,
+        /// Available bytes in the destination slice.
+        have: usize,
+    },
+    /// Output piece slice holds fewer slots than the split requires.
+    PiecesTooSmall {
+        /// Piece slots required for the aligned read span.
+        need: usize,
+        /// Available slots in the output piece slice.
+        have: usize,
+    },
+}
+
+/// Splits the sectors covering `len` bytes at `off` into bounded pieces of at most 2 MiB.
+///
+/// Writes each piece into `out`, verifying `dst` holds the full sector-aligned span, and returns
+/// `(piece_count, payload_offset_in_first_sector)`.
+pub fn io_split_slice(
+    out: &mut [IoPiece],
+    fd: c_int,
+    off: u64,
+    len: u64,
+    dst: &mut [u8],
+) -> Result<(usize, u32), IoSplitError> {
+    let (start, end, payload_end) = aligned_bounds(off, len);
+    let span = usize::try_from(end - start).unwrap_or(usize::MAX);
+    if dst.len() < span {
+        return Err(IoSplitError::BufferTooSmall {
+            need: span,
+            have: dst.len(),
+        });
+    }
+    let need_pieces = (end - start).div_ceil(IO_PIECE) as usize;
+    if out.len() < need_pieces {
+        return Err(IoSplitError::PiecesTooSmall {
+            need: need_pieces,
+            have: out.len(),
+        });
+    }
+    let mut count = 0usize;
+    let mut pos = start;
+    let mut remaining = dst;
+    while pos < end {
+        let plen = (end - pos).min(IO_PIECE);
+        let min_len = if payload_end > pos {
+            (payload_end - pos).min(plen)
+        } else {
+            0
+        };
+        let (piece_dst, rest) = remaining.split_at_mut(plen as usize);
+        remaining = rest;
+        out[count] = IoPiece {
+            fd,
+            off: pos,
+            len: plen,
+            min_len,
+            dst: piece_dst.as_mut_ptr(),
+        };
+        count += 1;
+        pos += plen;
+    }
+    Ok((count, (off - start) as u32))
 }
 
 /// Splits the sectors covering `len` bytes at `off` into pieces of at most 2 MiB.
@@ -257,26 +340,27 @@ pub unsafe extern "C" fn io_read(fd: c_int, off: u64, len: u64, dst: *mut Buf) {
     let (start, end, _) = aligned_bounds(off, len);
     let cap = (end - start).div_ceil(IO_PIECE) as usize;
     let mut pieces = vec![IoPiece::default(); cap];
-    // SAFETY: `dst` is valid and `pieces` holds exact capacity for `start..end`.
-    let count = unsafe {
-        io_split(
-            pieces.as_mut_ptr(),
-            fd,
-            off,
-            len,
-            (*dst).ptr,
-            &raw mut (*dst).off,
-        )
+    // SAFETY: Caller guarantees `dst.ptr` covers `dst.size` writable bytes when `size > 0`.
+    let dst_slice = unsafe {
+        if (*dst).size == 0 {
+            &mut []
+        } else if (*dst).ptr.is_null() {
+            die_msg("io_read: buffer too small");
+        } else {
+            core::slice::from_raw_parts_mut((*dst).ptr, (*dst).size)
+        }
     };
-    // SAFETY: `dst` is valid and `dst.off` was just initialized.
-    let end_in_buf = unsafe { u64::from((*dst).off).checked_add(len) };
-    // SAFETY: `dst` is valid for reading `size`.
-    let buf_size = unsafe { (*dst).size as u64 };
-    if end_in_buf.is_none_or(|needed| needed > buf_size) {
-        die_msg("io_read: buffer too small");
+    let (count, payload_off) = match io_split_slice(&mut pieces, fd, off, len, dst_slice) {
+        Ok(split) => split,
+        Err(IoSplitError::BufferTooSmall { .. }) => die_msg("io_read: buffer too small"),
+        Err(IoSplitError::PiecesTooSmall { .. }) => die_msg("io_read: piece buffer too small"),
+    };
+    // SAFETY: `dst` is valid for writing `off`.
+    unsafe {
+        (*dst).off = payload_off;
     }
     let shared = SyncMutPtr(pieces.as_mut_ptr());
-    parallel_for(count as usize, ThreadsPriority::Initiated, |i| {
+    parallel_for(count, ThreadsPriority::Initiated, |i| {
         let base = &shared;
         // SAFETY: Each index `i` operates on a unique piece and disjoint slice of `dst.ptr`.
         unsafe {
@@ -324,11 +408,17 @@ unsafe fn read_span(fd: c_int, rowbytes: u32, rows: *const Row, span: RowSpan) {
                 (start + got) as libc::off_t,
             )
         };
-        if nread < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
+        if nread < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            die_msg(&format!("read failed at offset {}: {err}", start + got));
         }
-        if nread <= 0 {
-            die_msg(&format!("read failed at offset {}", start + got));
+        if nread == 0 {
+            die_msg(&format!(
+                "truncated row read at offset {start}: got {got} of {need} required bytes"
+            ));
         }
         got += nread as u64;
     }
@@ -970,5 +1060,100 @@ mod tests {
                 "mode={mode} output={output:?}"
             );
         }
+    }
+
+    /// Verifies failed direct reads include the OS error and short row reads report truncation.
+    #[test]
+    fn pread_failure_reports_os_error_and_eof() {
+        const MODE_ENV: &str = "EREMITE_TEST_IO_ERR_MODE";
+        const PATH_ENV: &str = "EREMITE_TEST_IO_ERR_PATH";
+        if let Ok(mode) = std::env::var(MODE_ENV) {
+            let path = std::env::var(PATH_ENV).expect("test path env");
+            let c_path = CString::new(path).expect("cstr path");
+            // SAFETY: Child process intentionally triggers fatal read diagnostics.
+            unsafe {
+                match mode.as_str() {
+                    "bad_fd_piece" => {
+                        let mut buf = vec![0u8; IO_SECTOR as usize];
+                        let mut piece = IoPiece {
+                            fd: -1,
+                            off: 0,
+                            len: IO_SECTOR,
+                            min_len: IO_SECTOR,
+                            dst: buf.as_mut_ptr(),
+                        };
+                        io_read_piece((&raw mut piece).cast::<c_void>(), 0);
+                    }
+                    "bad_fd_rows" => {
+                        let row = 0i64;
+                        let mut dst = [0u8; ROW_BYTES as usize];
+                        io_read_rows(-1, 0, ROW_BYTES, &raw const row, 1, dst.as_mut_ptr());
+                    }
+                    "eof_rows" => {
+                        let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY);
+                        assert!(fd >= 0);
+                        let past_end = (FILE_BYTES as i64) / i64::from(ROW_BYTES) + 2;
+                        let mut dst = [0u8; ROW_BYTES as usize];
+                        io_read_rows(fd, 0, ROW_BYTES, &raw const past_end, 1, dst.as_mut_ptr());
+                    }
+                    other => panic!("unexpected mode: {other}"),
+                }
+            }
+            return;
+        }
+        let (tmp, fd) = create_test_file("err");
+        // SAFETY: Parent closes its descriptor while the temp file stays on disk until `tmp` drops.
+        unsafe {
+            libc::close(fd);
+        }
+        let exe = std::env::current_exe().expect("current test binary");
+        let test_name = exact_test_name("pread_failure_reports_os_error_and_eof");
+        let expected_ebadf = std::io::Error::from_raw_os_error(libc::EBADF).to_string();
+        for (mode, expected) in [
+            ("bad_fd_piece", expected_ebadf.as_str()),
+            ("bad_fd_rows", expected_ebadf.as_str()),
+            ("eof_rows", "truncated row read"),
+        ] {
+            let output = Command::new(&exe)
+                .args(["--exact", &test_name, "--test-threads=1"])
+                .env(MODE_ENV, mode)
+                .env(PATH_ENV, &tmp.path)
+                .output()
+                .expect("spawn child test");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "mode={mode} stderr={stderr}");
+            assert!(
+                stderr.contains(expected),
+                "mode={mode} expected {expected:?} in stderr: {stderr:?}"
+            );
+        }
+    }
+
+    /// Verifies `io_split_slice` rejects undersized destination and piece slices without overflowing.
+    #[test]
+    fn io_split_slice_enforces_destination_and_piece_bounds() {
+        let mut pieces = [IoPiece::default(); 4];
+        let mut small = vec![0u8; IO_SECTOR as usize];
+        let err = io_split_slice(&mut pieces, 3, 100, IO_SECTOR, &mut small).unwrap_err();
+        assert_eq!(
+            err,
+            IoSplitError::BufferTooSmall {
+                need: (2 * IO_SECTOR) as usize,
+                have: IO_SECTOR as usize,
+            }
+        );
+
+        let mut enough = vec![0u8; (3 * IO_PIECE) as usize];
+        let mut few_pieces = [IoPiece::default(); 1];
+        let err = io_split_slice(&mut few_pieces, 3, 0, 2 * IO_PIECE, &mut enough).unwrap_err();
+        assert_eq!(err, IoSplitError::PiecesTooSmall { need: 2, have: 1 });
+
+        let (count, at) =
+            io_split_slice(&mut pieces, 3, IO_SECTOR + 128, IO_PIECE + 64, &mut enough)
+                .expect("split fits");
+        assert_eq!(count, 2);
+        assert_eq!(at, 128);
+        assert_eq!(pieces[0].dst, enough.as_mut_ptr());
+        assert_eq!(pieces[1].dst, enough[IO_PIECE as usize..].as_mut_ptr());
     }
 }
