@@ -119,6 +119,46 @@ const DEFAULT_LOG_FILE: &str = ".eremite/server.log";
 /// The process group that a started server takes: 0 makes a new group of
 /// its own, so that signals to the app's group leave the server running.
 const OWN_PROCESS_GROUP: i32 = 0;
+/// POSIX SIGTERM signal number used to request a graceful server stop.
+const SIGTERM: core::ffi::c_int = 15;
+/// Grace period for a starting server to exit on SIGTERM before SIGKILL.
+const STARTING_SIGTERM_GRACE: Duration = Duration::from_secs(2);
+/// Polling interval while waiting for a starting server to exit after SIGTERM.
+const STARTING_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+unsafe extern "C" {
+    /// Sends POSIX signal `sig` to process `pid`.
+    fn kill(pid: core::ffi::c_int, sig: core::ffi::c_int) -> core::ffi::c_int;
+}
+
+/// Sends SIGTERM to process `pid` so a spawned server can shut down cleanly.
+pub fn signal_terminate(pid: u32) {
+    if let Ok(raw) = core::ffi::c_int::try_from(pid)
+        && raw > 0
+    {
+        // SAFETY: Sends standard SIGTERM to a child PID spawned by this app.
+        unsafe {
+            let _ = kill(raw, SIGTERM);
+        }
+    }
+}
+
+/// Terminates a starting server `child` with SIGTERM first so it can clean up
+/// any children, falling back to SIGKILL if it does not exit within the grace
+/// period.
+pub fn stop_starting_child(mut child: Child) {
+    signal_terminate(child.id());
+    let deadline = Instant::now() + STARTING_SIGTERM_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(STARTING_POLL_INTERVAL),
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 /// Returns the server's program: the one next to the app's own program.
 pub fn find_server_program() -> Option<PathBuf> {
