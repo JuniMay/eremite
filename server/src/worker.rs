@@ -2232,6 +2232,24 @@ impl States {
             .then_some(self.cache.min_unshared_tokens)
     }
 
+    /// Returns how many prefix tokens of live `state_id` are already saved on
+    /// the SSD.
+    fn saved_prefix_positions(&self, state_id: state_cache::StateId) -> usize {
+        let Some(entry) = self.cache.entries.get(&state_id) else {
+            return 0;
+        };
+        if let Some(link) = entry.saved_link
+            && self
+                .cache
+                .saved_states
+                .get(&link.saved_id)
+                .is_some_and(|saved_state| saved_state.version == link.version)
+        {
+            return link.shared_positions;
+        }
+        self.cache.count_saved_prefix(entry.model, &entry.tokens)
+    }
+
     /// Saves state `state_id` to the SSD, as the state cache decides. `entry`
     /// is its record, already out of the cache. `others_stay_in_memory` says
     /// whether the states still in the cache stay in memory. A state that the
@@ -2852,14 +2870,13 @@ fn plan_capture_position(
 
 /// Returns the end position of the next prefill call starting at
 /// `next_position` toward `prompt_tokens`, stopping early at `prefill_rows`,
-/// at the next `snapshot_interval` or `checkpoint_interval` multiple, or at
-/// `capture_position` when a model prefills in several calls.
+/// at the next `snapshot_interval` multiple, or at `capture_position` when a
+/// model prefills in several calls.
 fn plan_prefill_call_end(
     next_position: usize,
     prompt_tokens: usize,
     prefill_rows: Option<usize>,
     snapshot_interval: Option<usize>,
-    checkpoint_interval: Option<usize>,
     capture_position: Option<usize>,
 ) -> usize {
     let mut end = match prefill_rows {
@@ -2867,9 +2884,6 @@ fn plan_prefill_call_end(
         Some(max_rows) => (next_position + max_rows).min(prompt_tokens),
     };
     if let Some(interval) = snapshot_interval {
-        end = end.min((next_position / interval + 1) * interval);
-    }
-    if let Some(interval) = checkpoint_interval {
         end = end.min((next_position / interval + 1) * interval);
     }
     if prefill_rows.is_some()
@@ -2880,6 +2894,22 @@ fn plan_prefill_call_end(
         end = at;
     }
     end
+}
+
+/// Returns the first prompt position strictly inside `(next_position, end)` at
+/// which a running prefill call yields between internal chunks for an additive
+/// SSD checkpoint, or None when no mid-call checkpoint is needed.
+fn plan_prefill_checkpoint_target(
+    saved_positions: usize,
+    next_position: usize,
+    end: usize,
+    checkpoint_interval: Option<usize>,
+) -> Option<usize> {
+    let interval = checkpoint_interval?;
+    let target = saved_positions
+        .saturating_add(interval)
+        .max(next_position.saturating_add(1));
+    (target < end).then_some(target)
 }
 
 /// Returns the capture position passed into a single prefill engine call
@@ -3532,6 +3562,60 @@ impl Worker {
             let worker_model = &mut self.models[model_index];
             let ended_call = worker_model.running_calls.remove(call_index);
             worker_model.finish_call(ended_call, &shared, &mut self.states);
+        }
+        self.handle_prefill_checkpoints();
+    }
+
+    /// Saves additive SSD checkpoints for any running prefill stream that
+    /// yielded after a completed internal chunk, then resumes that stream.
+    fn handle_prefill_checkpoints(&mut self) {
+        let shared = self.shared.clone();
+        for worker_model in &mut self.models {
+            let mut pending: Vec<(usize, u64, usize)> = Vec::new();
+            for (call_index, running_call) in worker_model.running_calls.iter().enumerate() {
+                if let Call::Prefill { request_id, .. } = running_call.call
+                    && running_call.stream.checkpoint_pending()
+                {
+                    let completed = running_call.stream.prefill_completed();
+                    pending.push((call_index, request_id, completed));
+                }
+            }
+            if pending.is_empty() {
+                continue;
+            }
+            let interval = self.states.checkpoint_interval();
+            for (call_index, request_id, completed) in pending {
+                let gen_index = worker_model.find_generation_index(request_id);
+                let state_id = worker_model.generations[gen_index].state_id;
+                let (origin, reached) = {
+                    let prefill = worker_model.generations[gen_index]
+                        .prefill
+                        .as_ref()
+                        .expect("a prefill");
+                    (prefill.origin, completed.min(prefill.prompt.len()))
+                };
+                if reached > 0 {
+                    let stale = state_cache::count_stale_rows_at(origin, reached);
+                    let prompt_slice = &worker_model.generations[gen_index]
+                        .prefill
+                        .as_ref()
+                        .expect("a prefill")
+                        .prompt[..reached];
+                    self.states
+                        .cache
+                        .add_prefilled_tokens(state_id, prompt_slice, stale);
+                    if let Some(prefill) = worker_model.generations[gen_index].prefill.as_mut() {
+                        prefill.next_position = prefill.next_position.max(reached);
+                    }
+                    worker_model.maybe_checkpoint_state(&shared, &mut self.states, state_id);
+                }
+                let next_target = (!engine::is_stopping())
+                    .then(|| interval.map(|step| reached.saturating_add(step)))
+                    .flatten();
+                worker_model.running_calls[call_index]
+                    .stream
+                    .ack_checkpoint(next_target);
+            }
         }
     }
 
@@ -4926,7 +5010,6 @@ impl WorkerModel {
             prompt_tokens,
             prefill_rows,
             self.settings.snapshot_interval,
-            states.checkpoint_interval(),
             capture_position,
         );
         if self.generations[i]
@@ -4941,6 +5024,12 @@ impl WorkerModel {
         let replays = prefill.replays && next_position == self.generations[i].reused_tokens;
         let call_capture =
             plan_prefill_call_capture(next_position, end, replays, prefill_rows, capture_position);
+        let checkpoint_target = plan_prefill_checkpoint_target(
+            states.saved_prefix_positions(state_id),
+            next_position,
+            end,
+            states.checkpoint_interval(),
+        );
         let stream = self
             .idle_prefill_streams
             .pop()
@@ -4953,6 +5042,7 @@ impl WorkerModel {
             call_capture,
             prefill.media.as_ref(),
         );
+        stream.set_checkpoint_after(checkpoint_target);
         let request_id = self.generations[i].job.id;
         self.generations[i].in_call = true;
         self.stop_timing_passes();
@@ -7467,43 +7557,44 @@ mod tests {
             Some(6000)
         );
 
-        // OFF (no interval and no checkpointing) keeps the whole prompt in one prefill call.
-        assert_eq!(
-            plan_prefill_call_end(0, 20000, None, None, None, None),
-            20000
-        );
+        // OFF keeps the whole prompt in one prefill call regardless of SSD checkpointing.
+        assert_eq!(plan_prefill_call_end(0, 20000, None, None, None), 20000);
         // Interval = 8192 splits long prefills at deterministic 8192 multiples.
         assert_eq!(
-            plan_prefill_call_end(0, 20000, None, Some(8192), None, None),
+            plan_prefill_call_end(0, 20000, None, Some(8192), None),
             8192
         );
         assert_eq!(
-            plan_prefill_call_end(8192, 20000, None, Some(8192), None, None),
+            plan_prefill_call_end(8192, 20000, None, Some(8192), None),
             16384
         );
         assert_eq!(
-            plan_prefill_call_end(16384, 20000, None, Some(8192), None, None),
+            plan_prefill_call_end(16384, 20000, None, Some(8192), None),
             20000
         );
         // A short continuation crossing 8192 splits right at 8192.
         assert_eq!(
-            plan_prefill_call_end(8000, 8300, None, Some(8192), None, None),
+            plan_prefill_call_end(8000, 8300, None, Some(8192), None),
             8192
         );
-        // With snapshot_interval off, checkpoint_interval still splits at state_disk_tokens.
+
+        // Mid-call SSD checkpoint target stays independent of snapshot_interval.
+        assert_eq!(plan_prefill_checkpoint_target(0, 0, 20000, None), None);
         assert_eq!(
-            plan_prefill_call_end(0, 20000, None, None, Some(8192), None),
-            8192
+            plan_prefill_checkpoint_target(0, 0, 20000, Some(16384)),
+            Some(16384)
         );
-        // Matching snapshot_interval and checkpoint_interval land on the same boundary.
         assert_eq!(
-            plan_prefill_call_end(0, 20000, None, Some(8192), Some(8192), None),
-            8192
+            plan_prefill_checkpoint_target(0, 0, 16384, Some(16384)),
+            None
         );
-        // Smaller checkpoint_interval wins when snapshot_interval is wider.
         assert_eq!(
-            plan_prefill_call_end(0, 20000, None, Some(16384), Some(8192), None),
-            8192
+            plan_prefill_checkpoint_target(100_000, 100_000, 120_000, Some(16384)),
+            Some(116_384)
+        );
+        assert_eq!(
+            plan_prefill_checkpoint_target(0, 20_000, 30_000, Some(16384)),
+            Some(20_001)
         );
 
         // Engine-side capture only runs when strictly inside (next, end) or at

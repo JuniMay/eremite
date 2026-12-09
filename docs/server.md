@@ -239,6 +239,9 @@ the smallest cache that a prompt pass needs. Then the model's least recently
 used idle state goes. While `state_disk` is on, a live state is also
 checkpointed to the SSD every `state_disk_tokens` new tokens during prefill or
 decoding by appending a new `.rows` part file without rewriting earlier parts.
+During prefill, checkpoints pause cleanly between completed internal chunks
+inside a single prefill call, independent of `snapshot_interval` and without
+disabling single-call dependency pruning.
 Replayable sliding-window models (DeepSeek V4.1 and Inkling-2-Mini) omit
 rolling `.snap` files during runtime checkpoints and write snapshots only on
 graceful quit, manual unload, or RAM eviction (replaying only the tail window

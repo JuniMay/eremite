@@ -14,6 +14,7 @@ use crate::engine::expert_store::{
     expert_store_read_and_wait, expert_store_resize_in_prompt,
 };
 use crate::engine::pass::{PassWait, pass_wait, pass_wait_group};
+use crate::engine::runtime::stream_prefill_chunk_done;
 use crate::gpu::{Buf, GpuCommandBuffer, gpu_times};
 use crate::memory::{
     MemoryAccountAdmission, memory_host_alloc_required, memory_host_free, memory_release,
@@ -5324,6 +5325,9 @@ unsafe fn forward(c: *mut GpuCommandBuffer, args: ForwardArgs) -> *const f32 {
                 forward_info.decoder_row_layers += LAYERS - DECODER_FIRST_LAYER;
             }
             done += k;
+            if opt.dump_fd < 0 {
+                stream_prefill_chunk_done(args.wait, args.pos + done);
+            }
         }
         prefix_complete(c);
         forward_info.prune_applied = c_int::from(
