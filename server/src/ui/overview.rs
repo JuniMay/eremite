@@ -134,7 +134,6 @@ fn build_request_lines(screen: &Screen, width: usize, rows: usize) -> Vec<Line<'
     } else {
         requests.len()
     };
-    let latest = screen.samples.samples.back();
     for &(i, request) in &requests[..fit] {
         let status = &screen.statuses[i];
         let name = screen.models.get(i).map_or("", |model| model.name.as_str());
@@ -162,9 +161,8 @@ fn build_request_lines(screen: &Screen, width: usize, rows: usize) -> Vec<Line<'
                 request.generated_tokens,
             ),
             Activity::Prefill => (
-                latest
-                    .and_then(|sample| sample.models.get(i))
-                    .and_then(|model| model.prefill)
+                request
+                    .prefill_speed()
                     .map(|speed| format!("{} tok/s", format_count(speed))),
                 request.prompt_tokens,
             ),
@@ -655,9 +653,12 @@ mod tests {
         let qwen = format!(
             r#"{{"loaded": true, "phase": "prefill",
             "requests": [
-                {{"request": 6, "status": "prefill", "session": 1, "prompt_tokens": 12000}},
+                {{"request": 6, "status": "prefill", "session": 1, "prompt_tokens": 12000,
+                  "prefilled_tokens": {}, "prefill_seconds": {}}},
                 {{"request": 7, "status": "waiting", "session": null, "prompt_tokens": 900}}],
-            "engine_counters": {{"layers": 64, "prefill_layer": {}, "prefill_rows_now": 12000}}}}"#,
+            "engine_counters": {{"layers": 64, "prefill_layer": {}, "prefill_rows_now": 4000}}}}"#,
+            4000 * step,
+            10.0 * step as f64,
             30 + step
         );
         [deepseek, qwen]
@@ -707,11 +708,11 @@ mod tests {
             ),
             "{decoding}"
         );
-        // 12,000 rows, 1 of 64 layers further in 0.5 s
+        // 4,000 all-layer tokens completed in 10.0 s: 400 tok/s
         let prefill = read_row(&buf, 11);
         assert!(
             prefill.starts_with(
-                " #6       qwen3.8-27b           1        prefill, layer 31 of 64     375 tok/s     12,000 tokens"
+                " #6       qwen3.8-27b           1        prefill, layer 31 of 64     400 tok/s     12,000 tokens"
             ),
             "{prefill}"
         );
@@ -872,5 +873,35 @@ mod tests {
         assert!(row.contains("0 of 1 video"), "{row}");
         assert!(!row.contains("tok/s"), "{row}");
         assert!(!row.contains("tokens"), "{row}");
+    }
+
+    #[test]
+    fn prefill_speed_stays_blank_before_first_all_layer_chunk_completes() {
+        let models = ["deepseek-v4.1-flash", "qwen3.8-27b"].map(|name| ModelInfo {
+            name: name.into(),
+            kind: Kind::Llm,
+        });
+        let statuses = two_models(0);
+        let mut samples = Samples::new(WINDOWS);
+        samples.add_sample(0.0, &statuses);
+        samples.add_sample(0.5, &statuses);
+        let screen = Screen {
+            theme: &DARK,
+            address: "127.0.0.1:52878",
+            uptime_seconds: 12.0,
+            models: &models,
+            statuses: &statuses,
+            samples: &samples,
+            home: "",
+            session_text: None,
+        };
+        let lines = build_request_lines(&screen, 160, 10);
+        let prefill: String = lines[3]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(prefill.contains("prefill, layer 30 of 64"), "{prefill}");
+        assert!(!prefill.contains("tok/s"), "{prefill}");
     }
 }

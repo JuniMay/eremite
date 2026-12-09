@@ -104,6 +104,10 @@ pub struct Request {
     pub prompt_tokens: u64,
     /// The prompt's tokens that came from the state cache.
     pub reused_tokens: u64,
+    /// Prompt tokens of this request that completed all layers during prefill.
+    pub prefilled_tokens: u64,
+    /// Wall-clock prefill seconds elapsed when `prefilled_tokens` completed.
+    pub prefill_seconds: f64,
     /// The tokens that its reply generated.
     pub generated_tokens: u64,
     /// The images requested by an image request; 0 for text and decision
@@ -117,6 +121,15 @@ pub struct Request {
     pub generated_videos: u64,
     /// The experts of its latest tokens, the oldest first.
     pub routes: Vec<Route>,
+}
+
+impl Request {
+    /// Returns this request's completed all-layer prefill throughput in tokens
+    /// per second, or None until at least one chunk finishes all layers.
+    pub fn prefill_speed(&self) -> Option<f64> {
+        (self.prefilled_tokens > 0 && self.prefill_seconds > 0.0)
+            .then(|| self.prefilled_tokens as f64 / self.prefill_seconds)
+    }
 }
 
 /// The experts that one token chose in each layer with routed experts, and
@@ -395,12 +408,9 @@ impl ModelStatus {
                 .sum::<u64>()
     }
 
-    /// Returns the prompt rows that the model computed. The running prefill's
-    /// rows count by the share of the layers that they went through.
+    /// Returns the prompt rows that completed all layers.
     pub fn count_prompt_rows(&self) -> f64 {
-        let counters = &self.engine_counters;
-        let through = counters.prefill_layer as f64 / counters.layers.max(1) as f64;
-        counters.prefill_rows as f64 + counters.prefill_rows_now as f64 * through
+        self.engine_counters.prefill_rows as f64
     }
 
     /// Returns how many of the model's requests run, and how many wait.
@@ -496,9 +506,17 @@ mod tests {
         assert_eq!(status.requests[1].session, None);
         assert_eq!(status.count_requests(), (1, 1));
         assert_eq!(status.count_generated_tokens(), 192 + 516);
-        // 1,926 rows and 31 of 43 layers of the running 430
-        let rows = 1926.0 + 430.0 * 31.0 / 43.0;
-        assert!((status.count_prompt_rows() - rows).abs() < 1e-9);
+        assert_eq!(status.count_prompt_rows(), 1926.0);
+        assert_eq!(status.requests[0].prefill_speed(), None);
+        assert_eq!(
+            Request {
+                prefilled_tokens: 16384,
+                prefill_seconds: 27.4,
+                ..Request::default()
+            }
+            .prefill_speed(),
+            Some(16384.0 / 27.4)
+        );
         assert_eq!(status.sessions[0].prompt_end, Some(518));
         let snapshots: Vec<(u64, SnapshotKind)> = status.sessions[0]
             .snapshots
@@ -557,5 +575,11 @@ mod tests {
                 serde_json::from_str(&format!(r#"{{"phase": "{phase}"}}"#)).unwrap();
             assert_eq!(status.phase, read, "{phase}");
         }
+    }
+
+    #[test]
+    fn count_prompt_rows_ignores_unfinished_partial_layers() {
+        let status: ModelStatus = serde_json::from_str(STATUS).expect("the worker's form");
+        assert_eq!(status.count_prompt_rows(), 1926.0);
     }
 }

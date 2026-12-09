@@ -199,8 +199,10 @@ pub fn find_chart_top(value: f64) -> f64 {
 struct Counters {
     /// The tokens that the model's requests generated.
     generated_tokens: u64,
-    /// The prompt rows that the model computed.
-    prompt_rows: f64,
+    /// Prompt tokens of ended prefills that completed all layers.
+    ended_prefill_tokens: u64,
+    /// Wall-clock seconds of ended prefills.
+    ended_prefill_seconds: f64,
     /// The seconds of its decoding calls.
     decode_seconds: f64,
     /// The seconds in which the GPU was busy with them.
@@ -228,7 +230,8 @@ impl Counters {
     fn of(status: &ModelStatus) -> Counters {
         Counters {
             generated_tokens: status.count_generated_tokens(),
-            prompt_rows: status.count_prompt_rows(),
+            ended_prefill_tokens: status.totals.prefilled_tokens,
+            ended_prefill_seconds: status.totals.prefill_seconds,
             decode_seconds: status.model_decode.seconds,
             decode_gpu_seconds: status.model_decode.main_queue_gpu_seconds,
             decode_rows: status.model_decode.computed_rows,
@@ -311,9 +314,7 @@ impl Samples {
                 .then(|| {
                     now.generated_tokens.saturating_sub(then.generated_tokens) as f64 / seconds
                 });
-                sample.prefill = (now.prompt_rows > then.prompt_rows
-                    || has_activity(status, Activity::Prefill))
-                .then(|| (now.prompt_rows - then.prompt_rows).max(0.0) / seconds);
+                sample.prefill = find_prefill_speed(status, *now, then);
                 let sources: [u64; 5] =
                     std::array::from_fn(|k| now.sources[k].saturating_sub(then.sources[k]));
                 sample.hit = find_hit_share(sources);
@@ -521,6 +522,32 @@ fn has_activity(status: &ModelStatus, activity: Activity) -> bool {
         .requests
         .iter()
         .any(|request| request.status == activity)
+}
+
+/// Returns a model's completed all-layer prefill throughput in tokens per
+/// second for one sample, combining active prefilling requests that have
+/// completed at least one full-layer chunk with prefills that ended since the
+/// previous sample. Returns None when no all-layer tokens completed.
+fn find_prefill_speed(status: &ModelStatus, now: Counters, then: Counters) -> Option<f64> {
+    let mut rate = 0.0;
+    let mut known = false;
+    for request in &status.requests {
+        if request.status == Activity::Prefill
+            && let Some(speed) = request.prefill_speed()
+        {
+            rate += speed;
+            known = true;
+        }
+    }
+    let ended_tokens = now
+        .ended_prefill_tokens
+        .saturating_sub(then.ended_prefill_tokens);
+    let ended_seconds = (now.ended_prefill_seconds - then.ended_prefill_seconds).max(0.0);
+    if ended_tokens > 0 && ended_seconds > 0.0 {
+        rate += ended_tokens as f64 / ended_seconds;
+        known = true;
+    }
+    known.then_some(rate)
 }
 
 /// Returns the share of `sources`, the decoded rows' experts by where each
@@ -903,5 +930,115 @@ mod tests {
         assert_eq!(find_kept_per_pass(6, 15), Some(2.5));
         assert_eq!(find_acceptance_share(0, 0), None);
         assert_eq!(find_acceptance_share(4, 9), Some(1.0));
+    }
+
+    #[test]
+    fn prefill_speed_ignores_partial_layers_and_polling_spikes() {
+        let parse = |json: &str| -> ModelStatus {
+            serde_json::from_str(json).expect("valid model status json")
+        };
+        let mut samples = Samples::new(WINDOWS);
+        // Chunk 1 starts: layer 10 of 40, no all-layer chunk completed yet.
+        samples.add_sample(
+            0.0,
+            &[parse(
+                r#"{
+                    "phase": "prefill",
+                    "requests": [{
+                        "request": 6, "status": "prefill", "prompt_tokens": 309396,
+                        "prefilled_tokens": 0, "prefill_seconds": 0.0
+                    }],
+                    "engine_counters": {
+                        "layers": 40, "prefill_rows": 0, "prefill_layer": 10, "prefill_rows_now": 16384
+                    }
+                }"#,
+            )],
+        );
+        // Layer advances from 10 to 20 in 0.5 s, still 0 tokens through all layers.
+        samples.add_sample(
+            0.5,
+            &[parse(
+                r#"{
+                    "phase": "prefill",
+                    "requests": [{
+                        "request": 6, "status": "prefill", "prompt_tokens": 309396,
+                        "prefilled_tokens": 0, "prefill_seconds": 0.0
+                    }],
+                    "engine_counters": {
+                        "layers": 40, "prefill_rows": 0, "prefill_layer": 20, "prefill_rows_now": 16384
+                    }
+                }"#,
+            )],
+        );
+        assert_eq!(
+            samples.samples.back().unwrap().models[0].prefill,
+            None,
+            "partial layers before the first completed chunk must not report a speed"
+        );
+
+        // Chunk 1 finishes all 40 layers (16,384 tokens in 27.4 s).
+        samples.add_sample(
+            1.0,
+            &[parse(
+                r#"{
+                    "phase": "prefill",
+                    "requests": [{
+                        "request": 6, "status": "prefill", "prompt_tokens": 309396,
+                        "prefilled_tokens": 16384, "prefill_seconds": 27.4
+                    }],
+                    "engine_counters": {
+                        "layers": 40, "prefill_rows": 16384, "prefill_layer": 0, "prefill_rows_now": 0
+                    }
+                }"#,
+            )],
+        );
+        let expected_chunk1 = 16384.0 / 27.4;
+        let rate1 = samples.samples.back().unwrap().models[0]
+            .prefill
+            .expect("completed chunk rate");
+        assert!(
+            (rate1 - expected_chunk1).abs() < 1e-9,
+            "expected all-layer rate {expected_chunk1}, got {rate1}"
+        );
+
+        // Chunk 2 halfway through: rate holds steady at the completed all-layer rate.
+        samples.add_sample(
+            1.5,
+            &[parse(
+                r#"{
+                    "phase": "prefill",
+                    "requests": [{
+                        "request": 6, "status": "prefill", "prompt_tokens": 309396,
+                        "prefilled_tokens": 16384, "prefill_seconds": 27.4
+                    }],
+                    "engine_counters": {
+                        "layers": 40, "prefill_rows": 16384, "prefill_layer": 15, "prefill_rows_now": 16384
+                    }
+                }"#,
+            )],
+        );
+        let rate2 = samples.samples.back().unwrap().models[0]
+            .prefill
+            .expect("steady all-layer rate during chunk 2");
+        assert!((rate2 - expected_chunk1).abs() < 1e-9, "{rate2}");
+
+        // A short single-chunk prefill finishes between samples (500 tokens in 0.8 s).
+        samples.add_sample(
+            2.0,
+            &[parse(
+                r#"{
+                    "phase": "decode",
+                    "requests": [{"request": 6, "status": "decoding", "generated_tokens": 1}],
+                    "totals": {"prefilled_tokens": 500, "prefill_seconds": 0.8},
+                    "engine_counters": {
+                        "layers": 40, "prefill_rows": 16884, "prefill_layer": 0, "prefill_rows_now": 0
+                    }
+                }"#,
+            )],
+        );
+        let ended_rate = samples.samples.back().unwrap().models[0]
+            .prefill
+            .expect("ended prefill rate");
+        assert!((ended_rate - 625.0).abs() < 1e-9, "{ended_rate}");
     }
 }

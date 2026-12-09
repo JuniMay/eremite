@@ -437,14 +437,21 @@ mod tests {
     use crate::ui::theme::DARK;
 
     /// A model's status as the worker builds it: its running requests, each
-    /// a number, what it does and its generated tokens; the generated tokens
-    /// of its ended requests; and its prompt rows and decoding seconds.
-    fn status(requests: &[(u64, &str, u64)], ended: u64, rows: u64, seconds: f64) -> ModelStatus {
+    /// a number, what it does, its generated tokens, and any completed
+    /// all-layer prefill tokens and wall seconds; the generated tokens of its
+    /// ended requests; and its prompt rows and decoding seconds.
+    fn status(
+        requests: &[(u64, &str, u64, u64, f64)],
+        ended: u64,
+        rows: u64,
+        seconds: f64,
+    ) -> ModelStatus {
         let requests: Vec<String> = requests
             .iter()
-            .map(|(id, what, generated)| {
+            .map(|(id, what, generated, prefilled, prefill_s)| {
                 format!(
-                    r#"{{"request": {id}, "status": "{what}", "generated_tokens": {generated}}}"#
+                    r#"{{"request": {id}, "status": "{what}", "generated_tokens": {generated},
+                        "prefilled_tokens": {prefilled}, "prefill_seconds": {prefill_s}}}"#
                 )
             })
             .collect();
@@ -470,10 +477,10 @@ mod tests {
         for k in 0..130u64 {
             let mut deepseek = Vec::new();
             match k {
-                10..20 => deepseek.push((1, "prefill", 0)),
-                20..40 => deepseek.push((1, "decoding", 10 * (k - 20))),
-                50..55 => deepseek.push((2, "prefill", 0)),
-                55.. => deepseek.push((2, "decoding", 10 * (k - 55))),
+                10..20 => deepseek.push((1, "prefill", 0, 50 * (k - 9), 0.5 * (k - 9) as f64)),
+                20..40 => deepseek.push((1, "decoding", 10 * (k - 20), 0, 0.0)),
+                50..55 => deepseek.push((2, "prefill", 0, 50 * (k - 49), 0.5 * (k - 49) as f64)),
+                55.. => deepseek.push((2, "decoding", 10 * (k - 55), 0, 0.0)),
                 _ => {}
             }
             let ended = if k >= 40 { 200 } else { 0 };
@@ -481,9 +488,10 @@ mod tests {
             if matches!(k, 20..40 | 55..) {
                 deepseek_tokens += 1;
             }
-            let qwen: Vec<(u64, &str, u64)> = if k >= 100 {
+            let qwen: Vec<(u64, &str, u64, u64, f64)> = if k >= 100 {
                 qwen_rows += 200;
-                vec![(3, "prefill", 0)]
+                let done = k - 99;
+                vec![(3, "prefill", 0, 200 * done, 0.5 * done as f64)]
             } else {
                 Vec::new()
             };
