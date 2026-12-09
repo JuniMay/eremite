@@ -46,9 +46,20 @@ use, `docs/server.md` the server's settings, `docs/app.md` the desktop app,
 
 ## Requirements
 
-- Keep every model family behind the typed contracts in `core/src/bytes.rs` and
-  `core/src/traits.rs` (`WeightGroupHandle`, `ExpertStoreCell`, `ClaimedGpuBuf`,
+- Keep every model family behind the typed contracts in `core/src/bytes.rs`,
+  `core/src/gpu.rs`, and `core/src/traits.rs` (`WeightGroupHandle`,
+  `ExpertStoreCell`, `ReadyExpertStore`, `ClaimedGpuBuf`, `DeferredGpuBuf`,
   `ClaimedHostBuf`, `ConcurrentCommandEncoder`, `MaxDrafts`, `ModelFamily`).
+- Register every model family through `register_family` or
+  `register_moe_family` with sealed `EngineLoadEntry`, `EngineIdleEntry`, and
+  `EngineIsLoadedEntry` entries so `ModelOps::is_loaded` and MoE pinned-stage
+  restoration are enforced at compile time.
+- Keep routed expert store scored layers and pinned stage layers in separate
+  typed slot domains, and route direct-I/O reads through slice-bounded
+  `io_split_slice`.
+- Release sequence state GPU buffers through deferred reclamation
+  (`DeferredGpuBuf` or `gpu_mark_to_free`), and initialize new cooperative
+  passes parked rather than capturing a deletable active state pointer.
 - Keep `unsafe` minimal, documented with `/// # Safety`, and confined to FFI,
   syscall, and raw-pointer callback boundaries. Never hold `&mut T` across
   callbacks or recursive re-entry.
