@@ -65,7 +65,7 @@ use crate::model::abi::{
     FamilyOptions, Inkling2Options, ModelCounters, ModelOps, ModelSnapshot, ModelState, Options,
     SnapshotPart, StateRegion,
 };
-use crate::model::{LiveEngineFamily, engine_idle_moe, engine_load_moe};
+use crate::model::{LiveEngineFamily, engine_idle_moe, engine_is_loaded_moe, engine_load_moe};
 use crate::platform::threads::ThreadsEvent;
 use crate::traits::EngineModel;
 
@@ -6173,7 +6173,7 @@ pub static inkling2_ops: ModelOps = ModelOps {
     max_drafts: INK2_MTP_MAX_DRAFTS,
     load: Some(engine_load_moe::<Inkling2Model>()),
     dense_weight_slot: Some(ink2_dense_weight_slot),
-    is_loaded: None,
+    is_loaded: Some(engine_is_loaded_moe::<Inkling2Model>()),
     set_request_running: Some(ink2_set_request_running),
     read_counters: Some(ink2_read_counters),
     expert_store_bytes: Some(ink2_cache_bytes),

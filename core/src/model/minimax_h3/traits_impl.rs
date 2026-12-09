@@ -352,6 +352,11 @@ impl ModelFamily for MinimaxH3ImageModel {
         }
     }
 
+    fn is_loaded(&self) -> bool {
+        // SAFETY: Runs on the engine thread against live MiniMax-H3-Image sub-models.
+        unsafe { image_model::minimax_h3_image_is_loaded() != 0 }
+    }
+
     fn memory_summary(&self) -> ModelMemorySummary {
         let mut counters = ModelCounters::default();
         // SAFETY: `counters` is a valid writable stack struct.
@@ -605,6 +610,11 @@ impl ModelFamily for MinimaxH3VideoModel {
                 self.staged_required_bytes,
             )
         }
+    }
+
+    fn is_loaded(&self) -> bool {
+        // SAFETY: Runs on the engine thread against live MiniMax-H3-Video sub-models.
+        unsafe { video_model::minimax_h3_video_is_loaded() != 0 }
     }
 
     fn memory_summary(&self) -> ModelMemorySummary {

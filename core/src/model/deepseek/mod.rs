@@ -25,7 +25,7 @@ use crate::engine::weights::{weight_group_resident_bytes, weight_group_slot};
 use crate::gpu::gpu_times;
 use crate::memory::MemorySlot;
 use crate::model::abi::{ModelCounters, ModelOps, ModelPlan, ModelSnapshot, ModelState};
-use crate::model::{engine_idle_moe, engine_load_moe};
+use crate::model::{engine_idle_moe, engine_is_loaded_moe, engine_load_moe};
 
 /// Engram n-gram tokenizer compression and hash-table layout.
 pub mod engram;
@@ -643,7 +643,7 @@ pub static deepseek_ops: ModelOps = ModelOps {
     max_drafts: BLOCK,
     load: Some(engine_load_moe::<DeepSeekModel>()),
     dense_weight_slot: Some(ds_weight_slot),
-    is_loaded: None,
+    is_loaded: Some(engine_is_loaded_moe::<DeepSeekModel>()),
     set_request_running: Some(ds_active),
     read_counters: Some(ds_counters),
     expert_store_bytes: Some(ds_cache_bytes),

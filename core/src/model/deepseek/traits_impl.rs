@@ -17,8 +17,9 @@ use crate::bytes::{
 };
 use crate::engine::expert_store::{
     ExpertStore, expert_store_bytes, expert_store_eviction_generation, expert_store_minimum_bytes,
-    expert_store_pass_minimum_bytes, expert_store_preload_if_fits, expert_store_set_pass_rows,
-    expert_store_set_request_running, expert_store_start,
+    expert_store_pass_minimum_bytes, expert_store_pinned_ready, expert_store_preload_if_fits,
+    expert_store_restore_pinned, expert_store_set_pass_rows, expert_store_set_request_running,
+    expert_store_start,
 };
 use crate::engine::pass::pass_current;
 use crate::engine::weights::{
@@ -31,10 +32,10 @@ use crate::model::LiveEngineFamily;
 use crate::model::abi::Options;
 use crate::traits::{
     ActiveRequestTarget, AdmissionMode, AdmittedPass, CausalLmModel, ConcurrentCommandEncoder,
-    EngineModel, ExpertStoreBackend, ExpertStoreCell, LoadError, LoadedWeights, ModelFamily,
-    ModelMemorySummary, MoeModel, MoeResidencyPolicy, PassError, PinTarget, PrefillArgs,
-    ResidencyMode, ResizableWorkspace, SpeculativeModel, StateAllocator, StoreBudget,
-    UnstartedExpertStore, WeightGroupBackend, WeightGroupHandle,
+    EngineModel, ExpertStoreBackend, ExpertStoreCell, LoadError, LoadedWeights, MinimumGuard,
+    ModelFamily, ModelMemorySummary, MoeModel, MoeResidencyPolicy, PassError, PinTarget,
+    PrefillArgs, ReadyExpertStore, ResidencyMode, ResizableWorkspace, SpeculativeModel,
+    StateAllocator, StoreBudget, UnstartedExpertStore, WeightGroupBackend, WeightGroupHandle,
 };
 
 use super::DEEPSEEK_ROUTED_GEOMETRY;
@@ -196,6 +197,22 @@ impl ExpertStoreBackend for DeepSeekStore {
             ResidencyMode::AllResident
         } else {
             ResidencyMode::Streaming
+        }
+    }
+
+    fn pinned_ready(&self) -> bool {
+        // SAFETY: `self.raw` points to the live `experts_store`.
+        unsafe { expert_store_pinned_ready(self.raw.as_ptr()) != 0 }
+    }
+
+    fn restore_pinned(&mut self, min: &MinimumGuard<'_>) -> Result<(), LoadError> {
+        // SAFETY: `self.raw` points to the live started `experts_store` with `min` admitted.
+        if unsafe { expert_store_restore_pinned(self.raw.as_ptr()) != 0 } {
+            Ok(())
+        } else {
+            Err(LoadError::OutOfMemory {
+                needed: min.reserved(),
+            })
         }
     }
 
@@ -609,8 +626,8 @@ impl MoeModel for DeepSeekModel {
         }
     }
 
-    fn after_store_ready(&mut self, _residency: ResidencyMode) {
-        // SAFETY: Dense weights are resident and `experts_store` has started.
+    fn after_store_ready(&mut self, was_loaded: bool, _ready: &ReadyExpertStore<'_>) {
+        // SAFETY: Dense weights are resident and `experts_store` has started with pinned slots ready.
         unsafe {
             if model_buffers_ready == 0 {
                 base_state();
@@ -618,11 +635,13 @@ impl MoeModel for DeepSeekModel {
             }
             dense_bytes = weight_group_resident_bytes(core_weights);
             note_required_bytes();
-            eprintln!(
-                "loaded {:.1} GiB of dense weights in {:.1} s",
-                dense_bytes as f64 / GIB,
-                self.backbone.inner().last_load_seconds
-            );
+            if !was_loaded {
+                eprintln!(
+                    "loaded {:.1} GiB of dense weights in {:.1} s",
+                    dense_bytes as f64 / GIB,
+                    self.backbone.inner().last_load_seconds
+                );
+            }
         }
     }
 }

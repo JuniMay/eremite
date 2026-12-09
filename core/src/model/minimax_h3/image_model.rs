@@ -37,7 +37,7 @@ use super::super::abi::{
     IMAGE_ERROR_BYTES, ImageBackground, ImageFormat, ImageLimits, ImageRequest, ImageResult,
     ImageStage, ModelCounters, ModelOps, Options,
 };
-use super::super::{engine_idle_dense, engine_load_dense};
+use super::super::{engine_idle_dense, engine_is_loaded_dense, engine_load_dense};
 use super::dit::{
     MinimaxH3Dit, MinimaxH3RefLatent, minimax_h3_dit_load, minimax_h3_dit_open,
     minimax_h3_dit_pdd_steps, minimax_h3_dit_required_bytes, minimax_h3_dit_resident_bytes,
@@ -1112,7 +1112,7 @@ unsafe extern "C" fn minimax_h3_image_weight_slot() -> *mut MemorySlot {
 }
 
 /// Returns non-zero when the required weight groups for the active residency mode are resident.
-unsafe extern "C" fn minimax_h3_image_is_loaded() -> c_int {
+pub(super) unsafe extern "C" fn minimax_h3_image_is_loaded() -> c_int {
     let st = &raw const STATE;
     // SAFETY: Checks non-null sub-model pointers before inspecting slot readiness.
     unsafe {
@@ -2236,7 +2236,7 @@ pub static minimax_h3_image_ops: ModelOps = ModelOps {
     max_drafts: 0,
     load: Some(engine_load_dense::<MinimaxH3ImageModel>()),
     dense_weight_slot: Some(minimax_h3_image_weight_slot),
-    is_loaded: Some(minimax_h3_image_is_loaded),
+    is_loaded: Some(engine_is_loaded_dense::<MinimaxH3ImageModel>()),
     set_request_running: Some(minimax_h3_image_set_request_running),
     read_counters: Some(minimax_h3_image_read_counters),
     expert_store_bytes: None,

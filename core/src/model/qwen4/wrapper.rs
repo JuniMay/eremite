@@ -19,7 +19,8 @@ use crate::model::abi::{ModelSnapshot, ModelState, Options};
 use crate::traits::{
     AdmissionMode, AdmittedPass, CausalLmModel, ExpertStoreCell, LoadError, LoadedWeights,
     ModelFamily, ModelMemorySummary, MoeModel, MoeResidencyPolicy, PassError, PrefillArgs,
-    ResidencyMode, ResizableWorkspace, SpeculativeModel, StateAllocator, WeightGroupHandle,
+    ReadyExpertStore, ResidencyMode, ResizableWorkspace, SpeculativeModel, StateAllocator,
+    WeightGroupHandle,
 };
 
 use super::params::{
@@ -260,9 +261,9 @@ impl MoeModel for Qwen4Model {
         unsafe { allocate_expert_tables() };
     }
 
-    fn after_store_ready(&mut self, residency: ResidencyMode) {
+    fn after_store_ready(&mut self, _was_loaded: bool, ready: &ReadyExpertStore<'_>) {
         // SAFETY: Executed once weights and expert tables are initialized and ready.
-        unsafe { refresh_after_load(residency == ResidencyMode::AllResident) };
+        unsafe { refresh_after_load(ready.residency() == ResidencyMode::AllResident) };
     }
 }
 

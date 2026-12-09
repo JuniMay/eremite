@@ -17,7 +17,7 @@ pub use crate::engine::state_file::{
 use crate::gpu::Gpu;
 use crate::memory::{MemoryAccount, MemorySlot};
 
-use super::{EngineIdleEntry, EngineLoadEntry};
+use super::{EngineIdleEntry, EngineIsLoadedEntry, EngineLoadEntry};
 
 /// Capacity in bytes of [`ImageResult::error`], including its NUL terminator.
 pub const IMAGE_ERROR_BYTES: usize = 256;
@@ -607,8 +607,8 @@ pub struct ModelOps {
     pub load: Option<EngineLoadEntry>,
     /// Returns the dense weights slot.
     pub dense_weight_slot: Option<unsafe extern "C" fn() -> *mut MemorySlot>,
-    /// Returns non-zero when every required weight group is resident.
-    pub is_loaded: Option<unsafe extern "C" fn() -> c_int>,
+    /// Returns non-zero when every required weight group and pinned stage slot is resident.
+    pub is_loaded: Option<EngineIsLoadedEntry>,
     /// Marks whether a request is currently running.
     pub set_request_running: Option<unsafe extern "C" fn(c_int)>,
     /// Populates model runtime counters.
