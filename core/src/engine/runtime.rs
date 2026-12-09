@@ -1248,6 +1248,16 @@ pub struct EremiteStream {
     waiting_for_turn: c_int,
     /// Active [`StreamRun`] advancing this stream, or null outside [`eremite_run_streams`].
     run: *const StreamRun,
+    /// Monotonic time when the active prefill call started.
+    prefill_started_at: f64,
+    /// Highest prompt position completed across all layers and synced on the GPU.
+    prefill_completed_pos: c_int,
+    /// Elapsed wall seconds at the instant `prefill_completed_pos` finished.
+    prefill_completed_seconds: f64,
+    /// Prompt position at which the active prefill yields for an SSD checkpoint, or `0` when off.
+    checkpoint_after_pos: c_int,
+    /// Non-zero while yielded at a completed chunk waiting for the caller to save a checkpoint.
+    checkpoint_pending: c_int,
 }
 
 /// C-ABI alias for [`EremiteProcess`].
@@ -3026,6 +3036,7 @@ unsafe fn is_in_flight(x: *const EremiteStream) -> bool {
             && (*x).started != 0
             && (*x).waiting_for_turn == 0
             && (*x).calls_at_first_look == 0
+            && (*x).checkpoint_pending == 0
     }
 }
 
@@ -3431,6 +3442,84 @@ unsafe fn waits_for_turn(x: *const EremiteStream) -> bool {
     }
 }
 
+/// Wait predicate keeping a prefill paused until the caller acknowledges its SSD checkpoint.
+unsafe extern "C" fn stream_checkpoint_done(context: *mut c_void) -> c_int {
+    // SAFETY: `context` points to a live `EremiteStream` for the duration of the wait.
+    unsafe { c_int::from((*context.cast::<EremiteStream>()).checkpoint_pending == 0) }
+}
+
+/// Returns the stream owning `wait` when `wait` is a stream turn wait, or null.
+#[inline]
+unsafe fn stream_from_wait(wait: *const PassWait) -> *mut EremiteStream {
+    if wait.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: Caller passes a valid `PassWait`; matching `ready` proves `context` is `*mut EremiteStream`.
+    unsafe {
+        let ready = (*wait).ready.map(|f| f as usize);
+        if ready == Some(stream_may_go_on as *const () as usize) {
+            (*wait).context.cast::<EremiteStream>()
+        } else {
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Returns whether a completed prefill chunk at `committed_pos` will yield for an SSD checkpoint.
+///
+/// # Safety
+/// `wait` must be null or a valid `PassWait` supplied to a model prefill entry point.
+pub(crate) unsafe fn stream_prefill_needs_checkpoint(
+    wait: *const PassWait,
+    committed_pos: c_int,
+) -> bool {
+    // SAFETY: Resolves the owning stream only when `wait` belongs to a running stream.
+    unsafe {
+        let x = stream_from_wait(wait);
+        !x.is_null()
+            && (*x).checkpoint_after_pos > 0
+            && committed_pos > (*x).from
+            && committed_pos >= (*x).checkpoint_after_pos
+            && committed_pos < (*x).n
+    }
+}
+
+/// Records a GPU-synced completed prefill chunk at `committed_pos` and yields when a checkpoint is due.
+///
+/// # Safety
+/// `wait` must be null or a valid `PassWait` supplied to a model prefill entry point on a stream pass.
+pub(crate) unsafe fn stream_prefill_chunk_done(wait: *const PassWait, committed_pos: c_int) {
+    // SAFETY: Runs on the stream coroutine stack while the owning stream remains alive.
+    unsafe {
+        let x = stream_from_wait(wait);
+        if x.is_null() {
+            return;
+        }
+        if committed_pos > (*x).prefill_completed_pos {
+            (*x).prefill_completed_pos = committed_pos;
+            let started = (*x).prefill_started_at;
+            if started > 0.0 {
+                (*x).prefill_completed_seconds = (clock_now() - started).max(0.0);
+            }
+        }
+        if (*x).checkpoint_after_pos > 0
+            && committed_pos > (*x).from
+            && committed_pos >= (*x).checkpoint_after_pos
+            && committed_pos < (*x).n
+        {
+            (*x).checkpoint_pending = 1;
+            let checkpoint_wait = PassWait {
+                ready: Some(stream_checkpoint_done),
+                block: None,
+                context: x.cast::<c_void>(),
+                kind: PASS_WAIT_OTHER,
+                notify: None,
+            };
+            pass_wait(&raw const checkpoint_wait);
+        }
+    }
+}
+
 /// Dispatches the currently posted call on stream `x`.
 unsafe fn stream_run(x: *mut EremiteStream) {
     // SAFETY: Runs on `x`'s coroutine stack using raw pointers with no live `&mut` across yields.
@@ -3439,6 +3528,7 @@ unsafe fn stream_run(x: *mut EremiteStream) {
         (*x).logits = ptr::null();
         match (*x).call {
             StreamCall::Prefill => {
+                (*x).prefill_started_at = clock_now();
                 (*x).logits = run_prefill(
                     m,
                     (*x).states[0],
@@ -3554,6 +3644,8 @@ unsafe extern "C" fn stream_body(argument: *mut c_void) {
             }
             (*x).call = StreamCall::None;
             (*x).started = 0;
+            (*x).checkpoint_after_pos = 0;
+            (*x).checkpoint_pending = 0;
             (*x).finished = 1;
         }
         let pass_end = (*(*(*x).m).ops)
@@ -3645,7 +3737,64 @@ pub unsafe extern "C" fn eremite_stream_prefill(
         (*x).capture = capture;
         (*x).images = images;
         (*x).captured = ptr::null_mut();
+        (*x).prefill_started_at = 0.0;
+        (*x).prefill_completed_pos = from;
+        (*x).prefill_completed_seconds = 0.0;
+        (*x).checkpoint_after_pos = 0;
+        (*x).checkpoint_pending = 0;
         post_call(x, StreamCall::Prefill);
+    }
+}
+
+/// Arms a mid-prefill checkpoint yield once a completed chunk reaches `pos`, or disables it when `pos <= 0`.
+///
+/// # Safety
+/// `x` must point to a live `EremiteStream`.
+pub unsafe extern "C" fn eremite_stream_set_checkpoint_after(x: *mut EremiteStream, pos: c_int) {
+    // SAFETY: Single engine thread updates the stream's checkpoint threshold.
+    unsafe {
+        (*x).checkpoint_after_pos = pos.max(0);
+    }
+}
+
+/// Returns the highest prompt position completed across all layers on stream `x`.
+///
+/// # Safety
+/// `x` must point to a live `EremiteStream`.
+pub unsafe extern "C" fn eremite_stream_prefill_completed(x: *const EremiteStream) -> c_int {
+    // SAFETY: Single engine thread reads the stream's completed chunk position.
+    unsafe { (*x).prefill_completed_pos }
+}
+
+/// Returns the elapsed prefill wall seconds when the latest all-layer chunk completed on stream `x`.
+///
+/// # Safety
+/// `x` must point to a live `EremiteStream`.
+pub unsafe extern "C" fn eremite_stream_prefill_completed_seconds(
+    x: *const EremiteStream,
+) -> c_double {
+    // SAFETY: Single engine thread reads the stream's completed chunk duration.
+    unsafe { (*x).prefill_completed_seconds }
+}
+
+/// Returns non-zero while stream `x` is paused at a completed chunk awaiting an SSD checkpoint.
+///
+/// # Safety
+/// `x` must point to a live `EremiteStream`.
+pub unsafe extern "C" fn eremite_stream_checkpoint_pending(x: *const EremiteStream) -> c_int {
+    // SAFETY: Single engine thread reads the stream's checkpoint wait flag.
+    unsafe { (*x).checkpoint_pending }
+}
+
+/// Resumes a checkpoint-paused stream `x` and sets the next checkpoint threshold to `next_pos` (`<= 0` disables).
+///
+/// # Safety
+/// `x` must point to a live `EremiteStream`.
+pub unsafe extern "C" fn eremite_stream_ack_checkpoint(x: *mut EremiteStream, next_pos: c_int) {
+    // SAFETY: Single engine thread clears the wait flag and updates the next threshold.
+    unsafe {
+        (*x).checkpoint_after_pos = next_pos.max(0);
+        (*x).checkpoint_pending = 0;
     }
 }
 
@@ -3864,7 +4013,9 @@ pub unsafe extern "C" fn eremite_run_streams(
                 }
                 k += 1;
             }
-            if finished >= 0 || WOKEN.swap(0, Ordering::SeqCst) != 0 {
+            let checkpoint_needed =
+                (0..n).any(|idx| (*(*streams.add(idx as usize))).checkpoint_pending != 0);
+            if finished >= 0 || checkpoint_needed || WOKEN.swap(0, Ordering::SeqCst) != 0 {
                 break;
             }
             if ran || ptr::read(&raw const TURN_OWNER) != owner_before {
@@ -5927,6 +6078,38 @@ impl StreamHandle {
         // SAFETY: `self.0` points to a live stream.
         unsafe { (*self.0.as_ptr()).info }
     }
+
+    /// Sets the prompt position at which a running prefill yields for an SSD checkpoint, or disables it.
+    pub fn set_checkpoint_after(&self, pos: Option<usize>) {
+        let raw = pos.map_or(0, |p| to_c_int(p, "prefill checkpoint position"));
+        // SAFETY: `self.0` points to a live stream on the engine thread.
+        unsafe { eremite_stream_set_checkpoint_after(self.0.as_ptr(), raw) };
+    }
+
+    /// Returns the highest prompt position completed across all layers on this stream.
+    pub fn prefill_completed(&self) -> usize {
+        // SAFETY: `self.0` points to a live stream on the engine thread.
+        unsafe { eremite_stream_prefill_completed(self.0.as_ptr()) }.max(0) as usize
+    }
+
+    /// Returns elapsed wall seconds at the completion of the latest all-layer prefill chunk.
+    pub fn prefill_completed_seconds(&self) -> f64 {
+        // SAFETY: `self.0` points to a live stream on the engine thread.
+        unsafe { eremite_stream_prefill_completed_seconds(self.0.as_ptr()) }.max(0.0)
+    }
+
+    /// Returns whether this stream is yielded at a completed chunk awaiting an SSD checkpoint.
+    pub fn checkpoint_pending(&self) -> bool {
+        // SAFETY: `self.0` points to a live stream on the engine thread.
+        unsafe { eremite_stream_checkpoint_pending(self.0.as_ptr()) != 0 }
+    }
+
+    /// Acknowledges a pending mid-prefill checkpoint and sets the next checkpoint threshold.
+    pub fn ack_checkpoint(&self, next_pos: Option<usize>) {
+        let raw = next_pos.map_or(0, |p| to_c_int(p, "next prefill checkpoint position"));
+        // SAFETY: `self.0` points to a live stream on the engine thread.
+        unsafe { eremite_stream_ack_checkpoint(self.0.as_ptr(), raw) };
+    }
 }
 
 impl Drop for StreamHandle {
@@ -7456,5 +7639,118 @@ mod tests {
         assert_eq!(sources, vec![0, 1, 2, 3, 0, 1]);
         // Missing row returns `None`.
         assert!(handle.read_routes(1, 6).is_none());
+    }
+
+    #[test]
+    fn stream_prefill_yields_for_internal_chunk_checkpoints_in_one_call() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static CALL_COUNT: AtomicI32 = AtomicI32::new(0);
+        static LAST_LOGITS: [f32; 4] = [0.0; 4];
+
+        /// Runs 100-token chunks inside one prefill call, reporting each chunk on completion.
+        unsafe extern "C" fn chunked_prefill(
+            _s: *mut ModelState,
+            _tokens: *const c_int,
+            n: c_int,
+            from: c_int,
+            _replay: c_int,
+            _capture: c_int,
+            _captured: *mut *mut ModelSnapshot,
+            _every: *mut c_float,
+            wait: *const PassWait,
+        ) -> *const c_float {
+            CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: Runs on the stream coroutine stack under `TEST_LOCK`.
+            unsafe {
+                let mut pos = from;
+                while pos < n {
+                    let step = (n - pos).min(100);
+                    FAKE_CLOCK += 0.5;
+                    pos += step;
+                    stream_prefill_chunk_done(wait, pos);
+                }
+            }
+            LAST_LOGITS.as_ptr()
+        }
+
+        static CHUNKED_OPS: ModelOps = ModelOps {
+            family: c"ChunkedMock".as_ptr(),
+            pass_new: Some(mock_pass_new),
+            pass_begin: Some(mock_pass_begin),
+            pass_end: Some(mock_pass_end),
+            vocab_size: Some(mock_vocab_size),
+            replay_start: Some(mock_replay_start),
+            prefill: Some(chunked_prefill),
+            ..ModelOps::empty()
+        };
+
+        CALL_COUNT.store(0, Ordering::SeqCst);
+        // SAFETY: Serialized by `TEST_LOCK`; virtual clock and hooks active.
+        unsafe {
+            let _guard = reset_world(&[MockRole::Llm, MockRole::Llm]);
+            (*mock_model_ptr(0)).ops = &raw const CHUNKED_OPS;
+            (*mock_ptr(1)).step_s = 0.020;
+
+            let sp = eremite_stream_new(mock_model_ptr(0));
+            let sd = eremite_stream_new(mock_model_ptr(1));
+            let mut dummy_state: c_int = 0;
+            let st = (&raw mut dummy_state).cast::<EremiteState>();
+            let prompt = [1i32; 400];
+
+            // Single 400-token prefill call armed to checkpoint at 200 tokens.
+            eremite_stream_prefill(sp, st, prompt.as_ptr(), 400, 0, 0, -1, ptr::null());
+            eremite_stream_set_checkpoint_after(sp, 200);
+            assert_eq!(eremite_stream_prefill_completed(sp), 0);
+            assert_eq!(eremite_stream_checkpoint_pending(sp), 0);
+
+            let pair = [sp, sd];
+            // Run prefill alone first: yields right after chunk 2 at pos 200 (1.0 s elapsed).
+            assert_eq!(eremite_run_streams(&raw const sp, 1), -1);
+            assert_eq!(eremite_stream_checkpoint_pending(sp), 1);
+            assert_eq!(eremite_stream_prefill_completed(sp), 200);
+            assert!((eremite_stream_prefill_completed_seconds(sp) - 1.0).abs() < 1e-9);
+            assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+
+            // Re-entering before acknowledging returns -1 without deadlocking.
+            assert_eq!(eremite_run_streams(&raw const sp, 1), -1);
+            assert_eq!(eremite_stream_checkpoint_pending(sp), 1);
+
+            // Acknowledge and set next target at 300 while a peer decode call also runs.
+            eremite_stream_ack_checkpoint(sp, 300);
+            assert_eq!(eremite_stream_checkpoint_pending(sp), 0);
+            let mut dec_st = st;
+            let tok = 1i32;
+            let pos = 0i32;
+            eremite_stream_decode_rows(sd, &raw mut dec_st, &raw const tok, &raw const pos, 1);
+
+            // Advance until both decode finishes and prefill yields at pos 300.
+            let mut saw_decode_finish = false;
+            for _ in 0..8 {
+                let done = eremite_run_streams(pair.as_ptr(), 2);
+                if done == 1 {
+                    saw_decode_finish = true;
+                }
+                if saw_decode_finish && eremite_stream_checkpoint_pending(sp) != 0 {
+                    break;
+                }
+            }
+            assert!(saw_decode_finish);
+            assert_eq!(eremite_stream_checkpoint_pending(sp), 1);
+            assert_eq!(eremite_stream_prefill_completed(sp), 300);
+            assert!((eremite_stream_prefill_completed_seconds(sp) - 1.5).abs() < 1e-9);
+
+            // Acknowledge with next threshold 400 (== n): chunk 4 completes the single call cleanly.
+            eremite_stream_ack_checkpoint(sp, 400);
+            assert_eq!(eremite_run_streams(&raw const sp, 1), 0);
+            assert_eq!(eremite_stream_checkpoint_pending(sp), 0);
+            assert_eq!(eremite_stream_prefill_completed(sp), 400);
+            // Total wall seconds include the 0.02 s interleaved decode call on the peer stream.
+            assert!((eremite_stream_prefill_completed_seconds(sp) - 2.02).abs() < 1e-9);
+            assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+            assert!(!eremite_stream_logits(sp).is_null());
+
+            eremite_stream_free(sp);
+            eremite_stream_free(sd);
+        }
     }
 }

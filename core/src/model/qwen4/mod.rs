@@ -23,6 +23,7 @@ use crate::engine::expert_store::{
 };
 use crate::engine::media::Media;
 use crate::engine::pass::{Pass, PassVariable, PassWait, pass_new, pass_set_variables, pass_wait};
+use crate::engine::runtime::{stream_prefill_chunk_done, stream_prefill_needs_checkpoint};
 use crate::engine::safetensors::{Tensor, TensorIndex, tensor_index_open};
 use crate::engine::sampling::{Sampler, sample_greedy};
 use crate::engine::tokenizer::MEDIA_MARK_BYTE;
@@ -4875,7 +4876,6 @@ pub(super) unsafe extern "C" fn q4_prefill(
         let end_all = n as usize;
         let mut chunks_run = 0 as c_int;
         let mut pos_buf = Vec::new();
-        PREFILL_ROWS_NOW = total_rows as c_int;
 
         while cursor < end_all {
             if is_shutdown_requested() {
@@ -4931,6 +4931,7 @@ pub(super) unsafe extern "C" fn q4_prefill(
                 let chunk_mrope = full_mrope
                     .as_deref()
                     .map(|all| &all[cursor - (from as usize)..chunk_end - (from as usize)]);
+                PREFILL_ROWS_NOW = step as c_int;
                 let ok = run_forward(
                     &[s],
                     &tok_slice[cursor..chunk_end],
@@ -5002,6 +5003,20 @@ pub(super) unsafe extern "C" fn q4_prefill(
                     cursor = chunk_end;
                     chunks_run += 1;
                     PREFILL_ROWS += step as u64;
+                    PREFILL_ROWS_NOW = 0;
+                    if stream_prefill_needs_checkpoint(wait, chunk_end as c_int)
+                        && let Some(ref coords) = full_mrope
+                    {
+                        let upto = chunk_end - (from as usize);
+                        if let Some(max_r) = coords[..upto]
+                            .iter()
+                            .map(|v| v[0].max(v[1]).max(v[2]))
+                            .max()
+                        {
+                            (*s).mrope_delta = max_r + 1 - (chunk_end as i32);
+                        }
+                    }
+                    stream_prefill_chunk_done(wait, chunk_end as c_int);
                     ran = true;
                     break;
                 }

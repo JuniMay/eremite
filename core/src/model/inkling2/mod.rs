@@ -41,6 +41,7 @@ use crate::engine::pass::{
     PASS_WAIT_GPU, Pass, PassVariable, PassWait, pass_before_yield, pass_current, pass_new,
     pass_set_variables, pass_wait,
 };
+use crate::engine::runtime::stream_prefill_chunk_done;
 use crate::engine::safetensors::{
     Tensor as StTensor, TensorIndex, tensor_index_get, tensor_index_open, tensor_read_exact,
 };
@@ -5740,12 +5741,6 @@ pub(super) unsafe extern "C" fn ink2_prefill(
                 ptr::write_bytes((*s).mtp.frnn.ptr, 0, INK2_MTP_FRNN_BYTES);
             }
         }
-        (*g).prefill_rows_now = (n - from)
-            + if replay != 0 {
-                ink2_replay_rows(from)
-            } else {
-                0
-            };
         let c0 = *expert_stats();
         let mut stopped = false;
         let mut pos = start;
@@ -5773,6 +5768,7 @@ pub(super) unsafe extern "C" fn ink2_prefill(
                 break;
             };
             let chunk = pass_guard.rows().get() as c_int;
+            (*g).prefill_rows_now = chunk;
             let mut max_visit = INK2_TOTAL_LAYERS;
             if in_replay {
                 max_visit = 0;
@@ -5828,6 +5824,11 @@ pub(super) unsafe extern "C" fn ink2_prefill(
             };
             if capture >= 0 && pos == capture && !captured.is_null() {
                 *captured = ink2_snapshot_take(ms, capture, ptr::null());
+            }
+            (*g).prefill_layer_now = 0;
+            (*g).prefill_rows_now = 0;
+            if !in_replay {
+                stream_prefill_chunk_done(wait, pos);
             }
         }
         stats_add(&raw mut (*g).prefill_stats, &c0);

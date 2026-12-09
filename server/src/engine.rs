@@ -2181,6 +2181,35 @@ impl Stream {
     pub fn prefill_info(&self) -> PrefillInfo {
         self.0.prefill_info()
     }
+
+    /// Sets the prompt position at which a running prefill yields for an SSD
+    /// checkpoint, or disables mid-call checkpoint yields when None.
+    pub fn set_checkpoint_after(&self, pos: Option<usize>) {
+        self.0.set_checkpoint_after(pos);
+    }
+
+    /// Returns the highest prompt position completed across all layers on this
+    /// stream.
+    pub fn prefill_completed(&self) -> usize {
+        self.0.prefill_completed()
+    }
+
+    /// Returns the elapsed prefill wall seconds when the latest all-layer chunk
+    /// completed on this stream.
+    pub fn prefill_completed_seconds(&self) -> f64 {
+        self.0.prefill_completed_seconds()
+    }
+
+    /// Returns whether this stream is yielded at a completed chunk waiting for
+    /// an SSD checkpoint.
+    pub fn checkpoint_pending(&self) -> bool {
+        self.0.checkpoint_pending()
+    }
+
+    /// Resumes a checkpoint-paused stream and sets its next checkpoint target.
+    pub fn ack_checkpoint(&self, next_pos: Option<usize>) {
+        self.0.ack_checkpoint(next_pos);
+    }
 }
 
 /// Advances the streams until a call finishes, and returns that stream's
