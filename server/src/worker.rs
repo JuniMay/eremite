@@ -39,7 +39,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::calls::CallChooser;
 use crate::control::{self, Action, Control, GIB, Phase, YieldTarget};
 use crate::decision::d1;
-use crate::disk::{EngineState, LoadError, Store};
+use crate::disk::{EngineState, LoadError, SavePlan, SnapshotPolicy, Store};
 use crate::engine::{
     self, CacheCounts, DraftChoice, ExpandError, ImageBackground, ImageCallParams, ImageError,
     ImageFormat, ImageInputs, Logits, Lookup, Media, Model, PartialImageReceiver, PrefillInfo,
@@ -2223,6 +2223,15 @@ impl States {
         }
     }
 
+    /// Returns the token interval between automatic additive SSD checkpoints,
+    /// or None when SSD state saving is disabled.
+    fn checkpoint_interval(&self) -> Option<usize> {
+        (self.store.is_some()
+            && self.cache.saved_byte_limit > 0
+            && self.cache.min_unshared_tokens > 0)
+            .then_some(self.cache.min_unshared_tokens)
+    }
+
     /// Saves state `state_id` to the SSD, as the state cache decides. `entry`
     /// is its record, already out of the cache. `others_stay_in_memory` says
     /// whether the states still in the cache stay in memory. A state that the
@@ -2265,6 +2274,73 @@ impl States {
             others_stay_in_memory,
         ) {
             engine::log(&format!("states: {line}"));
+        }
+    }
+
+    /// Writes an additive SSD checkpoint of live state `state_id` when it has
+    /// at least `state_disk_tokens` tokens not yet saved on the SSD. Updates
+    /// the state's saved link on success while keeping the state in RAM.
+    /// Returns true when a checkpoint was committed.
+    fn checkpoint_state(
+        &mut self,
+        shared: &Shared,
+        state_id: state_cache::StateId,
+        choose_policy: impl FnOnce() -> SnapshotPolicy,
+    ) -> bool {
+        if self.store.is_none() || self.cut_short.contains(&state_id) || engine::is_stopping() {
+            return false;
+        }
+        let decision = self.cache.decide_checkpoint(state_id);
+        if decision == state_cache::SaveDecision::Skip {
+            return false;
+        }
+        // Keep the active state newer than idle SSD states when making room.
+        self.cache.record_reuse(state_id);
+        let Some(entry) = self.cache.entries.remove(&state_id) else {
+            return false;
+        };
+        let policy = choose_policy();
+        let outcome = {
+            let States {
+                store: Some(store),
+                cache,
+                handles,
+                ..
+            } = self
+            else {
+                self.cache.entries.insert(state_id, entry);
+                return false;
+            };
+            let Some(state_handles) = handles.get_mut(&state_id) else {
+                cache.entries.insert(state_id, entry);
+                return false;
+            };
+            state_handles.last_used_at = Instant::now();
+            let snapshot = |pos: usize| state_handles.snapshots.get(&pos).copied();
+            let last_used_at = std::time::SystemTime::now();
+            let _long = LongOperation::start(shared);
+            store.checkpoint_state(
+                cache,
+                &EngineState {
+                    model: &state_handles.owner,
+                    state: state_handles.engine_state,
+                },
+                &snapshot,
+                &entry,
+                last_used_at,
+                SavePlan { decision, policy },
+            )
+        };
+        self.cache.entries.insert(state_id, entry);
+        if let Some(line) = outcome.log {
+            engine::log(&format!("states: {line}"));
+        }
+        if let Some((saved_id, _, committed)) = outcome.saved {
+            self.cache
+                .link_to_saved_state(state_id, saved_id, committed);
+            true
+        } else {
+            false
         }
     }
 
@@ -2776,13 +2852,14 @@ fn plan_capture_position(
 
 /// Returns the end position of the next prefill call starting at
 /// `next_position` toward `prompt_tokens`, stopping early at `prefill_rows`,
-/// at the next `snapshot_interval` multiple, or at `capture_position` when a
-/// model prefills in several calls.
+/// at the next `snapshot_interval` or `checkpoint_interval` multiple, or at
+/// `capture_position` when a model prefills in several calls.
 fn plan_prefill_call_end(
     next_position: usize,
     prompt_tokens: usize,
     prefill_rows: Option<usize>,
     snapshot_interval: Option<usize>,
+    checkpoint_interval: Option<usize>,
     capture_position: Option<usize>,
 ) -> usize {
     let mut end = match prefill_rows {
@@ -2790,6 +2867,9 @@ fn plan_prefill_call_end(
         Some(max_rows) => (next_position + max_rows).min(prompt_tokens),
     };
     if let Some(interval) = snapshot_interval {
+        end = end.min((next_position / interval + 1) * interval);
+    }
+    if let Some(interval) = checkpoint_interval {
         end = end.min((next_position / interval + 1) * interval);
     }
     if prefill_rows.is_some()
@@ -4846,6 +4926,7 @@ impl WorkerModel {
             prompt_tokens,
             prefill_rows,
             self.settings.snapshot_interval,
+            states.checkpoint_interval(),
             capture_position,
         );
         if self.generations[i]
@@ -4943,6 +5024,29 @@ impl WorkerModel {
         self.take_branch_snapshot(shared, states, state_id, pos, stale_rows, false);
     }
 
+    /// Writes an additive SSD checkpoint of `state_id` when it accumulated at
+    /// least `state_disk_tokens` uncheckpointed tokens. Replayable models
+    /// write rows only; non-replayable models write one end snapshot.
+    fn maybe_checkpoint_state(
+        &mut self,
+        shared: &Shared,
+        states: &mut States,
+        state_id: state_cache::StateId,
+    ) {
+        let model = &self.model;
+        let committed = states.checkpoint_state(shared, state_id, || {
+            if model.replay_rows(1).is_some() {
+                SnapshotPolicy::RowsOnly
+            } else {
+                SnapshotPolicy::EndOnly
+            }
+        });
+        if committed {
+            self.forget_token_gaps();
+            states.publish_states(shared);
+        }
+    }
+
     /// Finishes a prefill call that ended. It keeps the request's new
     /// snapshots. At the prompt's end, the request starts decoding.
     fn finish_prefill_call(
@@ -5030,6 +5134,7 @@ impl WorkerModel {
                 .as_mut()
                 .expect("a prefill")
                 .next_position = end;
+            self.maybe_checkpoint_state(shared, states, state_id);
             self.idle_prefill_streams.push(stream);
             return;
         }
@@ -5052,6 +5157,7 @@ impl WorkerModel {
             let stale = state_cache::count_stale_rows_at(origin, prompt_tokens);
             self.take_branch_snapshot(shared, states, state_id, prompt_tokens, stale, false);
         }
+        self.maybe_checkpoint_state(shared, states, state_id);
         let mut generation = self.generations.remove(i);
         self.start_decoding(shared, &mut generation, logits, info, states);
         self.generations.insert(i, generation);
@@ -5305,6 +5411,9 @@ impl WorkerModel {
             .get_mut(&generation.state_id)
             .expect("state")
             .last_used_at = Instant::now();
+        if !at_stop {
+            self.maybe_checkpoint_state(shared, states, generation.state_id);
+        }
         let stats = self.model.read_stats();
         {
             let mut status = lock(&shared.models[self.model_index].status);
@@ -5670,7 +5779,7 @@ impl WorkerModel {
                 model.sample(unsafe { logits.row(row, vocab) }, &mut generation.sampler);
             generation.sampler.note_token(generation.next_token);
         }
-        for (state_id, prev_pos, pos) in advanced {
+        for &(state_id, prev_pos, pos) in &advanced {
             self.maybe_take_interval_snapshot(shared, states, state_id, prev_pos, pos);
         }
         for (row, &i) in indices.iter().enumerate() {
@@ -5678,6 +5787,9 @@ impl WorkerModel {
         }
         self.idle_decode_streams.push(stream);
         self.count_round_tokens(&indices, ended_at);
+        for (state_id, _, _) in advanced {
+            self.maybe_checkpoint_state(shared, states, state_id);
+        }
     }
 
     /// Counts the new tokens that the requests at `indices` got at `ended_at`,
@@ -5790,6 +5902,7 @@ impl WorkerModel {
         self.maybe_take_interval_snapshot(shared, states, state_id, prev_pos, new_pos);
         // Row 0 is the request's own token.
         self.keep_routes(index, 0);
+        self.maybe_checkpoint_state(shared, states, state_id);
     }
 
     /// Keeps the experts of row `row` of the latest decoding pass as those of
@@ -7354,24 +7467,42 @@ mod tests {
             Some(6000)
         );
 
-        // OFF (no interval) keeps the whole prompt in one prefill call.
-        assert_eq!(plan_prefill_call_end(0, 20000, None, None, None), 20000);
+        // OFF (no interval and no checkpointing) keeps the whole prompt in one prefill call.
+        assert_eq!(
+            plan_prefill_call_end(0, 20000, None, None, None, None),
+            20000
+        );
         // Interval = 8192 splits long prefills at deterministic 8192 multiples.
         assert_eq!(
-            plan_prefill_call_end(0, 20000, None, Some(8192), None),
+            plan_prefill_call_end(0, 20000, None, Some(8192), None, None),
             8192
         );
         assert_eq!(
-            plan_prefill_call_end(8192, 20000, None, Some(8192), None),
+            plan_prefill_call_end(8192, 20000, None, Some(8192), None, None),
             16384
         );
         assert_eq!(
-            plan_prefill_call_end(16384, 20000, None, Some(8192), None),
+            plan_prefill_call_end(16384, 20000, None, Some(8192), None, None),
             20000
         );
         // A short continuation crossing 8192 splits right at 8192.
         assert_eq!(
-            plan_prefill_call_end(8000, 8300, None, Some(8192), None),
+            plan_prefill_call_end(8000, 8300, None, Some(8192), None, None),
+            8192
+        );
+        // With snapshot_interval off, checkpoint_interval still splits at state_disk_tokens.
+        assert_eq!(
+            plan_prefill_call_end(0, 20000, None, None, Some(8192), None),
+            8192
+        );
+        // Matching snapshot_interval and checkpoint_interval land on the same boundary.
+        assert_eq!(
+            plan_prefill_call_end(0, 20000, None, Some(8192), Some(8192), None),
+            8192
+        );
+        // Smaller checkpoint_interval wins when snapshot_interval is wider.
+        assert_eq!(
+            plan_prefill_call_end(0, 20000, None, Some(16384), Some(8192), None),
             8192
         );
 
@@ -7555,5 +7686,188 @@ mod tests {
                 lookup_accepted: 6,
             }
         );
+    }
+
+    /// Fake `StateIo` for simulating additive runtime checkpoints and crash
+    /// recovery in worker tests without a live GPU model.
+    struct MockCheckpointIo;
+
+    impl crate::disk::StateIo for MockCheckpointIo {
+        type SnapshotHandle = ();
+
+        fn write_rows(&self, from: usize, to: usize, fd: std::ffi::c_int) -> Option<u64> {
+            let bytes = ((to - from).max(1) * 4) as u64;
+            if fd >= 0 {
+                let data = vec![0xABu8; bytes as usize];
+                let wrote =
+                    unsafe { libc::write(fd, data.as_ptr().cast::<libc::c_void>(), data.len()) };
+                if wrote != data.len() as isize {
+                    return None;
+                }
+            }
+            Some(bytes)
+        }
+
+        fn write_snapshot(
+            &self,
+            _snapshot: Option<()>,
+            _pos: usize,
+            fd: std::ffi::c_int,
+        ) -> Option<u64> {
+            let bytes = 64u64;
+            if fd >= 0 {
+                let data = vec![0xCDu8; bytes as usize];
+                let wrote =
+                    unsafe { libc::write(fd, data.as_ptr().cast::<libc::c_void>(), data.len()) };
+                if wrote != data.len() as isize {
+                    return None;
+                }
+            }
+            Some(bytes)
+        }
+
+        fn read_model_identity(&self) -> [u8; 32] {
+            [7u8; 32]
+        }
+
+        fn read_rows(&self, _keep: usize, _positions: usize, _fds: &[std::ffi::c_int]) -> bool {
+            true
+        }
+
+        fn read_snapshot(&self, _fd: std::ffi::c_int) -> Option<()> {
+            Some(())
+        }
+    }
+
+    #[test]
+    fn additive_prefill_checkpoints_recover_after_crash_for_replayable_and_non_replayable_models() {
+        let dir =
+            std::env::temp_dir().join(format!("eremite-worker-checkpoint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let limits = ModelLimits {
+            bytes: 1 << 30,
+            states: 8,
+        };
+        let mut states = States::new(vec![limits]);
+        assert_eq!(states.checkpoint_interval(), None);
+
+        let (store, found) = Store::open(&dir).expect("open store");
+        assert!(found.is_empty());
+        states.store = Some(store);
+        states.cache.saved_byte_limit = 1 << 30;
+        states.cache.min_unshared_tokens = 256;
+        assert_eq!(states.checkpoint_interval(), Some(256));
+
+        // 1. Replayable model (RowsOnly): three additive chunks during prefill.
+        let state_id = states.cache.add_state(0, 1024);
+        let prompt: Vec<i32> = (0..900).collect();
+        for end in [256usize, 512, 768] {
+            states
+                .cache
+                .add_prefilled_tokens(state_id, &prompt[..end], 0);
+            let decision = states.cache.decide_checkpoint(state_id);
+            assert_ne!(decision, state_cache::SaveDecision::Skip);
+            let entry = states.cache.entries.remove(&state_id).unwrap();
+            let outcome = states.store.as_mut().unwrap().checkpoint_state(
+                &mut states.cache,
+                &MockCheckpointIo,
+                &|_| None,
+                &entry,
+                SystemTime::now(),
+                SavePlan {
+                    decision,
+                    policy: SnapshotPolicy::RowsOnly,
+                },
+            );
+            states.cache.entries.insert(state_id, entry);
+            let (saved_id, _, committed) = outcome.saved.expect("checkpoint committed");
+            states
+                .cache
+                .link_to_saved_state(state_id, saved_id, committed);
+        }
+        // Advancing another 132 tokens (< 256) skips checkpointing.
+        states.cache.add_prefilled_tokens(state_id, &prompt, 0);
+        assert_eq!(
+            states.cache.decide_checkpoint(state_id),
+            state_cache::SaveDecision::Skip
+        );
+        // Live session hides its SSD checkpoint from session status.
+        assert_eq!(order_sessions(&states.cache, 0).len(), 1);
+        assert!(dir.join("1-0.rows").exists());
+        assert!(dir.join("1-1.rows").exists());
+        assert!(dir.join("1-2.rows").exists());
+        assert!(states.cache.saved_states[&1].snapshots.is_empty());
+
+        // Simulate crash: drop worker state without calling save_states_at_stop.
+        drop(states);
+
+        // Restart: reopen store and verify replayable model recovers 768 tokens.
+        let (mut store, found) = Store::open(&dir).expect("reopen after crash");
+        assert_eq!(found.len(), 1);
+        let mut recovered = Cache::new(vec![limits]);
+        recovered.saved_byte_limit = 1 << 30;
+        recovered.min_unshared_tokens = 256;
+        let mut saved = found.into_iter().next().unwrap();
+        saved.saved_state.model = Some(0);
+        recovered.add_saved_state(saved.id, saved.saved_state);
+        let replay_limits = state_cache::PlanLimits {
+            rewind_margin: 8,
+            can_replay: true,
+            replay_cost: &|k| k.min(64),
+        };
+        assert_eq!(
+            recovered.find_cheapest_plan(0, &prompt, replay_limits),
+            state_cache::Plan::Load {
+                saved_id: 1,
+                snapshot_pos: None,
+                from: 768,
+                branch_point: 0,
+            }
+        );
+
+        // 2. Non-replayable model (EndOnly): checkpoint writes one end snapshot
+        // so crash recovery resumes with can_replay = false.
+        let q_id = recovered.add_state(0, 1024);
+        let q_prompt: Vec<i32> = (10_000..10_600).collect();
+        recovered.add_prefilled_tokens(q_id, &q_prompt[..512], 0);
+        let decision = recovered.decide_checkpoint(q_id);
+        let entry = recovered.entries.remove(&q_id).unwrap();
+        let outcome = store.checkpoint_state(
+            &mut recovered,
+            &MockCheckpointIo,
+            &|_| None,
+            &entry,
+            SystemTime::now(),
+            SavePlan {
+                decision,
+                policy: SnapshotPolicy::EndOnly,
+            },
+        );
+        let (q_saved_id, _, _) = outcome.saved.expect("end-only checkpoint committed");
+        drop(store);
+        drop(recovered);
+
+        let (_store, found) = Store::open(&dir).expect("reopen after second crash");
+        let mut recovered2 = Cache::new(vec![limits]);
+        for mut item in found {
+            item.saved_state.model = Some(0);
+            recovered2.add_saved_state(item.id, item.saved_state);
+        }
+        let no_replay_limits = state_cache::PlanLimits {
+            rewind_margin: 0,
+            can_replay: false,
+            replay_cost: &|_| 0,
+        };
+        assert_eq!(
+            recovered2.find_cheapest_plan(0, &q_prompt, no_replay_limits),
+            state_cache::Plan::Load {
+                saved_id: q_saved_id,
+                snapshot_pos: Some(512),
+                from: 512,
+                branch_point: 512,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
