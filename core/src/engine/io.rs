@@ -286,52 +286,6 @@ pub fn io_split_slice(
     Ok((count, (off - start) as u32))
 }
 
-/// Splits the sectors covering `len` bytes at `off` into pieces of at most 2 MiB.
-///
-/// Writes each piece to `out`, writes the payload start offset inside the first sector to `*at`,
-/// and returns the piece count.
-///
-/// # Safety
-/// `at` must be a valid writable pointer, and `out` must have space for every generated piece.
-pub unsafe extern "C" fn io_split(
-    out: *mut IoPiece,
-    fd: c_int,
-    off: u64,
-    len: u64,
-    dst: *mut u8,
-    at: *mut u32,
-) -> c_int {
-    let (start, end, payload_end) = aligned_bounds(off, len);
-    // SAFETY: Caller passes a valid writable `at` pointer.
-    unsafe {
-        *at = (off - start) as u32;
-    }
-    let mut count: c_int = 0;
-    let mut pos = start;
-    while pos < end {
-        let plen = (end - pos).min(IO_PIECE);
-        let min_len = if payload_end > pos {
-            (payload_end - pos).min(plen)
-        } else {
-            0
-        };
-        let piece = IoPiece {
-            fd,
-            off: pos,
-            len: plen,
-            min_len,
-            dst: dst.wrapping_add((pos - start) as usize),
-        };
-        // SAFETY: Caller provides capacity in `out` for all pieces spanning `start..end`.
-        unsafe {
-            out.add(count as usize).write(piece);
-        }
-        count += 1;
-        pos += plen;
-    }
-    count
-}
-
 /// Reads `len` bytes at `off` in `fd` into `dst` in parallel and sets `dst.off` to the start.
 ///
 /// # Safety
@@ -846,21 +800,10 @@ mod tests {
         let end = (off + len).div_ceil(IO_SECTOR) * IO_SECTOR;
         let mut pieces = [IoPiece::default(); 8];
         let mut region = vec![0u8; io_region(len) as usize];
-        let mut at = 0u32;
-        // SAFETY: `pieces` holds 8 slots (5 MiB takes 3 pieces) and `at` is writable.
-        let count = unsafe {
-            io_split(
-                pieces.as_mut_ptr(),
-                7,
-                off,
-                len,
-                region.as_mut_ptr(),
-                &raw mut at,
-            )
-        };
+        let (count, at) = io_split_slice(&mut pieces, 7, off, len, &mut region).expect("split");
         assert!(count > 0);
         let mut covered = 0u64;
-        for piece in &pieces[..count as usize] {
+        for piece in &pieces[..count] {
             let p_end = start + covered + piece.len;
             let expected_min = if off + len <= start + covered {
                 0

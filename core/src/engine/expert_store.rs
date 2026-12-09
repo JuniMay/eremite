@@ -268,7 +268,7 @@ pub enum ExpertPlace {
     BeingReadAhead = 3,
 }
 
-use crate::engine::io::{IoPiece, io_read_piece, io_split};
+use crate::engine::io::{IoPiece, io_read_piece, io_split_slice};
 pub use crate::engine::pass::PassVariable;
 use crate::engine::pass::{Pass, PassWait, pass_current, pass_wait};
 
@@ -1149,6 +1149,8 @@ pub struct ExpertStore {
     mcap: c_int,
     /// Total bytes reserved by pinned stage slots.
     pinned_bytes: u64,
+    /// Currently resident bytes across allocated pinned stage slots.
+    pinned_resident_bytes: u64,
     /// Byte size of one pinned stage slot.
     pinned_slot_size: u64,
     /// Non-zero once layout span sizes have been scanned.
@@ -1293,18 +1295,88 @@ unsafe fn place(st: *mut ExpertStore, layer: c_int, expert: c_int, slot_idx: c_i
     }
 }
 
-/// Returns the byte size needed for a slot holding an expert of `layer`.
+/// Validated scored backbone layer index (`0..scored_layers`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ScoredLayer(c_int);
+
+/// Validated pinned stage layer index (`scored_layers..layers`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PinnedStageLayer(c_int);
+
+/// Classified layer separating evictable scored layers from dedicated pinned stage layers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExpertLayer {
+    /// Scored backbone layer managed by the LRU slot pool.
+    Scored(ScoredLayer),
+    /// Pinned stage layer backed by fixed stage slots (`max_slots..max_slots + npinned`).
+    Stage(PinnedStageLayer),
+}
+
+/// Validated slot index within the dedicated pinned stage table (`max_slots..max_slots + npinned`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PinnedSlotIdx(c_int);
+
+/// Classifies raw `layer` into a validated scored or pinned stage layer.
 #[inline]
-unsafe fn slot_need(st: *const ExpertStore, layer: c_int) -> u64 {
-    // SAFETY: Reads `sized`, `scored_layers`, `layer_bytes`, and `slot_size`.
+unsafe fn classify_layer(st: *const ExpertStore, layer: c_int) -> ExpertLayer {
+    // SAFETY: Reads immutable layer bounds from live `ExpertStore`.
     unsafe {
-        if (*st).sized != 0 && layer < (*st).scored_layers {
-            let lb = *(*st).layer_bytes.add(layer as usize);
+        if layer < 0 || layer >= (*st).layers {
+            die_msg(&format!("invalid expert layer {layer}"));
+        }
+        if layer < (*st).scored_layers {
+            ExpertLayer::Scored(ScoredLayer(layer))
+        } else {
+            ExpertLayer::Stage(PinnedStageLayer(layer))
+        }
+    }
+}
+
+/// Computes the dedicated [`PinnedSlotIdx`] for `(layer, expert)` in `st`.
+#[inline]
+unsafe fn pinned_slot_for(
+    st: *const ExpertStore,
+    layer: PinnedStageLayer,
+    expert: c_int,
+) -> PinnedSlotIdx {
+    // SAFETY: Reads immutable stage layout bounds from live `ExpertStore`.
+    unsafe {
+        if expert < 0 || expert >= (*st).stage_experts {
+            die_msg(&format!(
+                "invalid stage expert {expert} in layer {}",
+                layer.0
+            ));
+        }
+        let rel = (layer.0 - (*st).scored_layers) * (*st).stage_experts + expert;
+        PinnedSlotIdx((*st).max_slots + rel)
+    }
+}
+
+/// Returns the byte size needed for a scored slot holding an expert of `layer`.
+#[inline]
+unsafe fn slot_need_scored(st: *const ExpertStore, layer: ScoredLayer) -> u64 {
+    // SAFETY: `layer.0` is validated within `0..scored_layers`.
+    unsafe {
+        if (*st).sized != 0 {
+            let lb = *(*st).layer_bytes.add(layer.0 as usize);
             if lb != 0 {
                 return lb;
             }
         }
         (*st).slot_size
+    }
+}
+
+/// Returns the byte size needed for a slot holding an expert of classified `layer`.
+#[cfg(test)]
+#[inline]
+unsafe fn slot_need(st: *const ExpertStore, layer: ExpertLayer) -> u64 {
+    // SAFETY: Dispatches scored layers to `slot_need_scored` and stage layers to `pinned_slot_size`.
+    unsafe {
+        match layer {
+            ExpertLayer::Scored(l) => slot_need_scored(st, l),
+            ExpertLayer::Stage(_) => (*st).pinned_slot_size,
+        }
     }
 }
 
@@ -1612,6 +1684,8 @@ unsafe extern "C" fn pool_evict(context: *mut c_void) {
             let m = (*st).meta.add(index as usize);
             (*m).expert = -1;
             (*m).buf_size = 0;
+            let buf_size = (*slot).b.size as u64;
+            (*st).pinned_resident_bytes = (*st).pinned_resident_bytes.saturating_sub(buf_size);
             sys::free_buf(&raw mut (*slot).b);
             (*st).eviction_gen = (*st).eviction_gen.wrapping_add(1);
         } else {
@@ -1672,11 +1746,7 @@ unsafe fn piece_finished(st: *mut ExpertStore, s: *mut Slot, was_read: bool) {
             if let Some(transform) = (*st).transform
                 && (*s).read.load(Ordering::Acquire) == (*s).npiece
             {
-                let slot_bytes = if (*s).pinned != 0 {
-                    (*st).slot_size
-                } else {
-                    (*s).b.size as u64
-                };
+                let slot_bytes = (*s).b.size as u64;
                 transform(
                     (*st).context,
                     c_int::from((*s).layer),
@@ -2261,11 +2331,11 @@ unsafe fn convert(st: *mut ExpertStore, need: u64, optional: bool, buffer: &mut 
     }
 }
 
-/// Acquires a free or evicted slot for `(layer, expert)`, returning `-1` or `TAKE_RESIDENT`.
-unsafe fn take(st: *mut ExpertStore, layer: c_int, expert: c_int, optional: bool) -> c_int {
+/// Acquires a free or evicted scored slot for `(layer, expert)`, returning `-1` or `TAKE_RESIDENT`.
+unsafe fn take(st: *mut ExpertStore, layer: ScoredLayer, expert: c_int, optional: bool) -> c_int {
     // SAFETY: Uses raw pointers throughout; no `&mut ExpertStore` crosses callbacks or waits.
     unsafe {
-        let need = slot_need(st, layer);
+        let need = slot_need_scored(st, layer);
         let size = if (*st).pass_layer >= 0 {
             (*st).slot_size
         } else {
@@ -2314,7 +2384,7 @@ unsafe fn take(st: *mut ExpertStore, layer: c_int, expert: c_int, optional: bool
                             notify: None,
                         };
                         pass_wait(&raw const wait);
-                        if where_get(st, layer, expert) >= 0 {
+                        if where_get(st, layer.0, expert) >= 0 {
                             return TAKE_RESIDENT;
                         }
                         i = slot_unheld(st);
@@ -2399,24 +2469,106 @@ unsafe fn take(st: *mut ExpertStore, layer: c_int, expert: c_int, optional: bool
             memory_touch(&raw mut (*s).memory);
         }
         (*s).prefetched = 0;
-        (*s).layer = layer as i16;
+        (*s).layer = layer.0 as i16;
         (*s).expert = expert as i16;
         let m = (*st).meta.add(i as usize);
-        (*m).layer = layer as i16;
+        (*m).layer = layer.0 as i16;
         (*m).expert = expert as i16;
-        place(st, layer, expert, i);
-        let key = expert_key(st, layer, expert);
-        *(*st).score.add(i as usize) = if layer < (*st).scored_layers {
-            expert_priority(st, key)
-        } else {
-            *(*st).escore.add(key)
-        };
+        place(st, layer.0, expert, i);
+        let key = expert_key(st, layer.0, expert);
+        *(*st).score.add(i as usize) = expert_priority(st, key);
         push_front(st, i);
         i
     }
 }
 
-/// Splits slot `i`'s spans into direct-I/O pieces and queues or claims them.
+/// Allocates and starts reading a missing pinned stage expert into its dedicated [`PinnedSlotIdx`].
+unsafe fn allocate_and_start_pinned(
+    st: *mut ExpertStore,
+    layer: PinnedStageLayer,
+    expert: c_int,
+    commit_now: bool,
+) -> Option<PinnedSlotIdx> {
+    // SAFETY: Caller owns engine thread access to `st`; stage slots live in `max_slots..max_slots + npinned`.
+    unsafe {
+        let idx = pinned_slot_for(st, layer, expert);
+        let s = (*st).slots.add(idx.0 as usize);
+        if !(*s).b.obj.is_null()
+            && (*s).expert == expert as i16
+            && where_get(st, layer.0, expert) == idx.0
+        {
+            return Some(idx);
+        }
+        let pin_size = (*st).pinned_slot_size;
+        let buf = pool_buffer_required(st, idx.0, pin_size as usize);
+        if buf.obj.is_null() {
+            return None;
+        }
+        sys::set_resident(&raw const buf, 1);
+        if commit_now {
+            sys::commit_residency((*st).gpu);
+        }
+        (*s).b = buf;
+        (*s).written = 0;
+        (*s).layer = layer.0 as i16;
+        (*s).expert = expert as i16;
+        (*s).pinned = 1;
+        (*s).prefetched = 0;
+        (*s).used = (*st).token;
+        if !(*st).cache_backbone.is_null() {
+            memory_touch(&raw mut (*s).memory);
+        }
+        let m = (*st).meta.add(idx.0 as usize);
+        (*m).layer = layer.0 as i16;
+        (*m).expert = expert as i16;
+        (*m).buf_size = buf.size as u64;
+        (*st).pinned_resident_bytes = (*st).pinned_resident_bytes.saturating_add(buf.size as u64);
+        place(st, layer.0, expert, idx.0);
+        start(st, idx.0, true);
+        Some(idx)
+    }
+}
+
+/// Loads every currently missing pinned stage expert into its dedicated slot and waits for completion.
+unsafe fn load_missing_pinned(st: *mut ExpertStore) -> bool {
+    // SAFETY: Engine thread restores missing entries across `max_slots..max_slots + npinned`.
+    unsafe {
+        if (*st).npinned == 0 {
+            return true;
+        }
+        let mut restored_any = false;
+        let mut ok = true;
+        let start_pin = (*st).max_slots;
+        let end_pin = start_pin + (*st).npinned;
+        for i in start_pin..end_pin {
+            let s = (*st).slots.add(i as usize);
+            if !(*s).b.obj.is_null() && (*s).expert >= 0 {
+                continue;
+            }
+            if is_shutdown_requested() {
+                ok = false;
+                break;
+            }
+            let rel = i - start_pin;
+            let layer = PinnedStageLayer((*st).scored_layers + rel / (*st).stage_experts);
+            let expert = rel % (*st).stage_experts;
+            if allocate_and_start_pinned(st, layer, expert, false).is_none() {
+                ok = false;
+                break;
+            }
+            restored_any = true;
+        }
+        for i in start_pin..end_pin {
+            finish(st, i);
+        }
+        if restored_any {
+            sys::commit_residency((*st).gpu);
+        }
+        ok
+    }
+}
+
+/// Splits slot `i`'s spans into bounded direct-I/O pieces and queues or claims them.
 unsafe fn start(st: *mut ExpertStore, i: c_int, urgent: bool) {
     // SAFETY: Caller owns slot `i` exclusively before releasing `taken[k] = 0`.
     unsafe {
@@ -2424,26 +2576,45 @@ unsafe fn start(st: *mut ExpertStore, i: c_int, urgent: bool) {
         let layer = c_int::from((*s).layer);
         let expert = c_int::from((*s).expert);
         let nspans = *(*st).spans.add(layer as usize);
-        let mut n: c_int = 0;
+        let buf_slice = if (*s).b.size == 0 {
+            &mut []
+        } else {
+            core::slice::from_raw_parts_mut((*s).b.ptr, (*s).b.size)
+        };
+        let mut remaining = buf_slice;
+        let mut n = 0usize;
         let mut region: u64 = 0;
         for k in 0..nspans {
             let p = *span_ptr(st, layer, expert, k);
             if p.len == 0 {
                 continue;
             }
-            let dst = (*s).b.ptr.add(region as usize);
-            let at_slot = (*s).at.as_mut_ptr().add(k as usize);
-            n += io_split(
-                (*s).piece.as_mut_ptr().add(n as usize),
-                p.fd,
-                p.off,
-                p.len,
-                dst,
-                at_slot,
+            let span_region = io_region(p.len);
+            let span_bytes = usize::try_from(span_region).unwrap_or(usize::MAX);
+            if remaining.len() < span_bytes {
+                die_msg(&format!(
+                    "expert slot buffer too small for layer {layer} expert {expert}: need {} bytes, have {}",
+                    region + span_region,
+                    (*s).b.size
+                ));
+            }
+            let (dst_slice, rest) = remaining.split_at_mut(span_bytes);
+            remaining = rest;
+            let piece_slice = core::slice::from_raw_parts_mut(
+                (&raw mut (*s).piece).cast::<IoPiece>().add(n),
+                MAX_SLOT_PIECES.saturating_sub(n),
             );
-            *at_slot = (*at_slot).wrapping_add(region as u32);
-            region += io_region(p.len);
+            let (added, at_off) = io_split_slice(piece_slice, p.fd, p.off, p.len, dst_slice)
+                .unwrap_or_else(|err| {
+                    die_msg(&format!(
+                        "expert read split failed for layer {layer} expert {expert}: {err:?}"
+                    ))
+                });
+            *(*s).at.as_mut_ptr().add(k as usize) = at_off.wrapping_add(region as u32);
+            n += added;
+            region += span_region;
         }
+        let n = n as c_int;
         (*s).npiece = n;
         let mut extent = (*st).extra;
         for k in 0..(n as usize) {
@@ -3406,29 +3577,9 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
             (*st).nfree += 1;
         }
 
-        for i in (*st).max_slots..((*st).max_slots + (*st).npinned) {
-            let s = (*st).slots.add(i as usize);
-            let buf = pool_buffer(st, i, pin_size as usize, true);
-            (*s).b = buf;
-            (*s).written = 0;
-            if (*s).b.obj.is_null() {
-                die_msg("the memory for the stages' experts is unavailable");
-            }
-            let rel = i - (*st).max_slots;
-            let layer = (*st).scored_layers + rel / (*st).stage_experts;
-            let expert = rel % (*st).stage_experts;
-            (*s).layer = layer as i16;
-            (*s).expert = expert as i16;
-            (*s).pinned = 1;
-            let m = (*st).meta.add(i as usize);
-            (*m).layer = layer as i16;
-            (*m).expert = expert as i16;
-            (*m).buf_size = (*s).b.size as u64;
-            place(st, layer, expert, i);
-            start(st, i, true);
-        }
-        for i in (*st).max_slots..((*st).max_slots + (*st).npinned) {
-            finish(st, i);
+        let _ = pin_size;
+        if !load_missing_pinned(st) {
+            die_msg("the memory for the stages' experts is unavailable");
         }
 
         let gpu_left = gpu_room(st);
@@ -3557,7 +3708,7 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
             if *(*st).spans.add(l as usize) == 0 {
                 continue;
             }
-            let slot_sz = sys::round_pages(slot_need(st, l) as usize) as u64;
+            let slot_sz = sys::round_pages(slot_need_scored(st, ScoredLayer(l)) as usize) as u64;
             all_bytes += ((*st).experts as u64) * slot_sz;
             for e in 0..(*st).experts {
                 if where_get(st, l, e) < 0 {
@@ -3613,7 +3764,7 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
             if *(*st).spans.add(l as usize) == 0 {
                 continue;
             }
-            let need = slot_need(st, l);
+            let need = slot_need_scored(st, ScoredLayer(l));
             let rounded = sys::round_pages(need as usize) as u64;
             let mut e = 0;
             while e < (*st).experts && loaded_all {
@@ -3725,6 +3876,51 @@ pub unsafe extern "C" fn expert_store_get_buffer(
     }
 }
 
+/// Returns `1` when every configured pinned stage expert is resident, or `0` when any was evicted.
+///
+/// # Safety
+/// `st` may be null or point to a live `ExpertStore`.
+pub unsafe extern "C" fn expert_store_pinned_ready(st: *const ExpertStore) -> c_int {
+    // SAFETY: Checks null/unstarted before scanning `max_slots..max_slots + npinned`.
+    unsafe {
+        if st.is_null() {
+            return 1;
+        }
+        if (*st).npinned == 0 {
+            return 1;
+        }
+        if (*st).slots.is_null() {
+            return 0;
+        }
+        let start_pin = (*st).max_slots;
+        let end_pin = start_pin + (*st).npinned;
+        for i in start_pin..end_pin {
+            let s = (*st).slots.add(i as usize);
+            if (*s).b.obj.is_null() || (*s).expert < 0 {
+                return 0;
+            }
+        }
+        1
+    }
+}
+
+/// Restores every evicted pinned stage expert into its dedicated slot, returning `1` when all fit.
+///
+/// # Safety
+/// `st` must point to a live started `ExpertStore`.
+pub unsafe extern "C" fn expert_store_restore_pinned(st: *mut ExpertStore) -> c_int {
+    // SAFETY: Engine thread restores missing pinned stage slots under required admission.
+    unsafe {
+        if st.is_null() || (*st).npinned == 0 {
+            return 1;
+        }
+        if (*st).slots.is_null() {
+            return 0;
+        }
+        c_int::from(load_missing_pinned(st))
+    }
+}
+
 /// Starts reading missing experts in `experts[..n]` and returns how many are pending.
 ///
 /// # Safety
@@ -3737,7 +3933,9 @@ pub unsafe extern "C" fn expert_store_start_reads(
 ) -> c_int {
     // SAFETY: Engine thread accesses slot table through raw pointers.
     unsafe {
+        let classified = classify_layer(st, layer);
         let mut reading = 0;
+        let mut restored_stage = false;
         (*st).serving = layer;
         for k in 0..n {
             let e = *experts.add(k as usize);
@@ -3751,11 +3949,27 @@ pub unsafe extern "C" fn expert_store_start_reads(
             let mut i = where_get(st, layer, e);
             let mut fresh = false;
             if i < 0 {
-                i = take(st, layer, e, false);
-                if i == TAKE_RESIDENT {
-                    i = where_get(st, layer, e);
-                } else {
-                    fresh = true;
+                match classified {
+                    ExpertLayer::Scored(scored_layer) => {
+                        i = take(st, scored_layer, e, false);
+                        if i == TAKE_RESIDENT {
+                            i = where_get(st, layer, e);
+                        } else {
+                            fresh = true;
+                        }
+                    }
+                    ExpertLayer::Stage(stage_layer) => {
+                        let Some(pinned) = allocate_and_start_pinned(st, stage_layer, e, false)
+                        else {
+                            die_msg("the memory for a stage expert is unavailable");
+                        };
+                        i = pinned.0;
+                        restored_stage = true;
+                        (*st).stats.misses += 1;
+                        mark_used(st, layer, e, i);
+                        reading += c_int::from(slot_reading(st, i));
+                        continue;
+                    }
                 }
             }
             let pending = if !fresh {
@@ -3784,6 +3998,9 @@ pub unsafe extern "C" fn expert_store_start_reads(
             };
             mark_used(st, layer, e, i);
             reading += c_int::from(pending);
+        }
+        if restored_stage {
+            sys::commit_residency((*st).gpu);
         }
         reading
     }
@@ -4103,6 +4320,9 @@ pub unsafe extern "C" fn expert_store_read_ahead(
 ) {
     // SAFETY: Engine thread owns slot acquisition and queue submission.
     unsafe {
+        let ExpertLayer::Scored(scored_layer) = classify_layer(st, layer) else {
+            return;
+        };
         let others = (*st).other_passes.load(Ordering::Relaxed).max(0);
         let limit = inflight.saturating_mul(1 + others);
         let decoding = (*st).pass_layer < 0;
@@ -4120,7 +4340,7 @@ pub unsafe extern "C" fn expert_store_read_ahead(
             if where_get(st, layer, e) >= 0 {
                 continue;
             }
-            let i = take(st, layer, e, true);
+            let i = take(st, scored_layer, e, true);
             if i < 0 {
                 return;
             }
@@ -4311,7 +4531,7 @@ pub unsafe extern "C" fn expert_store_bytes(st: *mut ExpertStore) -> u64 {
         } else {
             ((*st).nslots as u64) * (*st).slot_size
         };
-        scored + (*st).pinned_bytes
+        scored + (*st).pinned_resident_bytes
     }
 }
 
@@ -4744,10 +4964,22 @@ impl ExpertStoreHandle {
         unsafe { expert_store_resize_in_prompt(self.raw.as_ptr(), l) };
     }
 
-    /// Returns total allocated bytes across scored and pinned stage slots.
+    /// Returns total allocated bytes across scored and resident pinned stage slots.
     pub fn bytes(&self) -> ModelBytes {
         // SAFETY: `self.raw` is live.
         ModelBytes::new(unsafe { expert_store_bytes(self.raw.as_ptr()) })
+    }
+
+    /// Returns whether every configured pinned stage expert is currently resident.
+    pub fn pinned_ready(&self) -> bool {
+        // SAFETY: `self.raw` is live.
+        unsafe { expert_store_pinned_ready(self.raw.as_ptr()) != 0 }
+    }
+
+    /// Restores any evicted pinned stage experts into their dedicated pinned slots.
+    pub fn restore_pinned(&mut self) -> bool {
+        // SAFETY: `self.raw` is live and started.
+        unsafe { expert_store_restore_pinned(self.raw.as_ptr()) != 0 }
     }
 
     /// Returns the number of allocated scored slots.
@@ -5747,14 +5979,14 @@ mod tests {
             expert_store_start(st, 0, 3);
             assert_eq!((*st).sized, 1);
             assert_eq!((*st).slot_size, large);
-            assert_eq!(slot_need(st, 0), small);
+            assert_eq!(slot_need(st, classify_layer(st, 0)), small);
 
             // Cap of 2 largest slots (48 sectors) holds 3 small experts (48 sectors).
             (*st).cap = 2;
             (*st).mcap = 2;
-            let a = take(st, 0, 0, false);
-            let b = take(st, 0, 1, false);
-            let c = take(st, 0, 2, false);
+            let a = take(st, ScoredLayer(0), 0, false);
+            let b = take(st, ScoredLayer(0), 1, false);
+            let c = take(st, ScoredLayer(0), 2, false);
             assert_eq!(expert_store_slot_count(st), 3);
             assert_eq!(expert_store_bytes(st), 3 * small);
 
@@ -5783,7 +6015,7 @@ mod tests {
             (*(*st).slots.add(a as usize)).used = (*st).token - 1;
             (*(*st).slots.add(b as usize)).used = (*st).token - 1;
             (*(*st).slots.add(c as usize)).used = (*st).token - 1;
-            let d = take(st, 2, 0, false);
+            let d = take(st, ScoredLayer(2), 0, false);
             assert_eq!(expert_store_resized_buffer_count(st), 1);
             assert_eq!((*(*st).slots.add(d as usize)).b.size as u64, large);
             assert_eq!(expert_store_slot_count(st), 2);
@@ -5807,7 +6039,7 @@ mod tests {
             // Reusing a mapped slot unmaps it; next GPU access counts as a remap.
             *(*st).score.add(d as usize) = -10.0;
             (*st).serving = -1;
-            assert_eq!(take(st, 2, 1, false), d);
+            assert_eq!(take(st, ScoredLayer(2), 1, false), d);
             assert_eq!(expert_store_mapped_count(st), 0);
             assert_eq!(MOCK_ENV.lock().unwrap().residency_removed, 1);
             assert!(!expert_store_get_buffer(st, 2, 1, at.as_mut_ptr(), &raw mut fresh).is_null());
@@ -5869,16 +6101,16 @@ mod tests {
             // Load 65 small slots and 1 large slot to exercise decode score cutoff and FIT_RANK.
             let mut small_slots = Vec::new();
             for e in 0..65 {
-                let s = take(st, 0, e, false);
+                let s = take(st, ScoredLayer(0), e, false);
                 assert!(s >= 0);
                 *(*st).score.add(s as usize) = (e + 1) as f64;
                 small_slots.push(s);
             }
-            let fit_slot = take(st, 2, 0, false);
+            let fit_slot = take(st, ScoredLayer(2), 0, false);
             assert!(fit_slot >= 0);
 
             // Tied lowest score picks the fitting slot directly without conversion.
-            let need_large = slot_need(st, 2);
+            let need_large = slot_need(st, classify_layer(st, 2));
             *(*st).score.add(fit_slot as usize) = 1.0;
             let mut convert_flag = false;
             assert_eq!(victim_sized(st, need_large, &mut convert_flag), fit_slot);
@@ -5937,6 +6169,125 @@ mod tests {
             assert_eq!((*st).any_fresh, 0);
             assert_eq!((*(*st).slots.add(fit_slot as usize)).fresh, 0);
             assert_eq!((*(*st).slots.add(fit_slot as usize)).fresh_listed, 0);
+        }
+    }
+
+    /// Reproduces idle eviction of a larger pinned stage expert followed by a stage read,
+    /// requiring the expert to reload into its dedicated pinned slot without overflowing a
+    /// smaller scored buffer and keeping reported store bytes accurate.
+    #[test]
+    fn evicted_pinned_stage_expert_restores_into_pinned_slot_without_overflow() {
+        let mut h = TestHarness::new(false);
+        let scored_len = 64 * 1024u64;
+        let stage_len = 256 * 1024u64;
+        let lens = [scored_len, stage_len];
+        let layout = OwnedLayout::single_span(h.zero_fd, 1, 4, 1, 2, &lens);
+        // SAFETY: Operates on a single store created under `TestHarness`.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 2);
+
+            let pinned_idx = (*st).max_slots;
+            let pinned_size = (*st).pinned_slot_size;
+            assert!(pinned_size > (*st).slot_size);
+            let bytes_before = expert_store_bytes(st);
+
+            // Simulate another model evicting one idle pinned stage slot through `pool_evict`.
+            expert_store_set_request_running(st, 0);
+            let pinned_slot = (*st).slots.add(pinned_idx as usize);
+            assert_eq!(pool_can_evict(pinned_slot.cast::<c_void>(), 1), 1);
+            pool_evict(pinned_slot.cast::<c_void>());
+            assert_eq!(where_get(st, 1, 0), -1);
+            let bytes_after_evict = expert_store_bytes(st);
+
+            // Defer demand I/O while testing `expert_store_start_reads` so an unfixed
+            // overflow cannot execute `pread` past a smaller scored buffer.
+            sys::HOOKS.with(|slot| {
+                slot.borrow_mut().as_mut().expect("hooks").defer_demand = true;
+            });
+            expert_store_set_request_running(st, 1);
+            let target = [0 as c_int];
+            let _ = expert_store_start_reads(st, 1, target.as_ptr(), 1);
+            let reloaded_idx = where_get(st, 1, 0);
+            let reloaded_slot = (*st).slots.add(reloaded_idx as usize);
+            let reloaded_size = (*reloaded_slot).b.size as u64;
+            let reloaded_pinned = (*reloaded_slot).pinned;
+            let fits_buffer = reloaded_size >= pinned_size;
+
+            if !fits_buffer {
+                // Drop the oversized deferred demand work before failing so `TestHarness::drop`
+                // does not write past the undersized scored buffer.
+                sys::clear_deferred();
+                let s = reloaded_slot;
+                let npiece = (*s).npiece as usize;
+                for _ in 0..npiece {
+                    piece_finished(st, s, false);
+                }
+                finish(st, reloaded_idx);
+            } else {
+                sys::run_deferred();
+                expert_store_wait_for_reads(st, 1, target.as_ptr(), 1);
+            }
+
+            assert!(
+                bytes_after_evict < bytes_before,
+                "expert_store_bytes stayed {bytes_after_evict} after evicting pinned slot (was {bytes_before})"
+            );
+            assert_eq!(
+                reloaded_idx, pinned_idx,
+                "evicted stage expert landed in scored slot {reloaded_idx} instead of pinned slot {pinned_idx}"
+            );
+            assert_eq!(reloaded_pinned, 1);
+            assert!(
+                reloaded_size >= pinned_size,
+                "stage expert buffer was {reloaded_size} bytes, smaller than pinned_slot_size {pinned_size}"
+            );
+            assert_eq!(expert_store_pinned_ready(st), 1);
+            assert_eq!(expert_store_bytes(st), bytes_before);
+            assert_eq!(slot_need(st, classify_layer(st, 1)), pinned_size);
+        }
+    }
+
+    /// Verifies `expert_store_pinned_ready` and `expert_store_restore_pinned` detect and reload
+    /// evicted stage slots, and stage read-ahead never inserts into scored slots.
+    #[test]
+    fn pinned_ready_and_restore_pinned_recover_after_idle_eviction() {
+        let mut h = TestHarness::new(false);
+        let scored_len = 64 * 1024u64;
+        let stage_len = 256 * 1024u64;
+        let lens = [scored_len, stage_len];
+        let layout = OwnedLayout::single_span(h.zero_fd, 1, 4, 1, 2, &lens);
+        // SAFETY: Operates on a single store created under `TestHarness`.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 2);
+
+            assert_eq!(expert_store_pinned_ready(st), 1);
+            let bytes_full = expert_store_bytes(st);
+            let pinned_idx = (*st).max_slots + 1;
+
+            expert_store_set_request_running(st, 0);
+            pool_evict((*st).slots.add(pinned_idx as usize).cast::<c_void>());
+            assert_eq!(expert_store_pinned_ready(st), 0);
+            assert_eq!(where_get(st, 1, 1), -1);
+            assert!(expert_store_bytes(st) < bytes_full);
+
+            // Stage read-ahead must ignore stage layers instead of allocating a scored slot.
+            let target = [1 as c_int];
+            expert_store_read_ahead(st, 1, target.as_ptr(), 1, 4);
+            assert_eq!(where_get(st, 1, 1), -1);
+            assert_eq!(expert_store_slot_count(st), 0);
+
+            // `expert_store_restore_pinned` restores all missing stage slots and commits residency.
+            let commits_before = MOCK_ENV.lock().unwrap().residency_commits;
+            expert_store_set_request_running(st, 1);
+            assert_eq!(expert_store_restore_pinned(st), 1);
+            assert_eq!(expert_store_pinned_ready(st), 1);
+            assert_eq!(where_get(st, 1, 1), pinned_idx);
+            assert_eq!(expert_store_bytes(st), bytes_full);
+            assert!(MOCK_ENV.lock().unwrap().residency_commits > commits_before);
         }
     }
 }
