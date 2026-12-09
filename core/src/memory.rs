@@ -838,12 +838,12 @@ unsafe fn change(slot: *mut MemorySlot, bytes: u64) {
         let account = &mut *(*slot).account;
         let usage = &mut (*account.memory).usage;
         let old = (*slot).bytes;
+        let before = counted(account);
         if (*slot).kind == MemoryKind::State {
             account.state_bytes = account.state_bytes - old + bytes;
         }
         let r = (*slot).role.index();
         account.role_bytes[r] = account.role_bytes[r] - old + bytes;
-        let before = counted(account);
         account.bytes = account.bytes - old + bytes;
         (*slot).bytes = bytes;
         usage.committed = usage.committed - before + counted(account);
@@ -4104,6 +4104,47 @@ mod tests {
             assert!(adm.wait_for_minimum(ModelBytes::new(32 * MIB)));
             assert_eq!(acc.minimum, 32 * MIB);
             assert_eq!(adm.current_minimum(), Some(ModelBytes::new(32 * MIB)));
+
+            memory_free(mem);
+        }
+    }
+
+    #[test]
+    fn state_slot_change_updates_committed_usage_accurately_under_minimum() {
+        let _clock = SimClockGuard::install();
+        unsafe {
+            let mem = memory_new();
+            memory_set_limit(mem, 1000);
+            let mut acc = Box::new(MemoryAccount::default());
+            memory_account_init(mem, &raw mut *acc, c"model".as_ptr(), 1000);
+            let _model = init_model_slot(&raw mut *acc, None, 50, 1);
+            let mut adm = MemoryAccountAdmission::new(&raw mut *acc).expect("non-null account");
+            assert!(adm.set_minimum(ModelBytes::new(100), AdmissionMode::Workspace));
+            assert_eq!(memory_counted(&raw const *acc), 100);
+            assert_eq!(memory_usage(mem).committed, 100);
+
+            let mut state = init_state_slot(&raw mut *acc, 0, 2);
+            for target in [20u64, 40, 120, 30, 0] {
+                if target > state.slot.payload {
+                    assert_eq!(
+                        memory_claim(
+                            &raw mut state.slot,
+                            target - state.slot.payload,
+                            MemoryAdmission::Required,
+                        ),
+                        1
+                    );
+                } else {
+                    memory_release(&raw mut state.slot, state.slot.payload - target);
+                }
+                assert_eq!(acc.state_bytes, target);
+                assert_eq!(memory_counted(&raw const *acc), 100 + target);
+                assert_eq!(
+                    memory_usage(mem).committed,
+                    100 + target,
+                    "committed usage drifted after setting state slot to {target}"
+                );
+            }
 
             memory_free(mem);
         }
