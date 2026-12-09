@@ -154,7 +154,8 @@ scripts/setup-searxng.sh
 
 The script requires `git` and Python 3.10 or later and downloads about 100 MB.
 The server starts SearXNG on demand over a Unix socket (`searxng_socket`, so it
-uses no TCP port) and stops it after `searxng_idle` seconds without a search.
+uses no TCP port) and stops it on server shutdown, fatal error, parent-process
+exit, or after `searxng_idle` seconds without a search.
 
 The root settings in `server.json` that control web search are (`docs/server.md`,
 Settings):
