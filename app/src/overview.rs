@@ -106,12 +106,8 @@ fn render_requests(
     samples: &Samples,
     scroll: ScrollHandle,
 ) -> impl IntoElement {
-    let latest = samples.samples.back();
     let mut rows: Vec<AnyElement> = vec![render_request_head().into_any_element()];
     for (i, model) in status.models.iter().enumerate() {
-        let prefill = latest
-            .and_then(|sample| sample.models.get(i))
-            .and_then(|sample| sample.prefill);
         for request in &model.status.requests {
             rows.push(render_request_row(
                 i,
@@ -119,7 +115,6 @@ fn render_requests(
                 &model.status,
                 request,
                 samples,
-                prefill,
             ));
         }
     }
@@ -202,15 +197,13 @@ fn render_request_head() -> impl IntoElement {
 
 /// Returns the row of `request`, a request of the model at `index` named
 /// `id` with `status`: what it does, how far it is, its speed and its amount,
-/// as the terminal UI's Overview words them. `prefill` is the model's prefill
-/// speed in the latest sample.
+/// as the terminal UI's Overview words them.
 fn render_request_row(
     index: usize,
     id: &str,
     status: &ModelStatus,
     request: &Request,
     samples: &Samples,
-    prefill: Option<f64>,
 ) -> AnyElement {
     let counters = &status.engine_counters;
     let (word, ink, tint) = match request.status {
@@ -239,7 +232,9 @@ fn render_request_row(
             request.generated_tokens,
         ),
         Activity::Prefill => (
-            prefill.map(|speed| format!("{} tok/s", format_count(speed))),
+            request
+                .prefill_speed()
+                .map(|speed| format!("{} tok/s", format_count(speed))),
             request.prompt_tokens,
         ),
         Activity::Generating | Activity::Waiting => (None, request.prompt_tokens),

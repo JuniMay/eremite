@@ -589,6 +589,10 @@ struct RequestStatus {
     prompt_tokens: usize,
     /// The number of prompt tokens that came from the state cache.
     reused_tokens: usize,
+    /// Prompt tokens of this request that completed all layers during prefill.
+    prefilled_tokens: usize,
+    /// Wall-clock prefill seconds elapsed when `prefilled_tokens` completed.
+    prefill_seconds: f64,
     /// The number of tokens that the reply generated.
     generated_tokens: usize,
     /// The images requested by an image request; 0 for text and decision
@@ -624,6 +628,8 @@ impl RequestStatus {
             session: None,
             prompt_tokens: job.request.count_tokens(),
             reused_tokens: 0,
+            prefilled_tokens: 0,
+            prefill_seconds: 0.0,
             generated_tokens: 0,
             images_requested: 0,
             generated_images: 0,
@@ -647,6 +653,8 @@ impl RequestStatus {
             session: None,
             prompt_tokens,
             reused_tokens: 0,
+            prefilled_tokens: 0,
+            prefill_seconds: 0.0,
             generated_tokens: 0,
             images_requested: job.request.count,
             generated_images,
@@ -670,6 +678,8 @@ impl RequestStatus {
             session: None,
             prompt_tokens,
             reused_tokens: 0,
+            prefilled_tokens: 0,
+            prefill_seconds: 0.0,
             generated_tokens: 0,
             images_requested: 0,
             generated_images: 0,
@@ -687,6 +697,8 @@ impl RequestStatus {
             session: None,
             prompt_tokens: job.request.prompt.len(),
             reused_tokens: 0,
+            prefilled_tokens: 0,
+            prefill_seconds: 0.0,
             generated_tokens: 0,
             images_requested: 0,
             generated_images: 0,
@@ -1692,6 +1704,8 @@ fn build_requests_json(requests: &[RequestStatus]) -> Value {
                 "session": request.session,
                 "prompt_tokens": request.prompt_tokens,
                 "reused_tokens": request.reused_tokens,
+                "prefilled_tokens": request.prefilled_tokens,
+                "prefill_seconds": request.prefill_seconds,
                 "generated_tokens": request.generated_tokens,
                 "images_requested": request.images_requested,
                 "generated_images": request.generated_images,
@@ -1827,6 +1841,10 @@ struct Prefill {
     media: Option<Media>,
     /// When the prefill started.
     started_at: Instant,
+    /// Non-reused prompt tokens completed across all layers in earlier calls.
+    completed_tokens: usize,
+    /// Elapsed wall seconds since `started_at` when `completed_tokens` finished.
+    completed_seconds: f64,
     /// The expert cache's counters when the prefill started.
     expert_counts_at_start: CacheCounts,
     /// Whether its calls run only while no other prefill call runs. It is set
@@ -2001,12 +2019,15 @@ struct VideoTask {
 
 /// An engine call that runs on a stream, and what to do when it ends.
 enum Call {
-    /// One prefill call of the request. It prefills the prompt up to `end`.
-    /// `call_capture` is the position where the engine takes a snapshot during
-    /// the call, if any.
+    /// One prefill call of the request. It prefills the prompt from `from` up
+    /// to `end`. `started_offset_seconds` is elapsed time since prefill start
+    /// when the call began. `call_capture` is the position where the engine
+    /// takes a snapshot during the call, if any.
     Prefill {
         request_id: u64,
+        from: usize,
         end: usize,
+        started_offset_seconds: f64,
         call_capture: Option<usize>,
     },
     /// One token for each of these requests, one row each.
@@ -3388,6 +3409,18 @@ impl Worker {
             status.stats = stats;
             status.loaded = worker_model.model.is_loaded();
             status.drafts_per_pass = worker_model.model.drafts_per_pass();
+            for generation in &worker_model.generations {
+                if generation.prefill.is_some()
+                    && let Some(request) = status
+                        .requests
+                        .iter_mut()
+                        .find(|r| r.id == generation.job.id)
+                {
+                    let (tokens, seconds) = worker_model.live_prefill_progress(generation);
+                    request.prefilled_tokens = tokens;
+                    request.prefill_seconds = seconds;
+                }
+            }
             if let Some(image) = &worker_model.image {
                 let live_phase = WorkerModel::active_image_phase(&stats);
                 let live_prompt = WorkerModel::live_image_prompt_tokens(image, &stats);
@@ -3571,22 +3604,33 @@ impl Worker {
     fn handle_prefill_checkpoints(&mut self) {
         let shared = self.shared.clone();
         for worker_model in &mut self.models {
-            let mut pending: Vec<(usize, u64, usize)> = Vec::new();
+            let mut pending: Vec<(usize, u64, usize, f64)> = Vec::new();
             for (call_index, running_call) in worker_model.running_calls.iter().enumerate() {
-                if let Call::Prefill { request_id, .. } = running_call.call
+                if let Call::Prefill {
+                    request_id,
+                    started_offset_seconds,
+                    ..
+                } = running_call.call
                     && running_call.stream.checkpoint_pending()
                 {
                     let completed = running_call.stream.prefill_completed();
-                    pending.push((call_index, request_id, completed));
+                    let done_s = running_call.stream.prefill_completed_seconds();
+                    let completed_seconds = if done_s > 0.0 {
+                        started_offset_seconds + done_s
+                    } else {
+                        0.0
+                    };
+                    pending.push((call_index, request_id, completed, completed_seconds));
                 }
             }
             if pending.is_empty() {
                 continue;
             }
             let interval = self.states.checkpoint_interval();
-            for (call_index, request_id, completed) in pending {
+            for (call_index, request_id, completed, completed_seconds) in pending {
                 let gen_index = worker_model.find_generation_index(request_id);
                 let state_id = worker_model.generations[gen_index].state_id;
+                let reused = worker_model.generations[gen_index].reused_tokens;
                 let (origin, reached) = {
                     let prefill = worker_model.generations[gen_index]
                         .prefill
@@ -3606,6 +3650,15 @@ impl Worker {
                         .add_prefilled_tokens(state_id, prompt_slice, stale);
                     if let Some(prefill) = worker_model.generations[gen_index].prefill.as_mut() {
                         prefill.next_position = prefill.next_position.max(reached);
+                        let done_tokens = reached.saturating_sub(reused);
+                        if done_tokens > prefill.completed_tokens {
+                            prefill.completed_tokens = done_tokens;
+                            prefill.completed_seconds = if completed_seconds > 0.0 {
+                                completed_seconds
+                            } else {
+                                prefill.started_at.elapsed().as_secs_f64()
+                            };
+                        }
                     }
                     worker_model.maybe_checkpoint_state(&shared, &mut self.states, state_id);
                 }
@@ -4433,22 +4486,27 @@ impl WorkerModel {
         status.requests = self
             .generations
             .iter()
-            .map(|generation| RequestStatus {
-                id: generation.job.id,
-                status: if generation.is_decoding() {
-                    "decoding"
-                } else {
-                    "prefill"
-                },
-                session: Some(generation.session),
-                prompt_tokens: generation.prompt_tokens,
-                reused_tokens: generation.reused_tokens,
-                generated_tokens: generation.generated,
-                images_requested: 0,
-                generated_images: 0,
-                videos_requested: 0,
-                generated_videos: 0,
-                routes: generation.routes.iter().cloned().collect(),
+            .map(|generation| {
+                let (prefilled_tokens, prefill_seconds) = self.live_prefill_progress(generation);
+                RequestStatus {
+                    id: generation.job.id,
+                    status: if generation.is_decoding() {
+                        "decoding"
+                    } else {
+                        "prefill"
+                    },
+                    session: Some(generation.session),
+                    prompt_tokens: generation.prompt_tokens,
+                    reused_tokens: generation.reused_tokens,
+                    prefilled_tokens,
+                    prefill_seconds,
+                    generated_tokens: generation.generated,
+                    images_requested: 0,
+                    generated_images: 0,
+                    videos_requested: 0,
+                    generated_videos: 0,
+                    routes: generation.routes.iter().cloned().collect(),
+                }
             })
             .chain(
                 self.decision
@@ -4889,6 +4947,8 @@ impl WorkerModel {
                 replays,
                 media,
                 started_at: now,
+                completed_tokens: 0,
+                completed_seconds: 0.0,
                 expert_counts_at_start: self.model.read_stats().cache,
                 must_run_alone: false,
             }),
@@ -4969,6 +5029,37 @@ impl WorkerModel {
             .expect("a running call's request")
     }
 
+    /// Returns `(completed_tokens, completed_seconds)` for a prefilling
+    /// `generation`, counting only tokens that completed all layers and synced
+    /// on the GPU.
+    fn live_prefill_progress(&self, generation: &Generation) -> (usize, f64) {
+        let Some(prefill) = generation.prefill.as_ref() else {
+            return (0, 0.0);
+        };
+        for running_call in &self.running_calls {
+            if let Call::Prefill {
+                request_id,
+                from,
+                started_offset_seconds,
+                ..
+            } = running_call.call
+                && request_id == generation.job.id
+            {
+                let done_pos = running_call.stream.prefill_completed();
+                let done_s = running_call.stream.prefill_completed_seconds();
+                if done_pos > from && done_s > 0.0 {
+                    let tokens = done_pos.saturating_sub(generation.reused_tokens);
+                    let seconds = started_offset_seconds + done_s;
+                    if tokens > prefill.completed_tokens {
+                        return (tokens, seconds);
+                    }
+                }
+                break;
+            }
+        }
+        (prefill.completed_tokens, prefill.completed_seconds)
+    }
+
     /// Starts a prefill call for each request still prefilling with no call
     /// running. The calls run beside each other and beside the decoding calls.
     fn start_prefill_calls(&mut self, states: &mut States) {
@@ -5044,13 +5135,22 @@ impl WorkerModel {
         );
         stream.set_checkpoint_after(checkpoint_target);
         let request_id = self.generations[i].job.id;
+        let started_offset_seconds = self.generations[i]
+            .prefill
+            .as_ref()
+            .expect("a prefill")
+            .started_at
+            .elapsed()
+            .as_secs_f64();
         self.generations[i].in_call = true;
         self.stop_timing_passes();
         self.running_calls.push(RunningCall {
             stream,
             call: Call::Prefill {
                 request_id,
+                from: next_position,
                 end,
+                started_offset_seconds,
                 call_capture,
             },
         });
@@ -5219,11 +5319,11 @@ impl WorkerModel {
                 let stale = state_cache::count_stale_rows_at(origin, end);
                 self.take_branch_snapshot(shared, states, state_id, end, stale, at_capture);
             }
-            self.generations[i]
-                .prefill
-                .as_mut()
-                .expect("a prefill")
-                .next_position = end;
+            let reused = self.generations[i].reused_tokens;
+            let prefill = self.generations[i].prefill.as_mut().expect("a prefill");
+            prefill.next_position = end;
+            prefill.completed_tokens = end.saturating_sub(reused);
+            prefill.completed_seconds = prefill.started_at.elapsed().as_secs_f64();
             self.maybe_checkpoint_state(shared, states, state_id);
             self.idle_prefill_streams.push(stream);
             return;
@@ -5264,6 +5364,7 @@ impl WorkerModel {
                 request_id,
                 end,
                 call_capture,
+                ..
             } => self.finish_prefill_call(stream, request_id, end, call_capture, shared, states),
             Call::DecodeRows {
                 request_ids,
@@ -7080,6 +7181,8 @@ mod tests {
             session: Some(5),
             prompt_tokens: 23,
             reused_tokens: 2,
+            prefilled_tokens: 0,
+            prefill_seconds: 0.0,
             generated_tokens: 516,
             images_requested: 0,
             generated_images: 0,
@@ -7124,17 +7227,23 @@ mod tests {
             build_requests_json(&requests),
             json!([
                 {"request": 5, "status": "decoding", "session": 5,
-                 "prompt_tokens": 23, "reused_tokens": 2, "generated_tokens": 516,
+                 "prompt_tokens": 23, "reused_tokens": 2,
+                 "prefilled_tokens": 0, "prefill_seconds": 0.0,
+                 "generated_tokens": 516,
                  "images_requested": 0, "generated_images": 0,
                  "videos_requested": 0, "generated_videos": 0,
                  "routes": [{"experts": [17, 300], "sources": [0, 4]}]},
                 {"request": 7, "status": "waiting", "session": null,
-                 "prompt_tokens": 3, "reused_tokens": 0, "generated_tokens": 0,
+                 "prompt_tokens": 3, "reused_tokens": 0,
+                 "prefilled_tokens": 0, "prefill_seconds": 0.0,
+                 "generated_tokens": 0,
                  "images_requested": 0, "generated_images": 0,
                  "videos_requested": 0, "generated_videos": 0,
                  "routes": []},
                 {"request": 8, "status": "generating", "session": null,
-                 "prompt_tokens": 19, "reused_tokens": 0, "generated_tokens": 0,
+                 "prompt_tokens": 19, "reused_tokens": 0,
+                 "prefilled_tokens": 0, "prefill_seconds": 0.0,
+                 "generated_tokens": 0,
                  "images_requested": 4, "generated_images": 2,
                  "videos_requested": 0, "generated_videos": 0,
                  "routes": []},
