@@ -44,20 +44,21 @@ use super::state::{
     MA, MF, O, OA, PARTS, PC, PT, Q, RT, SHG, SHU, XB, XQ, active, all_logits, base_state,
     begin_ds_cmd, bind, bound, bounded, bounded_first, cand_words, ced_active, ced_compact,
     ced_first, comp_row_bytes, decode_gpu_s, decode_rows, decode_s, decode_stats,
-    deepseek_pass_begin, deepseek_pass_end, deepseek_pass_release, deepseek_snapshot_free,
-    deepseek_snapshot_restore, deepseek_snapshot_take, deepseek_state_bytes, deepseek_state_copy,
-    deepseek_state_copy_bytes, deepseek_state_free, deepseek_state_new, ds_kv_backend,
-    ds_kv_layout, end_token, event, forward_info, gk, head, head_q6, held, held_layers,
-    held_release, history, key_row_bytes, kv_page_bytes, last_committed, layer_addr_gen, layer_ptr,
-    logits, model_commit, model_sync, model_wait_signal, ngram, nrows, opt, other_passes,
-    outer_work_demand, parked, pass_own_vars, pass_request_buffer_ptrs, pass_work_demand_cap,
-    pass_work_demand_count, pass_work_demands, pass_work_rows, pending_rows, phase_s,
-    prefill_chunk, prefill_layer, prefill_n, prefill_prune_active, prefill_prune_end, prefill_rows,
-    prefill_stats, prefix_capture, prompt_pass, read_wait_per_read, remember_state_layout,
-    replay_first, replay_keep, replay_margin, replaying, request_capacity, request_rows, ring_rows,
-    route_steps, row_pos, row_state, saved_bytes, sc_rows, state_compressors, state_drafts,
-    state_prepare_write, state_rings, state_slot, step_layer_fast, taken, verify_history,
-    verifying, work_buffer_ptrs, work_capacity, work_rows, work_slot,
+    deepseek_pass_begin, deepseek_pass_end, deepseek_pass_new, deepseek_pass_release,
+    deepseek_set_state_in_use, deepseek_snapshot_free, deepseek_snapshot_restore,
+    deepseek_snapshot_take, deepseek_state_bytes, deepseek_state_copy, deepseek_state_copy_bytes,
+    deepseek_state_free, deepseek_state_new, ds_kv_backend, ds_kv_layout, end_token, event,
+    experts_store, forward_info, gk, head, head_q6, held, held_layers, held_release, history,
+    key_row_bytes, kv_page_bytes, last_committed, layer_addr_gen, layer_ptr, logits, model_commit,
+    model_sync, model_wait_signal, ngram, nrows, opt, other_passes, outer_work_demand, parked,
+    pass_own_vars, pass_request_buffer_ptrs, pass_work_demand_cap, pass_work_demand_count,
+    pass_work_demands, pass_work_rows, pending_rows, phase_s, prefill_chunk, prefill_layer,
+    prefill_n, prefill_prune_active, prefill_prune_end, prefill_rows, prefill_stats,
+    prefix_capture, prompt_pass, read_wait_per_read, remember_state_layout, replay_first,
+    replay_keep, replay_margin, replaying, request_capacity, request_rows, ring_rows, route_steps,
+    row_pos, row_state, saved_bytes, sc_rows, state_compressors, state_drafts, state_prepare_write,
+    state_rings, state_slot, step_layer_fast, taken, verify_history, verifying, work_buffer_ptrs,
+    work_capacity, work_rows, work_slot,
 };
 use super::types::{
     AHEAD, AttTarget, BATCH_ROWS, BLOCK, CACHE_LAYERS, CHUNK, DIM, DRAFTS, DS_KV_PAGE_TOKENS,
@@ -2511,4 +2512,253 @@ fn deepseek_sealed_engine_entries_and_idle_before_load() {
         unsafe { crate::model::engine_idle_moe::<super::DeepSeekModel>().call() },
         0
     );
+}
+
+/// Captured per-pass state pointers observed upon entering a new pass body.
+struct PassEntryState {
+    /// Value of `active` on first entry to the pass body.
+    active: *mut State,
+    /// Value of `history` on first entry to the pass body.
+    history: *mut i32,
+    /// Value of `bound` on first entry to the pass body.
+    bound: *const State,
+}
+
+/// Records `active`, `history`, and `bound` on first entry to a cooperative pass.
+unsafe extern "C" fn observe_pass_entry_body(argument: *mut c_void) {
+    // SAFETY: Caller passes a valid `PassEntryState` pointer while `MODEL_TEST_LOCK` is held.
+    unsafe {
+        let out = argument.cast::<PassEntryState>();
+        (*out).active = active;
+        (*out).history = history;
+        (*out).bound = bound;
+    }
+}
+
+/// Verifies freeing an inactive sequence state defers rolling buffers and clears `bound`.
+#[test]
+fn state_free_defers_rolling_buffers_via_mark_to_free() {
+    let _lock = MODEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hooks = TestHooks {
+        gpu_alloc: Some(ws_gpu_alloc),
+        gpu_try_alloc_required: Some(ws_gpu_alloc),
+        gpu_free: Some(ws_free),
+        gpu_mark_to_free: Some(ws_free_later),
+        gpu_set_resident: Some(noop_set_resident),
+        gpu_commit_residency: Some(noop_commit_residency),
+        gpu_round_up_to_pages: Some(fork_round),
+        gpu_sync: Some(ws_sync),
+        ..TestHooks::default()
+    };
+    // SAFETY: Serialized by `MODEL_TEST_LOCK`; all slots and allocations are cleaned up.
+    unsafe {
+        reset_model_globals();
+        WS_LIVE = 0;
+        WS_PEAK = 0;
+        WS_ALLOCS = 0;
+        WS_PENDING = 0;
+        WS_UNSAFE_FREES = 0;
+        WS_DAMAGED = false;
+        WS_NLATER = 0;
+        let _guard = HookGuard::install(&hooks);
+
+        let memory = memory_new();
+        let mut account = MaybeUninit::<MemoryAccount>::zeroed();
+        memory_account_init(
+            memory,
+            account.as_mut_ptr(),
+            c"test model".as_ptr(),
+            u64::MAX,
+        );
+        memory_slot_init(
+            &raw mut state_slot,
+            account.as_mut_ptr(),
+            MemoryKind::State,
+            ptr::null_mut(),
+            c"state".as_ptr(),
+            None,
+            ptr::null_mut(),
+        );
+
+        opt.ctx = 128;
+        opt.draft = 1;
+        let l2 = layer_ptr(2);
+        (*l2).kv_source = 1;
+        (*l2).ratio = 2;
+        for l in 0..LAYERS {
+            (*layer_ptr(l)).ring.size = 16;
+        }
+        (*l2).cstate.size = 32;
+        for d in 0..DRAFTS {
+            (*super::state::draft_ptr(d)).ring.size = 16;
+        }
+        remember_state_layout();
+        taken = 1;
+
+        let s = deepseek_state_new();
+        assert!(!s.is_null(), "state allocation failed");
+        bound = s.cast_const();
+        active = &raw mut parked;
+        history = (&raw mut parked.history).cast::<i32>();
+
+        WS_PENDING = 1;
+        ds_state_free(s.cast::<ModelState>());
+        let unsafe_frees = WS_UNSAFE_FREES;
+        let deferred_count = WS_NLATER;
+        let bound_after_free = bound;
+
+        ws_sync(ptr::null_mut());
+        let live_after_sync = WS_LIVE;
+        let damaged = WS_DAMAGED;
+        memory_slot_remove(&raw mut state_slot);
+        libc::free(memory.cast::<c_void>());
+        reset_model_globals();
+
+        assert_eq!(
+            unsafe_frees, 0,
+            "state free must not immediately release GPU buffers while work is pending"
+        );
+        let expected_rolling = (LAYERS as usize) + 1 + (DRAFTS as usize);
+        assert!(
+            deferred_count >= expected_rolling,
+            "all rolling buffers must use deferred gpu_mark_to_free (got {deferred_count}, need >= {expected_rolling})"
+        );
+        assert_ne!(
+            bound_after_free,
+            s.cast_const(),
+            "freeing a previously bound state must detach bound"
+        );
+        assert_eq!(live_after_sync, 0);
+        assert!(!damaged);
+    }
+}
+
+/// Verifies a new pass starts parked so freeing the outer active state before resume is safe.
+#[test]
+fn pass_new_parks_active_state_before_resume() {
+    let _lock = MODEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hooks = TestHooks {
+        gpu_alloc: Some(ws_gpu_alloc),
+        gpu_try_alloc_required: Some(ws_gpu_alloc),
+        gpu_free: Some(ws_free),
+        gpu_mark_to_free: Some(ws_free_later),
+        gpu_set_resident: Some(noop_set_resident),
+        gpu_commit_residency: Some(noop_commit_residency),
+        gpu_round_up_to_pages: Some(fork_round),
+        gpu_sync: Some(ws_sync),
+        ..TestHooks::default()
+    };
+    // SAFETY: Serialized by `MODEL_TEST_LOCK`; all passes, states, and slots are released.
+    unsafe {
+        reset_model_globals();
+        WS_LIVE = 0;
+        WS_PEAK = 0;
+        WS_ALLOCS = 0;
+        WS_PENDING = 0;
+        WS_UNSAFE_FREES = 0;
+        WS_DAMAGED = false;
+        WS_NLATER = 0;
+        let _guard = HookGuard::install(&hooks);
+
+        let memory = memory_new();
+        let mut account = MaybeUninit::<MemoryAccount>::zeroed();
+        memory_account_init(
+            memory,
+            account.as_mut_ptr(),
+            c"test model".as_ptr(),
+            u64::MAX,
+        );
+        memory_slot_init(
+            &raw mut state_slot,
+            account.as_mut_ptr(),
+            MemoryKind::State,
+            ptr::null_mut(),
+            c"state".as_ptr(),
+            None,
+            ptr::null_mut(),
+        );
+
+        let mut stub_store = MaybeUninit::<ExpertStore>::zeroed();
+        experts_store = stub_store.as_mut_ptr();
+
+        opt.ctx = 128;
+        opt.draft = 0;
+        let l2 = layer_ptr(2);
+        (*l2).kv_source = 1;
+        (*l2).ratio = 2;
+        for l in 0..LAYERS {
+            (*layer_ptr(l)).ring.size = 16;
+        }
+        (*l2).cstate.size = 32;
+        remember_state_layout();
+        taken = 1;
+
+        let base = deepseek_state_new();
+        assert!(!base.is_null(), "base state allocation failed");
+        deepseek_set_state_in_use(base);
+
+        let mut obs1 = PassEntryState {
+            active: ptr::null_mut(),
+            history: ptr::null_mut(),
+            bound: ptr::null(),
+        };
+        let p1 = deepseek_pass_new(observe_pass_entry_body, (&raw mut obs1).cast::<c_void>());
+        let outer_active_after_new = active;
+        let outer_history_after_new = history;
+        deepseek_set_state_in_use(&raw mut parked);
+        let p1_done = pass_resume(p1);
+        pass_free(p1);
+
+        let parked_mut = &raw mut parked;
+        let parked_const = &raw const parked;
+        let parked_history = (&raw mut parked.history).cast::<i32>();
+        let base_history = (&raw mut (*base).history).cast::<i32>();
+
+        if obs1.active != parked_mut || obs1.history != parked_history || obs1.bound != parked_const
+        {
+            ds_state_free(base.cast::<ModelState>());
+            ws_sync(ptr::null_mut());
+            experts_store = ptr::null_mut();
+            memory_slot_remove(&raw mut state_slot);
+            libc::free(memory.cast::<c_void>());
+            reset_model_globals();
+            panic!(
+                "new pass must start parked instead of capturing outer active state \
+                 (active={:?}, history={:?}, bound={:?})",
+                obs1.active, obs1.history, obs1.bound
+            );
+        }
+
+        // End-to-end check: free the previously active base state before first resume.
+        deepseek_set_state_in_use(base);
+        let mut obs2 = PassEntryState {
+            active: ptr::null_mut(),
+            history: ptr::null_mut(),
+            bound: ptr::null(),
+        };
+        let p2 = deepseek_pass_new(observe_pass_entry_body, (&raw mut obs2).cast::<c_void>());
+        ds_state_free(base.cast::<ModelState>());
+        ws_sync(ptr::null_mut());
+        let p2_done = pass_resume(p2);
+        pass_free(p2);
+        let final_active = active;
+
+        experts_store = ptr::null_mut();
+        memory_slot_remove(&raw mut state_slot);
+        libc::free(memory.cast::<c_void>());
+        let live_after = WS_LIVE;
+        let damaged = WS_DAMAGED;
+        reset_model_globals();
+
+        assert_eq!(outer_active_after_new, base);
+        assert_eq!(outer_history_after_new, base_history);
+        assert_eq!(p1_done, 1);
+        assert_eq!(p2_done, 1);
+        assert_eq!(obs2.active, parked_mut);
+        assert_eq!(obs2.history, parked_history);
+        assert_eq!(obs2.bound, parked_const);
+        assert_eq!(final_active, parked_mut);
+        assert_eq!(live_after, 0);
+        assert!(!damaged);
+    }
 }

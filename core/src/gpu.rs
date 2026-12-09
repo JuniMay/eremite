@@ -2,13 +2,27 @@
 //!
 //! [`ClaimedGpuBuf`] has a private constructor so callers cannot forge an
 //! uncounted Metal buffer, and frees its buffer on drop (or defers release via
-//! [`ClaimedGpuBuf::mark_to_free`]). Concurrent encoders implement
-//! [`ConcurrentEncoderBackend`] so parallel dispatch groups are enforced to be
-//! strictly balanced via closure-scoped [`ParallelScope`].
+//! [`ClaimedGpuBuf::mark_to_free`]). [`DeferredGpuBuf`] restricts release to
+//! deferred GPU reclamation on drop so in-flight GPU work cannot observe a
+//! freed buffer. Concurrent encoders implement [`ConcurrentEncoderBackend`] so
+//! parallel dispatch groups are enforced to be strictly balanced via
+//! closure-scoped [`ParallelScope`].
 //!
 //! ```compile_fail
 //! use eremite_core::gpu::{Buf, ClaimedGpuBuf};
 //! let _forged = ClaimedGpuBuf { raw: Buf::default() };
+//! ```
+//!
+//! ```compile_fail
+//! use eremite_core::gpu::{Buf, DeferredGpuBuf};
+//! let _forged = DeferredGpuBuf { raw: Buf::default() };
+//! ```
+//!
+//! ```compile_fail
+//! use eremite_core::gpu::{Buf, DeferredGpuBuf, gpu_free};
+//! let mut buf = DeferredGpuBuf::default();
+//! let raw: &mut Buf = buf.as_buf();
+//! unsafe { gpu_free(raw as *mut Buf) };
 //! ```
 //!
 //! ```compile_fail
@@ -612,6 +626,12 @@ impl ClaimedGpuBuf {
             unsafe { gpu_mark_to_free(&raw mut self.raw) };
         }
     }
+
+    /// Converts this buffer into a deferred-reclaim GPU buffer.
+    pub fn into_deferred(self) -> DeferredGpuBuf {
+        let this = core::mem::ManuallyDrop::new(self);
+        DeferredGpuBuf { raw: this.raw }
+    }
 }
 
 impl Drop for ClaimedGpuBuf {
@@ -619,6 +639,139 @@ impl Drop for ClaimedGpuBuf {
         if self.raw.is_valid() {
             // SAFETY: Releases the Metal buffer and its `MemorySlot` claim once.
             unsafe { gpu_free(&raw mut self.raw) };
+        }
+    }
+}
+
+/// Owned Metal GPU buffer whose drop always defers release until pending GPU work finishes.
+///
+/// The `raw` field is private and no mutable descriptor accessor is exposed so
+/// callers cannot pass the underlying buffer to immediate GPU release.
+#[derive(Default)]
+pub struct DeferredGpuBuf {
+    /// Underlying counted Metal buffer descriptor.
+    raw: Buf,
+}
+
+impl DeferredGpuBuf {
+    /// Attempts to allocate `size` bytes under `mode`, returning `None` if refused.
+    ///
+    /// # Safety
+    /// `gpu` and `slot` must point to live objects that outlive the returned buffer.
+    pub unsafe fn try_alloc(
+        gpu: *mut Gpu,
+        slot: *mut MemorySlot,
+        size: usize,
+        mode: MemoryAdmission,
+    ) -> Option<Self> {
+        // SAFETY: Caller guarantees `gpu` and `slot` are live.
+        unsafe { ClaimedGpuBuf::try_alloc(gpu, slot, size, mode) }.map(Self::from_claimed)
+    }
+
+    /// Attempts to allocate `size` bytes as required memory, waiting while RAM returns.
+    ///
+    /// # Safety
+    /// `gpu` and `slot` must point to live objects that outlive the returned buffer.
+    pub unsafe fn try_alloc_required(
+        gpu: *mut Gpu,
+        slot: *mut MemorySlot,
+        size: usize,
+    ) -> Option<Self> {
+        // SAFETY: Caller guarantees `gpu` and `slot` are live.
+        unsafe { ClaimedGpuBuf::try_alloc_required(gpu, slot, size) }.map(Self::from_claimed)
+    }
+
+    /// Takes ownership of a claimed GPU buffer so it drops through deferred release.
+    pub fn from_claimed(buf: ClaimedGpuBuf) -> Self {
+        buf.into_deferred()
+    }
+
+    /// Takes ownership of an existing raw GPU buffer descriptor for deferred release.
+    ///
+    /// # Safety
+    /// `raw` must be empty or uniquely owned and allocated from a live GPU and memory slot.
+    pub unsafe fn from_raw(raw: Buf) -> Self {
+        Self { raw }
+    }
+
+    /// Returns whether this buffer holds a non-null Metal object.
+    pub const fn is_valid(&self) -> bool {
+        self.raw.is_valid()
+    }
+
+    /// Borrows the underlying raw descriptor as read-only.
+    pub const fn as_buf(&self) -> &Buf {
+        &self.raw
+    }
+
+    /// Returns the CPU-mapped byte slice.
+    pub fn as_slice(&self) -> &[u8] {
+        if self.raw.ptr.is_null() || self.raw.size == 0 {
+            &[]
+        } else {
+            // SAFETY: Unified-memory Metal buffer stays valid for `&self`.
+            unsafe { core::slice::from_raw_parts(self.raw.ptr, self.raw.size) }
+        }
+    }
+
+    /// Returns the mutable CPU-mapped byte slice.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.raw.ptr.is_null() || self.raw.size == 0 {
+            &mut []
+        } else {
+            // SAFETY: Unified-memory Metal buffer stays exclusively owned for `&mut self`.
+            unsafe { core::slice::from_raw_parts_mut(self.raw.ptr, self.raw.size) }
+        }
+    }
+
+    /// Fills all CPU-mapped bytes of this buffer with `value`.
+    pub fn fill_bytes(&mut self, value: u8) {
+        self.as_mut_slice().fill(value);
+    }
+
+    /// Zeroes all CPU-mapped bytes of this buffer.
+    pub fn zero_fill(&mut self) {
+        self.fill_bytes(0);
+    }
+
+    /// Returns a shared typed slice over the CPU-mapped unified-memory bytes.
+    pub fn as_typed_slice<T: HostElement>(&self) -> &[T] {
+        if self.raw.ptr.is_null() || self.raw.size == 0 {
+            &[]
+        } else {
+            // SAFETY: Buffer owns the live unified-memory allocation for `&self`.
+            unsafe { self.raw.as_slice::<T>() }
+        }
+    }
+
+    /// Returns a mutable typed slice over the CPU-mapped unified-memory bytes.
+    pub fn as_typed_slice_mut<T: HostElement>(&mut self) -> &mut [T] {
+        if self.raw.ptr.is_null() || self.raw.size == 0 {
+            &mut []
+        } else {
+            // SAFETY: Buffer exclusively owns the live allocation for `&mut self`.
+            unsafe { self.raw.as_slice_mut::<T>() }
+        }
+    }
+
+    /// Sets whether this buffer belongs to a Metal residency set.
+    pub fn set_resident(&self, resident: bool) {
+        // SAFETY: `self.raw` is a valid live `Buf`.
+        unsafe { gpu_set_resident(&raw const self.raw, c_int::from(resident)) };
+    }
+}
+
+impl From<ClaimedGpuBuf> for DeferredGpuBuf {
+    fn from(buf: ClaimedGpuBuf) -> Self {
+        Self::from_claimed(buf)
+    }
+}
+
+impl Drop for DeferredGpuBuf {
+    fn drop(&mut self) {
+        if self.raw.is_valid() {
+            // SAFETY: Enqueues release until all earlier GPU command buffers complete.
+            unsafe { gpu_mark_to_free(&raw mut self.raw) };
         }
     }
 }
@@ -796,5 +949,16 @@ mod tests {
         };
         // SAFETY: Panics on null pointer check before dereferencing.
         let _ = unsafe { buf.as_bytes() };
+    }
+
+    #[test]
+    fn deferred_gpu_buf_default_is_empty_and_drops_safely() {
+        let mut buf = DeferredGpuBuf::default();
+        assert!(!buf.is_valid());
+        assert!(buf.as_slice().is_empty());
+        assert!(buf.as_mut_slice().is_empty());
+        assert!(buf.as_typed_slice::<u32>().is_empty());
+        assert!(buf.as_typed_slice_mut::<u32>().is_empty());
+        assert!(!buf.as_buf().is_valid());
     }
 }

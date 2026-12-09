@@ -2751,17 +2751,20 @@ pub unsafe extern "C" fn deepseek_state_free(s: *mut State) {
         if ptr::eq(s, active) {
             die_msg("the attention state in use cannot be freed");
         }
+        if ptr::eq(s.cast_const(), bound) {
+            bind(&raw const parked);
+        }
         kv_page_table_free(&raw mut (*s).kv);
         for l in 0..LAYERS {
             let lu = l as usize;
-            ops::gpu_free((&raw mut (*s).ring).cast::<Buf>().add(lu));
+            ops::gpu_mark_to_free((&raw mut (*s).ring).cast::<Buf>().add(lu));
             if (*layer_ptr(l)).kv_source != 0 {
-                ops::gpu_free((&raw mut (*s).cstate).cast::<Buf>().add(lu));
+                ops::gpu_mark_to_free((&raw mut (*s).cstate).cast::<Buf>().add(lu));
             }
         }
         if opt.draft != 0 {
             for d in 0..DRAFTS as usize {
-                ops::gpu_free((&raw mut (*s).dring).cast::<Buf>().add(d));
+                ops::gpu_mark_to_free((&raw mut (*s).dring).cast::<Buf>().add(d));
             }
         }
         if !(*s).saved.is_null() {
@@ -3333,7 +3336,13 @@ pub unsafe extern "C" fn deepseek_pass_new(
             *dst = from_store_pass_var(*src);
         }
         let pass = pass_new(body, argument, PASS_STACK_BYTES);
+        let saved_active = active;
+        let saved_history = history;
+        active = &raw mut parked;
+        history = (&raw mut parked.history).cast::<i32>();
         pass_set_variables(pass, variables.as_ptr(), variables.len() as c_int);
+        active = saved_active;
+        history = saved_history;
         pass_set_resume_callback(pass, Some(rebind));
         pass
     }
