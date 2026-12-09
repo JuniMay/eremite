@@ -89,7 +89,9 @@ const SHARED_PREFIX_BLOCK: usize = 1024;
 /// The default of state_disk_tokens. The worker sets the configured value.
 const DEFAULT_MIN_UNSHARED_TOKENS: usize = 8192;
 /// The most parts a saved state has. A load opens one file for each part.
-const MAX_PARTS: usize = 64;
+/// 128 parts hold the full 1,048,576-token context at the default 8,192-token
+/// interval without rewriting from position 0.
+const MAX_PARTS: usize = 128;
 
 // The order of plans at equal cost. The cost counts only prefilled tokens. A
 // copy takes time it does not count. So in place comes first. An SSD read also
@@ -1394,46 +1396,35 @@ impl Cache {
         }
     }
 
-    /// Decides what saving the evicted state `entry` writes. `others_stay`
-    /// tells whether the states in the cache stay in memory. Saving writes
-    /// nothing when saving is off, or when the state has fewer than
-    /// `min_unshared_tokens` unshared tokens. Otherwise it appends one part to
-    /// the linked saved state, if that saved state has not changed since the
-    /// link. It writes a new saved state instead when the saved state's
-    /// replaced positions would then outnumber the state's tokens. It does the
-    /// same when the saved state has `MAX_PARTS` parts. That new saved state
-    /// replaces the linked one. An append or a replacement drops the linked
-    /// saved state's tail: its tokens after the prefix it shares with the
-    /// state. So neither happens when that tail has `min_unshared_tokens`
-    /// tokens or more. Neither happens while an admitted request loads the
-    /// linked saved state next. Otherwise, if a saved state of the same model
-    /// shares at least `min_unshared_tokens` prefix tokens without exceeding
-    /// `MAX_PARTS` or the replaced-position limit, saving creates a branch that
-    /// reuses that parent's prefix part files. In every other case, saving
-    /// writes a new saved state.
-    pub fn decide_save(&self, entry: &Entry, others_stay: bool) -> SaveDecision {
+    /// Returns whether `entry` links to an up-to-date saved state that has no
+    /// end snapshot yet and is not already covered by a snapshotted saved copy.
+    fn linked_saved_needs_end_snapshot(&self, entry: &Entry) -> bool {
+        if self.has_saved_copy(entry.model, &entry.tokens) {
+            return false;
+        }
+        let Some(link) = entry.saved_link else {
+            return false;
+        };
+        if Some(link.saved_id) == self.pinned {
+            return false;
+        }
+        let Some(saved_state) = self.saved_states.get(&link.saved_id) else {
+            return false;
+        };
+        let has_end_snapshot = saved_state
+            .snapshots
+            .iter()
+            .any(|saved_snapshot| saved_snapshot.snapshot.pos == saved_state.tokens.len());
+        let has_short_tail = saved_state.tokens.len()
+            < count_shared_prefix(&entry.tokens, &saved_state.tokens) + self.min_unshared_tokens;
+        saved_state.version == link.version && !has_end_snapshot && has_short_tail
+    }
+
+    /// Picks how to write `entry` to the SSD once the caller has decided that
+    /// `entry` should be saved. When `allow_empty_append` is true, appending
+    /// at the saved state's exact end adds no row part file.
+    fn select_save_target(&self, entry: &Entry, allow_empty_append: bool) -> SaveDecision {
         let len = entry.tokens.len();
-        if self.saved_byte_limit == 0 || len == 0 {
-            return SaveDecision::Skip;
-        }
-        let in_memory = self
-            .entries
-            .values()
-            .filter(|other| others_stay && other.model == entry.model)
-            .map(|other| &other.tokens[..]);
-        let in_saved_states = self
-            .saved_states
-            .values()
-            .filter(|saved_state| saved_state.model == Some(entry.model))
-            .map(|saved_state| &saved_state.tokens[..]);
-        let shared = in_memory
-            .chain(in_saved_states)
-            .map(|tokens| count_shared_prefix(&entry.tokens, tokens))
-            .max()
-            .unwrap_or(0);
-        if len < shared + self.min_unshared_tokens {
-            return SaveDecision::Skip;
-        }
         let has_short_tail = |saved_state: &SavedState| {
             saved_state.tokens.len()
                 < count_shared_prefix(&entry.tokens, &saved_state.tokens) + self.min_unshared_tokens
@@ -1453,7 +1444,12 @@ impl Cache {
                     .tokens
                     .len()
                     .saturating_sub(link.shared_positions);
-            return if replaced_positions > len || saved_state.parts.len() >= MAX_PARTS {
+            let adds_part = !(allow_empty_append
+                && link.shared_positions == len
+                && saved_state.parts.last().is_some_and(|part| part.to == len));
+            return if replaced_positions > len
+                || (adds_part && saved_state.parts.len() >= MAX_PARTS)
+            {
                 SaveDecision::New {
                     replaces: Some(link.saved_id),
                 }
@@ -1489,6 +1485,78 @@ impl Cache {
             Some((parent, from)) => SaveDecision::Branch { parent, from },
             None => SaveDecision::New { replaces: None },
         }
+    }
+
+    /// Decides what saving the evicted state `entry` writes. `others_stay`
+    /// tells whether the states in the cache stay in memory. Saving writes
+    /// nothing when saving is off, or when the state has fewer than
+    /// `min_unshared_tokens` unshared tokens, unless `entry` links to a
+    /// rows-only checkpoint that still needs an end snapshot and no other
+    /// kept in-memory state covers it. Otherwise it appends one part to
+    /// the linked saved state, if that saved state has not changed since the
+    /// link. It writes a new saved state instead when the saved state's
+    /// replaced positions would then outnumber the state's tokens. It does the
+    /// same when the saved state has `MAX_PARTS` parts. That new saved state
+    /// replaces the linked one. An append or a replacement drops the linked
+    /// saved state's tail: its tokens after the prefix it shares with the
+    /// state. So neither happens when that tail has `min_unshared_tokens`
+    /// tokens or more. Neither happens while an admitted request loads the
+    /// linked saved state next. Otherwise, if a saved state of the same model
+    /// shares at least `min_unshared_tokens` prefix tokens without exceeding
+    /// `MAX_PARTS` or the replaced-position limit, saving creates a branch that
+    /// reuses that parent's prefix part files. In every other case, saving
+    /// writes a new saved state.
+    pub fn decide_save(&self, entry: &Entry, others_stay: bool) -> SaveDecision {
+        let len = entry.tokens.len();
+        if self.saved_byte_limit == 0 || len == 0 {
+            return SaveDecision::Skip;
+        }
+        let shared_in_memory = self
+            .entries
+            .values()
+            .filter(|other| others_stay && other.model == entry.model)
+            .map(|other| count_shared_prefix(&entry.tokens, &other.tokens))
+            .max()
+            .unwrap_or(0);
+        if len < shared_in_memory + self.min_unshared_tokens {
+            return SaveDecision::Skip;
+        }
+        let shared_in_saved = self.count_saved_prefix(entry.model, &entry.tokens);
+        if len < shared_in_saved + self.min_unshared_tokens {
+            if !self.linked_saved_needs_end_snapshot(entry) {
+                return SaveDecision::Skip;
+            }
+            return self.select_save_target(entry, true);
+        }
+        self.select_save_target(entry, false)
+    }
+
+    /// Decides what an additive runtime checkpoint of live state `id` writes
+    /// to the SSD. Ignores other in-memory states because a crash loses RAM.
+    /// Returns `Skip` in O(1) when the state has fewer than
+    /// `min_unshared_tokens` new tokens beyond its live saved link.
+    pub fn decide_checkpoint(&self, id: StateId) -> SaveDecision {
+        let Some(entry) = self.entries.get(&id) else {
+            return SaveDecision::Skip;
+        };
+        let len = entry.tokens.len();
+        if self.saved_byte_limit == 0 || len < self.min_unshared_tokens {
+            return SaveDecision::Skip;
+        }
+        if let Some(link) = entry.saved_link
+            && self
+                .saved_states
+                .get(&link.saved_id)
+                .is_some_and(|saved_state| saved_state.version == link.version)
+            && len < link.shared_positions + self.min_unshared_tokens
+        {
+            return SaveDecision::Skip;
+        }
+        let shared_in_saved = self.count_saved_prefix(entry.model, &entry.tokens);
+        if len < shared_in_saved + self.min_unshared_tokens {
+            return SaveDecision::Skip;
+        }
+        self.select_save_target(entry, false)
     }
 
     /// Finds the saved states that saved state `id` covers. A saved state of
@@ -3376,6 +3444,90 @@ mod tests {
         assert_eq!(
             cache.find_saved_states_to_delete(1, None, None),
             Some(vec![2])
+        );
+    }
+
+    #[test]
+    fn checkpoints_append_incrementally_and_exit_finalizes_rows_only_state() {
+        let mut cache = make_saving_cache();
+        // Live busy state below min_unshared_tokens (100) skips checkpointing.
+        let id = cache.add_state(0, STATE_BYTES);
+        cache.add_prefilled_tokens(id, &collect_tokens(0..99), 0);
+        assert_eq!(cache.decide_checkpoint(id), SaveDecision::Skip);
+
+        // Crossing min_unshared_tokens creates a new saved state even while busy
+        // and even when an in-memory sibling shares the same prefix.
+        let _sibling = add_idle_state(&mut cache, &collect_tokens(0..100), &[]);
+        cache.add_prefilled_tokens(id, &collect_tokens(0..100), 0);
+        assert_eq!(
+            cache.decide_checkpoint(id),
+            SaveDecision::New { replaces: None }
+        );
+
+        // Simulate committing a rows-only checkpoint at 100 and linking it.
+        add_saved_state_in_one_part(&mut cache, 1, &collect_tokens(0..100), &[]);
+        cache.link_to_saved_state(id, 1, 100);
+        assert_eq!(cache.decide_checkpoint(id), SaveDecision::Skip);
+
+        // Adding 60 tokens stays below the next interval, so checkpoint skips,
+        // while graceful exit still appends the 60-token tail + exit snapshot.
+        cache.add_prefilled_tokens(id, &collect_tokens(0..160), 0);
+        assert_eq!(cache.decide_checkpoint(id), SaveDecision::Skip);
+        assert_eq!(
+            cache.decide_save(&cache.entries[&id], false),
+            SaveDecision::Append {
+                saved_id: 1,
+                from: 100
+            }
+        );
+        // Unload also saves the missing end snapshot instead of refusing.
+        cache.set_idle(id, STATE_BYTES);
+        assert_eq!(
+            cache.decide_unload(&cache.entries[&id]),
+            Ok(UnloadPlan::SaveThenFree)
+        );
+
+        // Adding another 40 tokens crosses the next interval (200 >= 100 + 100).
+        cache.add_prefilled_tokens(id, &collect_tokens(0..200), 0);
+        assert_eq!(
+            cache.decide_checkpoint(id),
+            SaveDecision::Append {
+                saved_id: 1,
+                from: 100
+            }
+        );
+
+        // At exact checkpoint length (100 == shared_positions) with no end
+        // snapshot, graceful exit still appends at from == len (snapshots only).
+        let exact = add_idle_state(&mut cache, &collect_tokens(0..100), &[]);
+        cache.link_to_saved_state(exact, 1, 100);
+        assert_eq!(
+            cache.decide_save(&cache.entries[&exact], false),
+            SaveDecision::Append {
+                saved_id: 1,
+                from: 100
+            }
+        );
+        // Even at MAX_PARTS, a snapshot-only exit save adds no row part file.
+        cache.saved_states.get_mut(&1).unwrap().parts = (0..MAX_PARTS)
+            .map(|i| Part {
+                from: i.min(100),
+                to: if i + 1 == MAX_PARTS {
+                    100
+                } else {
+                    (i + 1).min(100)
+                },
+                bytes: 10,
+                owner: 1,
+                file_number: i as u32,
+            })
+            .collect();
+        assert_eq!(
+            cache.decide_save(&cache.entries[&exact], false),
+            SaveDecision::Append {
+                saved_id: 1,
+                from: 100
+            }
         );
     }
 }
