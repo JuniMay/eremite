@@ -1871,11 +1871,19 @@ fn main() {
     } else {
         None
     };
+    /// Stops any active SearXNG child and restores the terminal before a fatal exit.
+    extern "C" fn cleanup_with_terminal_on_die() {
+        codex::search::stop_searxng_on_die();
+        ui::terminal::leave_before_fatal_error();
+    }
+
     // The log keeps its lines, each with its model, for GET /v1/log with the
     // terminal UI or without it; without it, each line also goes to stderr.
-    let on_die = opened
-        .as_ref()
-        .map(|_| ui::terminal::leave_before_fatal_error as extern "C" fn());
+    let on_die: Option<extern "C" fn()> = Some(if opened.is_some() {
+        cleanup_with_terminal_on_die
+    } else {
+        codex::search::stop_searxng_on_die
+    });
     let on_log = Some(ui::log::ENGINE_LOG_HOOK);
     let view_options = make_view_options(settings);
     if !worker::start(

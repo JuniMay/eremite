@@ -33,9 +33,11 @@
 mod turns;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -843,6 +845,102 @@ struct SearxngResult {
     date: Option<String>,
 }
 
+/// Process group id of the SearXNG child active in this server, or 0 when none runs.
+static ACTIVE_SEARXNG_PGID: AtomicI32 = AtomicI32::new(0);
+
+/// Python launcher that starts a daemon thread watching stdin for parent-pipe
+/// EOF before running granian. Closing the pipe on any parent exit or crash
+/// sends SIGTERM to the entire process group, then SIGKILL after a 2 s grace
+/// period if a worker still lingers.
+const SEARXNG_WATCHER: &str = "\
+import os, signal, sys, threading, time\n\
+from granian import cli\n\
+def _watch():\n\
+    try:\n\
+        while os.read(0, 1):\n\
+            pass\n\
+    except OSError:\n\
+        pass\n\
+    try:\n\
+        os.killpg(os.getpgrp(), signal.SIGTERM)\n\
+    except OSError:\n\
+        return\n\
+    time.sleep(2.0)\n\
+    try:\n\
+        os.killpg(os.getpgrp(), signal.SIGKILL)\n\
+    except OSError:\n\
+        pass\n\
+threading.Thread(target=_watch, daemon=True).start()\n\
+sys.argv = ['granian', *sys.argv[1:]]\n\
+sys.exit(cli.entrypoint())\n";
+
+/// Stops any SearXNG process group owned by this server before a fatal exit.
+pub extern "C" fn stop_searxng_on_die() {
+    let group = ACTIVE_SEARXNG_PGID.swap(0, Ordering::AcqRel);
+    if group > 0 {
+        // SAFETY: Signals the process group previously created or adopted by this server.
+        unsafe {
+            libc::killpg(group, libc::SIGTERM);
+        }
+    }
+}
+
+/// Returns the PID file path stored beside `socket`.
+fn searxng_pid_path(socket: &Path) -> PathBuf {
+    let mut path = OsString::from(socket.as_os_str());
+    path.push(".pid");
+    PathBuf::from(path)
+}
+
+/// Reads a positive process group id from `path`, returning None when absent or invalid.
+fn read_recorded_pgid(path: &Path) -> Option<i32> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|&pgid| pgid > 0)
+}
+
+/// Returns whether process group `pgid` currently has at least one live process.
+fn process_group_exists(pgid: i32) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: Signal 0 only probes whether the process group exists.
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Builds the command that launches SearXNG on `socket` from `dir`. Uses the
+/// venv Python interpreter with the parent-death watcher when present, falling
+/// back to the `granian` binary directly.
+fn build_searxng_command(dir: &Path, socket: &Path) -> Result<std::process::Command, String> {
+    let granian = dir.join("venv/bin/granian");
+    if !granian.exists() {
+        return Err(format!(
+            "SearXNG is not set up in {}: eremite's scripts/setup-searxng.sh \
+             sets it up",
+            dir.display()
+        ));
+    }
+    let python = dir.join("venv/bin/python");
+    let mut command = if python.exists() {
+        let mut cmd = std::process::Command::new(&python);
+        cmd.args(["-c", SEARXNG_WATCHER]);
+        cmd
+    } else {
+        std::process::Command::new(&granian)
+    };
+    // 384 is 0o600: only this user may use the socket.
+    command
+        .args(["--interface", "wsgi", "--uds"])
+        .arg(socket)
+        .args(["--uds-permissions", "384", "searx.webapp:app"])
+        .current_dir(dir.join("src"));
+    Ok(command)
+}
+
 /// What the handles to SearXNG share.
 struct SearxngState {
     /// The folder of SearXNG's installation.
@@ -851,8 +949,10 @@ struct SearxngState {
     socket: PathBuf,
     /// The web tool's time limit and lifetimes.
     times: Times,
-    /// The process group of the SearXNG this server started.
+    /// The process group of the SearXNG this server started or adopted.
     process_group: Mutex<Option<i32>>,
+    /// Write end of the stdin pipe kept open while this server owns SearXNG.
+    parent_pipe: Mutex<Option<std::io::PipeWriter>>,
     /// When a search last used SearXNG.
     last_used: Mutex<Instant>,
     /// Lets one search at a time start SearXNG.
@@ -872,6 +972,7 @@ impl Searxng {
             socket,
             times,
             process_group: Mutex::new(None),
+            parent_pipe: Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
             start_lock: tokio::sync::Mutex::new(()),
             started: tokio::sync::Notify::new(),
@@ -912,6 +1013,27 @@ impl Searxng {
             .is_ok_and(|o| o.stdout == b"200")
     }
 
+    /// Adopts a live SearXNG process group recorded in `<socket>.pid` when this
+    /// server reuses an already-running socket.
+    fn adopt_recorded_process_group(&self) {
+        let mut slot = self
+            .0
+            .process_group
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let pid_path = searxng_pid_path(&self.0.socket);
+        if let Some(pgid) = read_recorded_pgid(&pid_path)
+            && process_group_exists(pgid)
+        {
+            *slot = Some(pgid);
+            ACTIVE_SEARXNG_PGID.store(pgid, Ordering::Release);
+            self.0.started.notify_one();
+        }
+    }
+
     /// Starts SearXNG unless its socket already answers. After each line that
     /// SearXNG logs, it checks whether the socket answers. It gives up when
     /// SearXNG exits, or after the time limit.
@@ -919,33 +1041,26 @@ impl Searxng {
         let _starting = self.0.start_lock.lock().await;
         self.mark_used();
         if self.is_answering().await {
+            self.adopt_recorded_process_group();
             return Ok(());
         }
         let state = &self.0;
-        let granian = state.dir.join("venv/bin/granian");
-        if !granian.exists() {
-            return Err(format!(
-                "SearXNG is not set up in {}: eremite's scripts/setup-searxng.sh \
-                 sets it up",
-                state.dir.display()
-            ));
-        }
-        // a stale socket from an earlier run
+        let mut command = build_searxng_command(&state.dir, &state.socket)?;
+        let pid_path = searxng_pid_path(&state.socket);
+        // a stale socket or pid file from an earlier run
         let _ = std::fs::remove_file(&state.socket);
-        let mut command = std::process::Command::new(&granian);
-        // 384 is 0o600: only this user may use the socket.
-        command
-            .args(["--interface", "wsgi", "--uds"])
-            .arg(&state.socket)
-            .args(["--uds-permissions", "384", "searx.webapp:app"])
-            .current_dir(state.dir.join("src"));
+        let _ = std::fs::remove_file(&pid_path);
         // SearXNG's output and errors go to one pipe. Each line on it starts a
         // check of the socket.
         let (output, writer) = std::io::pipe().map_err(|e| format!("cannot start SearXNG: {e}"))?;
         let errors = writer
             .try_clone()
             .map_err(|e| format!("cannot start SearXNG: {e}"))?;
-        command.stdin(Stdio::null()).stdout(writer).stderr(errors);
+        // A separate stdin pipe closes automatically when this server exits or
+        // crashes so SearXNG shuts down instead of outliving the app coalition.
+        let (parent_read, parent_write) =
+            std::io::pipe().map_err(|e| format!("cannot start SearXNG: {e}"))?;
+        command.stdin(parent_read).stdout(writer).stderr(errors);
         let settings = state.dir.join("settings.yml");
         if settings.exists() {
             command.env("SEARXNG_SETTINGS_PATH", settings);
@@ -960,10 +1075,14 @@ impl Searxng {
         // The pipe ends when its last writer closes it. Dropping the command
         // closes this process's copies.
         drop(command);
+        let pgid = child.id() as i32;
+        *state.parent_pipe.lock().unwrap_or_else(|e| e.into_inner()) = Some(parent_write);
         *state
             .process_group
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(child.id() as i32);
+            .unwrap_or_else(|e| e.into_inner()) = Some(pgid);
+        ACTIVE_SEARXNG_PGID.store(pgid, Ordering::Release);
+        let _ = std::fs::write(&pid_path, format!("{pgid}\n"));
         state.started.notify_one();
         engine::log(&format!("SearXNG started on {}", state.socket.display()));
         // A thread reads the pipe while SearXNG runs, so that the pipe never
@@ -1000,17 +1119,28 @@ impl Searxng {
         }
     }
 
-    /// Stops the SearXNG that this server started, if any, and removes its
-    /// socket.
+    /// Stops the SearXNG that this server started or recorded, if any, and
+    /// removes its socket and PID file.
     fn stop(&self) {
-        if let Some(group) = self
+        let _ = self
+            .0
+            .parent_pipe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let pid_path = searxng_pid_path(&self.0.socket);
+        let group = self
             .0
             .process_group
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-        {
-            // SAFETY: signals the process group this server created.
+            .or_else(|| read_recorded_pgid(&pid_path).filter(|&pgid| process_group_exists(pgid)));
+        let _ = std::fs::remove_file(&pid_path);
+        if let Some(group) = group {
+            let _ =
+                ACTIVE_SEARXNG_PGID.compare_exchange(group, 0, Ordering::AcqRel, Ordering::Relaxed);
+            // SAFETY: signals the process group this server created or adopted.
             unsafe {
                 libc::killpg(group, libc::SIGTERM);
             }
@@ -2495,6 +2625,133 @@ mod tests {
             _ = s.stop_searxng_when_idle() => unreachable!("the idle stop never returns"),
             status = searxng.wait() => assert!(!status.unwrap().success(), "SIGTERM ends it"),
         }
+    }
+
+    /// A restarted server with no in-memory handle still stops an orphaned
+    /// SearXNG process group recorded in `<socket>.pid`.
+    #[tokio::test]
+    async fn stop_cleans_up_recorded_searxng_pid_file_after_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("eremite-searxng-pid-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("eremite.sock");
+        let pid_file = dir.join("eremite.sock.pid");
+
+        let mut searxng = spawn_process_group();
+        let pgid = searxng.id().expect("child pid");
+        std::fs::write(&pid_file, format!("{pgid}\n")).unwrap();
+
+        let s = Service::new(dir.clone(), socket, AddressPolicy::Public, TEST_TIMES);
+        s.stop_searxng();
+        let exited = tokio::time::timeout(Duration::from_secs(2), searxng.wait())
+            .await
+            .expect("SIGTERM must stop the recorded process group")
+            .unwrap();
+        assert!(!exited.success(), "SIGTERM ends it");
+        assert!(!pid_file.exists(), "pid file is removed on stop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Serializes tests that touch process-global `ACTIVE_SEARXNG_PGID`.
+    static ACTIVE_PGID_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Spawning SearXNG attaches a parent-death pipe to stdin so the child
+    /// stays blocked on stdin while the server lives and gets EOF as soon as
+    /// the server drops or closes the pipe.
+    #[tokio::test]
+    async fn searxng_receives_parent_pipe_on_stdin_and_exits_when_closed() {
+        let _guard = ACTIVE_PGID_TEST_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("eremite-searxng-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("venv/bin")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let marker = dir.join("eof_seen");
+        let script = dir.join("venv/bin/granian");
+        // Ignore SIGTERM so only closing the parent stdin pipe lets the child exit.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 trap '' TERM\n\
+                 echo started\n\
+                 cat >/dev/null\n\
+                 echo eof > \"{}\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let socket = dir.join("eremite.sock");
+        let times = Times {
+            timeout: Duration::from_millis(250),
+            ..TEST_TIMES
+        };
+        let searxng = Searxng::new(dir.clone(), socket, times);
+        let err = searxng
+            .start_unless_answering()
+            .await
+            .expect_err("fake granian never binds the socket");
+        assert!(
+            err.contains("did not start within"),
+            "child must stay blocked on the live parent pipe instead of hitting immediate /dev/null EOF: {err}"
+        );
+        // After stop closes parent_pipe, the child sees stdin EOF and writes the marker.
+        let mut saw_eof = false;
+        for _ in 0..40 {
+            if std::fs::read_to_string(&marker)
+                .map(|s| s.trim() == "eof")
+                .unwrap_or(false)
+            {
+                saw_eof = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            saw_eof,
+            "closing parent pipe must deliver stdin EOF to child"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fatal-error cleanup stops the tracked SearXNG process group without
+    /// waiting for normal server shutdown.
+    #[tokio::test]
+    async fn stop_searxng_on_die_terminates_active_process_group() {
+        let _guard = ACTIVE_PGID_TEST_LOCK.lock().await;
+        let mut searxng = spawn_process_group();
+        let pgid = searxng.id().expect("child pid") as i32;
+        ACTIVE_SEARXNG_PGID.store(pgid, Ordering::Release);
+        stop_searxng_on_die();
+        let exited = tokio::time::timeout(Duration::from_secs(2), searxng.wait())
+            .await
+            .expect("on_die must terminate active SearXNG")
+            .unwrap();
+        assert!(!exited.success(), "SIGTERM ends it");
+        assert_eq!(ACTIVE_SEARXNG_PGID.load(Ordering::Acquire), 0);
+    }
+
+    /// When a venv Python interpreter exists beside `granian`, the launcher
+    /// invokes Python with the parent-death watcher script.
+    #[test]
+    fn build_searxng_command_wraps_with_watcher_when_venv_python_exists() {
+        let dir = std::env::temp_dir().join(format!("eremite-searxng-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("venv/bin")).unwrap();
+        std::fs::write(dir.join("venv/bin/granian"), "").unwrap();
+        std::fs::write(dir.join("venv/bin/python"), "").unwrap();
+        let socket = dir.join("eremite.sock");
+        let cmd = build_searxng_command(&dir, &socket).expect("command builds");
+        assert_eq!(cmd.get_program(), dir.join("venv/bin/python").as_os_str());
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args[0], "-c");
+        assert_eq!(args[1], SEARXNG_WATCHER);
+        assert!(args.iter().any(|arg| *arg == socket.as_os_str()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Live references belong to the session that created them.
