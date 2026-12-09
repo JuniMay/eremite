@@ -160,6 +160,39 @@ impl StateIo for EngineState<'_> {
     }
 }
 
+/// Snapshot writing policy for a save to the SSD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotPolicy {
+    /// Writes the newest prompt-end and branch snapshots plus an end snapshot,
+    /// replacing older snapshots on an append.
+    Full,
+    /// Writes only one end snapshot at the state's end (used for runtime
+    /// checkpoints of non-replayable models), replacing older snapshots.
+    EndOnly,
+    /// Writes no snapshots and preserves any existing snapshots at or before
+    /// the append position untouched (used for additive checkpoints of
+    /// replayable SWA models).
+    RowsOnly,
+}
+
+/// Decision and snapshot policy passed into an SSD checkpoint write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavePlan {
+    /// Save target chosen by the state cache.
+    pub decision: SaveDecision,
+    /// Snapshot writing policy for this save.
+    pub policy: SnapshotPolicy,
+}
+
+/// Outcome of a save attempt against the SSD store.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SaveOutcome {
+    /// Committed saved state ID, new version, and committed token count.
+    pub saved: Option<(SavedStateId, u64, usize)>,
+    /// Log message describing the save or why it did not write.
+    pub log: Option<String>,
+}
+
 /// Why a saved state was not loaded.
 #[derive(Debug, PartialEq)]
 pub enum LoadError {
@@ -752,17 +785,54 @@ impl Store {
         last_used_time: SystemTime,
         others_stay: bool,
     ) -> Option<String> {
+        let plan = SavePlan {
+            decision: cache.decide_save(entry, others_stay),
+            policy: SnapshotPolicy::Full,
+        };
+        self.commit_save(cache, io, find_snapshot, entry, last_used_time, plan, true)
+            .log
+    }
+
+    /// Saves an additive runtime checkpoint of live state `entry` to the SSD
+    /// using precomputed `plan`, returning the committed link metadata and
+    /// optional log line.
+    pub fn checkpoint_state<S: StateIo>(
+        &mut self,
+        cache: &mut Cache,
+        io: &S,
+        find_snapshot: &dyn Fn(usize) -> Option<S::SnapshotHandle>,
+        entry: &Entry,
+        last_used_time: SystemTime,
+        plan: SavePlan,
+    ) -> SaveOutcome {
+        self.commit_save(cache, io, find_snapshot, entry, last_used_time, plan, false)
+    }
+
+    /// Executes `plan` to write row parts and snapshots to the SSD.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_save<S: StateIo>(
+        &mut self,
+        cache: &mut Cache,
+        io: &S,
+        find_snapshot: &dyn Fn(usize) -> Option<S::SnapshotHandle>,
+        entry: &Entry,
+        last_used_time: SystemTime,
+        plan: SavePlan,
+        log_skip: bool,
+    ) -> SaveOutcome {
+        let SavePlan { decision, policy } = plan;
         let len = entry.tokens.len();
         let number = entry.number;
-        let decision = cache.decide_save(entry, others_stay);
         let (target, from, version, mut parts, replaced_positions, old_snapshots) = match decision {
             SaveDecision::Skip => {
-                return (len >= cache.min_unshared_tokens && cache.saved_byte_limit > 0).then(|| {
-                    format!(
-                        "state {number} ({len} tokens) not saved: it has fewer than {} unshared tokens",
-                        cache.min_unshared_tokens
-                    )
-                });
+                let log = (log_skip && len >= cache.min_unshared_tokens && cache.saved_byte_limit > 0)
+                    .then(|| {
+                        format!(
+                            "state {number} ({len} tokens) not saved: it has fewer than {} unshared tokens",
+                            cache.min_unshared_tokens
+                        )
+                    });
+                return SaveOutcome { saved: None, log };
             }
             SaveDecision::Append { saved_id, from } => {
                 let saved_state = &cache.saved_states[&saved_id];
@@ -792,54 +862,94 @@ impl Store {
                 (id, 0, 1, Vec::new(), 0, Vec::new())
             }
         };
-        // It writes the rows from `from`, the newest prompt-end and branch
-        // snapshots, and a snapshot at the state's end.
-        let find_newest_snapshot = |kind: SnapshotKind| {
-            entry
-                .snapshots
-                .iter()
-                .filter(|snapshot| snapshot.kind == kind)
-                .max_by_key(|snapshot| snapshot.pos)
-                .copied()
+        let skip_rows = from == len && parts.last().is_some_and(|part| part.to == len);
+        let (snapshots, kept_old_snapshots, replaced_old_snapshots) = match policy {
+            SnapshotPolicy::RowsOnly => {
+                let (kept, dropped): (Vec<SavedSnapshot>, Vec<SavedSnapshot>) = old_snapshots
+                    .into_iter()
+                    .partition(|saved_snapshot| saved_snapshot.snapshot.pos <= from);
+                (Vec::new(), kept, dropped)
+            }
+            SnapshotPolicy::EndOnly => {
+                let existing_end = entry
+                    .snapshots
+                    .iter()
+                    .find(|snapshot| snapshot.pos == len)
+                    .and_then(|snapshot| {
+                        find_snapshot(snapshot.pos).map(|handle| (*snapshot, Some(handle)))
+                    });
+                let end = existing_end.unwrap_or((
+                    Snapshot {
+                        pos: len,
+                        kind: SnapshotKind::GenerationEnd,
+                        bytes: 0,
+                        stale_rows: entry.stale_rows,
+                    },
+                    None,
+                ));
+                (vec![end], Vec::new(), old_snapshots)
+            }
+            SnapshotPolicy::Full => {
+                // It writes the newest prompt-end and branch snapshots, and a
+                // snapshot at the state's end.
+                let find_newest_snapshot = |kind: SnapshotKind| {
+                    entry
+                        .snapshots
+                        .iter()
+                        .filter(|snapshot| snapshot.kind == kind)
+                        .max_by_key(|snapshot| snapshot.pos)
+                        .copied()
+                };
+                let mut list: Vec<(Snapshot, Option<S::SnapshotHandle>)> = [
+                    find_newest_snapshot(SnapshotKind::PromptEnd),
+                    find_newest_snapshot(SnapshotKind::Branch),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(|snapshot| {
+                    find_snapshot(snapshot.pos).map(|handle| (snapshot, Some(handle)))
+                })
+                .collect();
+                if !list.iter().any(|(snapshot, _)| snapshot.pos == len) {
+                    let end = Snapshot {
+                        pos: len,
+                        kind: SnapshotKind::GenerationEnd,
+                        // the write gives its bytes
+                        bytes: 0,
+                        stale_rows: entry.stale_rows,
+                    };
+                    list.push((end, None));
+                }
+                (list, Vec::new(), old_snapshots)
+            }
         };
-        let mut snapshots: Vec<(Snapshot, Option<S::SnapshotHandle>)> = [
-            find_newest_snapshot(SnapshotKind::PromptEnd),
-            find_newest_snapshot(SnapshotKind::Branch),
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(|snapshot| find_snapshot(snapshot.pos).map(|handle| (snapshot, Some(handle))))
-        .collect();
-        if !snapshots.iter().any(|(snapshot, _)| snapshot.pos == len) {
-            let end = Snapshot {
-                pos: len,
-                kind: SnapshotKind::GenerationEnd,
-                // the write gives its bytes
-                bytes: 0,
-                stale_rows: entry.stale_rows,
-            };
-            snapshots.push((end, None));
-        }
         let snapshot_bytes: Option<Vec<u64>> = snapshots
             .iter()
             .map(|(snapshot, handle)| io.write_snapshot(*handle, snapshot.pos, COUNT_ONLY_FD))
             .collect();
-        let (Some(row_bytes), Some(snapshot_bytes)) =
-            (io.write_rows(from, len, COUNT_ONLY_FD), snapshot_bytes)
-        else {
-            return Some(format!(
-                "state {number} not saved: the engine cannot write its state"
-            ));
+        let row_bytes = if skip_rows {
+            Some(0)
+        } else {
+            io.write_rows(from, len, COUNT_ONLY_FD)
+        };
+        let (Some(row_bytes), Some(snapshot_bytes)) = (row_bytes, snapshot_bytes) else {
+            return SaveOutcome {
+                saved: None,
+                log: Some(format!(
+                    "state {number} not saved: the engine cannot write its state"
+                )),
+            };
         };
         // The room the save needs: its files' bytes, less the bytes of the
-        // files it replaces. An append replaces the saved state's old
-        // snapshots. A new saved state may replace a whole saved state.
+        // files it replaces. A full or end-only append replaces the saved
+        // state's old snapshots. A new saved state may replace a whole saved
+        // state.
         let need_bytes = row_bytes + snapshot_bytes.iter().sum::<u64>();
         let replaced_bytes = match decision {
             SaveDecision::New {
                 replaces: Some(replaced_id),
             } => cache.count_reclaimable_bytes(replaced_id),
-            _ => old_snapshots
+            _ => replaced_old_snapshots
                 .iter()
                 .map(|saved_snapshot| saved_snapshot.snapshot.bytes)
                 .sum(),
@@ -856,42 +966,60 @@ impl Store {
             keep,
             Some(entry.last_used),
         ) else {
-            return Some(format!(
-                "state {number} ({len} tokens, {:.2} GiB) not saved: state_disk ({:.1} GiB) holds states used more recently",
-                need_bytes as f64 / GIB_BYTES as f64,
-                cache.saved_byte_limit as f64 / GIB_BYTES as f64
-            ));
+            return SaveOutcome {
+                saved: None,
+                log: Some(format!(
+                    "state {number} ({len} tokens, {:.2} GiB) not saved: state_disk ({:.1} GiB) holds states used more recently",
+                    need_bytes as f64 / GIB_BYTES as f64,
+                    cache.saved_byte_limit as f64 / GIB_BYTES as f64
+                )),
+            };
         };
         if self.count_free_bytes() < need_bytes + VOLUME_RESERVE_BYTES {
-            return Some(format!(
-                "state {number} ({len} tokens, {:.2} GiB) not saved: it would leave less than {} GiB free on the volume",
-                need_bytes as f64 / GIB_BYTES as f64,
-                VOLUME_RESERVE_BYTES / GIB_BYTES
-            ));
+            return SaveOutcome {
+                saved: None,
+                log: Some(format!(
+                    "state {number} ({len} tokens, {:.2} GiB) not saved: it would leave less than {} GiB free on the volume",
+                    need_bytes as f64 / GIB_BYTES as f64,
+                    VOLUME_RESERVE_BYTES / GIB_BYTES
+                )),
+            };
         }
         let started = Instant::now();
-        let next_file_number = parts
-            .iter()
-            .filter(|part| part.owner == target)
-            .map(|part| part.file_number + 1)
-            .max()
-            .unwrap_or(0);
-        let mut part = Part {
-            from,
-            to: len,
-            // the write gives its bytes
-            bytes: 0,
-            owner: target,
-            file_number: next_file_number,
+        let new_part = if skip_rows {
+            None
+        } else {
+            let next_file_number = parts
+                .iter()
+                .filter(|part| part.owner == target)
+                .map(|part| part.file_number + 1)
+                .max()
+                .unwrap_or(0);
+            let mut part = Part {
+                from,
+                to: len,
+                // the write gives its bytes
+                bytes: 0,
+                owner: target,
+                file_number: next_file_number,
+            };
+            let written = self.write_file(&format_part_file_name(&part), |fd| {
+                io.write_rows(from, len, fd)
+            });
+            match written {
+                Ok(bytes) => {
+                    part.bytes = bytes;
+                    Some(part)
+                }
+                Err(message) => {
+                    return SaveOutcome {
+                        saved: None,
+                        log: Some(format!("state {number} not saved: {message}")),
+                    };
+                }
+            }
         };
-        let written = self.write_file(&format_part_file_name(&part), |fd| {
-            io.write_rows(from, len, fd)
-        });
-        match written {
-            Ok(bytes) => part.bytes = bytes,
-            Err(message) => return Some(format!("state {number} not saved: {message}")),
-        }
-        let mut saved_snapshots = Vec::new();
+        let mut new_snapshots = Vec::new();
         for (snapshot, handle) in &snapshots {
             let mut saved_snapshot = SavedSnapshot {
                 snapshot: *snapshot,
@@ -901,20 +1029,33 @@ impl Store {
             match self.write_file(&name, |fd| io.write_snapshot(*handle, snapshot.pos, fd)) {
                 Ok(bytes) => {
                     saved_snapshot.snapshot.bytes = bytes;
-                    saved_snapshots.push(saved_snapshot);
+                    new_snapshots.push(saved_snapshot);
                 }
                 Err(message) => {
-                    self.delete_files(target, &[part], &saved_snapshots);
-                    return Some(format!("state {number} not saved: {message}"));
+                    let cleanup_parts: Vec<Part> = new_part.into_iter().collect();
+                    self.delete_files(target, &cleanup_parts, &new_snapshots);
+                    return SaveOutcome {
+                        saved: None,
+                        log: Some(format!("state {number} not saved: {message}")),
+                    };
                 }
             }
         }
-        parts.push(part);
+        let written_part_bytes = new_part.map_or(0, |part| part.bytes);
+        let written_snapshot_bytes: u64 = new_snapshots
+            .iter()
+            .map(|saved_snapshot| saved_snapshot.snapshot.bytes)
+            .sum();
+        if let Some(part) = new_part {
+            parts.push(part);
+        }
+        let mut all_snapshots = kept_old_snapshots;
+        all_snapshots.extend(new_snapshots.iter().copied());
         let saved_state = SavedState {
             model: Some(entry.model),
             tokens: entry.tokens.clone(),
             parts,
-            snapshots: saved_snapshots,
+            snapshots: all_snapshots,
             replaced_positions,
             // the cache sets it when it adds the saved state
             last_used: 0,
@@ -926,8 +1067,12 @@ impl Store {
         {
             IndexCommit::Committed => None,
             IndexCommit::FailedBeforeRename(message) => {
-                self.delete_files(target, &[part], &saved_state.snapshots);
-                return Some(format!("state {number} not saved: {message}"));
+                let cleanup_parts: Vec<Part> = new_part.into_iter().collect();
+                self.delete_files(target, &cleanup_parts, &new_snapshots);
+                return SaveOutcome {
+                    saved: None,
+                    log: Some(format!("state {number} not saved: {message}")),
+                };
             }
             IndexCommit::DirectorySyncFailed(message) => Some(message),
         };
@@ -936,9 +1081,10 @@ impl Store {
             for path in self.pending_old_files.drain(..) {
                 let _ = fs::remove_file(path);
             }
-            // Once the index and folder are synced, delete old snapshots, the
-            // saved state it replaces, and the saved states it takes room from.
-            self.delete_files(target, &[], &old_snapshots);
+            // Once the index and folder are synced, delete replaced snapshots,
+            // the saved state it replaces, and the saved states it takes room
+            // from.
+            self.delete_files(target, &[], &replaced_old_snapshots);
             if let SaveDecision::New {
                 replaces: Some(replaced_id),
             } = decision
@@ -950,19 +1096,14 @@ impl Store {
             }
         } else {
             // Preserve both generations on disk until a directory sync succeeds.
-            for snapshot in &old_snapshots {
+            for snapshot in &replaced_old_snapshots {
                 self.pending_old_files.push(
                     self.folder
                         .join(format_snapshot_file_name(target, snapshot)),
                 );
             }
         }
-        let bytes = part.bytes
-            + saved_state
-                .snapshots
-                .iter()
-                .map(|saved_snapshot| saved_snapshot.snapshot.bytes)
-                .sum::<u64>();
+        let bytes = written_part_bytes + written_snapshot_bytes;
         cache.add_saved_state(target, saved_state);
         if let Some(saved_state) = cache.saved_states.get_mut(&target) {
             // the saved state keeps the state's last use on the cache's use
@@ -986,18 +1127,27 @@ impl Store {
             Some(message) => format!("; directory sync failed ({message}), previous files kept"),
             None => String::new(),
         };
-        Some(format!(
-            "state {number} saved to the SSD as {target}: {len} tokens{}, {:.2} GiB written in {:.2} s; saved states take {:.1} of {:.1} GiB{sync_note}",
-            if from > 0 {
-                format!(" (from position {from})")
-            } else {
-                String::new()
-            },
-            bytes as f64 / GIB_BYTES as f64,
-            started.elapsed().as_secs_f64(),
-            cache.count_saved_bytes() as f64 / GIB_BYTES as f64,
-            cache.saved_byte_limit as f64 / GIB_BYTES as f64
-        ))
+        let range_note = if skip_rows {
+            " (snapshots only)".to_string()
+        } else if from > 0 {
+            format!(" (from position {from})")
+        } else {
+            String::new()
+        };
+        let verb = match policy {
+            SnapshotPolicy::RowsOnly => "checkpointed",
+            SnapshotPolicy::EndOnly | SnapshotPolicy::Full => "saved",
+        };
+        SaveOutcome {
+            saved: Some((target, version, len)),
+            log: Some(format!(
+                "state {number} {verb} to the SSD as {target}: {len} tokens{range_note}, {:.2} GiB written in {:.2} s; saved states take {:.1} of {:.1} GiB{sync_note}",
+                bytes as f64 / GIB_BYTES as f64,
+                started.elapsed().as_secs_f64(),
+                cache.count_saved_bytes() as f64 / GIB_BYTES as f64,
+                cache.saved_byte_limit as f64 / GIB_BYTES as f64
+            )),
+        }
     }
 
     /// Loads saved state `id` into a state through `io`. It reads the saved
@@ -1813,6 +1963,159 @@ mod tests {
             "previous snapshot is cleaned up after synced commit"
         );
         assert!(dir.join("4-3-1600.snap").exists());
+
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rows_only_checkpoints_append_additively_and_exit_adds_snapshot_without_rewriting_rows() {
+        let (dir, mut store, mut cache) = open_test_store("rows-only-additive");
+        let io = FakeState {
+            row_bytes: 1000,
+            snapshot_bytes: 250,
+            fails_writes: false,
+        };
+
+        // First additive rows-only checkpoint at 500 tokens writes only 1-0.rows.
+        let mut entry = make_idle_entry(0..500, 100);
+        let outcome1 = store.checkpoint_state(
+            &mut cache,
+            &io,
+            &|_| None,
+            &entry,
+            SystemTime::now(),
+            SavePlan {
+                decision: SaveDecision::New { replaces: None },
+                policy: SnapshotPolicy::RowsOnly,
+            },
+        );
+        let (saved_id, v1, committed1) = outcome1.saved.expect("first checkpoint commits");
+        assert_eq!((saved_id, v1, committed1), (1, 1, 500));
+        assert!(dir.join("1-0.rows").exists());
+        assert!(cache.saved_states[&1].snapshots.is_empty());
+
+        // Second additive rows-only checkpoint at 1000 tokens writes only 1-1.rows
+        // without touching 1-0.rows and without creating any .snap files.
+        entry.tokens = (0..1000).collect();
+        entry.saved_link = Some(SavedLink {
+            saved_id: 1,
+            version: v1,
+            shared_positions: 500,
+        });
+        let outcome2 = store.checkpoint_state(
+            &mut cache,
+            &io,
+            &|_| None,
+            &entry,
+            SystemTime::now(),
+            SavePlan {
+                decision: SaveDecision::Append {
+                    saved_id: 1,
+                    from: 500,
+                },
+                policy: SnapshotPolicy::RowsOnly,
+            },
+        );
+        let (_, v2, committed2) = outcome2.saved.expect("second checkpoint commits");
+        assert_eq!((v2, committed2), (2, 1000));
+        assert!(dir.join("1-0.rows").exists());
+        assert!(dir.join("1-1.rows").exists());
+        assert!(cache.saved_states[&1].snapshots.is_empty());
+        assert_eq!(cache.saved_states[&1].parts.len(), 2);
+
+        // Simulate crash recovery: reopening the store reloads the rows-only state
+        // with both parts intact and 0 snapshots.
+        drop(store);
+        let (mut store, found) = Store::open(&dir).expect("reopen after crash");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, 1);
+        assert_eq!(found[0].saved_state.tokens.len(), 1000);
+        assert_eq!(found[0].saved_state.parts.len(), 2);
+        assert!(found[0].saved_state.snapshots.is_empty());
+
+        // Graceful exit at exact checkpoint end writes ONLY the exit snapshot
+        // (no 1-2.rows file created).
+        entry.saved_link = Some(SavedLink {
+            saved_id: 1,
+            version: v2,
+            shared_positions: 1000,
+        });
+        let line = store
+            .save_state(&mut cache, &io, &|_| None, &entry, SystemTime::now(), false)
+            .expect("exit snapshot log");
+        assert!(line.contains("snapshots only"), "unexpected log: {line}");
+        assert!(!dir.join("1-2.rows").exists());
+        assert!(dir.join("1-3-1000.snap").exists());
+        assert_eq!(cache.saved_states[&1].parts.len(), 2);
+        assert_eq!(cache.saved_states[&1].snapshots.len(), 1);
+
+        // A later rows-only checkpoint after loading preserves the earlier valid
+        // snapshot at 1000 on disk without erasing or rewriting it.
+        entry.tokens = (0..1500).collect();
+        entry.saved_link = Some(SavedLink {
+            saved_id: 1,
+            version: 3,
+            shared_positions: 1000,
+        });
+        let outcome3 = store.checkpoint_state(
+            &mut cache,
+            &io,
+            &|_| None,
+            &entry,
+            SystemTime::now(),
+            SavePlan {
+                decision: SaveDecision::Append {
+                    saved_id: 1,
+                    from: 1000,
+                },
+                policy: SnapshotPolicy::RowsOnly,
+            },
+        );
+        assert_eq!(outcome3.saved, Some((1, 4, 1500)));
+        assert!(dir.join("1-2.rows").exists());
+        assert!(
+            dir.join("1-3-1000.snap").exists(),
+            "existing valid prefix snapshot must stay untouched on rows-only checkpoint"
+        );
+        assert_eq!(cache.saved_states[&1].snapshots.len(), 1);
+        assert_eq!(cache.saved_states[&1].snapshots[0].snapshot.pos, 1000);
+
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn end_only_checkpoint_writes_single_end_snapshot_for_non_replayable_models() {
+        let (dir, mut store, mut cache) = open_test_store("end-only-checkpoint");
+        let io = FakeState {
+            row_bytes: 1000,
+            snapshot_bytes: 250,
+            fails_writes: false,
+        };
+        let mut entry = make_idle_entry(0..500, 100);
+        entry.snapshots.push(Snapshot {
+            pos: 200,
+            kind: SnapshotKind::PromptEnd,
+            bytes: 250,
+            stale_rows: 0,
+        });
+        let outcome = store.checkpoint_state(
+            &mut cache,
+            &io,
+            &|pos| (pos == 200).then_some(()),
+            &entry,
+            SystemTime::now(),
+            SavePlan {
+                decision: SaveDecision::New { replaces: None },
+                policy: SnapshotPolicy::EndOnly,
+            },
+        );
+        assert_eq!(outcome.saved, Some((1, 1, 500)));
+        assert_eq!(cache.saved_states[&1].snapshots.len(), 1);
+        assert_eq!(cache.saved_states[&1].snapshots[0].snapshot.pos, 500);
+        assert!(!dir.join("1-1-200.snap").exists());
+        assert!(dir.join("1-1-500.snap").exists());
 
         drop(store);
         fs::remove_dir_all(&dir).unwrap();
