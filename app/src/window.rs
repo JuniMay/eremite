@@ -34,7 +34,10 @@ use crate::scroll_bar::keep_scroll_handle;
 use crate::server_card::{
     list_checks, render_card, render_card_button, render_check, render_log_lines,
 };
-use crate::server_run::{Ending, ServerRun, find_server_program, read_last_lines, start_server};
+use crate::server_run::{
+    Ending, ServerRun, find_server_program, read_last_lines, signal_terminate, start_server,
+    stop_starting_child,
+};
 use crate::settings::{ServerSettings, read_server_settings};
 use crate::settings_window::{SettingsWindow, open_settings_window};
 use crate::text::{render_message, section_label};
@@ -525,36 +528,57 @@ impl MainWindow {
     }
 
     /// Asks the server to stop, and to start again after when `then_start`.
-    /// A server that the app started and that has not answered yet ends at
-    /// once, and the run stops.
+    /// A server that the app started and that has not answered yet receives
+    /// SIGTERM first (falling back to SIGKILL after a short grace period), and
+    /// the run stops. If the HTTP stop request fails for a server the app
+    /// started, the app falls back to SIGTERM on that child.
     fn stop_server(&mut self, then_start: bool, cx: &mut Context<Self>) {
         if matches!(self.run, ServerRun::Starting { .. }) {
-            // The process ends at the signal, so the wait is short.
-            if let Some(mut child) = self.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Some(child) = self.child.take() {
+                stop_starting_child(child);
             }
             self.run = self.run.stop(then_start);
             cx.notify();
             return;
         }
+        let child_pid = self.child.as_ref().map(Child::id);
         let Some(settings) = self.settings.clone() else {
+            if let Some(pid) = child_pid {
+                signal_terminate(pid);
+            }
             return;
         };
         self.run = self.run.stop(then_start);
         self.stop_request = Some(cx.background_spawn(async move {
-            let _ = ask_to_stop(&settings);
+            if ask_to_stop(&settings).is_err()
+                && let Some(pid) = child_pid
+            {
+                signal_terminate(pid);
+            }
         }));
         cx.notify();
     }
 
     /// Stops the server as the app quits, while the window shows it serving or
-    /// starting, as Stop server does. Returns the task that sends the server
-    /// the request to stop, which the app waits on before it ends; the app
-    /// does not wait for the server to end.
+    /// starting, or whenever the app still owns a spawned server child.
+    /// Returns the task that sends the stop request, which the app waits on
+    /// before it ends; the app does not wait for the server to finish saving
+    /// its states.
     fn stop_server_at_quit(&mut self, cx: &mut Context<Self>) -> Option<Task<()>> {
         if matches!(self.find_run_action(), RunAction::Stop) {
             self.stop_server(false, cx);
+        } else if let Some(pid) = self.child.as_ref().map(Child::id)
+            && self.stop_request.is_none()
+        {
+            if let Some(settings) = self.settings.clone() {
+                self.stop_request = Some(cx.background_spawn(async move {
+                    if ask_to_stop(&settings).is_err() {
+                        signal_terminate(pid);
+                    }
+                }));
+            } else {
+                signal_terminate(pid);
+            }
         }
         self.stop_request.take()
     }
@@ -1576,5 +1600,62 @@ mod tests {
             .expect("kill runs")
             .success();
         assert!(!found, "the starting server still runs");
+    }
+
+    /// Quit signals a spawned server with SIGTERM when the HTTP stop endpoint
+    /// is unreachable so the server does not remain detached.
+    #[gpui::test]
+    fn quit_signals_spawned_server_when_http_stop_is_unreachable(cx: &mut TestAppContext) {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("cat starts");
+        let _input = child.stdin.take();
+        let pid = child.id();
+        let (main, window_cx) = cx.add_window_view(|window, cx| {
+            let settings = Err(String::from("the test runs no server"));
+            MainWindow::new(settings, Default::default(), window, cx)
+        });
+        main.update(window_cx, |main, _| {
+            main.child = Some(child);
+            main.settings = Some(ServerSettings {
+                base_url: "http://127.0.0.1:1".into(),
+                address: "127.0.0.1:1".into(),
+                key: None,
+                request_timeout: Duration::from_secs(1),
+                history_window: 60.0,
+            });
+            main.run = ServerRun::Serving;
+        });
+        cx.quit();
+        // Reap the child if it exited, giving SIGTERM a brief moment to land.
+        let mut exited = false;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            let ended = main.update(cx, |main, _| {
+                main.child
+                    .as_mut()
+                    .and_then(|c| c.try_wait().ok().flatten())
+                    .is_some()
+            });
+            if ended {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !exited {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            main.update(cx, |main, _| {
+                if let Some(c) = main.child.as_mut() {
+                    let _ = c.wait();
+                }
+            });
+        }
+        assert!(
+            exited,
+            "spawned server must be terminated when HTTP stop fails"
+        );
     }
 }

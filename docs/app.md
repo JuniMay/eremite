@@ -570,10 +570,11 @@ the settings file that it reads, as a process of its own. The server's output
 goes to the log file that `build/eremite-app --log FILE` names, else to
 `~/.eremite/server.log`, which each start begins anew. Each start reads the
 settings file again, as the server does at its start, and the window then
-reads the status at the address and with the key that the file gives. Stop
-server asks the server to stop (`POST /v1/control/stop`, `docs/server.md`);
-a server that the app started and that has not answered yet ends at once,
-and the run is Stopped. A server that the app started may still save its
+reads the status at the address and with the key that the file gives. Stop server asks the server to stop (`POST /v1/control/stop`, `docs/server.md`),
+falling back to `SIGTERM` if the HTTP request fails for a server the app
+started; a server that the app started and that has not answered yet receives
+`SIGTERM` first (falling back to `SIGKILL` after a short grace period), and the
+run is Stopped. A server that the app started may still save its
 states after its address stops answering, so the run is Stopped, and Restart
 server starts the new server, only once that server's process has ended.
 
