@@ -19,9 +19,9 @@ in its object:
 | `api_key_file` | the file that holds the API key | `EREMITE_API_KEY` |
 | `memory` | GiB of memory for all models together, their states included; 0: the memory that other programs leave, less `reserve` | 0 |
 | `reserve` | GiB of memory kept available to other programs, 2 to 1024 | 10 |
-| `state_disk` | GiB on the SSD for states evicted from memory, unloaded, or idle at quit; a prompt that starts like a saved state continues from it; 0: off | 32 |
+| `state_disk` | GiB on the SSD for states checkpointed during runs, evicted from memory, unloaded, or idle at quit; a prompt that starts like a saved state continues from it; 0: off | 32 |
 | `state_dir` | the folder of the saved states | `~/.eremite/states` |
-| `state_disk_tokens` | a state is saved only when it holds at least this many tokens that no other kept state holds | 8192 |
+| `state_disk_tokens` | tokens between automatic additive SSD checkpoints during prefill or decoding, and the fewest unshared tokens needed to save a state on eviction or unload | 8192 |
 | `snapshot_prefill` | whether a text model takes a prompt-end snapshot (with logits) after every prefill and branch snapshots at fork points | `false` |
 | `snapshot_interval` | `off`, or positions between periodic branch snapshots taken whenever a state crosses an interval multiple during prefill or decoding | 8192 |
 | `idle_unload` | seconds without requests before a model's weights and experts unload; its states stay; 0: never | 600 |
@@ -236,8 +236,17 @@ a full-speed prompt pass leave of its own `memory`, or else of the root
 `memory` and the free memory above `reserve`. Its expert cache grows into what
 the states leave. A new state takes room from the expert cache first, down to
 the smallest cache that a prompt pass needs. Then the model's least recently
-used idle state goes. It is saved on the SSD first when `state_disk` is on and
-it holds `state_disk_tokens` tokens of its own. Saved branches that share at
+used idle state goes. While `state_disk` is on, a live state is also
+checkpointed to the SSD every `state_disk_tokens` new tokens during prefill or
+decoding by appending a new `.rows` part file without rewriting earlier parts.
+Replayable sliding-window models (DeepSeek V4.1 and Inkling-2-Mini) omit
+rolling `.snap` files during runtime checkpoints and write snapshots only on
+graceful quit, manual unload, or RAM eviction (replaying only the tail window
+if recovering from a crash); non-replayable recurrent models (Qwen4-35B-A3B)
+include one rolling end snapshot per checkpoint so crash recovery can resume
+without replay. An evicted idle state is saved on the SSD first when
+`state_disk` is on and it holds `state_disk_tokens` tokens of its own or needs
+an end snapshot on its checkpoint. Saved branches that share at
 least `state_disk_tokens` prefix tokens with an existing saved state reference
 the parent's prefix part files on disk and write only their divergent suffix,
 counting each shared part file once toward `state_disk`. When loading a saved
