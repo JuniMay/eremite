@@ -2036,8 +2036,8 @@ pub unsafe extern "C" fn eremite_is_loaded(m: *const EremiteModel) -> c_int {
             return 0;
         }
         let ops = &*(*m).ops;
-        if let Some(is_loaded_fn) = ops.is_loaded {
-            return is_loaded_fn();
+        if let Some(is_loaded_entry) = ops.is_loaded {
+            return is_loaded_entry.call();
         }
         let slot = ops
             .dense_weight_slot

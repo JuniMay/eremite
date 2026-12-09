@@ -37,14 +37,14 @@ use crate::gpu::{
     gpu_times, gpu_try_alloc_required, gpu_wait_until_finished,
 };
 use crate::memory::{
-    BackboneSlotRef, MemoryAccountAdmission, MemoryKind, MemoryRole, MemorySlot, memory_ready,
-    memory_slot_init, memory_slot_set_role,
+    BackboneSlotRef, MemoryAccountAdmission, MemoryKind, MemoryRole, MemorySlot, memory_slot_init,
+    memory_slot_set_role,
 };
 use crate::model::abi::{
     ModelCounters, ModelOps, ModelPlan, ModelSnapshot, ModelState, Options, SnapshotPart,
     StateRegion,
 };
-use crate::model::{LiveEngineFamily, engine_idle_moe, engine_load_moe};
+use crate::model::{LiveEngineFamily, engine_idle_moe, engine_is_loaded_moe, engine_load_moe};
 use crate::traits::{
     ConcurrentCommandEncoder, EngineModel, ExpertStoreCell, ModelMemorySummary, WeightGroupHandle,
 };
@@ -4529,18 +4529,6 @@ unsafe extern "C" fn q4_dense_weight_slot() -> *mut MemorySlot {
     }
 }
 
-/// Returns non-zero when the dense backbone weight group is resident.
-unsafe extern "C" fn q4_is_loaded() -> c_int {
-    // SAFETY: Reads static pointer set during initialization.
-    unsafe {
-        if TEXT_WEIGHTS_RAW.is_null() {
-            0
-        } else {
-            memory_ready(weight_group_slot(TEXT_WEIGHTS_RAW))
-        }
-    }
-}
-
 /// Marks whether a request is currently running inside `ExpertStore`.
 unsafe extern "C" fn q4_set_request_running(active: c_int) {
     // SAFETY: Forwards flag to live `ExpertStore`.
@@ -6294,7 +6282,7 @@ pub static qwen4_ops: ModelOps = ModelOps {
     max_drafts: Q4_MAX_DRAFTS as c_int,
     load: Some(engine_load_moe::<Qwen4Model>()),
     dense_weight_slot: Some(q4_dense_weight_slot),
-    is_loaded: Some(q4_is_loaded),
+    is_loaded: Some(engine_is_loaded_moe::<Qwen4Model>()),
     set_request_running: Some(q4_set_request_running),
     read_counters: Some(q4_read_counters),
     expert_store_bytes: Some(q4_expert_store_bytes),

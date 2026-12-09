@@ -20,7 +20,7 @@ use crate::model::abi::{AudioWord, ModelSnapshot, ModelState, Options};
 use crate::traits::{
     AdmissionMode, AdmittedPass, AudioAlignModel, CausalLmModel, ExpertStoreCell, LoadError,
     LoadedWeights, ModelFamily, ModelMemorySummary, MoeModel, MoeResidencyPolicy, PassError,
-    PrefillArgs, ResidencyMode, ResizableWorkspace, SpeculativeModel, StateAllocator,
+    PrefillArgs, ReadyExpertStore, ResizableWorkspace, SpeculativeModel, StateAllocator,
     WeightGroupHandle,
 };
 
@@ -277,7 +277,7 @@ impl MoeModel for NemotronModel {
         unsafe { allocate_expert_tables() };
     }
 
-    fn after_store_ready(&mut self, _residency: ResidencyMode) {
+    fn after_store_ready(&mut self, _was_loaded: bool, _ready: &ReadyExpertStore<'_>) {
         // SAFETY: Executed once weights and expert tables are initialized and ready.
         unsafe { refresh_after_load() };
     }

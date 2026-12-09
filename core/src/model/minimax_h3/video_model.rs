@@ -32,7 +32,7 @@ use super::super::abi::{
     ModelCounters, ModelOps, Options, VIDEO_ERROR_BYTES, VideoLimits, VideoMediaInput,
     VideoRequest, VideoResult, VideoStage, VideoVariant,
 };
-use super::super::{engine_idle_dense, engine_load_dense};
+use super::super::{engine_idle_dense, engine_is_loaded_dense, engine_load_dense};
 use super::audio_vae::{
     MINIMAX_H3_AUDIO_HOP_LENGTH, MINIMAX_H3_AUDIO_LATENT_CHANNELS, MINIMAX_H3_AUDIO_SAMPLE_RATE,
     MINIMAX_H3_AUDIO_STEREO_CHANNELS, MinimaxH3AudioVae, minimax_h3_audio_vae_decode,
@@ -1268,7 +1268,7 @@ unsafe extern "C" fn minimax_h3_video_weight_slot() -> *mut MemorySlot {
 }
 
 /// Returns non-zero when the active residency mode's weight groups are resident.
-unsafe extern "C" fn minimax_h3_video_is_loaded() -> c_int {
+pub(super) unsafe extern "C" fn minimax_h3_video_is_loaded() -> c_int {
     let st = &raw const STATE;
     // SAFETY: Checks non-null sub-model pointers before inspecting slot readiness.
     unsafe {
@@ -2898,7 +2898,7 @@ pub static minimax_h3_video_ops: ModelOps = ModelOps {
     max_drafts: 0,
     load: Some(engine_load_dense::<MinimaxH3VideoModel>()),
     dense_weight_slot: Some(minimax_h3_video_weight_slot),
-    is_loaded: Some(minimax_h3_video_is_loaded),
+    is_loaded: Some(engine_is_loaded_dense::<MinimaxH3VideoModel>()),
     set_request_running: Some(minimax_h3_video_set_request_running),
     read_counters: Some(minimax_h3_video_read_counters),
     expert_store_bytes: None,

@@ -65,7 +65,7 @@ use crate::model::abi::{
     AudioWord, FamilyOptions, MinimaxH3VideoOptions, ModelCounters, ModelOps, ModelSnapshot,
     ModelState, Options, SnapshotPart, StateRegion, VideoVariant,
 };
-use crate::model::{LiveEngineFamily, engine_idle_moe, engine_load_moe};
+use crate::model::{LiveEngineFamily, engine_idle_moe, engine_is_loaded_moe, engine_load_moe};
 use crate::traits::{
     ConcurrentCommandEncoder, EngineModel, ExpertStoreCell, ModelMemorySummary, WeightGroupHandle,
 };
@@ -6589,7 +6589,7 @@ pub static nemotron_ops: ModelOps = ModelOps {
     max_drafts: NEMO_MTP_MAX_DRAFTS,
     load: Some(engine_load_moe::<NemotronModel>()),
     dense_weight_slot: Some(nemo_dense_weight_slot),
-    is_loaded: None,
+    is_loaded: Some(engine_is_loaded_moe::<NemotronModel>()),
     set_request_running: Some(nemo_set_request_running),
     read_counters: Some(nemo_read_counters),
     expert_store_bytes: Some(nemo_cache_bytes),

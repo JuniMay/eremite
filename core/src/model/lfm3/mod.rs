@@ -40,7 +40,9 @@ use crate::gpu::{
 };
 use crate::memory::{MemorySlot, memory_host_alloc_required, memory_pin};
 use crate::model::abi::{ModelCounters, ModelOps, Options};
-use crate::model::{LiveEngineFamily, engine_idle_dense, engine_load_dense};
+use crate::model::{
+    LiveEngineFamily, engine_idle_dense, engine_is_loaded_dense, engine_load_dense,
+};
 use crate::traits::{
     AdmittedPass, DecisionModel, EngineModel, LoadError, LoadedWeights, ModelFamily,
     ModelMemorySummary, PassError, ResizableWorkspace, WeightGroupHandle,
@@ -3522,7 +3524,7 @@ pub static lfm3_ops: ModelOps = ModelOps {
     max_drafts: 0,
     load: Some(engine_load_dense::<Lfm3Model>()),
     dense_weight_slot: Some(lfm3_weight_slot),
-    is_loaded: None,
+    is_loaded: Some(engine_is_loaded_dense::<Lfm3Model>()),
     set_request_running: None,
     read_counters: Some(lfm3_read_counters),
     expert_store_bytes: None,

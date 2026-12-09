@@ -2430,7 +2430,7 @@ fn ops_metadata_chat_and_traits() {
     assert_deepseek_traits::<DeepSeekModel>();
     assert_eq!(deepseek_ops.max_drafts, BLOCK);
     assert_eq!(deepseek_ops.state_version, 1);
-    assert!(deepseek_ops.is_loaded.is_none());
+    assert!(deepseek_ops.is_loaded.is_some());
     assert!(deepseek_ops.decide.is_none());
     assert!(deepseek_ops.generate_image.is_none());
     assert!(deepseek_ops.generate_video.is_none());

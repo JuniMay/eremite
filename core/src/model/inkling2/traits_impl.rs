@@ -24,7 +24,7 @@ use crate::model::abi::{ModelSnapshot, ModelState, Options};
 use crate::traits::{
     AdmittedPass, CausalLmModel, ExpertStoreCell, LoadError, LoadedWeights, ModelFamily,
     ModelMemorySummary, MoeModel, MoeResidencyPolicy, PassError, PinTarget, PrefillArgs,
-    ResidencyMode, ResizableWorkspace, SpeculativeModel, StateAllocator, WeightGroupBackend,
+    ReadyExpertStore, ResizableWorkspace, SpeculativeModel, StateAllocator, WeightGroupBackend,
     WeightGroupHandle,
 };
 
@@ -379,7 +379,7 @@ impl MoeModel for Inkling2Model {
         }
     }
 
-    fn after_store_ready(&mut self, _residency: ResidencyMode) {
+    fn after_store_ready(&mut self, _was_loaded: bool, _ready: &ReadyExpertStore<'_>) {
         // SAFETY: Expert store has started and `work_slot` / `text_weights` are live.
         unsafe {
             let g = global();

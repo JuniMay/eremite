@@ -41,8 +41,8 @@ use crate::platform::threads::{
     ThreadsEvent, ThreadsPriority, threads_event_signal, threads_spawn,
 };
 use crate::traits::{
-    ActiveRequestTarget, ExpertStoreBackend, ExpertStoreCell, ResidencyMode, StoreBudget,
-    UnstartedExpertStore,
+    ActiveRequestTarget, ExpertStoreBackend, ExpertStoreCell, LoadError, MinimumGuard,
+    ResidencyMode, StoreBudget, UnstartedExpertStore,
 };
 
 /// Maximum routed experts per layer accepted by a store layout.
@@ -5082,6 +5082,22 @@ impl ExpertStoreBackend for ExpertStoreHandle {
             ResidencyMode::AllResident
         } else {
             ResidencyMode::Streaming
+        }
+    }
+
+    fn pinned_ready(&self) -> bool {
+        // SAFETY: `self.raw` is a live `ExpertStore`.
+        unsafe { expert_store_pinned_ready(self.raw.as_ptr()) != 0 }
+    }
+
+    fn restore_pinned(&mut self, min: &MinimumGuard<'_>) -> Result<(), LoadError> {
+        // SAFETY: `self.raw` is a live started `ExpertStore` with `min` already admitted.
+        if unsafe { expert_store_restore_pinned(self.raw.as_ptr()) != 0 } {
+            Ok(())
+        } else {
+            Err(LoadError::OutOfMemory {
+                needed: min.reserved(),
+            })
         }
     }
 

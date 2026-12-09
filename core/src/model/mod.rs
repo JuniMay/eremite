@@ -1,8 +1,9 @@
 //! Model family registry, checkpoint type lookup, and shared ABI structures.
 //!
-//! External callers cannot forge an [`EngineLoadEntry`] or [`EngineIdleEntry`]
-//! directly without going through [`engine_load_dense`], [`engine_load_moe`],
-//! [`engine_idle_dense`], or [`engine_idle_moe`]:
+//! External callers cannot forge an [`EngineLoadEntry`], [`EngineIdleEntry`],
+//! or [`EngineIsLoadedEntry`] directly without going through [`engine_load_dense`],
+//! [`engine_load_moe`], [`engine_idle_dense`], [`engine_idle_moe`],
+//! [`engine_is_loaded_dense`], or [`engine_is_loaded_moe`]:
 //!
 //! ```compile_fail
 //! use eremite_core::model::{EngineLoadEntry, EngineLoadKind};
@@ -17,6 +18,15 @@
 //! use eremite_core::model::{EngineIdleEntry, EngineLoadKind};
 //!
 //! let _entry = EngineIdleEntry {
+//!     kind: EngineLoadKind::Dense,
+//!     run: unimplemented!(),
+//! };
+//! ```
+//!
+//! ```compile_fail
+//! use eremite_core::model::{EngineIsLoadedEntry, EngineLoadKind};
+//!
+//! let _entry = EngineIsLoadedEntry {
 //!     kind: EngineLoadKind::Dense,
 //!     run: unimplemented!(),
 //! };
@@ -39,6 +49,20 @@
 //!
 //! let _ops = ModelOps {
 //!     load: Some(raw_loader),
+//!     ..ModelOps::empty()
+//! };
+//! ```
+//!
+//! ```compile_fail
+//! use core::ffi::c_int;
+//! use eremite_core::model::ModelOps;
+//!
+//! unsafe extern "C" fn raw_is_loaded() -> c_int {
+//!     1
+//! }
+//!
+//! let _ops = ModelOps {
+//!     is_loaded: Some(raw_is_loaded),
 //!     ..ModelOps::empty()
 //! };
 //! ```
@@ -83,6 +107,9 @@ pub(crate) type RawLoadFn =
 
 /// Raw C-ABI function signature executed during periodic idle maintenance.
 pub(crate) type RawIdleFn = unsafe extern "C" fn() -> c_int;
+
+/// Raw C-ABI function signature reporting whether required weights and pinned stage slots are loaded.
+pub(crate) type RawIsLoadedFn = unsafe extern "C" fn() -> c_int;
 
 /// Lifecycle path bound into a sealed [`EngineLoadEntry`] or [`EngineIdleEntry`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,6 +181,32 @@ impl EngineIdleEntry {
     /// Caller invokes exclusively on the engine thread.
     pub unsafe fn call(&self) -> c_int {
         // SAFETY: `self.run` was created by `engine_idle_dense` or `engine_idle_moe`.
+        unsafe { (self.run)() }
+    }
+}
+
+/// Sealed readiness entry point constructible only via [`engine_is_loaded_dense`] or
+/// [`engine_is_loaded_moe`].
+#[derive(Clone, Copy)]
+pub struct EngineIsLoadedEntry {
+    /// Whether this entry checks dense readiness or MoE readiness (including pinned stage slots).
+    kind: EngineLoadKind,
+    /// Monomorphized `EngineModel` readiness trampoline function pointer.
+    run: RawIsLoadedFn,
+}
+
+impl EngineIsLoadedEntry {
+    /// Returns whether this readiness entry targets a dense or MoE family.
+    pub const fn kind(&self) -> EngineLoadKind {
+        self.kind
+    }
+
+    /// Invokes the underlying `EngineModel` readiness trampoline.
+    ///
+    /// # Safety
+    /// Caller invokes exclusively on the engine thread.
+    pub unsafe fn call(&self) -> c_int {
+        // SAFETY: `self.run` was created by `engine_is_loaded_dense` or `engine_is_loaded_moe`.
         unsafe { (self.run)() }
     }
 }
@@ -269,6 +322,26 @@ unsafe extern "C" fn run_engine_idle_moe<M: LiveEngineFamily + MoeModel>() -> c_
     }
 }
 
+/// Monomorphized `EngineModel::is_loaded_dense` trampoline for a dense [`LiveEngineFamily`].
+unsafe extern "C" fn run_engine_is_loaded_dense<M: LiveEngineFamily>() -> c_int {
+    // SAFETY: Accessed exclusively on the engine thread.
+    unsafe {
+        let slot = &*M::live_model_slot();
+        slot.as_ref()
+            .map_or(0, |em| c_int::from(em.is_loaded_dense()))
+    }
+}
+
+/// Monomorphized `EngineModel::is_loaded_moe` trampoline for an MoE [`LiveEngineFamily`].
+unsafe extern "C" fn run_engine_is_loaded_moe<M: LiveEngineFamily + MoeModel>() -> c_int {
+    // SAFETY: Accessed exclusively on the engine thread.
+    unsafe {
+        let slot = &*M::live_model_slot();
+        slot.as_ref()
+            .map_or(0, |em| c_int::from(em.is_loaded_moe()))
+    }
+}
+
 /// Constructs a sealed [`EngineLoadEntry`] executing [`EngineModel::load_dense`] for `M`.
 pub const fn engine_load_dense<M: LiveEngineFamily>() -> EngineLoadEntry {
     EngineLoadEntry {
@@ -298,6 +371,22 @@ pub const fn engine_idle_moe<M: LiveEngineFamily + MoeModel>() -> EngineIdleEntr
     EngineIdleEntry {
         kind: EngineLoadKind::Moe,
         run: run_engine_idle_moe::<M>,
+    }
+}
+
+/// Constructs a sealed [`EngineIsLoadedEntry`] executing [`EngineModel::is_loaded_dense`] for `M`.
+pub const fn engine_is_loaded_dense<M: LiveEngineFamily>() -> EngineIsLoadedEntry {
+    EngineIsLoadedEntry {
+        kind: EngineLoadKind::Dense,
+        run: run_engine_is_loaded_dense::<M>,
+    }
+}
+
+/// Constructs a sealed [`EngineIsLoadedEntry`] executing [`EngineModel::is_loaded_moe`] for `M`.
+pub const fn engine_is_loaded_moe<M: LiveEngineFamily + MoeModel>() -> EngineIsLoadedEntry {
+    EngineIsLoadedEntry {
+        kind: EngineLoadKind::Moe,
+        run: run_engine_is_loaded_moe::<M>,
     }
 }
 
@@ -351,6 +440,10 @@ const fn register_family<M: LiveEngineFamily>(ops: &'static ModelOps) -> Registe
         "non-MoE family ModelOps::run_idle_work must be constructed via engine_idle_dense"
     );
     assert!(
+        matches!(ops.is_loaded, Some(entry) if matches!(entry.kind(), EngineLoadKind::Dense)),
+        "non-MoE family ModelOps::is_loaded must be constructed via engine_is_loaded_dense"
+    );
+    assert!(
         ops.routed_geometry.is_none(),
         "non-MoE family ModelOps must not set routed_geometry"
     );
@@ -381,6 +474,10 @@ const fn register_moe_family<M: LiveEngineFamily + MoeModel>(
     assert!(
         matches!(ops.run_idle_work, Some(entry) if matches!(entry.kind(), EngineLoadKind::Moe)),
         "MoE family ModelOps::run_idle_work must be constructed via engine_idle_moe"
+    );
+    assert!(
+        matches!(ops.is_loaded, Some(entry) if matches!(entry.kind(), EngineLoadKind::Moe)),
+        "MoE family ModelOps::is_loaded must be constructed via engine_is_loaded_moe"
     );
     match ops.routed_geometry {
         Some(geom) => assert!(
@@ -834,6 +931,35 @@ mod tests {
                 unsafe { idle.call() },
                 0,
                 "{}: unopened idle must return 0",
+                entry.family
+            );
+        }
+    }
+
+    /// Verifies every registered family wires a sealed `is_loaded` entry rather than falling back.
+    #[test]
+    fn every_registered_family_exposes_is_loaded_entry() {
+        for entry in registered_families() {
+            let expected = if entry.routed_geometry.is_some() {
+                EngineLoadKind::Moe
+            } else {
+                EngineLoadKind::Dense
+            };
+            let is_loaded = entry
+                .ops
+                .is_loaded
+                .expect("registered family must set ModelOps::is_loaded");
+            assert_eq!(
+                is_loaded.kind(),
+                expected,
+                "{}: is_loaded kind mismatch",
+                entry.family
+            );
+            // SAFETY: Safe read returning `0` on every unopened family singleton.
+            assert_eq!(
+                unsafe { is_loaded.call() },
+                0,
+                "{}: unopened is_loaded must return 0",
                 entry.family
             );
         }

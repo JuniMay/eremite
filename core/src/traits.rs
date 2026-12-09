@@ -32,6 +32,12 @@
 //! let _ = AdmittedPass { .. };
 //! ```
 //!
+//! Forging a `ReadyExpertStore` outside `RunningExpertStore::ensure_ready` fails:
+//! ```compile_fail
+//! use eremite_core::traits::{ReadyExpertStore, ResidencyMode};
+//! let _ = ReadyExpertStore { residency: ResidencyMode::Streaming, _marker: core::marker::PhantomData };
+//! ```
+//!
 //! Escaping a `ParallelScope` from inside `ConcurrentCommandEncoder::parallel` fails:
 //! ```compile_fail
 //! use eremite_core::traits::{ConcurrentEncoderBackend, ConcurrentCommandEncoder, ParallelScope};
@@ -421,6 +427,10 @@ pub trait ExpertStoreBackend: ActiveRequestTarget {
     fn start_once(&mut self, budget: StoreBudget, layers: LayerCount);
     /// Preloads all missing scored experts when they fit without evicting.
     fn preload_if_fits(&mut self) -> ResidencyMode;
+    /// Returns whether every configured pinned stage expert is currently resident.
+    fn pinned_ready(&self) -> bool;
+    /// Restores every evicted pinned stage expert under a live minimum reservation.
+    fn restore_pinned(&mut self, min: &MinimumGuard<'_>) -> Result<(), LoadError>;
     /// Resizes the expert cache while idle and returns remaining slot count.
     fn resize_when_idle(&mut self) -> usize;
     /// Ages expert selection scores and resizes slot and map caps after one pass.
@@ -470,6 +480,30 @@ impl<B: ExpertStoreBackend> UnstartedExpertStore<B> {
     pub fn minimum_bytes(&self, layers: LayerCount) -> ModelBytes {
         self.inner.minimum_bytes(layers)
     }
+
+    /// Returns whether every configured pinned stage expert is currently resident.
+    pub fn pinned_ready(&self) -> bool {
+        self.inner.pinned_ready()
+    }
+}
+
+/// Proof token witnessing that an expert store has started, restored every evicted
+/// pinned stage expert, and applied its residency policy.
+///
+/// Constructible only by [`RunningExpertStore::ensure_ready`] so no MoE family
+/// can reach [`MoeModel::after_store_ready`] while pinned stage slots remain evicted.
+pub struct ReadyExpertStore<'a> {
+    /// Residency mode established for the scored expert pool.
+    residency: ResidencyMode,
+    /// Ties this proof to the live started store borrow.
+    _marker: PhantomData<&'a ()>,
+}
+
+impl ReadyExpertStore<'_> {
+    /// Returns the residency mode established for the scored expert pool.
+    pub const fn residency(&self) -> ResidencyMode {
+        self.residency
+    }
 }
 
 /// Typestate wrapper for an initialized, running expert store.
@@ -502,6 +536,29 @@ impl<B: ExpertStoreBackend> RunningExpertStore<B> {
     /// Attempts to preload every scored layer's experts into memory.
     pub fn preload_if_fits(&mut self) -> ResidencyMode {
         self.inner.preload_if_fits()
+    }
+
+    /// Returns whether every configured pinned stage expert is currently resident.
+    pub fn pinned_ready(&self) -> bool {
+        self.inner.pinned_ready()
+    }
+
+    /// Restores every evicted pinned stage expert under `min` and applies `policy`,
+    /// returning a [`ReadyExpertStore`] proof token tied to `min`'s reservation.
+    pub fn ensure_ready<'a>(
+        &mut self,
+        min: &'a MinimumGuard<'_>,
+        policy: MoeResidencyPolicy,
+    ) -> Result<ReadyExpertStore<'a>, LoadError> {
+        self.inner.restore_pinned(min)?;
+        let residency = match policy {
+            MoeResidencyPolicy::OnDemandStreaming => ResidencyMode::Streaming,
+            MoeResidencyPolicy::PreloadIfFits => self.inner.preload_if_fits(),
+        };
+        Ok(ReadyExpertStore {
+            residency,
+            _marker: PhantomData,
+        })
     }
 
     /// Resizes the expert cache while idle.
@@ -591,6 +648,14 @@ impl<B: ExpertStoreBackend> ExpertStoreSlot<B> {
         matches!(self, Self::Running(_))
     }
 
+    /// Returns whether every configured pinned stage expert is currently resident.
+    pub fn pinned_ready(&self) -> bool {
+        match self {
+            Self::Unstarted(s) => s.pinned_ready(),
+            Self::Running(s) => s.pinned_ready(),
+        }
+    }
+
     /// Marks request activity through an RAII guard.
     pub fn begin_request(&self) -> ActiveRequestGuard<'_> {
         match self {
@@ -674,6 +739,14 @@ impl<B: ExpertStoreBackend> ExpertStoreCell<B> {
             .as_ref()
             .expect("expert store cell populated")
             .is_running()
+    }
+
+    /// Returns whether every configured pinned stage expert is currently resident.
+    pub fn pinned_ready(&self) -> bool {
+        self.state
+            .as_ref()
+            .expect("expert store cell populated")
+            .pinned_ready()
     }
 
     /// Returns mutable access once started, or `None` while unstarted.
@@ -971,6 +1044,11 @@ pub trait ModelFamily: Sized {
         Err(LoadError::OutOfMemory { needed })
     }
 
+    /// Returns whether this family's required weight groups are currently resident.
+    fn is_loaded(&self) -> bool {
+        self.backbone().resident_bytes().get() > 0
+    }
+
     /// Optional hook run during periodic idle maintenance before any expert-store resize.
     fn on_idle_work(&mut self) {}
 
@@ -1004,9 +1082,10 @@ pub trait MoeModel: ModelFamily {
     /// per-layer GPU expert address tables).
     fn before_store_start(&mut self) {}
 
-    /// Hook executed after every load once the store is running and preloaded.
-    fn after_store_ready(&mut self, residency: ResidencyMode) {
-        let _ = residency;
+    /// Hook executed after every load once the store has started, restored evicted
+    /// pinned stage slots, and established its scored-expert residency mode.
+    fn after_store_ready(&mut self, was_loaded: bool, ready: &ReadyExpertStore<'_>) {
+        let _ = (was_loaded, ready);
     }
 }
 
@@ -1271,6 +1350,11 @@ impl<M: ModelFamily> EngineModel<M> {
         0
     }
 
+    /// Returns whether this dense model's required weight groups are currently resident.
+    pub fn is_loaded_dense(&self) -> bool {
+        self.model.is_loaded()
+    }
+
     /// Helper keeping the backbone pinned across `wait_for_minimum`, `load_buffers`,
     /// and `on_loaded` without overlapping mutable borrows.
     fn load_dense_pinned(
@@ -1430,6 +1514,7 @@ impl<M: MoeModel> EngineModel<M> {
                 LoadError::OutOfMemory { needed: minimum }
             });
         }
+        let min_guard = MinimumGuard::new(minimum);
         let resident = {
             let needed = guard.0.backbone().required_bytes();
             if !guard.0.backbone_mut().inner_mut().load_buffers() {
@@ -1451,12 +1536,20 @@ impl<M: MoeModel> EngineModel<M> {
         }
         let residency = {
             let running = guard.0.expert_store_mut().ensure_started(budget, layers);
-            match M::RESIDENCY_POLICY {
-                MoeResidencyPolicy::OnDemandStreaming => ResidencyMode::Streaming,
-                MoeResidencyPolicy::PreloadIfFits => running.preload_if_fits(),
-            }
+            let ready = match running.ensure_ready(&min_guard, M::RESIDENCY_POLICY) {
+                Ok(ready) => ready,
+                Err(err) => {
+                    return Err(if admission.shutdown_requested() {
+                        LoadError::Shutdown
+                    } else {
+                        err
+                    });
+                }
+            };
+            let mode = ready.residency();
+            guard.0.after_store_ready(was_loaded, &ready);
+            mode
         };
-        guard.0.after_store_ready(residency);
 
         if admission.shutdown_requested() {
             return Err(LoadError::Shutdown);
@@ -1619,6 +1712,11 @@ impl<M: MoeModel> EngineModel<M> {
             .running_mut()
             .map_or(0, RunningExpertStore::resize_when_idle)
     }
+
+    /// Returns whether this MoE model's dense weights and pinned stage slots are resident.
+    pub fn is_loaded_moe(&self) -> bool {
+        self.model.is_loaded() && self.model.expert_store().pinned_ready()
+    }
 }
 
 /// Move-consuming streaming token parser state machine.
@@ -1758,6 +1856,8 @@ mod tests {
         trace: Rc<RefCell<Trace>>,
         pass_rows: usize,
         held_layers: Cell<usize>,
+        pinned_resident: Cell<bool>,
+        fail_restore_pinned: Cell<bool>,
     }
 
     impl ActiveRequestTarget for MockStore {
@@ -1787,10 +1887,24 @@ mod tests {
             t.starts += 1;
             let n = t.starts;
             t.events.push(format!("start:{n}"));
+            self.pinned_resident.set(true);
         }
         fn preload_if_fits(&mut self) -> ResidencyMode {
             self.trace.borrow_mut().events.push("preload".into());
             ResidencyMode::AllResident
+        }
+        fn pinned_ready(&self) -> bool {
+            self.pinned_resident.get()
+        }
+        fn restore_pinned(&mut self, min: &MinimumGuard<'_>) -> Result<(), LoadError> {
+            self.trace.borrow_mut().events.push("restore_pinned".into());
+            if self.fail_restore_pinned.get() {
+                return Err(LoadError::OutOfMemory {
+                    needed: min.reserved(),
+                });
+            }
+            self.pinned_resident.set(true);
+            Ok(())
         }
         fn resize_when_idle(&mut self) -> usize {
             64
@@ -1958,6 +2072,8 @@ mod tests {
                 trace: trace.clone(),
                 pass_rows: 0,
                 held_layers: Cell::new(0),
+                pinned_resident: Cell::new(false),
+                fail_restore_pinned: Cell::new(false),
             })),
             trace: trace.clone(),
         };
@@ -2097,6 +2213,63 @@ mod tests {
             !trace.borrow().events.iter().any(|e| e == "preload"),
             "OnDemandStreaming must never invoke preload_if_fits"
         );
+        assert!(
+            trace.borrow().events.iter().any(|e| e == "restore_pinned"),
+            "OnDemandStreaming must still restore evicted pinned stage slots"
+        );
+    }
+
+    /// Verifies `is_loaded_moe` turns false when pinned stage slots are evicted and
+    /// `load_moe` restores them (or fails cleanly when restoration does not fit).
+    #[test]
+    fn moe_is_loaded_and_reload_enforce_pinned_stage_residency() {
+        let (mut engine, mut adm, trace) = make_mock_moe(100_000);
+        assert!(!engine.is_loaded_moe());
+        engine.load_moe(&mut adm, StoreBudget::Auto).unwrap();
+        assert!(engine.is_loaded_moe());
+
+        // Simulating idle pinned stage eviction makes `is_loaded_moe` report false even though
+        // dense weights remain resident.
+        engine
+            .model()
+            .expert_store()
+            .running()
+            .expect("started")
+            .inner()
+            .pinned_resident
+            .set(false);
+        assert!(engine.model().is_loaded());
+        assert!(!engine.is_loaded_moe());
+
+        // If pinned restoration fails, `load_moe` returns OOM and unwinds pin/running guards.
+        engine
+            .model()
+            .expert_store()
+            .running()
+            .expect("started")
+            .inner()
+            .fail_restore_pinned
+            .set(true);
+        assert!(matches!(
+            engine.load_moe(&mut adm, StoreBudget::Auto),
+            Err(LoadError::OutOfMemory { .. })
+        ));
+        assert!(!engine.is_loaded_moe());
+        assert!(!trace.borrow().pinned);
+        assert!(!trace.borrow().running);
+
+        // Once memory fits, `load_moe` restores evicted pinned slots without re-starting the store.
+        engine
+            .model()
+            .expert_store()
+            .running()
+            .expect("started")
+            .inner()
+            .fail_restore_pinned
+            .set(false);
+        engine.load_moe(&mut adm, StoreBudget::Auto).unwrap();
+        assert!(engine.is_loaded_moe());
+        assert_eq!(trace.borrow().starts, 1);
     }
 
     #[test]
