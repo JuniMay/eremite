@@ -25,6 +25,38 @@ pub const DRAFT_CHOICE_EXPLORE: c_int = 8;
 /// Maximum observation weight retained by each running average.
 pub const DRAFT_CHOICE_MEMORY: c_int = 8;
 
+/// An uninterrupted run of verified context copies on a streamed model.
+#[derive(Default)]
+pub struct LookupWindow {
+    /// Expected continuation index and maximum width after a full match.
+    next: Option<(c_int, c_int)>,
+}
+
+impl LookupWindow {
+    /// Test a single new match. Double the verified block including its base token
+    /// only when lookup continues at the same source on the next pass.
+    pub fn limit(&mut self, draft: &mut super::lookup::ContextDraft) {
+        let previous = self.next.take();
+        if draft.count <= 0 {
+            return;
+        }
+        let width = previous
+            .filter(|&(source, _)| source == draft.source)
+            .map_or(1, |(_, width)| width);
+        draft.count = draft.count.min(width);
+        // The sampled token after the verified prefix advances the match by one.
+        let rows = draft.count + 1;
+        self.next = Some((draft.source.saturating_add(rows), 2 * rows - 1));
+    }
+
+    /// A rejected continuation breaks the run even if the next source happens to match.
+    pub fn record(&mut self, offered: c_int, accepted: c_int) {
+        if offered != accepted {
+            self.next = None;
+        }
+    }
+}
+
 /// Running pass measurements used to choose verification draft counts.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -248,6 +280,32 @@ pub unsafe extern "C" fn draft_choice_record_pass(
 mod tests {
     use super::*;
     use core::mem::MaybeUninit;
+
+    /// A continuing match earns width. A rejection, a gap or a new copy starts over.
+    #[test]
+    fn lookup_grows_only_on_the_verified_continuation() {
+        use crate::engine::lookup::ContextDraft;
+        let mut policy = LookupWindow::default();
+        let mut attempt = |source, offered, accepted| {
+            let mut draft = ContextDraft {
+                source,
+                count: offered,
+                ..Default::default()
+            };
+            policy.limit(&mut draft);
+            policy.record(draft.count, accepted);
+            draft.count
+        };
+        assert_eq!(attempt(0, 15, 1), 1);
+        assert_eq!(attempt(2, 15, 3), 3);
+        assert_eq!(attempt(6, 15, 7), 7);
+        assert_eq!(attempt(14, 15, 2), 15);
+        assert_eq!(attempt(30, 15, 1), 1);
+        assert_eq!(attempt(32, 2, 2), 2);
+        assert_eq!(attempt(64, 15, 1), 1);
+        assert_eq!(attempt(-1, 0, 0), 0);
+        assert_eq!(attempt(66, 15, 0), 1);
+    }
 
     /// Additional uncached weights can make a high-confidence prefix too expensive.
     #[test]

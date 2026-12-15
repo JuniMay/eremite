@@ -293,22 +293,36 @@ and index-key pages until a branch writes to them. With `ced` off, prefill
 keeps the attention state needed for continuation and any saved prefix.
 It skips feed-forward work for rows that no later layer or output needs.
 
-During decoding, DeepSeek predicts which experts to read from storage.
-It learns from actual router selections and measures how much of each
-read finishes before the expert is needed. On a continuous single
-sequence the cache also uses up to 256 previous sets of expert IDs
-to decide which weights to retain. It discards the sequence history
-when the state or position changes unexpectedly. Predictions affect
-read order and eviction. The router still selects the experts.
+DeepSeek learns from the router's final scores to predict expert reads
+one and two layers ahead. It tracks how far each transfer gets before
+selection. For a single sequence, the cache also uses up to 256 earlier
+sets of expert IDs to decide which weights to retain. Only the accepted
+part of a verification block enters this history. A change of sequence
+or unexpected position clears it. The model still selects its experts
+with the original router.
 
-With `draft` enabled, DeepSeek times plain decoding and single-draft
-verification before trying wider blocks. When the checkpoint has a
-DSpark confidence head, the engine estimates how many drafts to verify
-from acceptance rates, pass times and the cost of extra expert reads.
-An expert shared across rows counts once. The final draft stage
-keeps the whole attention window even when it only computes outputs
-for a prefix. The target model and the request's sampler determine
-the emitted tokens. Context lookup keeps its own proposal policy.
+With `draft` enabled, DeepSeek measures plain decoding and single-draft
+verification before trying wider blocks. If the checkpoint includes a
+DSpark confidence head, the engine combines its estimates with the
+request's acceptance history, pass times and the cost of extra expert
+reads. Shared weights count once per block. The engine prepares draft
+keys during the last backbone layer and commits only accepted rows.
+
+For a streamed native checkpoint with substitution off and equal slot
+sizes, DSpark loads each draft expert on first use. The backbone can
+use the unused space. Each selected draft expert keeps its dedicated
+slot and the engine restores it after idle eviction. Admission still
+reserves enough memory for all draft experts. The active set can grow
+over a long session, reducing the space available for the backbone.
+Fully resident models and GGUF overrides keep eager draft loading.
+
+DeepSeek checks one token of a new context lookup match first. If
+the entire prefix is accepted and lookup continues at the same source,
+the next verification block can double in size, including its base
+token. This permits 1, 3, 7 and 15 proposals, subject to `lookup` and
+the remaining request space. A rejection or a break in the match resets
+the window. The target model and the request's sampler decide which
+tokens to emit.
 
 ## GPU sharing
 

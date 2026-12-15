@@ -1432,6 +1432,9 @@ pub(super) unsafe fn deepseek_expert_store_new(model_gpu: *mut Gpu) -> *mut Expe
     unsafe {
         let store = expert_store_new(model_gpu, &raw const layout);
         crate::engine::expert_store::enable_streamed_decode(store);
+        if opt.draft != 0 && ds_opt().substitute <= 0.0 && ds_opt().experts.is_null() {
+            crate::engine::expert_store::pin_stages_on_use(store);
+        }
         store
     }
 }

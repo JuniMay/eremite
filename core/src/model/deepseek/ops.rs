@@ -1088,6 +1088,19 @@ pub(super) unsafe fn expert_store_locate(
     unsafe { real_es_locate(st, layer, expert) }
 }
 
+/// Returns the remaining fraction of reads held by this layer.
+///
+/// # Safety
+/// All the requested experts are held in the live cache.
+pub(super) unsafe fn pending_work(st: *const ExpertStore, layer: c_int, ids: &[c_int]) -> f64 {
+    #[cfg(test)]
+    if get_hook(|h| h.es_locate).is_some() {
+        return 0.0;
+    }
+    // SAFETY: This pass holds each selected slot.
+    unsafe { crate::engine::expert_store::pending_work(st, layer, ids) }
+}
+
 /// Returns the observed fraction of a useful forecast served by selection time.
 ///
 /// # Safety

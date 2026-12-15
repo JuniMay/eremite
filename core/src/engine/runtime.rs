@@ -5336,6 +5336,12 @@ impl ModelHandle {
         unsafe { eremite_drafts_per_pass(self.0.as_ptr()).max(0) as usize }
     }
 
+    /// Starts a request's context-copy verification policy, when the model needs one.
+    pub fn lookup_window(&self) -> Option<crate::engine::draft_choice::LookupWindow> {
+        // SAFETY: The model's registration owns its operations table for the process lifetime.
+        unsafe { (*(*self.0.as_ptr()).ops).lookup_window() }
+    }
+
     /// Selects a proposal width for this model using one request's timing history.
     pub fn next_draft_count(&self, choice: &mut DraftChoice, room: usize) -> usize {
         let room = c_int::try_from(room).unwrap_or(c_int::MAX);
@@ -7655,10 +7661,12 @@ mod tests {
         raw.ops = &raw const OTHER;
         let handle = ModelHandle(NonNull::from(&mut *raw));
         let mut choice = DraftChoice::new();
+        assert!(handle.lookup_window().is_none());
         assert_eq!(handle.next_draft_count(&mut choice, usize::MAX), 5);
         assert_eq!(handle.next_draft_count(&mut choice, 2), 2);
         raw.ops = &raw const deepseek_ops;
         let handle = ModelHandle(NonNull::from(&mut *raw));
+        assert!(handle.lookup_window().is_some());
         assert_eq!(handle.next_draft_count(&mut choice, 0), 0);
         assert_eq!(handle.next_draft_count(&mut choice, 5), 0);
         choice.record_pass(0, 0, 0.08);

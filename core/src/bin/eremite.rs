@@ -1250,6 +1250,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             ptr::null_mut()
         };
 
+        let mut lookup_window = ops_ref.lookup_window();
         let mut lookup_attempts: c_int = 0;
         let mut lookup_passes: c_int = 0;
         let mut lookup_offered: c_int = 0;
@@ -1281,6 +1282,9 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                     die_msg("context lookup exceeds the configured context");
                 }
                 proposal = context_lookup_propose(lookup, options.lookup.min(room));
+                if let Some(window) = lookup_window.as_mut() {
+                    window.limit(&mut proposal);
+                }
                 lookup_attempts += 1;
             }
             let k = if proposal.count != 0 {
@@ -1354,6 +1358,9 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             if proposal.count != 0 {
                 if !lookup.is_null() {
                     let _ = context_lookup_record_verification(lookup, k, a);
+                }
+                if let Some(window) = lookup_window.as_mut() {
+                    window.record(k, a);
                 }
                 lookup_kept += a;
             }

@@ -5463,8 +5463,8 @@ impl WorkerModel {
         generation.next_token = self.model.sample(logits, &mut generation.sampler);
         generation.sampler.note_token(generation.next_token);
         if self.settings.options.lookup > 0 && self.model.max_verify() > 1 {
-            let mut lookup =
-                Lookup::new(self.ctx).unwrap_or_else(|| panic!("cannot initialize context lookup"));
+            let mut lookup = Lookup::for_model(self.ctx, &self.model)
+                .unwrap_or_else(|| panic!("cannot initialize context lookup"));
             if !lookup.append(&prefill.prompt) {
                 panic!("cannot initialize context lookup");
             }
@@ -5810,8 +5810,8 @@ impl WorkerModel {
                     generation.lookup_tokens += 1;
                     if room > 0 {
                         let mut proposals = vec![0i32; self.model.max_verify()];
-                        proposed_count =
-                            lookup.propose(lookup_depth.min(room as usize), &mut proposals);
+                        proposed_count = lookup
+                            .propose_for_pass(lookup_depth.min(room as usize), &mut proposals);
                         rows.extend_from_slice(&proposals[..proposed_count]);
                     }
                 }

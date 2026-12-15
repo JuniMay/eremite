@@ -784,6 +784,11 @@ impl ModelOps {
         core::ptr::eq(self, &super::deepseek::deepseek_ops)
     }
 
+    /// Starts separate lookup evidence for a request on a streamed family.
+    pub fn lookup_window(&self) -> Option<crate::engine::draft_choice::LookupWindow> {
+        self.uses_streamed_drafts().then(Default::default)
+    }
+
     /// Selects a proposal width bounded by the request and the model's draft head.
     pub fn next_draft_count(&self, choice: &mut DraftChoice, room: c_int) -> DraftCount {
         let count = room.clamp(0, self.max_drafts);

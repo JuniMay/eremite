@@ -42,6 +42,8 @@ struct RouteNeighbors {
     matches: Vec<(std::cmp::Reverse<usize>, usize)>,
     /// State identity, sequence position and pass number required for continuity.
     expected: Option<(usize, c_int, u64)>,
+    /// Additional rows accepted by the last speculative pass. The base row always counts.
+    accepted: usize,
 }
 
 impl RouteNeighbors {
@@ -58,18 +60,24 @@ impl RouteNeighbors {
     /// Releases the logical route history on a discontinuity.
     fn clear(&mut self) {
         self.expected = None;
+        self.accepted = 0;
         self.previous.clear();
         self.credit.clear();
         self.matches.clear();
     }
 
-    /// Uses only the known continuations of similar, earlier selections.
-    fn update(&mut self, set: RouteSet, slots: usize) {
-        self.credit.clear();
+    /// Retains at most one page of committed selections.
+    fn push(&mut self, set: RouteSet) {
         if self.previous.len() == DS_KV_PAGE_TOKENS as usize {
             self.previous.pop_front();
         }
         self.previous.push_back(set);
+    }
+
+    /// Uses only the known continuations of similar, earlier selections.
+    fn update(&mut self, set: RouteSet, slots: usize) {
+        self.credit.clear();
+        self.push(set);
         // A horizon covers as many distinct requests as the cache can hold.
         // Require that many prior matches with fully observed continuations.
         let ahead = slots.div_ceil(set.len()).max(1);
@@ -118,28 +126,53 @@ pub(super) fn break_sequence() {
     NEIGHBORS.with_borrow_mut(RouteNeighbors::clear);
 }
 
+/// Records only the committed width. A different active pass invalidates the sequence.
+pub(super) fn accept_routes(state: usize, start: c_int, step: u64, kept: c_int) {
+    NEIGHBORS.with_borrow_mut(|cache| {
+        let next = step.wrapping_add(1);
+        if cache.expected == Some((state, start + 1, next)) && (1..=FEW).contains(&kept) {
+            cache.accepted = (kept - 1) as usize;
+            cache.expected = Some((state, start + kept, next));
+        } else {
+            cache.clear();
+        }
+    });
+}
+
 /// Updates votes only after a complete pass from the same uninterrupted sequence.
 pub(super) fn remember_routes(
     state: usize,
     position: c_int,
     step: u64,
-    steps: &[u64; LAYERS as usize],
-    previous: &[[u16; TOPK as usize]; LAYERS as usize],
+    steps: &[[u64; LAYERS as usize]; FEW as usize],
+    previous: &[[[u16; TOPK as usize]; LAYERS as usize]; FEW as usize],
     slots: usize,
 ) {
     NEIGHBORS.with_borrow_mut(|cache| {
         if !cache.begin(state, position, step) {
             return;
         }
-        if steps.iter().any(|&seen| seen != step.wrapping_sub(1)) {
+        let last = core::mem::take(&mut cache.accepted);
+        if steps[..=last]
+            .iter()
+            .flatten()
+            .any(|&seen| seen != step.wrapping_sub(1))
+        {
             cache.clear();
             return;
         }
-        let set = core::array::from_fn(|i| {
-            let l = i / TOPK as usize;
-            (l * EXPERTS as usize) as u16 + previous[l][i % TOPK as usize]
-        });
-        cache.update(set, slots);
+        // Evaluate the neighbors once, after admitting all the committed rows.
+        for (r, row) in previous[..=last].iter().enumerate() {
+            let set = core::array::from_fn(|i| {
+                let l = i / TOPK as usize;
+                (l * EXPERTS as usize) as u16 + row[l][i % TOPK as usize]
+            });
+            if r < last {
+                cache.push(set);
+            } else {
+                cache.update(set, slots);
+            }
+        }
     });
 }
 
@@ -156,8 +189,11 @@ pub(super) fn with_reuse_credit(apply: impl FnOnce(&[u16])) {
 const STAGES: usize = DISTANCES + 1;
 /// Number of candidates in the closest forecast.
 const PICKS: usize = KEEP as usize;
-/// The intercept, router rank, target layer, earlier ranks and four score gaps.
-const SHARED_FEATURES: usize = 1 + PICKS + LAYERS as usize + DISTANCES * (PICKS + 1) + 4;
+/// Four local gaps, the distance to the selection boundary, its bounded value and the boundary gap.
+const SCORE_FEATURES: usize = 7;
+/// Shared features include an intercept, the current rank, layer, earlier ranks and score features.
+const SHARED_FEATURES: usize =
+    1 + PICKS + LAYERS as usize + DISTANCES * (PICKS + 1) + SCORE_FEATURES;
 
 /// One scalar of an online logistic classifier.
 #[derive(Default, Clone, Copy)]
@@ -226,8 +262,8 @@ struct Signals {
     rank: usize,
     /// Ranks in earlier forecasts of the same row, with zero for absence.
     ranks: [usize; DISTANCES],
-    /// Gaps to the last, first, next and preceding router scores.
-    gaps: [f32; 4],
+    /// Local score gaps and margin between the last selected and first unselected scores.
+    gaps: [f32; SCORE_FEATURES],
 }
 
 impl Signals {
@@ -259,6 +295,8 @@ struct PredictedRow {
     id: [c_int; PICKS],
     /// Router scores with the selection bias.
     key: [f32; PICKS],
+    /// Midpoint and separation at the target's top-k boundary, when the projection is available.
+    boundary: Option<(f32, f32)>,
     /// Estimated probabilities, absent for experts already in the cache.
     chance: [Option<f32>; PICKS],
     /// Number of ranked IDs.
@@ -284,6 +322,9 @@ impl RowHistory {
         }
         let key = row.key[rank];
         let last = row.len - 1;
+        let (margin, separation) = row
+            .boundary
+            .map_or((0.0, 0.0), |(cut, gap)| (key - cut, gap));
         Signals {
             layer,
             expert: row.id[rank] as usize,
@@ -294,6 +335,9 @@ impl RowHistory {
                 row.key[0] - key,
                 key - row.key[(rank + 1).min(last)],
                 row.key[rank.saturating_sub(1)] - key,
+                margin,
+                margin / (1.0 + margin.abs()),
+                separation,
             ],
         }
     }
@@ -337,19 +381,148 @@ pub(super) struct ForecastRows<'a> {
     pub(super) bias: &'a [f32; EXPERTS as usize],
 }
 
+/// Scores for one row before top-k selection.
+type ScoreRow = [f32; EXPERTS as usize];
+
+/// Running moments fitting the final score to the early router projection.
+#[derive(Clone, Copy, Default)]
+struct ScoreFit {
+    /// Mean early score.
+    x: f32,
+    /// Mean final score.
+    y: f32,
+    /// Sum of centered squares of early scores.
+    xx: f32,
+    /// Sum of centered cross-products of early and final scores.
+    xy: f32,
+}
+
+impl ScoreFit {
+    /// Computes a regularized regression with a unit slope as its prior.
+    fn predict(self, x: f32) -> f32 {
+        self.y + (x - self.x) * ((self.xy + 1.0) / (self.xx + 1.0))
+    }
+
+    /// Updates the centered moments once the target layer supplies the label.
+    fn observe(&mut self, x: f32, y: f32, rate: f32) {
+        let dx = x - self.x;
+        self.x += dx * rate;
+        self.y += (y - self.y) * rate;
+        self.xx += dx * (x - self.x);
+        self.xy += dx * (y - self.y);
+    }
+}
+
+/// Corrections learned from the base row at a given layer and forecast distance.
+#[derive(Default)]
+struct ProjectionFit {
+    /// Number of completed projection pairs.
+    count: u64,
+    /// Coefficients in expert ID order, allocated on first use.
+    experts: Vec<ScoreFit>,
+}
+
+impl ProjectionFit {
+    /// Every expert supplies a label, even when no transfer was attempted.
+    fn observe(&mut self, early: &ScoreRow, target: &ScoreRow) {
+        self.count += 1;
+        let rate = (self.count as f32).recip();
+        self.experts.resize(early.len(), ScoreFit::default());
+        for ((fit, &x), &y) in self.experts.iter_mut().zip(early).zip(target) {
+            fit.observe(x, y, rate);
+        }
+    }
+
+    /// Selects transfers by adjusted score, preserving ascending expert ID on ties.
+    fn rank(&self, raw: &ScoreRow, n: usize) -> PredictedRow {
+        let mut row = PredictedRow {
+            len: n,
+            key: [f32::NEG_INFINITY; PICKS],
+            ..Default::default()
+        };
+        // The router selects TOPK experts even when we consider fewer for transfer.
+        const _: () = assert!(PICKS == TOPK as usize);
+        let mut outside = f32::NEG_INFINITY;
+        for (i, (&x, fit)) in raw.iter().zip(&self.experts).enumerate() {
+            let score = fit.predict(x);
+            if !score.is_finite() {
+                continue;
+            }
+            if score <= row.key[PICKS - 1] {
+                outside = outside.max(score);
+                continue;
+            }
+            outside = outside.max(row.key[PICKS - 1]);
+            let mut j = PICKS - 1;
+            while j > 0 && score > row.key[j - 1] {
+                row.key[j] = row.key[j - 1];
+                row.id[j] = row.id[j - 1];
+                j -= 1;
+            }
+            row.id[j] = i as c_int;
+            row.key[j] = score;
+        }
+        if outside.is_finite() {
+            let inside = row.key[PICKS - 1];
+            row.boundary = Some(((inside + outside) * 0.5, inside - outside));
+        }
+        row
+    }
+}
+
+thread_local! {
+    /// Only completed observations are shared across passes.
+    static PROJECTIONS: RefCell<[[ProjectionFit; DISTANCES]; LAYERS as usize]> =
+        RefCell::new(core::array::from_fn(|_| core::array::from_fn(|_| ProjectionFit::default())));
+}
+
 /// Forecasts live on the current pass. Two slots cover the two future layers.
-pub(super) struct ReadPlanner([[RowHistory; FEW as usize]; DISTANCES]);
+pub(super) struct ReadPlanner {
+    /// Conditional demand signals for each row and lead.
+    rows: [[RowHistory; FEW as usize]; DISTANCES],
+    /// Forecast scores retained until the base token reaches the target layer.
+    early: [[Option<ScoreRow>; DISTANCES]; DISTANCES],
+}
 
 impl ReadPlanner {
     /// No outstanding forecasts at the start of a pass.
     pub(super) fn new() -> Self {
-        Self([[RowHistory::default(); FEW as usize]; DISTANCES])
+        Self {
+            rows: [[RowHistory::default(); FEW as usize]; DISTANCES],
+            early: [[None; DISTANCES]; DISTANCES],
+        }
+    }
+
+    /// Matches completed scores with earlier projections of the same input.
+    pub(super) fn observe(&mut self, layer: usize, target: &ScoreRow) {
+        PROJECTIONS.with_borrow_mut(|models| {
+            for (slot, model) in self.early[layer % DISTANCES]
+                .iter_mut()
+                .zip(&mut models[layer])
+            {
+                if let Some(early) = slot.take() {
+                    model.observe(&early, target);
+                }
+            }
+        });
+    }
+
+    /// Keeps the current first-lead picks eligible during queue cancellation.
+    pub(super) fn keep(&self, layer: usize, list: &mut [c_int]) {
+        for (dst, row) in list
+            .as_chunks_mut::<PICKS>()
+            .0
+            .iter_mut()
+            .zip(&self.rows[layer % DISTANCES])
+        {
+            dst.copy_from_slice(&row.0[1].id);
+        }
     }
 
     /// Retires only the layer for which the native router has supplied labels.
     pub(super) fn finish(&mut self, layer: usize, routes: &[c_int]) {
         GATES.with_borrow_mut(|models| {
-            for (forecasts, row) in self.0[layer % DISTANCES]
+            for (forecasts, row) in self.rows[layer % DISTANCES]
                 .iter_mut()
                 .zip(routes.as_chunks::<RT_ROW_INTS>().0)
             {
@@ -381,16 +554,33 @@ impl ReadPlanner {
         let mut chance = [0.0f32; EXPERTS as usize];
         let mut size = 0;
         GATES.with_borrow(|models| {
-            for (i, forecasts) in self.0[layer % DISTANCES].iter_mut().take(rows).enumerate() {
-                let mut row = PredictedRow {
-                    len: n,
-                    ..PredictedRow::default()
-                };
-                for k in 0..n {
-                    let expert = input.ids[i][k];
-                    let e = expert as usize;
-                    row.id[k] = expert;
-                    row.key[k] = router_score(input.logits[i][e]) + input.bias[e];
+            for (i, forecasts) in self.rows[layer % DISTANCES]
+                .iter_mut()
+                .take(rows)
+                .enumerate()
+            {
+                let mut row = PredictedRow::default();
+                if depth != 0 {
+                    let raw: ScoreRow =
+                        core::array::from_fn(|e| router_score(input.logits[i][e]) + input.bias[e]);
+                    if i == 0 {
+                        self.early[layer % DISTANCES][depth - 1] = Some(raw);
+                    }
+                    PROJECTIONS.with_borrow(|projections| {
+                        let fit = &projections[layer][depth - 1];
+                        if fit.count > 0 {
+                            row = fit.rank(&raw, n);
+                        }
+                    });
+                }
+                if row.len == 0 {
+                    row.len = n;
+                    for k in 0..n {
+                        let expert = input.ids[i][k];
+                        let e = expert as usize;
+                        row.id[k] = expert;
+                        row.key[k] = router_score(input.logits[i][e]) + input.bias[e];
+                    }
                 }
                 forecasts.0[depth] = row;
                 for k in 0..n {
@@ -472,6 +662,11 @@ pub(super) fn reset_predictions() {
     clear_route_history();
     VERIFY_TRAFFIC.with_borrow_mut(|t| *t = VerificationTraffic::default());
     GATES.with_borrow_mut(|models| *models = [const { Gate::NEW }; STAGES]);
+    PROJECTIONS.with_borrow_mut(|models| {
+        for model in models.iter_mut().flatten() {
+            *model = ProjectionFit::default();
+        }
+    });
     PREDICTION_HISTORY.with_borrow_mut(|h| h.fill([PredictionHistory::default(); DISTANCES]));
 }
 
@@ -591,6 +786,56 @@ pub(super) fn verification_seconds(counts: &ExpertStoreCounts) -> [f64; FEW as u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a verified prefix can extend reuse history. Missing layer data invalidates it.
+    #[test]
+    fn speculative_history_excludes_rejected_rows() {
+        reset_predictions();
+        let mut steps = [[1; LAYERS as usize]; FEW as usize];
+        let ids = core::array::from_fn(|r| [[r as u16; TOPK as usize]; LAYERS as usize]);
+        let slots = (TOPK * LAYERS) as usize;
+        remember_routes(4, 20, 1, &steps, &ids, slots);
+        accept_routes(4, 20, 1, 2);
+        remember_routes(4, 22, 2, &steps, &ids, slots);
+        NEIGHBORS.with_borrow(|cache| {
+            assert_eq!(cache.previous.len(), 2);
+            assert_eq!(cache.previous[0][0], 0);
+            assert_eq!(cache.previous[1][0], 1);
+        });
+        accept_routes(4, 22, 2, 2);
+        steps[0].fill(2);
+        remember_routes(4, 24, 3, &steps, &ids, slots);
+        NEIGHBORS.with_borrow(|cache| assert!(cache.previous.is_empty()));
+    }
+
+    /// The far forecast considers three transfers but compares the sixth and seventh scores.
+    #[test]
+    fn transfer_width_does_not_change_the_router_boundary() {
+        let mut fit = ProjectionFit::default();
+        let mut scores = [0.0; EXPERTS as usize];
+        scores[..7].copy_from_slice(&[7.0, 5.0, 6.0, 3.0, 4.0, 1.0, 2.0]);
+        fit.observe(&scores, &scores);
+        let row = fit.rank(&scores, AHEAD as usize);
+        assert_eq!(&row.id[..row.len], &[0, 2, 1]);
+        assert_eq!(row.boundary, Some((1.5, 1.0)));
+        scores[5] = 2.0;
+        assert_eq!(fit.rank(&scores, PICKS).boundary, Some((2.0, 0.0)));
+    }
+
+    /// Confirmed rank errors affect only future forecasts of that layer and distance.
+    #[test]
+    fn projection_uses_only_completed_labels() {
+        let mut fit = ProjectionFit::default();
+        let mut x = [0.0; EXPERTS as usize];
+        let mut y = x;
+        x[4] = 2.0;
+        y[3] = 3.0;
+        fit.observe(&x, &y);
+        assert_eq!(fit.rank(&x, 1).id[0], 3);
+        x[4] = 8.0;
+        assert_eq!(fit.rank(&x, 1).id[0], 4);
+        assert_eq!(ScoreFit::default().predict(0.75), 0.75);
+    }
 
     /// One transfer serves multiple rows. Existing and pending copies are not queued again.
     #[test]
