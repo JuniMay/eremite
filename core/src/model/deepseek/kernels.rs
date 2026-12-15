@@ -10,8 +10,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds};
 use crate::bytes::PassRows;
 use crate::engine::expert_store::{
-    EXPERT_STORE_PARTS, ExpertPlace, ExpertStoreCounts, expert_store_has_slot,
-    expert_store_read_and_wait, expert_store_resize_in_prompt,
+    EXPERT_STORE_PARTS, ExpertPlace, ExpertStoreCounts, credit_prompt_routes,
+    expert_store_has_slot, expert_store_read_and_wait, expert_store_resize_in_prompt,
 };
 use crate::engine::pass::{PassWait, pass_wait, pass_wait_group};
 use crate::engine::runtime::stream_prefill_chunk_done;
@@ -24,10 +24,13 @@ use crate::platform::threads::ThreadsPriority;
 use crate::traits::MoePassGuard;
 
 use super::ops;
-use super::prefill::{PrefillPrune, PruneParams, prefill_prune_plan};
+use super::prediction::{
+    self, DISTANCES, ForecastRows, ReadPlanner, distant_budget, router_score, track_predictions,
+};
+use super::prefill::{PrefillPrune, PromptAhead, PruneParams, prefill_prune_plan};
 use super::state::{
-    AMAX, AO, APART, ASC, ATGT, BLK, CAND, CK, CS, DEROW, DHS, DLOG, DMF, DSEL, DTOK, EC, EKV,
-    EROW, ES, ETAB, EX, FAST_RT, GL, GP, GPR, H1, HS, IK, IMG, INDIRECT, IW, K_act_quant, K_argmax,
+    AMAX, AO, APART, ASC, ATGT, BLK, CAND, CK, CS, DEROW, DHS, DLOG, DMF, DSEL, DTOK, EC, EROW, ES,
+    ETAB, FAST_RT, GL, GP, GPR, H1, HS, IK, IMG, INDIRECT, IW, K_act_quant, K_argmax,
     K_attend_combine, K_attend_combine_batch, K_attend_m, K_attend_scores, K_attend_scores_batch,
     K_attend_values, K_attend_values_batch, K_attn_out, K_attn_out_batch, K_cand_topk, K_compress,
     K_copy_keys, K_copy_rows, K_embed, K_engram_gate, K_engram_rows, K_gather_mxfp4, K_gg_gather,
@@ -39,7 +42,7 @@ use super::state::{
     K_mvm_fp8_hc_post, K_q_rope, K_resolve_expert_groups, K_resolve_experts_row, K_rmsnorm,
     K_route, K_swiglu, K_x_bf16, KV, KWTGT, LAT, LAYER_ADDRS, MA, MAINH, MF, MH, MHH, MXA, MXN,
     MXQ, O, OA, PART, PARTS, PC, PR, PT, PTOK, PW, Q, QA, QI, QR, QRQ, RT, SC, SEL, SHG, SHH, SHO,
-    SHU, SUB_READ, TILES, TP, WIN, X, XB, XH, XP, XQ, YK, active, all_logits, begin_ds_cmd,
+    SHU, SUB_READ, TILES, TP, WIN, X, XB, XP, XQ, active, all_logits, begin_ds_cmd,
     begin_ds_detached, bind, bound, bounded, bounded_first, cand_words, ced_active, ced_compact,
     ced_first, cs_base, cs_comp, decode_gpu_s, decode_rows, decode_s, decode_stats,
     deepseek_continue_at, deepseek_snapshot_free, draft_norm, draft_ptr, ds_opt, embed_t, event,
@@ -54,19 +57,22 @@ use super::state::{
     state_prepare_write, state_slot, step_layer_fast, stream_floats, sub_count, sub_layer,
     sub_pass, sub_row, verify_history, verifying, work_capacity, work_slot, zeros,
 };
+// Engram finishes before attention. The routed experts run after attention
+// has consumed both buffers. These aliases follow shared workspace resizes.
+use super::state::{O as EKV, Q as EX, Q as YK};
 use super::traits_impl::{DeepSeekStore, live_engine_model_mut};
 use super::types::{
-    AHEAD, ATT_CHUNKS, Att, AttTarget, BATCH_ROWS, BLOCK, BULK_ROWS, Batch, CAND_LAYER, CAND_TOP,
-    CopyParams, DECODER_FIRST_LAYER, DIM, DRAFT_EXPERTS, DRAFT_TOPK, DRAFTS, DeepSeekForwardInfo,
-    EMPTY_BUF, ENCODER_LAST_LAYER, ENGRAM_DIM, ENGRAM_ROWS, ETAB_STRIDE, EXPERTS, EngramScaleTask,
+    AHEAD, ATT_CHUNKS, Att, AttTarget, BATCH_ROWS, BLOCK, Batch, CAND_LAYER, CAND_TOP, CopyParams,
+    DECODER_FIRST_LAYER, DIM, DRAFT_EXPERTS, DRAFT_TOPK, DRAFTS, DeepSeekForwardInfo, EMPTY_BUF,
+    ENCODER_LAST_LAYER, ENGRAM_DIM, ENGRAM_ROWS, ETAB_STRIDE, EXPERTS, EngramScaleTask,
     ExpertGroup, ExpertRef, FEW, Groups, HC, HEAD_DIM, HEADS, HISTORY_LEN, IDX_DIM, IDX_HEADS,
     IDX_TOPK, IMAGE_TOKEN, INDIRECT_WORDS_PER_LAYER, INFLIGHT, INTER, IndexParams, KEEP,
     KERNEL_ROWS, KvWinTarget, LAYERS, LINEAR_MOD, Layer, LayerExpertAddr, Lin, MB, MIX,
     MV_HC_POST_MAX_M, MV_ROWS_PER_TG, MV_WIDE_FP8_ROWS_PER_TG, Mm, MoeTile, Mv, Mvm, NEAR_MISSES,
     OGROUPS, ORANK, PREDICT, PRUNE_ROWS, PrefixCapture, Prod, QB_ROWS, QRANK, ROUTER_NORM_EPS,
-    ROUTER_SOFTPLUS_CUTOFF, ROUTER_WEIGHT_SCALE, ROW_ETAB_BYTES, RT_ROW_INTS, RT_WEIGHT_OFFSET,
-    ResolveParams, RouteParams, Routing, Rows, STREAM_BYTES, SUB_KEEP, Snapshot, State, TARGET,
-    TOPK, VOCAB, WINDOW, Win, empty_cmd,
+    ROUTER_WEIGHT_SCALE, ROW_ETAB_BYTES, RT_ROW_INTS, RT_WEIGHT_OFFSET, ResolveParams, RouteParams,
+    Routing, Rows, STREAM_BYTES, SUB_KEEP, Snapshot, State, TARGET, TOPK, VOCAB, WINDOW, Win,
+    empty_cmd,
 };
 use super::vision::image_row;
 
@@ -112,8 +118,6 @@ const MOE_TILE_MXFP4: c_int = 32;
 const MOE_TILE_GGUF: c_int = 64;
 /// Number of frequency-pair bytes per draft row step in `cs_base` (`32 * 8`).
 const DRAFT_CS_ROW_BYTES: usize = 32 * 8;
-/// Default small-batch prompt lookahead expert count per row.
-const PROMPT_SMALL_AHEAD: c_int = 8;
 /// Bit shift packing expert ID into `build_expert_groups` sort keys.
 const PAIR_KEY_EXPERT_SHIFT: u32 = 12;
 /// Bit shift packing row index into `build_expert_groups` sort keys.
@@ -1075,21 +1079,6 @@ unsafe fn predict_residual(c: *mut GpuCommandBuffer, m: c_int, l: c_int) {
         let count = if m == 1 { 2 } else { 1 };
         route_top(c, m, &r[..count], 0);
     }
-}
-
-/// Evaluates the router's square-root softplus activation matching Metal's `route` kernel.
-#[inline(always)]
-fn router_score(x: f32) -> f32 {
-    let u = x.exp();
-    let v = 1.0 + u;
-    let base = if x > ROUTER_SOFTPLUS_CUTOFF {
-        x
-    } else if v == 1.0 {
-        u
-    } else {
-        v.ln() * u / (v - 1.0)
-    };
-    base.sqrt()
 }
 
 /// Selects each row's top `KEEP` experts on the CPU from residual router logits `GPR` into `PC`.
@@ -2352,7 +2341,13 @@ unsafe fn route_top(c: *mut GpuCommandBuffer, m: c_int, r: &[Routing], row: c_in
 }
 
 /// Computes FFN hyper-connection mix, layer `l` routing, and next-layer lookahead predictions.
-unsafe fn ffn_front(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) {
+unsafe fn ffn_front(
+    c: *mut GpuCommandBuffer,
+    b: &Batch,
+    l: c_int,
+    prompt: Option<&PromptAhead>,
+    skip: c_int,
+) {
     // SAFETY: Single engine thread encodes onto active command buffer `c`.
     unsafe {
         let y = layer_ptr(l);
@@ -2362,13 +2357,13 @@ unsafe fn ffn_front(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) {
             HcMixArgs {
                 m,
                 h: &raw const H1,
-                h_off: 0,
+                h_off: skip as usize * (HC * DIM * STREAM_BYTES) as usize,
                 y,
                 ffn: true,
                 mix: &raw const MF,
                 mix_off: mf_off(b),
                 pre: &raw const MA,
-                pre_off: 0,
+                pre_off: skip as usize * MIX as usize * F32_BYTES,
                 xp: ptr::null(),
             },
         );
@@ -2391,6 +2386,50 @@ unsafe fn ffn_front(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) {
         let mut p = [base_prod; MAX_PRODUCTS];
         let mut r = [base_route; MAX_PRODUCTS];
         let mut n = 1usize;
+        // Full-width predictions share the concurrent product and top-k dispatches.
+        let joint = match prompt {
+            Some(PromptAhead::Predict(k, regions)) if regions.contains(&(0..m)) => Some(*k),
+            _ => None,
+        };
+        if let Some(ahead) = prompt
+            && joint.is_none()
+        {
+            products(c, &p[..1], m, &raw const X, 0, DIM as u32, 0);
+            route_top(c, m, &r[..1], b.row);
+            if let PromptAhead::Predict(k, regions) = ahead {
+                let target = layer_ptr(l + 1);
+                for rows in regions.iter().filter(|r| !r.is_empty()) {
+                    let count = rows.end - rows.start;
+                    let offset = rows.start as usize * EXPERTS as usize * F32_BYTES;
+                    linear(
+                        c,
+                        LinearArgs {
+                            w: &raw const (*target).gate,
+                            m: count,
+                            input: &raw const X,
+                            in_off: rows.start as usize * DIM as usize * F32_BYTES,
+                            lda: DIM as u32,
+                            out: &raw const GP,
+                            out_off: offset,
+                            ldy: EXPERTS as u32,
+                            round: 0,
+                        },
+                    );
+                    let prediction = Routing {
+                        lg: &raw const GP,
+                        lg_off: offset,
+                        y: target,
+                        out: &raw const PR,
+                        off: rows.start as usize * PREDICT as usize * F32_BYTES,
+                        k: *k as u32,
+                        stride: PREDICT as u32,
+                        weighted: 0,
+                    };
+                    route_top(c, count, &[prediction], b.row + rows.start);
+                }
+            }
+            return;
+        }
         let full = full_ahead(m);
         let max_ahead = if full { 2 } else { 1 };
         for a in 0..max_ahead {
@@ -2404,7 +2443,9 @@ unsafe fn ffn_front(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) {
             if prompt_pass == 0 && opt.routes_fd < 0 && fast != 0 {
                 continue;
             }
-            let k = if !full || opt.routes_fd >= 0 {
+            let k = if let Some(width) = joint {
+                width as u32
+            } else if !full || opt.routes_fd >= 0 {
                 PREDICT as u32
             } else if a != 0 {
                 AHEAD as u32
@@ -3046,20 +3087,73 @@ unsafe fn hold_experts(l: c_int, experts: *const c_int, n: c_int) -> c_int {
     }
 }
 
+/// Reads a completed GPU forecast and submits its candidates to the pass planner.
+///
+/// # Safety
+/// The active pass owns the completed projection and the target layer's expert store.
+unsafe fn plan_reads(
+    planner: &mut ReadPlanner,
+    layer: c_int,
+    depth: usize,
+    rows: c_int,
+    out: &mut [c_int],
+) -> usize {
+    // SAFETY: Each signal covers all rows at this distance. The callbacks cannot yield.
+    unsafe {
+        let rows = rows as usize;
+        let (ids, scores, start) = if depth == 0 {
+            (PC.ptr, GPR.ptr, 0)
+        } else {
+            (PR.ptr, GP.ptr, (depth - 1) * rows)
+        };
+        let input = ForecastRows {
+            layer: layer as usize,
+            depth,
+            ids: core::slice::from_raw_parts(
+                ids.cast::<[c_int; PREDICT as usize]>().add(start),
+                rows,
+            ),
+            logits: core::slice::from_raw_parts(
+                scores.cast::<[f32; EXPERTS as usize]>().add(start),
+                rows,
+            ),
+            bias: &*(*layer_ptr(layer))
+                .gate_bias
+                .ptr
+                .cast::<[f32; EXPERTS as usize]>(),
+        };
+        let counts = decode_stats;
+        planner.select(
+            input,
+            &counts,
+            ops::transfer_benefit(experts_store),
+            out,
+            |expert| ops::expert_store_locate(experts_store, layer, expert),
+            |expert, chance| ops::favor_predicted(experts_store, layer, expert, chance),
+        )
+    }
+}
+
 /// Orders unique predicted experts for `m` rows at `base_row` by descending frequency then rank.
-unsafe fn rank_predictions(pr: *const c_int, m: c_int, base_row: c_int, out: *mut c_int) -> c_int {
+unsafe fn rank_predictions(
+    pr: *const c_int,
+    m: c_int,
+    base_row: c_int,
+    width: usize,
+    out: *mut c_int,
+) -> c_int {
     // SAFETY: Caller supplies valid prediction matrix `pr` and `m * AHEAD` space in `out`.
     unsafe {
         if m == 1 {
-            for k in 0..AHEAD as usize {
+            for k in 0..width {
                 *out.add(k) = *pr.add((base_row as usize) * (PREDICT as usize) + k);
             }
-            return AHEAD;
+            return width as c_int;
         }
         let mut freq = [0u8; EXPERTS as usize];
         let mut best = [0u8; EXPERTS as usize];
         let mut n = 0usize;
-        for k in 0..AHEAD as usize {
+        for k in 0..width {
             for r in 0..m as usize {
                 let e = *pr.add(((base_row as usize) + r) * (PREDICT as usize) + k);
                 let eu = e as usize;
@@ -3091,11 +3185,11 @@ unsafe fn rank_predictions(pr: *const c_int, m: c_int, base_row: c_int, out: *mu
 }
 
 /// Submits decode read-aheads for layers `l + 1` and `l + 2` from router lookahead table `pr`.
-unsafe fn read_ahead(l: c_int, m: c_int, pr: *const c_int) {
+unsafe fn read_ahead(l: c_int, m: c_int, pr: *const c_int, mut planner: Option<&mut ReadPlanner>) {
     // SAFETY: Single engine thread updates read-ahead queues from `pr`.
     unsafe {
         let mut keep = [0 as c_int; (FEW * KEEP) as usize];
-        let mut next = [0 as c_int; (FEW * AHEAD) as usize];
+        let mut next = [0 as c_int; (FEW * KEEP) as usize];
         let mut after = [0 as c_int; (FEW * AHEAD) as usize];
         let mut nk = 0usize;
         for r in 0..m as usize {
@@ -3104,15 +3198,28 @@ unsafe fn read_ahead(l: c_int, m: c_int, pr: *const c_int) {
                 nk += 1;
             }
         }
-        let nnext = rank_predictions(pr, m, 0, next.as_mut_ptr());
-        let nafter = rank_predictions(pr, m, m, after.as_mut_ptr());
         let inflight = INFLIGHT * m;
         let fast_ptr = (&raw const step_layer_fast).cast::<u8>();
         if l + 1 < LAYERS && *fast_ptr.add((l + 1) as usize) == 0 {
+            let nnext = if let Some(plan) = planner.as_deref_mut() {
+                plan_reads(plan, l + 1, 1, m, &mut next) as c_int
+            } else {
+                let width = prediction::prediction_width(l as usize + 1, 0);
+                rank_predictions(pr, m, 0, width, next.as_mut_ptr())
+            };
             ops::expert_store_cancel_read_aheads(experts_store, l + 1, keep.as_ptr(), nk as c_int);
             ops::expert_store_read_ahead(experts_store, l + 1, next.as_ptr(), nnext, inflight);
         }
         if l + 2 < LAYERS && *fast_ptr.add((l + 2) as usize) == 0 {
+            let stats = decode_stats;
+            let budget = distant_budget(m as usize, &stats);
+            let nafter = if let Some(plan) = planner {
+                plan_reads(plan, l + 2, 2, m, &mut after) as c_int
+            } else {
+                let width = prediction::prediction_width(l as usize + 2, 1);
+                rank_predictions(pr, m, m, width, after.as_mut_ptr())
+            }
+            .min(budget as c_int);
             ops::expert_store_read_ahead(experts_store, l + 2, after.as_ptr(), nafter, inflight);
         }
     }
@@ -3152,7 +3259,8 @@ unsafe fn read_ahead_rows(m: c_int, l: c_int, pr: *const c_int, ahead: c_int, in
         // SAFETY: `pr` holds `m * PREDICT` valid expert IDs.
         unsafe {
             for r in 0..m as usize {
-                for k in 0..ahead as usize {
+                // A prompt row can select at most TOPK experts.
+                for k in 0..ahead.min(TOPK) as usize {
                     let e = *pr.add(r * (PREDICT as usize) + k) as usize;
                     want[e] = true;
                 }
@@ -3226,18 +3334,24 @@ pub(super) fn top_near_misses(
     nt
 }
 
-/// Credits the `NEAR_MISSES` highest unselected router logits per row in layer `l`.
+/// Gives cache credit in the same score order as the decode router.
 unsafe fn near_misses(l: c_int, m: c_int, used: &[u8; EXPERTS as usize]) {
-    // SAFETY: `GL` holds `m * EXPERTS` FP32 router logits from layer `l`.
+    // SAFETY: Decode selects text tokens. The gate bias covers every expert in this layer.
     unsafe {
         let experts = EXPERTS as usize;
+        let bias =
+            core::slice::from_raw_parts((*layer_ptr(l)).gate_bias.ptr.cast::<f32>(), experts);
         let gate_logits = core::slice::from_raw_parts(GL.ptr.cast::<f32>(), (m as usize) * experts);
         let mut list = [0 as c_int; EXPERTS as usize];
         let mut n = 0usize;
         let mut listed = [false; EXPERTS as usize];
         for row_logits in gate_logits.as_chunks::<{ EXPERTS as usize }>().0 {
+            let mut scores = [0.0; EXPERTS as usize];
+            for ((score, &value), &correction) in scores.iter_mut().zip(row_logits).zip(bias) {
+                *score = router_score(value) + correction;
+            }
             let mut top = [0usize; NEAR_MISSES as usize];
-            let nt = top_near_misses(row_logits, used, &mut top);
+            let nt = top_near_misses(&scores, used, &mut top);
             for &e in &top[..nt] {
                 if !listed[e] {
                     listed[e] = true;
@@ -3246,7 +3360,13 @@ unsafe fn near_misses(l: c_int, m: c_int, used: &[u8; EXPERTS as usize]) {
                 }
             }
         }
-        ops::expert_store_credit_near_misses(experts_store, l, list.as_ptr(), n as c_int);
+        let counts = decode_stats;
+        ops::finish_decode_layer(experts_store, l, &list[..n], used, &counts);
+        if other_passes == 0 {
+            prediction::with_reuse_credit(|credit| {
+                ops::credit_neighbors(experts_store, credit, Some(l))
+            });
+        }
     }
 }
 
@@ -3260,6 +3380,7 @@ pub(super) unsafe fn routed_rows(
     b: &Batch,
     l: c_int,
     args: RoutedRowsArgs,
+    mut planner: Option<&mut ReadPlanner>,
 ) {
     // SAFETY: Single engine thread manages routing buffers, expert holds, and command buffer `c`.
     unsafe {
@@ -3295,6 +3416,7 @@ pub(super) unsafe fn routed_rows(
             }
         }
         let record = prompt_pass == 0 && l < LAYERS;
+        let mut extra = [0u32; FEW as usize];
         let rt_rows = core::slice::from_raw_parts(rt, (m as usize) * RT_ROW_INTS);
         for (r, rt_row) in rt_rows.as_chunks::<RT_ROW_INTS>().0.iter().enumerate() {
             let out_row = b.row + r as c_int;
@@ -3304,7 +3426,9 @@ pub(super) unsafe fn routed_rows(
                 .zip(row_chosen.iter())
                 .enumerate()
             {
-                used[e as usize] = 1;
+                let first = used[e as usize] == 0;
+                // Earlier router picks have more votes. Count a shared expert once.
+                used[e as usize] = used[e as usize].max((TOPK as usize - k) as u8);
                 let where_idx = if args.approx && e != orig_e {
                     4usize
                 } else {
@@ -3315,6 +3439,9 @@ pub(super) unsafe fn routed_rows(
                         ExpertPlace::BeingReadAhead => 3,
                     }
                 };
+                if first && matches!(where_idx, 0 | 2 | 3) {
+                    extra[r] += 1;
+                }
                 match where_idx {
                     0 => (*stats).row_ssd += 1,
                     1 => (*stats).row_own += 1,
@@ -3353,6 +3480,9 @@ pub(super) unsafe fn routed_rows(
                 need[nn] = e as c_int;
                 nn += 1;
             }
+        }
+        if record && verifying != 0 && opt.draft != 0 {
+            prediction::observe_verification(&extra[..m as usize]);
         }
         (*stats).row_unique += nn as u64;
         let t0 = monotonic_seconds();
@@ -3403,7 +3533,7 @@ pub(super) unsafe fn routed_rows(
                 early_done = true;
             }
         }
-        ops::expert_store_cancel_read_aheads(experts_store, l, need.as_ptr(), nn as c_int);
+        ops::retire_unselected(experts_store, l, &need[..nn]);
         ops::expert_store_unprotect_read_aheads(experts_store, l);
         if prompt_pass == 0 && l < LAYERS {
             near_misses(l, m, &used);
@@ -3412,7 +3542,11 @@ pub(super) unsafe fn routed_rows(
             keep_clock(f64::from(reading) * read_wait_per_read);
         }
         if full_ahead(m) {
-            read_ahead(l, m, PR.ptr.cast::<c_int>());
+            // Train only after demand reads for this layer are in flight.
+            if let Some(plan) = planner.as_deref_mut() {
+                plan.finish(l as usize, rt_rows);
+            }
+            read_ahead(l, m, PR.ptr.cast::<c_int>(), planner);
         } else {
             read_ahead_rows(m, l, PR.ptr.cast::<c_int>(), args.ahead, args.inflight);
         }
@@ -3513,27 +3647,23 @@ unsafe fn routed_batch(
     c: *mut GpuCommandBuffer,
     b: &Batch,
     l: c_int,
-    ahead: c_int,
+    ahead: &PromptAhead,
+    skip: c_int,
     inflight: c_int,
     approx: bool,
 ) {
     // SAFETY: Single engine thread encodes onto active command buffer `c`.
     unsafe {
-        if small_rows(b.m) {
-            routed_rows(
-                c,
-                b,
-                l,
-                RoutedRowsArgs {
-                    ahead,
-                    inflight,
-                    approx,
-                    may_split: false,
-                },
-            );
-            return;
-        }
+        debug_assert!(!small_rows(b.m));
         let m = b.m;
+        // Another pass can release a larger allocation during a read wait.
+        // Select by this batch's requirement so its own capacity always suffices.
+        let (_, output_bytes, _) = super::state::shared_projection_bytes(m as usize);
+        let gathered = if super::state::gathered_bytes(m as usize) <= output_bytes {
+            &raw const O
+        } else {
+            &raw const XB
+        };
         let mut count = [0 as c_int; EXPERTS as usize];
         let mut start = [0 as c_int; EXPERTS as usize];
         let mut need = [0 as c_int; EXPERTS as usize];
@@ -3563,29 +3693,27 @@ unsafe fn routed_batch(
         }
         let t0 = monotonic_seconds();
         let _ = hold_experts(l, need.as_ptr(), nn as c_int);
+        credit_prompt_routes(experts_store, l, &count, m);
+        // A later batch can still select an unused prediction for this layer.
+        if b.row + m == prefill_n {
+            ops::retire_unselected(experts_store, l, &need[..nn]);
+        }
         ops::expert_store_unprotect_read_aheads(experts_store, l);
-        if full_ahead(m) {
-            read_ahead(l, m, PR.ptr.cast::<c_int>());
-        } else {
-            let mut skip = 0 as c_int;
-            if ced_active != 0
-                && ced_compact != 0
-                && l + 1 > ENCODER_LAST_LAYER
-                && ced_first > b.pos as u32
-            {
-                let diff = ced_first - b.pos as u32;
-                skip = if diff < m as u32 { diff as c_int } else { m };
-            }
-            if skip < m {
-                read_ahead_rows(
-                    m - skip,
-                    l,
-                    PR.ptr
-                        .cast::<c_int>()
-                        .add((skip as usize) * (PREDICT as usize)),
-                    ahead,
-                    inflight,
-                );
+        match ahead {
+            PromptAhead::None => {}
+            PromptAhead::All => read_ahead_rows(m, l, PR.ptr.cast(), EXPERTS, inflight),
+            PromptAhead::Predict(k, regions) => {
+                for rows in regions.iter().filter(|r| !r.is_empty()) {
+                    read_ahead_rows(
+                        rows.end - rows.start,
+                        l,
+                        PR.ptr
+                            .cast::<c_int>()
+                            .add(rows.start as usize * PREDICT as usize),
+                        *k,
+                        inflight,
+                    );
+                }
             }
         }
         let total_pairs = (m as usize) * (TOPK as usize);
@@ -3682,12 +3810,12 @@ unsafe fn routed_batch(
             ops::gpu_select_kernel(c, if gg { K_gg_gather } else { K_gather_mxfp4 });
             ops::gpu_bind_buffer(c, 0, &raw const XQ, 0);
             ops::gpu_bind_buffer(c, 1, &raw const PTOK, 0);
-            ops::gpu_bind_buffer(c, 2, &raw const XH, 0);
+            ops::gpu_bind_buffer(c, 2, gathered, 0);
             ops::gpu_run_kernel(c, [(DIM as u32) / 4 / VEC_ELEMS_PER_TG, np, 1], [256, 1, 1]);
 
             ops::gpu_select_kernel(c, if gg { (*g).up_m } else { K_moe_up_m_q });
             ops::gpu_bind_buffer(c, 0, &raw const TILES, 0);
-            ops::gpu_bind_buffer(c, 1, &raw const XH, 0);
+            ops::gpu_bind_buffer(c, 1, gathered, 0);
             ops::gpu_bind_buffer(c, 2, &raw const PW, 0);
             ops::gpu_bind_buffer(c, 3, &raw const MHH, 0);
             ops::gpu_copy_bytes(c, 4, (&raw const np).cast::<c_void>(), size_of::<u32>());
@@ -3744,13 +3872,13 @@ unsafe fn routed_batch(
             ops::gpu_select_kernel(c, if gg { K_gg_gather } else { K_gather_mxfp4 });
             ops::gpu_bind_buffer(c, 0, &raw const XQ, 0);
             ops::gpu_bind_buffer(c, 1, &raw const PTOK, 0);
-            ops::gpu_bind_buffer(c, 2, &raw const XH, 0);
+            ops::gpu_bind_buffer(c, 2, gathered, 0);
             ops::gpu_run_kernel(c, [(DIM as u32) / 4 / VEC_ELEMS_PER_TG, np, 1], [256, 1, 1]);
         }
         if nt2 > 0 {
             ops::gpu_select_kernel(c, if gg { (*g).up_m } else { K_moe_up_m_q });
             ops::gpu_bind_buffer(c, 0, &raw const TILES, tiles_off);
-            ops::gpu_bind_buffer(c, 1, &raw const XH, 0);
+            ops::gpu_bind_buffer(c, 1, gathered, 0);
             ops::gpu_bind_buffer(c, 2, &raw const PW, 0);
             ops::gpu_bind_buffer(c, 3, &raw const MHH, 0);
             ops::gpu_copy_bytes(c, 4, (&raw const np).cast::<c_void>(), size_of::<u32>());
@@ -3768,7 +3896,12 @@ unsafe fn routed_batch(
         ops::gpu_bind_buffer(c, 1, &raw const TP, 0);
         ops::gpu_bind_buffer(c, 2, &raw const SHO, 0);
         ops::gpu_bind_buffer(c, 3, &raw const MF, mf_off(b));
-        ops::gpu_bind_buffer(c, 4, &raw const H1, 0);
+        ops::gpu_bind_buffer(
+            c,
+            4,
+            &raw const H1,
+            skip as usize * (HC * DIM * STREAM_BYTES) as usize,
+        );
         ops::gpu_bind_buffer(c, 5, &raw const HS, hs_off(b));
         ops::gpu_run_kernel(
             c,
@@ -4100,7 +4233,7 @@ unsafe fn front_encode(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) -> u64 {
         }
         capture(c, b, l, 1, 1);
         attention(c, b, l);
-        ffn_front(c, b, l);
+        ffn_front(c, b, l, None, 0);
         let v = ops::gpu_signal(c, event);
         shared_expert(c, b.m, layer_ptr(l));
         v
@@ -4140,7 +4273,7 @@ unsafe fn encode_fast_layer(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) {
         }
         capture(c, b, l, 1, 1);
         attention(c, b, l);
-        ffn_front(c, b, l);
+        ffn_front(c, b, l, None, 0);
         shared_expert(c, b.m, layer_ptr(l));
         let eo = (l as usize) * ETAB_STRIDE;
         let addr_off = (l as usize) * (EXPERTS as usize) * size_of::<LayerExpertAddr>();
@@ -4426,6 +4559,9 @@ pub(super) unsafe fn step_rows(
             }
         }
 
+        let mut pending = [[None; DISTANCES]; DISTANCES];
+        let mut planner = (full_ahead(m) && opt.routes_fd < 0 && ds_opt().substitute <= 0.0)
+            .then(ReadPlanner::new);
         let mut sig = layer_front(c, &b, 0);
         let mut next = 0u64;
         if !aged {
@@ -4441,6 +4577,29 @@ pub(super) unsafe fn step_rows(
                 }
             }
         }
+        if m == 1
+            && nrows == 0
+            && other_passes == 0
+            && opt.routes_fd < 0
+            && ds_opt().substitute <= 0.0
+        {
+            // These single-row routes stay unchanged until the next router result.
+            let steps = &raw const route_step[0];
+            let ids = &raw const route_id[0];
+            prediction::remember_routes(
+                active as usize,
+                pos,
+                route_steps,
+                &*steps,
+                &*ids,
+                ops::expert_store_slot_count(experts_store) as usize,
+            );
+            prediction::with_reuse_credit(|credit| {
+                ops::credit_neighbors(experts_store, credit, None)
+            });
+        } else {
+            prediction::break_sequence();
+        }
         for l in 0..LAYERS {
             let mut front = if ahead && l + 1 < LAYERS {
                 front_ahead(&b, l + 1, &raw mut next)
@@ -4450,9 +4609,8 @@ pub(super) unsafe fn step_rows(
             let mut t0 = monotonic_seconds();
             if need_residual_pred(m, l) {
                 let mut keep = [0 as c_int; (FEW * KEEP) as usize];
-                let mut first = [0 as c_int; (FEW * AHEAD) as usize];
+                let mut first = [0 as c_int; (FEW * KEEP) as usize];
                 let mut nk = 0usize;
-                let mut nf = 0usize;
                 let pc = PC.ptr.cast::<c_int>();
                 model_wait_signal(sig - 1);
                 if opt.routes_fd < 0 {
@@ -4463,16 +4621,37 @@ pub(super) unsafe fn step_rows(
                         keep[nk] = *pc.add(r * (PREDICT as usize) + k);
                         nk += 1;
                     }
-                    for k in 0..AHEAD as usize {
-                        first[nf] = *pc.add(r * (PREDICT as usize) + k);
-                        nf += 1;
-                    }
                 }
+                // Give the highest-ranked expert of each row the first spare SSD lane.
+                let nf = if let Some(plan) = planner.as_mut() {
+                    plan_reads(plan, l, 0, m, &mut first)
+                } else {
+                    rank_predictions(pc, m, 0, AHEAD as usize, first.as_mut_ptr()) as usize
+                };
                 read_residual_ahead(l, &keep[..nk], &first[..nf], INFLIGHT * m);
             }
             model_wait_signal(sig);
             held_release();
             *ph.add(1) += monotonic_seconds() - t0;
+
+            if planner.is_none() && full_ahead(m) && opt.routes_fd < 0 {
+                let rows = m as usize;
+                track_predictions(
+                    &mut pending,
+                    l as usize,
+                    rows,
+                    core::slice::from_raw_parts(RT.ptr.cast::<c_int>(), rows * RT_ROW_INTS),
+                    core::slice::from_raw_parts(
+                        PR.ptr.cast::<c_int>(),
+                        DISTANCES * rows * PREDICT as usize,
+                    ),
+                    core::slice::from_raw_parts(fast_ptr, LAYERS as usize),
+                    |target, expert| {
+                        ops::expert_store_locate(experts_store, target, expert)
+                            != ExpertPlace::OnSsd
+                    },
+                );
+            }
 
             t0 = monotonic_seconds();
             if opt.routes_fd >= 0 {
@@ -4511,6 +4690,7 @@ pub(super) unsafe fn step_rows(
                     approx: ds_opt().substitute > 0.0,
                     may_split: ahead,
                 },
+                planner.as_mut(),
             );
             if l == LAYERS - 1 {
                 hc_pre_norm(
@@ -4668,9 +4848,10 @@ unsafe fn prefix_prepare(at: c_int, pos: c_int, dst: *mut u8) {
             }
         }
         if opt.draft != 0 {
-            for d in 0..DRAFTS as usize {
+            let mut rings = [ptr::null_mut(); DRAFTS as usize];
+            for (d, ring) in rings.iter_mut().enumerate() {
                 let dp = draft_ptr(d as c_int);
-                prefix_capture.dring[d] = p;
+                *ring = p;
                 p = p.add((*dp).ring.size);
                 if prefix_capture.encoder_only == 0 {
                     let pdr = (&raw mut prefix_drings).cast::<Buf>().add(d);
@@ -4680,6 +4861,7 @@ unsafe fn prefix_prepare(at: c_int, pos: c_int, dst: *mut u8) {
                     ptr::copy_nonoverlapping((*dp).ring.ptr, (*pdr).ptr, (*dp).ring.size);
                 }
             }
+            prefix_capture.dring = rings;
         }
         prefix_capture.history = p;
         if opt.draft != 0 && prefix_capture.encoder_only == 0 && prefix_taps.obj.is_null() {
@@ -5053,7 +5235,11 @@ unsafe fn prefill(
                 pass_wait_group(rr.read[usize::from(l == ENGRAM_SECOND_LAYER)]);
             }
             let mut begin = 0 as c_int;
-            let mut next_rows = n;
+            let mut next = PrefillPrune {
+                kept: n,
+                suffix_rows: n,
+                ..PrefillPrune::default()
+            };
             if ced_compact != 0 {
                 let first = decoder_begin(n, pos0);
                 if first != 0 && !all_logits.is_null() {
@@ -5063,15 +5249,20 @@ unsafe fn prefill(
                     begin = first;
                 }
                 if l + 1 > ENCODER_LAST_LAYER {
-                    next_rows = n - first;
+                    next.tail_begin = first;
+                    next.kept = n - first;
+                    next.suffix_rows = next.kept;
                 }
-            } else if prefill_prune_active != 0 && l + 1 > ENCODER_LAST_LAYER {
-                next_rows = if l + 1 < LAYERS {
-                    decoder_plan(pos0, n, l + 1).kept
-                } else {
-                    0
-                };
+            } else if prefill_prune_active != 0 && l + 1 > ENCODER_LAST_LAYER && l + 1 < LAYERS {
+                next = decoder_plan(pos0, n, l + 1);
             }
+            let next_first = if l + 1 == LAYERS {
+                n
+            } else if replaying != 0 {
+                *rf.add((l + 1) as usize) - pos0
+            } else {
+                0
+            };
             if replaying != 0 {
                 let rel = *rf.add(l as usize) - pos0;
                 if rel > begin {
@@ -5117,14 +5308,38 @@ unsafe fn prefill(
                 capture(c, &b, l, n, retained.min(WINDOW));
                 prefix_inputs(c, &b, l);
                 attention(c, &b, l);
-                ffn_front(c, &b, l);
-                let overlap_shared = wait.is_null() && other_passes == 0;
+                let approx = ds_opt().substitute > 0.0;
+                let batch = row_s..row_s + batch_rows;
+                let live = if prefill_prune_active != 0 {
+                    next.output_rows(batch, next_first, (l == LAYERS - 1).then_some(n - 1))
+                } else {
+                    batch
+                };
+                let skip = live.start - row_s;
+                let ffn = Batch {
+                    m: live.end - live.start,
+                    row: live.start,
+                    pos: pos0 + live.start,
+                };
+                // The last layer routes only the row that produces the next token.
+                let predict_from = if prefill_prune_active != 0 && l + 2 == LAYERS {
+                    next_first.max(n - 1)
+                } else {
+                    next_first
+                };
+                let ahead = PromptAhead::new(next, live, predict_from, approx);
+                if ffn.m > 0 {
+                    ffn_front(c, &ffn, l, Some(&ahead), skip);
+                }
+                let overlap_shared = ffn.m > 0 && wait.is_null() && other_passes == 0;
                 let sig = if overlap_shared {
                     ops::gpu_signal(c, event)
                 } else {
                     0
                 };
-                shared_expert(c, b.m, layer_ptr(l));
+                if ffn.m > 0 {
+                    shared_expert(c, ffn.m, layer_ptr(l));
+                }
                 model_commit(c);
                 if first_batch {
                     expert_store_resize_in_prompt(experts_store, l);
@@ -5137,21 +5352,13 @@ unsafe fn prefill(
                 }
                 held_release();
                 prefix_after(&b, l);
-                let mut ahead = if ds_opt().substitute > 0.0 {
-                    SUB_KEEP
-                } else if next_rows > BULK_ROWS {
-                    EXPERTS
-                } else {
-                    PROMPT_SMALL_AHEAD
-                };
-                if prefill_prune_active != 0 && next_rows == 0 {
-                    ahead = 0;
-                }
                 if !wait.is_null() {
                     pass_wait(wait);
                 }
-                routed_batch(c, &b, l, ahead, 2 * EXPERTS, ds_opt().substitute > 0.0);
-                model_commit(c);
+                if ffn.m > 0 {
+                    routed_batch(c, &ffn, l, &ahead, skip, 2 * EXPERTS, approx);
+                    model_commit(c);
+                }
                 row_s += batch_rows;
             }
             if stopped {
@@ -5390,6 +5597,7 @@ pub unsafe extern "C" fn deepseek_prefill(
     let mut cmd = empty_cmd();
     // SAFETY: Single engine thread validates bounds and manages replay/capture state.
     unsafe {
+        prediction::break_sequence();
         if from < 0 || from >= n || n > opt.ctx {
             die_msg(&format!("invalid prefill of positions {from} to {n}"));
         }
@@ -5514,8 +5722,12 @@ pub unsafe extern "C" fn deepseek_decode_rows(
     }
 }
 
-/// Encodes one DSpark speculative draft stage `d` over all `BLOCK` rows at `pos`.
-unsafe fn draft_stage(c: *mut GpuCommandBuffer, d: c_int, pos: c_int) {
+/// Encodes full block keys and values, then computes only the requested output rows.
+///
+/// # Safety
+/// The engine owns the draft buffers and the open command buffer. The stage index
+/// must be valid and the requested prefix must contain one to `BLOCK` rows.
+unsafe fn draft_stage(c: *mut GpuCommandBuffer, d: c_int, pos: c_int, outputs: c_int) {
     // SAFETY: Single engine thread encodes onto active command buffer `c`.
     unsafe {
         let m = BLOCK;
@@ -5551,6 +5763,9 @@ unsafe fn draft_stage(c: *mut GpuCommandBuffer, d: c_int, pos: c_int) {
         ];
         products(c, &qkv_prods, m, &raw const XQ, 0, DIM as u32, 1);
 
+        // The final queries still attend to the entire block via the KV window.
+        // No later stage consumes query or expert outputs beyond this prefix.
+        let m = outputs;
         let n = QRANK as u32;
         ops::gpu_select_kernel(c, K_rmsnorm);
         ops::gpu_bind_buffer(c, 0, &raw const QA, 0);
@@ -5871,7 +6086,12 @@ pub unsafe extern "C" fn deepseek_propose_drafts(
             [256, 1, 1],
         );
         for d in 0..DRAFTS {
-            draft_stage(&raw mut cmd, d, pos);
+            let outputs = if d + 1 == DRAFTS && ds_opt().substitute <= 0.0 {
+                n
+            } else {
+                BLOCK
+            };
+            draft_stage(&raw mut cmd, d, pos, outputs);
         }
         hc_pre_norm(
             &raw mut cmd,
@@ -5918,11 +6138,53 @@ pub unsafe extern "C" fn deepseek_propose_drafts(
             );
             ops::gpu_run_kernel(&raw mut cmd, [1, 1, 1], [1024, 1, 1]);
         }
+        // Keep scores with this pass's token IDs across cooperative GPU waits.
+        if !super::state::confidence_head.obj.is_null() {
+            ops::gpu_select_kernel(&raw mut cmd, super::state::K_dspark_confidence);
+            ops::gpu_bind_buffer(&raw mut cmd, 0, &raw const DHS, 0);
+            ops::gpu_bind_buffer(&raw mut cmd, 1, &raw const DMF, 0);
+            ops::gpu_bind_buffer(&raw mut cmd, 2, &raw const markov_embed, 0);
+            ops::gpu_bind_buffer(&raw mut cmd, 3, &raw const DTOK, 0);
+            ops::gpu_bind_buffer(&raw mut cmd, 4, &raw const super::state::confidence_head, 0);
+            ops::gpu_bind_buffer(
+                &raw mut cmd,
+                5,
+                &raw const DTOK,
+                super::types::DRAFT_IDS * size_of::<c_int>(),
+            );
+            ops::gpu_run_kernel(
+                &raw mut cmd,
+                [n as u32, 1, 1],
+                [super::types::MARKOV_RANK as u32, 1, 1],
+            );
+        }
         model_commit(&raw mut cmd);
         model_sync();
         held_release();
         ptr::copy_nonoverlapping(DTOK.ptr.cast::<c_int>().add(1), drafts, n as usize);
         *(&raw mut phase_s).cast::<f64>().add(6) += monotonic_seconds() - t0;
+    }
+}
+
+/// Returns the most productive prefix of this pass's proposed tokens.
+///
+/// # Safety
+/// The same active pass just proposed `n` drafts and synchronized its output.
+pub(crate) unsafe fn draft_prefix(
+    n: c_int,
+    choice: &crate::engine::draft_choice::DraftChoice,
+) -> c_int {
+    // SAFETY: Confidence logits follow the token IDs in this pass's DTOK allocation.
+    unsafe {
+        if super::state::confidence_head.obj.is_null() {
+            return n;
+        }
+        let start = super::types::DRAFT_IDS;
+        let buffer = DTOK;
+        let scores = &buffer.as_slice::<f32>()[start..start + n as usize];
+        let stats = decode_stats;
+        let extra = prediction::verification_seconds(&stats);
+        choice.prefix_for_transfers(scores, &extra[..n as usize])
     }
 }
 

@@ -1902,10 +1902,8 @@ struct Generation {
     lookup_accepted: usize,
     /// Chooses how many drafts each pass runs, when the model drafts.
     draft_choice: Option<DraftChoice>,
-    /// The start time and the draft count of the running pass. It is set only
-    /// while no other call of the model runs beside the pass. The draft choice
-    /// learns from such passes only.
-    timed_pass: Option<(Instant, usize)>,
+    /// Start time for a pass running alone. Its completed width determines the timing sample.
+    timed_pass: Option<Instant>,
     /// The most tokens that the reply may generate.
     max_new_tokens: usize,
     /// When the request started decoding.
@@ -5824,7 +5822,9 @@ impl WorkerModel {
                 } else {
                     let max_drafts = self.model.drafts_per_pass().min(room.max(0) as usize);
                     match generation.draft_choice.as_mut() {
-                        Some(draft_choice) if max_drafts > 0 => draft_choice.next_count(max_drafts),
+                        Some(draft_choice) if max_drafts > 0 => {
+                            self.model.next_draft_count(draft_choice, max_drafts)
+                        }
                         _ => max_drafts,
                     }
                 };
@@ -5838,20 +5838,32 @@ impl WorkerModel {
             let generation = &mut self.generations[index];
             generation.in_call = true;
             if alone && proposed_count == 0 && generation.draft_choice.is_some() {
-                generation.timed_pass = Some((Instant::now(), draft_count));
+                generation.timed_pass = Some(Instant::now());
             }
             let request_id = generation.job.id;
             let call = if draft_count > 0 {
                 if proposed_count == 0 {
                     rows.resize(draft_count + 1, 0);
                 }
-                stream.verify(
-                    engine_state,
-                    &mut rows,
-                    proposed_count > 0,
-                    generation.pos,
-                    &mut generation.sampler,
-                );
+                if proposed_count == 0
+                    && let Some(choice) = &generation.draft_choice
+                {
+                    stream.verify_with_choice(
+                        engine_state,
+                        &mut rows,
+                        generation.pos,
+                        &mut generation.sampler,
+                        choice,
+                    );
+                } else {
+                    stream.verify(
+                        engine_state,
+                        &mut rows,
+                        proposed_count > 0,
+                        generation.pos,
+                        &mut generation.sampler,
+                    );
+                }
                 Call::Verify {
                     request_id,
                     rows,
@@ -5940,13 +5952,9 @@ impl WorkerModel {
             self.end_failed_pass(&indices, states);
             return;
         };
-        for (i, (started_at, draft_count)) in timed_passes {
+        for (i, started_at) in timed_passes {
             if let Some(draft_choice) = self.generations[i].draft_choice.as_mut() {
-                draft_choice.record_pass(
-                    draft_count,
-                    0,
-                    ended_at.duration_since(started_at).as_secs_f64(),
-                );
+                draft_choice.record_pass(0, 0, ended_at.duration_since(started_at).as_secs_f64());
             }
         }
         let vocab = self.model.vocab_size();
@@ -6047,19 +6055,22 @@ impl WorkerModel {
             return;
         }
         let (next, accepted) = stream.next_token();
+        let offered = stream.verified_drafts();
+        let rows = &rows[..=offered];
         self.idle_decode_streams.push(stream);
         let model = self.model.clone();
         let think_end = self.think_end_token;
-        let offered = rows.len().saturating_sub(1);
         let (state_id, prev_pos, new_pos) = {
             let generation = &mut self.generations[index];
             let prev_pos = generation.pos;
-            generation.draft_passes += 1;
+            generation.draft_passes += usize::from(offered > 0);
             generation.drafts_accepted += accepted;
-            if let (Some((started_at, draft_count)), Some(draft_choice)) =
-                (timed_pass, generation.draft_choice.as_mut())
+            // A discarded proposal took work that a plain decode avoids.
+            if offered > 0
+                && let (Some(started_at), Some(draft_choice)) =
+                    (timed_pass, generation.draft_choice.as_mut())
             {
-                draft_choice.record_pass(draft_count, accepted, started_at.elapsed().as_secs_f64());
+                draft_choice.record_pass(offered, accepted, started_at.elapsed().as_secs_f64());
             }
             if proposed_count > 0
                 && let Some(lookup) = generation.lookup.as_mut()

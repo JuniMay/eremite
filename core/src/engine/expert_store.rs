@@ -1163,11 +1163,19 @@ pub struct ExpertStore {
     weight: f64,
     /// Flattened `[layers][experts]` accumulated selection history.
     escore: *mut f64,
-    /// Flattened `[layers][experts]` selection history contributed by decoding.
+    /// Decode selections and repeated prompt demand used to protect hot slots during prefill.
     dscore: *mut f64,
-    /// Current token's near-miss score weight.
+    /// Credit for a decode selection on the shorter history clock.
+    recent_selection: f64,
+    /// Newly demanded decode slots since the last pass.
+    demand_fills: u64,
+    /// Completed pieces plus half of in-flight pieces at demand, in half-piece units.
+    served_halves: u64,
+    /// All pieces of useful forecasts, counted twice.
+    possible_halves: u64,
+    /// Current weight for short-term history.
     near_weight: f64,
-    /// Flattened `[layers][experts]` accumulated near-miss history.
+    /// Flattened `[layers][experts]` near misses and optional recent selections.
     nscore: *mut f64,
     /// Per-slot cached eviction priority (`+inf` free, `-inf` empty cancelled).
     score: *mut f64,
@@ -1185,6 +1193,8 @@ pub struct ExpertStore {
     qcond: libc::pthread_cond_t,
     /// Count of queued and executing demand pieces.
     demand: AtomicI32,
+    /// Demand pieces in one expert, or zero when demand reads run alone.
+    overlap_pieces: c_int,
     /// Count of all in-flight read-ahead slots (decode plus prompt).
     prefetching: AtomicI32,
     /// Count of in-flight decoding read-ahead slots.
@@ -1463,7 +1473,7 @@ unsafe fn pass_slots(st: *const ExpertStore, rows: c_int) -> c_int {
 
 // ---- Scoring and recency list ----
 
-/// Computes the combined selection and near-miss priority of expert `key`.
+/// Combines the long and short histories of expert `key`.
 #[inline]
 unsafe fn expert_priority(st: *const ExpertStore, key: usize) -> f64 {
     // SAFETY: Caller supplies an in-bounds flattened `key`.
@@ -1479,7 +1489,15 @@ unsafe fn advance_score_clock(st: *mut ExpertStore) {
     unsafe {
         (*st).token = (*st).token.wrapping_add(1);
         let total = ((*st).layers as usize) * ((*st).experts as usize);
-        (*st).weight *= (1.0 / HALF_LIFE).exp2();
+        // Age the streaming history once per cache turnover. A pass that
+        // hits resident experts should not erase evidence at the same rate as a miss burst.
+        let age = if (*st).recent_selection != 0.0 && (*st).nslots > 0 {
+            (*st).demand_fills as f64 / f64::from((*st).nslots)
+        } else {
+            1.0 / HALF_LIFE
+        };
+        (*st).demand_fills = 0;
+        (*st).weight *= age.exp2();
         if (*st).weight > SCORE_RESCALE_LIMIT {
             let w = (*st).weight;
             for k in 0..total {
@@ -1784,6 +1802,26 @@ unsafe fn queue_push(st: *mut ExpertStore, entry: u32, layer: u16) {
     }
 }
 
+/// Lets decode predictions overlap the last expert in a demand burst.
+fn read_ahead_ready(overlap_pieces: c_int, decode: bool, demand: c_int, others: c_int) -> bool {
+    demand == 0 || others > 0 || (decode && demand < overlap_pieces)
+}
+
+/// Enables recent-use credit and overlap with the tail of a decode read.
+///
+/// # Safety
+/// The engine thread must exclusively own this store before its readers start.
+pub(crate) unsafe fn enable_streamed_decode(st: *mut ExpertStore) {
+    // Equalize the steady-state contributions of the two decay windows.
+    let short_decay = 1.0 - (-1.0 / NEAR_HALF_LIFE).exp2();
+    let long_decay = 1.0 - (-1.0 / HALF_LIFE).exp2();
+    // SAFETY: Only the owning engine thread can change the store before startup.
+    unsafe {
+        assert!((*st).slots.is_null());
+        (*st).recent_selection = short_decay / (long_decay * NEAR_CREDIT);
+    }
+}
+
 /// Entry point for each detached background read-ahead thread.
 extern "C" fn reader(arg: *mut c_void) -> *mut c_void {
     let st = arg.cast::<ExpertStore>();
@@ -1792,8 +1830,12 @@ extern "C" fn reader(arg: *mut c_void) -> *mut c_void {
         let (s, piece_idx, owned) = unsafe {
             libc::pthread_mutex_lock(&raw mut (*st).qlock);
             while (*st).qhead == (*st).qtail
-                || ((*st).demand.load(Ordering::SeqCst) != 0
-                    && (*st).other_passes.load(Ordering::Relaxed) <= 0)
+                || !read_ahead_ready(
+                    (*st).overlap_pieces,
+                    c_int::from((*st).qlayer[(*st).qhead as usize % QUEUE]) < (*st).layers,
+                    (*st).demand.load(Ordering::SeqCst),
+                    (*st).other_passes.load(Ordering::Relaxed),
+                )
             {
                 libc::pthread_cond_wait(&raw mut (*st).qcond, &raw mut (*st).qlock);
             }
@@ -1849,7 +1891,8 @@ extern "C" fn read_demand(ctx: *mut c_void) {
         let len = (*s).piece[piece_idx].len;
         AtomicU64::from_ptr(&raw mut (*st).stats.bytes).fetch_add(len, Ordering::Relaxed);
         piece_finished(st, s, true);
-        if (*st).demand.fetch_sub(1, Ordering::SeqCst) == 1 {
+        let before = (*st).demand.fetch_sub(1, Ordering::SeqCst);
+        if before == 1 || before == (*st).overlap_pieces {
             libc::pthread_mutex_lock(&raw mut (*st).qlock);
             libc::pthread_cond_broadcast(&raw mut (*st).qcond);
             libc::pthread_mutex_unlock(&raw mut (*st).qlock);
@@ -1995,6 +2038,7 @@ unsafe fn decode_slot_unprotected(st: *const ExpertStore, j: usize) -> bool {
         let s = (*st).slots.add(j);
         (*s).prefetched == 0
             && !slot_held(st, s)
+            && ((*s).expert >= 0 || !slot_reading(st, j as c_int))
             && !((*s).expert >= 0
                 && c_int::from((*s).layer) == (*st).serving
                 && (*s).used == (*st).token)
@@ -2037,7 +2081,10 @@ unsafe fn victim(st: *const ExpertStore) -> c_int {
                 };
                 if !skip {
                     let sc = scores[idx];
-                    if sc != f64::INFINITY && !meta_held(st, m) {
+                    if sc != f64::INFINITY
+                        && !meta_held(st, m)
+                        && (m.expert >= 0 || !slot_reading(st, j))
+                    {
                         let priority = decoding_priority_meta(st, sc, m);
                         if best < 0 || priority < lowest {
                             best = j;
@@ -2676,6 +2723,9 @@ unsafe fn mark_used(st: *mut ExpertStore, layer: c_int, expert: c_int, i: c_int)
         let key = expert_key(st, layer, expert);
         *(*st).escore.add(key) += (*st).weight;
         *(*st).score.add(i as usize) = if i < (*st).max_slots && layer < (*st).scored_layers {
+            if (*st).pass_layer < 0 && (*st).recent_selection != 0.0 {
+                *(*st).nscore.add(key) += (*st).recent_selection * (*st).near_weight;
+            }
             expert_priority(st, key)
         } else {
             *(*st).escore.add(key)
@@ -2773,24 +2823,55 @@ unsafe fn record_prefetch(st: *mut ExpertStore, layer: c_int, i: c_int) {
     }
 }
 
-/// Cancels the active pass's unstarted read-aheads for `layer` not listed in `keep[..n]`.
+/// Drops the remaining work for unselected experts after actual routing.
+///
+/// # Safety
+/// The pass holds its selected slots. All indices refer to this live scored layer.
+pub(crate) unsafe fn retire_unselected(st: *mut ExpertStore, layer: c_int, selected: &[c_int]) {
+    // SAFETY: Another pass may still need a partial read, so leave those intact when shared.
+    unsafe {
+        let partial = (*st).other_passes.load(Ordering::Relaxed) == 0;
+        discard_pieces(st, layer, selected, partial);
+    }
+}
+
+/// Cancels the active pass's predictions that no reader has started.
+///
+/// # Safety
+/// The caller owns the layer. When `n` is positive, `keep` holds that many expert IDs.
 unsafe fn discard_unstarted(
     st: *mut ExpertStore,
     layer: c_int,
     keep: *const c_int,
     n: c_int,
 ) -> c_int {
-    // SAFETY: Double-checks piece ownership under `qlock` so readers never race cancellation.
+    // SAFETY: The caller may pass a null pointer for an empty list.
+    unsafe {
+        let keep = if n > 0 {
+            core::slice::from_raw_parts(keep, n as usize)
+        } else {
+            &[]
+        };
+        discard_pieces(st, layer, keep, false)
+    }
+}
+
+/// Cancels queued pieces, allowing partial retirement only after selection.
+///
+/// # Safety
+/// The engine thread owns the layer. Partial cancellation requires a single active pass.
+unsafe fn discard_pieces(
+    st: *mut ExpertStore,
+    layer: c_int,
+    keep: &[c_int],
+    partial: bool,
+) -> c_int {
+    // SAFETY: Double-check piece ownership under the queue lock before cancelling reads.
     unsafe {
         if (*st).prefetching.load(Ordering::SeqCst) == 0 {
             return 0;
         }
         let current_pass = pass_current().cast_const();
-        let keep_slice = if n > 0 {
-            core::slice::from_raw_parts(keep, n as usize)
-        } else {
-            &[]
-        };
         let mut retired = [0 as c_int; EXPERT_STORE_EXPERTS_MAX];
         let mut nc: usize = 0;
         {
@@ -2811,14 +2892,18 @@ unsafe fn discard_unstarted(
                     return true;
                 }
                 let e = c_int::from((*s).expert);
-                if keep_slice.contains(&e) || slot_held(st, s) {
+                if keep.contains(&e) || slot_held(st, s) {
                     return true;
                 }
                 let npiece = (*s).npiece as usize;
                 let taken =
                     core::slice::from_raw_parts((&raw const (*s).taken).cast::<AtomicU8>(), npiece);
-                let unstarted = taken.iter().all(|flag| flag.load(Ordering::SeqCst) == 0);
-                if unstarted {
+                let can_drop = if partial {
+                    taken.iter().any(|flag| flag.load(Ordering::SeqCst) == 0)
+                } else {
+                    taken.iter().all(|flag| flag.load(Ordering::SeqCst) == 0)
+                };
+                if can_drop {
                     retired[nc] = i;
                     nc += 1;
                 }
@@ -2836,20 +2921,19 @@ unsafe fn discard_unstarted(
             let i = retired[k];
             let s = (*st).slots.add(i as usize);
             let npiece = (*s).npiece as usize;
-            let mut started = false;
+            let mut remaining = 0;
             for p in 0..npiece {
-                if (*s).taken[p].load(Ordering::SeqCst) != 0 {
-                    started = true;
-                    break;
-                }
+                remaining += usize::from((*s).taken[p].load(Ordering::SeqCst) == 0);
             }
-            if started {
+            if remaining == 0 || (!partial && remaining != npiece) {
                 continue;
             }
+            // Reader claims are serialized by the queue lock. Preserve the
+            // ownership of started pieces. Only their readers can finish them.
             for p in 0..npiece {
                 (*s).taken[p].store(1, Ordering::SeqCst);
             }
-            discard[(*s).expert as usize] = 1;
+            discard[(*s).expert as usize] = remaining as u8;
             retired[nr] = i;
             nr += 1;
         }
@@ -2881,11 +2965,14 @@ unsafe fn discard_unstarted(
         for &i in retired.iter().take(nr) {
             let s = (*st).slots.add(i as usize);
             let expert = c_int::from((*s).expert);
-            let npiece = (*s).npiece;
-            for _ in 0..npiece {
+            for _ in 0..discard[expert as usize] {
                 piece_finished(st, s, false);
             }
-            finish(st, i);
+            // A partial load has no published mapping. A started piece can
+            // finish later. Slot reuse and release both drain the group first.
+            if !slot_reading(st, i) {
+                finish(st, i);
+            }
             place(st, layer, expert, -1);
             (*s).expert = -1;
             (*(*st).meta.add(i as usize)).expert = -1;
@@ -3439,6 +3526,10 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
             die_msg("expert_store_start called twice on an active store");
         }
         let _ = expert_store_minimum_bytes(st, layers);
+        // The layout scan determines the pieces in a full slot before readers start.
+        if (*st).recent_selection != 0.0 {
+            (*st).overlap_pieces = (*st).slot_size.div_ceil(IO_PIECE) as c_int;
+        }
         let total_map = ((*st).layers as usize) * ((*st).experts as usize);
         ptr::write_bytes((*st).where_map, 0xff, total_map);
 
@@ -3979,6 +4070,21 @@ pub unsafe extern "C" fn expert_store_start_reads(
                     push_front(st, i);
                 }
                 let is_pending = slot_reading(st, i);
+                if (*st).pass_layer < 0 && (*st).recent_selection != 0.0 && (*s).prefetched != 0 {
+                    let total = (*s).npiece as usize;
+                    if is_pending {
+                        let done = (*s).read.load(Ordering::Acquire) as usize;
+                        let started = (&(*s).taken)[..total]
+                            .iter()
+                            .filter(|flag| flag.load(Ordering::Relaxed) != 0)
+                            .count();
+                        // Count completed pieces in full and give half credit to in-flight work.
+                        (*st).served_halves += (done + started.max(done)) as u64;
+                    } else {
+                        (*st).served_halves += 2 * total as u64;
+                    }
+                    (*st).possible_halves += 2 * total as u64;
+                }
                 if is_pending {
                     claim(st, i);
                 }
@@ -3993,6 +4099,9 @@ pub unsafe extern "C" fn expert_store_start_reads(
                 is_pending
             } else {
                 (*st).stats.misses += 1;
+                if (*st).pass_layer < 0 && (*st).recent_selection != 0.0 {
+                    (*st).demand_fills += 1;
+                }
                 start(st, i, true);
                 slot_reading(st, i)
             };
@@ -4398,6 +4507,152 @@ pub unsafe extern "C" fn expert_store_unprotect_read_aheads(st: *mut ExpertStore
             }
             true
         });
+    }
+}
+
+/// Credits repeated routes in a prompt batch without counting them as cache hits.
+///
+/// # Safety
+/// The engine thread owns the store and holds each selected expert in this layer.
+pub(crate) unsafe fn credit_prompt_routes(
+    st: *mut ExpertStore,
+    layer: c_int,
+    counts: &[c_int],
+    rows: c_int,
+) {
+    // SAFETY: Only scored layers have selection history. No operation here yields the pass.
+    unsafe {
+        let ExpertLayer::Scored(_) = classify_layer(st, layer) else {
+            return;
+        };
+        assert_eq!(counts.len(), (*st).experts as usize);
+        // During prefill, protect repeated selections for up to one decay horizon.
+        let scale = (*st).weight * HALF_LIFE / (HALF_LIFE + f64::from(rows));
+        for (expert, &count) in counts.iter().enumerate() {
+            // The hold already counted the first use.
+            if count <= 1 {
+                continue;
+            }
+            let key = expert_key(st, layer, expert as c_int);
+            // During decode, keep the first use plus at most one batch of repeats.
+            let repeats = f64::from(count - 1) * scale;
+            *(*st).escore.add(key) += repeats / HALF_LIFE;
+            *(*st).dscore.add(key) += repeats;
+            let index = where_get(st, layer, expert as c_int);
+            if (0..(*st).max_slots).contains(&index) {
+                *(*st).score.add(index as usize) = expert_priority(st, key);
+            }
+        }
+    }
+}
+
+/// Adds conditional demand estimates to the active pass's victim scores.
+///
+/// # Safety
+/// The engine owns the score and mapping tables of the live store.
+pub(crate) unsafe fn credit_neighbors(st: *mut ExpertStore, credit: &[u16], layer: Option<c_int>) {
+    // SAFETY: The engine owns this store and the bounded layer and slot lookups cannot yield.
+    unsafe {
+        if (*st).other_passes.load(Ordering::Relaxed) > 0 {
+            return;
+        }
+        let experts = (*st).experts as usize;
+        assert_eq!(credit.len(), experts * (*st).scored_layers as usize);
+        let begin = layer.unwrap_or(0) as usize * experts;
+        let end = if layer.is_some() {
+            begin + experts
+        } else {
+            credit.len()
+        };
+        for (k, &n) in credit.iter().enumerate().take(end).skip(begin) {
+            if n == 0 {
+                continue;
+            }
+            let i = where_get(st, (k / experts) as c_int, (k % experts) as c_int);
+            if (0..(*st).max_slots).contains(&i) {
+                *(*st).score.add(i as usize) += f64::from(n);
+            }
+        }
+    }
+}
+
+/// Estimates what fraction of a useful read completes before demand.
+///
+/// # Safety
+/// The caller owns the live store on the engine thread.
+pub(crate) unsafe fn transfer_benefit(st: *const ExpertStore) -> f32 {
+    // SAFETY: Both counters are updated only on this thread.
+    unsafe { ((1.0 + (*st).served_halves as f64) / (1.0 + (*st).possible_halves as f64)) as f32 }
+}
+
+/// Keeps a resident forecast competitive until its layer consumes the hint.
+///
+/// # Safety
+/// The engine owns the live store, and the router supplied this scored expert.
+pub(crate) unsafe fn favor_predicted(
+    st: *mut ExpertStore,
+    layer: c_int,
+    expert: c_int,
+    chance: f32,
+) {
+    // SAFETY: Only held or available scored slots can appear in this layer's table.
+    unsafe {
+        if (*st).other_passes.load(Ordering::Relaxed) != 0 || (*st).pass_layer >= 0 {
+            return;
+        }
+        let i = where_get(st, layer, expert);
+        if (0..(*st).max_slots).contains(&i) {
+            let key = expert_key(st, layer, expert);
+            let priority = expert_priority(st, key)
+                + f64::from(chance) * (1.0 + NEAR_CREDIT * (*st).recent_selection);
+            let current = (*st).score.add(i as usize);
+            *current = (*current).max(priority);
+        }
+    }
+}
+
+/// Updates the eviction scores of a just-computed layer during single-pass decode.
+///
+/// # Safety
+/// The engine thread holds all selected slots of the scored layer. Each nonzero
+/// vote is the number of ranks from the expert's strongest selection to the last rank.
+pub(crate) unsafe fn score_completed_layer(
+    st: *mut ExpertStore,
+    layer: c_int,
+    votes: &[u8],
+    counts: &ExpertStoreCounts,
+) {
+    // SAFETY: The engine owns the tables. No slot changes hands during this loop.
+    unsafe {
+        if (*st).pass_layer >= 0 || (*st).other_passes.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        assert_eq!(votes.len(), (*st).experts as usize);
+        // Until the next pass, prefer layers still ahead. Estimate how much
+        // to retain from the fraction of requests already served from memory.
+        let hits = counts.hits as f64;
+        let keep = if counts.hits == 0 {
+            1.0
+        } else {
+            hits / (hits + counts.misses as f64 + counts.prefetch_hits as f64)
+        };
+        let ranks = f64::from((*st).chosen + 1);
+        for (e, &vote) in votes.iter().enumerate() {
+            let slot = where_get(st, layer, e as c_int);
+            if !(0..(*st).max_slots).contains(&slot) {
+                continue;
+            }
+            let score = (*st).score.add(slot as usize);
+            if vote != 0 {
+                // Split the selection credit equally between demand and rank.
+                // The hold already added one uniform selection to each history.
+                let delta = f64::from(vote) / ranks - 0.5;
+                let key = expert_key(st, layer, e as c_int);
+                *(*st).escore.add(key) += delta * (*st).weight;
+                *(*st).nscore.add(key) += delta * (*st).recent_selection * (*st).near_weight;
+            }
+            *score = expert_priority(st, expert_key(st, layer, e as c_int)) * keep;
+        }
     }
 }
 
@@ -5515,6 +5770,232 @@ mod tests {
     /// Returns whether two doubles match within `1e-12` relative tolerance.
     fn approx_eq(a: f64, b: f64) -> bool {
         (a - b).abs() <= 1e-12 * b.abs().max(1e-300)
+    }
+
+    /// A single decode can overlap only the tail of demand work. Prompt reads still wait.
+    #[test]
+    fn decode_overlap_keeps_demand_priority() {
+        let busy = MAX_SLOT_PIECES as c_int;
+        assert!(!read_ahead_ready(busy, true, busy, 0));
+        assert!(read_ahead_ready(busy, true, busy - 1, 0));
+        assert!(!read_ahead_ready(busy, false, busy - 1, 0));
+        assert!(!read_ahead_ready(0, true, busy - 1, 0));
+        assert!(read_ahead_ready(0, false, busy, 1));
+        assert!(read_ahead_ready(0, false, 0, 0));
+    }
+
+    /// Another pass can need the same layer, so shared scores keep their original priority.
+    #[test]
+    fn shared_layer_keeps_its_priority() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 4, 4, 1, 0, &[64; 4]);
+        // SAFETY: The test owns the store and holds its selection while scoring.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            enable_streamed_decode(st);
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 4);
+            advance_score_clock(st);
+            let ids = [0];
+            expert_store_hold(st, 0, ids.as_ptr(), 1);
+            expert_store_wait_for_reads(st, 0, ids.as_ptr(), 1);
+            let slot = where_get(st, 0, 0);
+            let score = *(*st).score.add(slot as usize);
+            expert_store_set_other_passes(st, 1);
+            let stats = ExpertStoreCounts {
+                hits: 1,
+                misses: 1,
+                ..Default::default()
+            };
+            score_completed_layer(st, 0, &[1, 0, 0, 0], &stats);
+            assert_eq!(*(*st).score.add(slot as usize), score);
+            expert_store_set_other_passes(st, 0);
+            expert_store_release(st, 0, ids.as_ptr(), 1);
+        }
+    }
+
+    /// Completed layers lose priority for one pass. Held experts stay protected.
+    #[test]
+    fn rank_credit_survives_the_completed_layer_discount() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 4, 4, 2, 0, &[64; 4]);
+        // SAFETY: The harness owns the store. Both selections stay held while scoring.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            enable_streamed_decode(st);
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 4);
+            advance_score_clock(st);
+            let ids = [0, 1];
+            expert_store_hold(st, 0, ids.as_ptr(), 2);
+            expert_store_wait_for_reads(st, 0, ids.as_ptr(), 2);
+            let a = where_get(st, 0, 0);
+            let b = where_get(st, 0, 1);
+            let value = expert_priority(st, 0);
+            favor_predicted(st, 0, 0, 0.75);
+            let protected = *(*st).score.add(a as usize);
+            assert!(protected > value);
+            favor_predicted(st, 0, 0, 0.25);
+            assert_eq!(*(*st).score.add(a as usize), protected);
+            assert_eq!(expert_priority(st, 0), value);
+            let stats = ExpertStoreCounts {
+                hits: 2,
+                misses: 1,
+                prefetch_hits: 1,
+                ..Default::default()
+            };
+            score_completed_layer(st, 0, &[2, 1, 0, 0], &stats);
+            assert!(expert_priority(st, 0) > expert_priority(st, 1));
+            assert!(approx_eq(
+                expert_priority(st, 0) + expert_priority(st, 1),
+                2.0 * value
+            ));
+            assert!(approx_eq(
+                *(*st).score.add(a as usize),
+                expert_priority(st, 0) / 2.0
+            ));
+            assert_eq!(victim(st), -1);
+            expert_store_release(st, 0, ids.as_ptr(), 2);
+            advance_score_clock(st);
+            assert_eq!(*(*st).score.add(a as usize), expert_priority(st, 0));
+            assert_eq!(victim(st), b);
+        }
+    }
+
+    /// A recent selection beats older repeated selections until its shorter credit fades.
+    #[test]
+    fn decode_history_tracks_recent_selections() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 4, 4, 1, 0, &[64; 4]);
+        // SAFETY: The harness owns the store, slots and backing file.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            enable_streamed_decode(st);
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 4);
+            expert_store_set_prompt_layer(st, 0);
+            let frequent = take(st, ScoredLayer(0), 0, false);
+            let recent = take(st, ScoredLayer(0), 1, false);
+            mark_used(st, 0, 0, frequent);
+            mark_used(st, 0, 1, recent);
+            assert_eq!(*(*st).nscore.add(0), 0.0);
+            expert_store_set_prompt_layer(st, -1);
+            advance_score_clock(st);
+            for _ in 0..3 {
+                mark_used(st, 0, 0, frequent);
+                advance_score_clock(st);
+            }
+            for _ in 0..HALF_LIFE as usize {
+                advance_score_clock(st);
+            }
+            mark_used(st, 0, 1, recent);
+            advance_score_clock(st);
+            assert_eq!(victim(st), frequent);
+            for _ in 0..HALF_LIFE as usize {
+                advance_score_clock(st);
+            }
+            assert_eq!(victim(st), recent);
+        }
+    }
+
+    /// Work already claimed by a reader counts only partially until it completes.
+    #[test]
+    fn forecast_progress_is_measured_before_claiming_demand() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 3, 4, 1, 0, &[IO_PIECE * 2; 3]);
+        // SAFETY: The mock does not spawn readers. Both claims belong to the test.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            enable_streamed_decode(st);
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 3);
+            let ids = [2];
+            expert_store_read_ahead(st, 0, ids.as_ptr(), 1, 1);
+            let slot = (*st).slots.add(where_get(st, 0, 2) as usize);
+            assert_eq!((*slot).npiece, 2);
+            (*slot).taken[0].store(1, Ordering::SeqCst);
+            (*slot).taken[1].store(1, Ordering::SeqCst);
+            piece_finished(st, slot, true);
+            assert_eq!(expert_store_hold(st, 0, ids.as_ptr(), 1), 1);
+            assert_eq!(transfer_benefit(st), 0.8);
+            piece_finished(st, slot, true);
+            expert_store_wait_for_reads(st, 0, ids.as_ptr(), 1);
+            expert_store_release(st, 0, ids.as_ptr(), 1);
+        }
+    }
+
+    /// A retired slot cannot expose a partial buffer or be reused while a reader owns it.
+    #[test]
+    fn retire_unselected_waits_for_the_claimed_piece() {
+        let mut h = TestHarness::new(false);
+        let lens = [IO_PIECE * 2; 3];
+        let layout = OwnedLayout::single_span(h.zero_fd, 3, 4, 1, 0, &lens);
+        // SAFETY: The test owns the store. No real reader runs in this harness.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 3);
+            let predictions = [1, 2];
+            expert_store_read_ahead(st, 1, predictions.as_ptr(), 2, 4);
+            let i = where_get(st, 1, 1);
+            let other = where_get(st, 1, 2);
+            let s = (*st).slots.add(i as usize);
+            assert!((*s).npiece > 1);
+            // A background reader owns the first piece and has not returned it.
+            (*s).taken[0].store(1, Ordering::SeqCst);
+            let keep = [2];
+            assert_eq!(discard_unstarted(st, 1, keep.as_ptr(), 1), 0);
+            expert_store_set_other_passes(st, 1);
+            retire_unselected(st, 1, &keep);
+            assert_eq!(where_get(st, 1, 1), i);
+            expert_store_set_other_passes(st, 0);
+            retire_unselected(st, 1, &keep);
+            assert_eq!(where_get(st, 1, 1), -1);
+            assert_eq!(where_get(st, 1, 2), other);
+            assert_eq!((*s).unfinished.load(Ordering::Relaxed), 1);
+            assert!(slot_reading(st, i));
+            assert_ne!(victim(st), i);
+            assert_eq!(
+                (*st).qtail - (*st).qhead,
+                (*(*st).slots.add(other as usize)).npiece as u32
+            );
+            piece_finished(st, s, true);
+            assert_eq!(victim(st), i);
+            assert_eq!((*st).stats.cancelled, 1);
+            assert_eq!((*st).prefetching.load(Ordering::Relaxed), 1);
+            release(st, i);
+            assert_eq!(discard_unstarted(st, 1, ptr::null(), 0), 1);
+        }
+    }
+
+    /// Prompt frequency breaks eviction ties without inflating the number of hits.
+    #[test]
+    fn repeated_prompt_routes_survive_prompt_and_decode_eviction() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 4, 4, 1, 0, &[64; 4]);
+        // SAFETY: The mock store and layout live through all simulated selections.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 4);
+            expert_store_set_prompt_layer(st, 0);
+            let hot = take(st, ScoredLayer(0), 0, false);
+            let cold = take(st, ScoredLayer(0), 1, false);
+            mark_used(st, 0, 0, hot);
+            mark_used(st, 0, 1, cold);
+            credit_prompt_routes(st, 0, &[7, 1, 0, 0], 8);
+            // Extra prompt uses count once at most in the decode score.
+            assert!(expert_priority(st, 0) > expert_priority(st, 1));
+            assert!(expert_priority(st, 0) < 2.0);
+            assert!(*(*st).dscore > 1.0);
+            expert_store_set_prompt_layer(st, 1);
+            assert_eq!(victim(st), cold);
+            expert_store_set_prompt_layer(st, -1);
+            advance_score_clock(st);
+            assert_eq!(victim(st), cold);
+            assert_eq!((*st).stats.hits, 0);
+            assert_eq!((*st).stats.decode_uses, 0);
+        }
     }
 
     #[test]

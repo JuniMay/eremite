@@ -9,10 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use eremite_core::base::{die_msg, monotonic_seconds, read_file, shutdown_requested};
 use eremite_core::bytes::MAX_DRAFT_CEILING;
-use eremite_core::engine::draft_choice::{
-    DRAFT_CHOICE_MAX, DraftChoice, draft_choice_init, draft_choice_next_count,
-    draft_choice_record_pass,
-};
+use eremite_core::engine::draft_choice::{DRAFT_CHOICE_MAX, DraftChoice};
 use eremite_core::engine::expert_store::{
     EXPERT_STORE_RESERVE_GIB_DEFAULT, EXPERT_STORE_RESERVE_GIB_MAX, EXPERT_STORE_RESERVE_GIB_MIN,
     ExpertStoreCounts, MemorySettings, expert_store_set_memory,
@@ -1257,8 +1254,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
         let mut lookup_passes: c_int = 0;
         let mut lookup_offered: c_int = 0;
         let mut lookup_kept: c_int = 0;
-        let mut choice = DraftChoice::default();
-        draft_choice_init(&raw mut choice);
+        let mut choice = DraftChoice::new();
         let mut chosen = [0 as c_int; DRAFT_CHOICE_MAX + 1];
         let cache_start = model_cache_bytes(model);
         let mut cache_min = cache_start;
@@ -1274,6 +1270,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             rows[0] = cur_tok;
             let mut a: c_int = 0;
             let pass_start = monotonic_seconds();
+            let mut drafted = false;
             let mut proposal_probabilities: *const c_double = ptr::null();
             let room = (ntokens - generated - 1)
                 .min(options.ctx - pos - 1)
@@ -1293,12 +1290,13 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                 lookup_offered += proposal.count;
                 proposal.count
             } else {
-                let mut picked = drafts.min(room);
-                if drafts != 0 {
-                    picked = draft_choice_next_count(&raw mut choice, picked);
-                    chosen[picked as usize] += 1;
-                }
+                let mut picked = c_int::from(
+                    ops_ref
+                        .next_draft_count(&mut choice, drafts.min(room))
+                        .get(),
+                );
                 if picked != 0 {
+                    drafted = true;
                     let propose_fn = ops_ref
                         .propose_drafts
                         .unwrap_or_else(|| die_msg("model family missing propose_drafts callback"));
@@ -1310,6 +1308,10 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                         picked,
                         &raw mut sampler,
                     );
+                    picked = ops_ref.verification_prefix(picked, &choice);
+                }
+                if drafts != 0 {
+                    chosen[picked as usize] += 1;
                 }
                 picked
             };
@@ -1339,8 +1341,9 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                 let step_logits = decode_fn(&raw const st, &raw const cur_tok, &raw const pos, 1);
                 sample_token(step_logits, vocab, &raw mut sampler)
             };
-            if drafts != 0 && proposal.count == 0 {
-                draft_choice_record_pass(&raw mut choice, k, a, monotonic_seconds() - pass_start);
+            // The cost of discarding a proposal is not a plain decode measurement.
+            if drafts != 0 && proposal.count == 0 && (!drafted || k > 0) {
+                choice.record_pass(k, a, monotonic_seconds() - pass_start);
             }
             if !lookup.is_null()
                 && a != 0

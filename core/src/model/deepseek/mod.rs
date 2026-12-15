@@ -35,7 +35,9 @@ pub mod image;
 mod kernels;
 /// Zero-overhead Metal, expert-store, I/O, and thread-pool dispatch wrappers.
 mod ops;
-/// Causal dependency plan for pruned decoder prefills.
+/// Online expert scheduling and verification cost estimates.
+mod prediction;
+/// Causal dependency plan for pruned DeepSeek decoder prefills.
 pub mod prefill;
 /// Global runtime state, checkpoint loading, workspace sizing, states, snapshots, and passes.
 mod state;
@@ -53,6 +55,7 @@ mod tests;
 
 pub use engram::{Engram, engram_free, engram_init};
 pub use image::{image_open, image_rope};
+pub(crate) use kernels::draft_prefix;
 pub use kernels::{
     deepseek_accept, deepseek_decode_rows, deepseek_forward, deepseek_last_forward_info,
     deepseek_prefill, deepseek_propose_drafts, deepseek_read_routes, deepseek_replay_rows,
@@ -414,7 +417,7 @@ unsafe extern "C" fn ds_weight_slot() -> *mut MemorySlot {
     }
 }
 
-/// Static MoE routing geometry for DeepSeek V4.1 Flash (`40` routed layers, `top-6`, `256` experts).
+/// Static MoE routing geometry for the DeepSeek V4.1 Flash backbone.
 pub(super) const DEEPSEEK_ROUTED_GEOMETRY: RoutedGeometry = RoutedGeometry::new(
     RoutedLayers::exact::<{ LAYERS as usize }>(),
     ActiveExpertsPerLayer::exact::<{ TOPK as usize }>(),

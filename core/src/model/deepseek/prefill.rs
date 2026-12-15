@@ -1,6 +1,9 @@
 //! Causal dependency plan for pruned DeepSeek decoder prefills.
 
 use core::ffi::c_int;
+use core::ops::Range;
+
+use super::types::{AHEAD, BULK_ROWS, MB, SUB_KEEP};
 
 /// Rows of a prompt chunk executed by the decoder layers during a pruned prefill.
 ///
@@ -19,6 +22,76 @@ pub struct PrefillPrune {
     pub kept: c_int,
     /// Number of kept rows in `[tail_begin, count)`.
     pub suffix_rows: c_int,
+}
+
+impl PrefillPrune {
+    /// Returns the smallest contiguous feed-forward batch supplying the next layer.
+    /// Final logits use only the last prompt row. Attention still updates the full window.
+    pub(super) fn output_rows(
+        self,
+        batch: Range<c_int>,
+        first: c_int,
+        last: Option<c_int>,
+    ) -> Range<c_int> {
+        if let Some(row) = last {
+            return if batch.contains(&row) {
+                row..row + 1
+            } else {
+                0..0
+            };
+        }
+        let [prefix, tail] = self.in_batch(batch.clone(), first);
+        let begin = if prefix.is_empty() {
+            tail.start
+        } else {
+            prefix.start
+        };
+        let end = if tail.is_empty() {
+            prefix.end
+        } else {
+            tail.end
+        };
+        if end <= begin {
+            return 0..0;
+        }
+        batch.start + begin..batch.start + end
+    }
+
+    /// Returns the next layer's live prefix and tail relative to this batch.
+    pub(super) fn in_batch(self, batch: Range<c_int>, first: c_int) -> [Range<c_int>; 2] {
+        let local = |p: c_int| p.max(first).clamp(batch.start, batch.end) - batch.start;
+        [
+            local(self.prefix_begin)..local(self.prefix_end),
+            local(self.tail_begin)..batch.end - batch.start,
+        ]
+    }
+}
+
+/// The next layer's expert reads for one prompt batch.
+pub(super) enum PromptAhead {
+    /// No later row in this batch needs experts.
+    None,
+    /// A dense prompt reads every expert without predicting routes.
+    All,
+    /// The number of predictions per live row and the two batch-relative regions.
+    Predict(c_int, [Range<c_int>; 2]),
+}
+
+impl PromptAhead {
+    /// Selects the same rows for prediction and for consuming the results.
+    pub(super) fn new(next: PrefillPrune, batch: Range<c_int>, first: c_int, approx: bool) -> Self {
+        let rows = next.in_batch(batch, first);
+        if rows.iter().all(Range::is_empty) {
+            Self::None
+        } else if !approx && next.kept > BULK_ROWS && next.kept <= MB {
+            // Only a single dense batch has no second chance to forecast.
+            Self::All
+        } else {
+            // Limit speculative reads to the strongest ranks. Every selected
+            // expert missing at the next layer is still loaded on demand.
+            Self::Predict(if approx { SUB_KEEP } else { AHEAD }, rows)
+        }
+    }
 }
 
 /// Parameters defining one chunk's causal prefill pruning window.
@@ -124,6 +197,88 @@ pub const fn prefill_prune_plan(p: PruneParams) -> PrefillPrune {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Prompt read limits apply only to predicted experts on live rows.
+    #[test]
+    fn prompt_predictions_respect_live_rows() {
+        let plan = PrefillPrune {
+            kept: 2,
+            tail_begin: 2,
+            suffix_rows: 2,
+            ..PrefillPrune::default()
+        };
+        assert!(matches!(
+            PromptAhead::new(plan, 0..2, 0, false),
+            PromptAhead::None
+        ));
+        for (approx, expected) in [(false, AHEAD), (true, SUB_KEEP)] {
+            let PromptAhead::Predict(width, rows) = PromptAhead::new(plan, 0..4, 0, approx) else {
+                panic!("live rows need a forecast");
+            };
+            assert_eq!(width, expected);
+            assert_eq!(rows, [0..0, 2..4]);
+        }
+        let multiple = PrefillPrune {
+            kept: MB + 1,
+            ..plan
+        };
+        assert!(matches!(
+            PromptAhead::new(multiple, 0..4, 0, false),
+            PromptAhead::Predict(AHEAD, _)
+        ));
+        let dense = PrefillPrune {
+            kept: BULK_ROWS + 1,
+            ..plan
+        };
+        assert!(matches!(
+            PromptAhead::new(dense, 0..4, 0, false),
+            PromptAhead::All
+        ));
+    }
+
+    /// Read-ahead covers only live rows, including disjoint prefix and suffix batches.
+    #[test]
+    fn prediction_intersections_follow_pruning_and_replay() {
+        let plan = PrefillPrune {
+            prefix_begin: 2,
+            prefix_end: 5,
+            tail_begin: 9,
+            kept: 6,
+            suffix_rows: 3,
+        };
+        for first in 0..=12 {
+            for begin in 0..12 {
+                for end in begin + 1..=12 {
+                    let predicted = plan.in_batch(begin..end, first).into_iter().flatten();
+                    let expected = (begin..end)
+                        .filter(|&r| r >= first && ((2..5).contains(&r) || r >= 9))
+                        .map(|r| r - begin);
+                    assert!(predicted.eq(expected));
+                    let live = plan.output_rows(begin..end, first, None);
+                    for r in plan.in_batch(begin..end, first).into_iter().flatten() {
+                        assert!(live.contains(&(r + begin)));
+                    }
+                    let output = plan.output_rows(begin..end, first, Some(11));
+                    assert!(output.eq((begin..end).filter(|&r| r == 11)));
+                }
+            }
+        }
+    }
+
+    /// An early batch has no output after its window keys are stored.
+    #[test]
+    fn output_trims_alignment_rows_and_skips_dead_batches() {
+        let plan = PrefillPrune {
+            tail_begin: 12,
+            kept: 4,
+            suffix_rows: 4,
+            ..Default::default()
+        };
+        assert!(plan.output_rows(0..8, 0, None).is_empty());
+        assert_eq!(plan.output_rows(8..16, 0, None), 12..16);
+        assert_eq!(plan.output_rows(8..16, 14, None), 14..16);
+        assert_eq!(plan.output_rows(8..16, 0, Some(15)), 15..16);
+    }
 
     /// Maximum simulated layers plus input row slot (`0..=5`).
     const MAX_GRAPH_LAYERS: usize = 6;

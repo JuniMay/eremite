@@ -5,7 +5,8 @@ use core::ffi::{c_char, c_double, c_float, c_int, c_void};
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::AtomicI32;
 
-use crate::bytes::{RouteRowMut, RoutedGeometry};
+use crate::bytes::{DraftCount, MaxDrafts, RouteRowMut, RoutedGeometry};
+use crate::engine::draft_choice::DraftChoice;
 use crate::engine::expert_store::ExpertStoreCounts;
 use crate::engine::media::Media;
 use crate::engine::pass::{Pass, PassWait};
@@ -778,6 +779,35 @@ pub struct ModelOps {
 }
 
 impl ModelOps {
+    /// Identifies the registered family that schedules drafts by expert read cost.
+    fn uses_streamed_drafts(&self) -> bool {
+        core::ptr::eq(self, &super::deepseek::deepseek_ops)
+    }
+
+    /// Selects a proposal width bounded by the request and the model's draft head.
+    pub fn next_draft_count(&self, choice: &mut DraftChoice, room: c_int) -> DraftCount {
+        let count = room.clamp(0, self.max_drafts);
+        let limit = MaxDrafts::new(count as u8).expect("registered family draft limit");
+        if self.uses_streamed_drafts() {
+            limit.clamp_count(choice.next_streamed_count(count) as u8)
+        } else {
+            choice.next_draft_count(limit)
+        }
+    }
+
+    /// Returns the number of proposed tokens worth verifying on this pass.
+    ///
+    /// # Safety
+    /// The active pass just completed this family's draft proposal for `count` tokens.
+    pub unsafe fn verification_prefix(&self, count: c_int, choice: &DraftChoice) -> c_int {
+        if self.uses_streamed_drafts() {
+            // SAFETY: The registered DeepSeek pass owns the completed proposal.
+            unsafe { super::deepseek::draft_prefix(count, choice) }
+        } else {
+            count
+        }
+    }
+
     /// Returns a zero-initialized [`ModelOps`] table with all callbacks unset.
     pub const fn empty() -> Self {
         Self {

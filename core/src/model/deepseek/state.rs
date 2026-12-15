@@ -92,7 +92,7 @@ const SNAPSHOT_META_LEN: c_int = 2;
 /// Total per-pass variables swapped by cooperative pass scheduling (`pass_own`).
 pub(super) const PASS_OWN_COUNT: usize = 69;
 /// Total temporary resizable workspace buffers (`work_buffers`).
-pub(super) const WORK_BUF_COUNT: usize = 41;
+pub(super) const WORK_BUF_COUNT: usize = 37;
 /// Per-pass temporary workspace buffers (`pass_work_buffers`).
 const PASS_WORK_BUF_COUNT: usize = 12;
 /// Per-pass fixed-size buffers duplicated on `deepseek_pass_begin`.
@@ -105,7 +105,7 @@ const MIN_PENDING_ROWS: c_int = 16;
 const WIDE_PENDING_ROWS: c_int = 32;
 /// Alignment multiple in rows for matrix input staging `XB`.
 const XB_ROW_ALIGN: usize = 128;
-/// Extra trailing pair rows padded onto `XH` and `MHH` for grouped MoE loads.
+/// Extra pair rows for the widest grouped expert tile.
 const MOE_PAIR_PAD: usize = 64;
 /// Extra host scratch bytes budgeted per layer row inside `pass_memory`.
 const LAYER_ROW_HOST_SCRATCH: u64 = 64;
@@ -216,6 +216,9 @@ pub(super) static mut main_norm: Buf = EMPTY_BUF;
 /// DSpark final RMSNorm weight (`mtp.2.norm.weight`).
 #[allow(non_upper_case_globals)]
 pub(super) static mut draft_norm: Buf = EMPTY_BUF;
+/// Optional DSpark prefix confidence vector, expanded from BF16 to FP32.
+#[allow(non_upper_case_globals)]
+pub(super) static mut confidence_head: Buf = EMPTY_BUF;
 /// DSpark Markov head embedding matrix (`mtp.2.markov_head.embed.weight`).
 #[allow(non_upper_case_globals)]
 pub(super) static mut markov_embed: Buf = EMPTY_BUF;
@@ -315,9 +318,9 @@ pub(super) static mut QA: Buf = EMPTY_BUF;
 pub(super) static mut QR: Buf = EMPTY_BUF;
 /// Quantized query latent buffer `[m][QRANK]`.
 pub(super) static mut QRQ: Buf = EMPTY_BUF;
-/// Full attention queries `[m][HEADS][HEAD_DIM]`.
+/// Engram inputs, attention queries, then routed expert outputs, in execution order.
 pub(super) static mut Q: Buf = EMPTY_BUF;
-/// Attention outputs `[m][HEADS][HEAD_DIM]`.
+/// Engram projections, attention outputs, then grouped expert inputs.
 pub(super) static mut O: Buf = EMPTY_BUF;
 /// Grouped output projection buffer `[m][OGROUPS * ORANK]`.
 pub(super) static mut OA: Buf = EMPTY_BUF;
@@ -366,14 +369,8 @@ pub(super) static mut EROW: Buf = EMPTY_BUF;
 pub(super) static mut EC: [Buf; 2] = [EMPTY_BUF; 2];
 /// Quantized Engram scale rows for layers 1 and 14 (per-pass).
 pub(super) static mut ES: [Buf; 2] = [EMPTY_BUF; 2];
-/// Dequantized Engram input rows `[m][ENGRAM_ROWS * ENGRAM_DIM]`.
-pub(super) static mut EX: Buf = EMPTY_BUF;
-/// Engram projected KV buffer `[m][(HC + 1) * DIM]`.
-pub(super) static mut EKV: Buf = EMPTY_BUF;
 /// Small-batch MoE expert hidden activations `[min(m, FEW) * TOPK * INTER]`.
 pub(super) static mut MH: Buf = EMPTY_BUF;
-/// Prefill grouped MoE pair down outputs `[m * TOPK * DIM]`.
-pub(super) static mut YK: Buf = EMPTY_BUF;
 /// Prefill grouped MoE tile descriptors (per-pass).
 pub(super) static mut TILES: Buf = EMPTY_BUF;
 /// Prefill pair-ordered token indices (per-pass).
@@ -389,8 +386,6 @@ pub(super) static mut ETAB: Buf = EMPTY_BUF;
 /// Output vocabulary logits buffer `[FEW][VOCAB]` (per-pass).
 #[allow(non_upper_case_globals)]
 pub(super) static mut logits: Buf = EMPTY_BUF;
-/// Prefill pair-ordered scaled/unscaled FP16 inputs for grouped MoE.
-pub(super) static mut XH: Buf = EMPTY_BUF;
 /// Prefill pair-ordered FP16 hidden activations for grouped MoE.
 pub(super) static mut MHH: Buf = EMPTY_BUF;
 
@@ -412,7 +407,7 @@ pub(super) static mut BLK: Buf = EMPTY_BUF;
 pub(super) static mut DSEL: Buf = EMPTY_BUF;
 /// DSpark draft vocabulary logits `[BLOCK][VOCAB]`.
 pub(super) static mut DLOG: Buf = EMPTY_BUF;
-/// DSpark drafted token IDs `[BLOCK + 1]`.
+/// Per-pass base and draft IDs, followed by one confidence logit per draft.
 pub(super) static mut DTOK: Buf = EMPTY_BUF;
 /// DSpark draft input embeddings `[BLOCK][DIM]` in BF16.
 pub(super) static mut DEROW: Buf = EMPTY_BUF;
@@ -627,6 +622,9 @@ pub(super) static mut K_hc_mean: c_int = 0;
 /// Pipeline ID for `markov`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut K_markov: c_int = 0;
+/// Pipeline ID for the DSpark confidence projection.
+#[allow(non_upper_case_globals)]
+pub(super) static mut K_dspark_confidence: c_int = 0;
 /// Pipeline ID for `argmax`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut K_argmax: c_int = 0;
@@ -951,7 +949,7 @@ pub(super) fn pass_own_vars() -> [PassVariable; PASS_OWN_COUNT] {
     ]
 }
 
-/// Returns pointers to all 41 resizable layer workspace buffers.
+/// Returns the owning descriptors of the resizable layer workspace.
 pub(super) fn work_buffer_ptrs() -> [*mut Buf; WORK_BUF_COUNT] {
     [
         &raw mut H1,
@@ -983,12 +981,8 @@ pub(super) fn work_buffer_ptrs() -> [*mut Buf; WORK_BUF_COUNT] {
         &raw mut SHH,
         &raw mut SHO,
         &raw mut EROW,
-        &raw mut EX,
-        &raw mut EKV,
         &raw mut MH,
-        &raw mut YK,
         &raw mut TILES,
-        &raw mut XH,
         &raw mut MHH,
         &raw mut XB,
         &raw mut PTOK,
@@ -1417,6 +1411,9 @@ pub(super) unsafe fn deepseek_mxfp4_spans(index: *const TensorIndex) {
 }
 
 /// Creates DeepSeek's routed expert store covering backbone and DSpark stage layers.
+///
+/// # Safety
+/// The owning engine thread must supply a live GPU and initialized expert span tables.
 pub(super) unsafe fn deepseek_expert_store_new(model_gpu: *mut Gpu) -> *mut ExpertStore {
     let layout = ExpertLayout {
         layers: CACHE_LAYERS,
@@ -1431,8 +1428,12 @@ pub(super) unsafe fn deepseek_expert_store_new(model_gpu: *mut Gpu) -> *mut Expe
         transform: None,
         context: ptr::null_mut(),
     };
-    // SAFETY: `expert_span` and `expert_spans` have `'static` addresses.
-    unsafe { expert_store_new(model_gpu, &raw const layout) }
+    // SAFETY: The span tables are static and the new store has no readers yet.
+    unsafe {
+        let store = expert_store_new(model_gpu, &raw const layout);
+        crate::engine::expert_store::enable_streamed_decode(store);
+        store
+    }
 }
 
 /// Loads `--experts` GGUF quantization overrides for all 40 backbone layers and optional `Q6_K` head.
@@ -1535,6 +1536,29 @@ unsafe fn gguf_experts(path: *const c_char) {
     }
 }
 
+/// Bytes of padded expert inputs for a grouped projection.
+pub(super) const fn gathered_bytes(rows: usize) -> usize {
+    (rows * TOPK as usize + MOE_PAIR_PAD) * DIM as usize * size_of::<u16>()
+}
+
+/// Sizes the buffers reused by sequential Engram, attention and expert dispatches.
+pub(super) fn shared_projection_bytes(rows: usize) -> (usize, usize, usize) {
+    let pairs = rows * TOPK as usize;
+    let attention = rows * (HEADS * HEAD_DIM) as usize * size_of::<f32>();
+    let input = rows * (ENGRAM_ROWS * ENGRAM_DIM) as usize * size_of::<f32>();
+    let projection = rows * ((HC + 1) * DIM) as usize * size_of::<f32>();
+    let routed = pairs * DIM as usize * size_of::<f32>();
+    let output = attention.max(projection);
+    let matrix = rows.div_ceil(XB_ROW_ALIGN) * XB_ROW_ALIGN * XB_K as usize * size_of::<u16>();
+    // Small batches may need more tile padding than fits in the attention output.
+    let staging = if gathered_bytes(rows) > output {
+        matrix.max(gathered_bytes(rows))
+    } else {
+        matrix
+    };
+    (attention.max(input).max(routed), output, staging)
+}
+
 /// Computes bytes (and optionally allocates) for shared (`!pass_part`) or per-pass work buffers.
 pub(super) unsafe fn work_plan(rows: c_int, allocate: bool, pass_part: bool) -> u64 {
     let mut bytes = 0u64;
@@ -1567,16 +1591,9 @@ pub(super) unsafe fn work_plan(rows: c_int, allocate: bool, pass_part: bool) -> 
         plan_buf(&raw mut QA, m * (QRANK as usize) * 4, false);
         plan_buf(&raw mut QR, m * (QRANK as usize) * 4, false);
         plan_buf(&raw mut QRQ, m * (QRANK as usize) * 4, false);
-        plan_buf(
-            &raw mut Q,
-            m * (HEADS as usize) * (HEAD_DIM as usize) * 4,
-            false,
-        );
-        plan_buf(
-            &raw mut O,
-            m * (HEADS as usize) * (HEAD_DIM as usize) * 4,
-            false,
-        );
+        let (queries, outputs, matrix) = shared_projection_bytes(m);
+        plan_buf(&raw mut Q, queries, false);
+        plan_buf(&raw mut O, outputs, false);
         plan_buf(
             &raw mut OA,
             m * (OGROUPS as usize) * (ORANK as usize) * 4,
@@ -1616,32 +1633,19 @@ pub(super) unsafe fn work_plan(rows: c_int, allocate: bool, pass_part: bool) -> 
         plan_buf(&raw mut SHH, m * (INTER as usize) * 4, false);
         plan_buf(&raw mut SHO, m * (DIM as usize) * 4, true);
         plan_buf(&raw mut EROW, m * (DIM as usize) * 2, true);
-        plan_buf(
-            &raw mut EX,
-            m * (ENGRAM_ROWS as usize) * (ENGRAM_DIM as usize) * 4,
-            false,
-        );
-        plan_buf(
-            &raw mut EKV,
-            m * ((HC + 1) as usize) * (DIM as usize) * 4,
-            false,
-        );
         let mh_rows = m.min(FEW as usize);
         plan_buf(
             &raw mut MH,
             mh_rows * (TOPK as usize) * (INTER as usize) * 4,
             false,
         );
-        plan_buf(&raw mut YK, p * (DIM as usize) * 4, false);
         plan_buf(&raw mut TILES, (p / 32 + (EXPERTS as usize)) * 32, true);
-        plan_buf(&raw mut XH, (p + MOE_PAIR_PAD) * (DIM as usize) * 2, false);
         plan_buf(
             &raw mut MHH,
             (p + MOE_PAIR_PAD) * (INTER as usize) * 2,
             false,
         );
 
-        let matrix = m.div_ceil(XB_ROW_ALIGN) * XB_ROW_ALIGN * (XB_K as usize) * 2;
         let queries = m.min(QB_ROWS as usize) * (HEADS as usize) * (HEAD_DIM as usize) * 2;
         let draft = if opt.draft != 0 {
             XB_ROW_ALIGN * 3 * (DIM as usize) * 2
@@ -2024,7 +2028,10 @@ pub(super) unsafe fn fixed_plan(allocate: bool) -> u64 {
             plan_buf(&raw mut BLK, block * (HEAD_DIM as usize) * 2);
             plan_buf(&raw mut DSEL, ((IDX_TOPK + 1) as usize) * 4);
             plan_buf(&raw mut DLOG, block * (VOCAB as usize) * 4);
-            plan_buf(&raw mut DTOK, (block + 1) * 4);
+            plan_buf(
+                &raw mut DTOK,
+                super::types::DRAFT_IDS * size_of::<i32>() + block * size_of::<f32>(),
+            );
             plan_buf(&raw mut DEROW, block * dim * 2);
             if allocate {
                 let sel = DSEL.ptr.cast::<c_int>();
@@ -2056,6 +2063,7 @@ pub(super) unsafe fn prepare_weights(dir: *const c_char, options: *const Options
             die_msg("per-layer dumps require --ced off");
         }
         opt = *options;
+        super::prediction::reset_predictions();
         if opt.lookup < 0 || opt.lookup > VERIFY_DRAFTS {
             die_msg(&format!(
                 "--lookup takes off or 1 to {VERIFY_DRAFTS} drafts"
@@ -2125,6 +2133,7 @@ pub(super) unsafe fn prepare_weights(dir: *const c_char, options: *const Options
         K_attend_m = gpu_find_kernel(gpu, c"attend_m".as_ptr());
         K_hc_mean = gpu_find_kernel(gpu, c"hc_mean".as_ptr());
         K_markov = gpu_find_kernel(gpu, c"markov".as_ptr());
+        K_dspark_confidence = gpu_find_kernel(gpu, c"dspark_confidence".as_ptr());
         K_argmax = gpu_find_kernel(gpu, c"argmax".as_ptr());
         K_cand_topk = gpu_find_kernel(gpu, c"cand_topk".as_ptr());
         K_x_bf16 = gpu_find_kernel(gpu, c"x_bf16".as_ptr());
@@ -2231,6 +2240,19 @@ pub(super) unsafe fn prepare_weights(dir: *const c_char, options: *const Options
                 &raw mut markov_head,
                 get_tensor(checkpoint, "mtp.2.markov_head.head.weight"),
             );
+            let name = "mtp.2.confidence_head.proj.weight";
+            if has_tensor(checkpoint, name) {
+                let vector = get_tensor(checkpoint, name);
+                let width = DIM as usize + super::types::MARKOV_RANK;
+                if vector.ndim != 2
+                    || vector.shape[..2] != [1, width as i64]
+                    || vector.dtype != c_int::from(b'b')
+                    || vector.size != (width * size_of::<u16>()) as u64
+                {
+                    die_msg("invalid DSpark confidence projection");
+                }
+                load_vec(&raw mut confidence_head, vector);
+            }
         }
         const MARKERS: [&str; IMAGE_MARKER_COUNT] = ["image_start", "image_end", "image_newline"];
         let marker_base = (&raw mut image_markers).cast::<Buf>();
@@ -2746,6 +2768,7 @@ pub unsafe extern "C" fn deepseek_state_new() -> *mut State {
 /// # Safety
 /// `s` must point to a live [`State`] not equal to the currently active state.
 pub unsafe extern "C" fn deepseek_state_free(s: *mut State) {
+    super::prediction::clear_route_history();
     // SAFETY: Caller supplies a valid inactive `State` created by `deepseek_state_new` or `base_state`.
     unsafe {
         if ptr::eq(s, active) {
