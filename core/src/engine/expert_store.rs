@@ -1089,7 +1089,7 @@ pub struct ExpertStore {
     bytes: u64,
     /// Mapped byte total across scored slots in GPU residency sets.
     mapped_bytes: u64,
-    /// Upper bound on `cap` and `mcap` in `slot_size` units.
+    /// Budget in largest-slot units, including any room beyond a full scored pool for stage pins.
     max_cap: c_int,
     /// Number of size conversions that returned buffers for another size.
     conversions: u64,
@@ -1141,13 +1141,17 @@ pub struct ExpertStore {
     free_list: *mut c_int,
     /// Number of indices currently stored in `free_list`.
     nfree: c_int,
-    /// Number of pinned stage slots appended after `max_slots`.
+    /// Number of dedicated stage slot descriptors after `max_slots`.
     npinned: c_int,
+    /// Configure each draft expert as pinned when its router first selects it.
+    pin_on_use: bool,
+    /// Dedicated stage slots claimed on first use, including temporarily evicted pins.
+    pins_claimed: c_int,
     /// Count of currently mapped scored slots.
     nmapped: c_int,
     /// Current mapped slot limit (or mapped byte limit in `slot_size` units).
     mcap: c_int,
-    /// Total bytes reserved by pinned stage slots.
+    /// Worst-case stage reservation for admission, including unused experts.
     pinned_bytes: u64,
     /// Currently resident bytes across allocated pinned stage slots.
     pinned_resident_bytes: u64,
@@ -1451,12 +1455,12 @@ unsafe fn over_mcap(st: *const ExpertStore) -> bool {
 /// Returns the highest value `cap` and `mcap` may take.
 #[inline]
 unsafe fn cap_ceiling(st: *const ExpertStore) -> c_int {
-    // SAFETY: Reads `sized`, `max_cap`, and `max_slots`.
+    // SAFETY: Only equal-sized pools lend unused stage slots to the backbone.
     unsafe {
         if (*st).sized != 0 {
             (*st).max_cap
         } else {
-            (*st).max_slots
+            (*st).max_slots.min((*st).max_cap - (*st).pins_claimed)
         }
     }
 }
@@ -1819,6 +1823,18 @@ pub(crate) unsafe fn enable_streamed_decode(st: *mut ExpertStore) {
     unsafe {
         assert!((*st).slots.is_null());
         (*st).recent_selection = short_decay / (long_decay * NEAR_CREDIT);
+    }
+}
+
+/// Pins native draft experts on first use, retaining their dedicated slot identities.
+///
+/// # Safety
+/// The engine owns this store exclusively before startup.
+pub(crate) unsafe fn pin_stages_on_use(st: *mut ExpertStore) {
+    // SAFETY: The layout and admission checks finish before readers start.
+    unsafe {
+        assert!((*st).slots.is_null());
+        (*st).pin_on_use = true;
     }
 }
 
@@ -2547,6 +2563,23 @@ unsafe fn allocate_and_start_pinned(
             return Some(idx);
         }
         let pin_size = (*st).pinned_slot_size;
+        // An idle eviction preserves the pin and its charge. Only a newly
+        // selected expert reclaims space from the backbone cache.
+        let activating = (*st).pin_on_use && (*s).pinned == 0;
+        // Only pins that would otherwise exceed the budget need a scored slot.
+        let reclaim = activating && (*st).max_cap - (*st).pins_claimed <= (*st).max_slots;
+        if reclaim && (*st).nslots >= (*st).cap && (*st).nslots > (*st).minimum_slots {
+            let i = victim(st);
+            if i >= 0 {
+                release(st, i);
+            } else if (*st).nslots >= cap_ceiling(st) {
+                let i = slot_unheld(st);
+                if i < 0 {
+                    return None;
+                }
+                release(st, i);
+            }
+        }
         let buf = pool_buffer_required(st, idx.0, pin_size as usize);
         if buf.obj.is_null() {
             return None;
@@ -2559,6 +2592,13 @@ unsafe fn allocate_and_start_pinned(
         (*s).written = 0;
         (*s).layer = layer.0 as i16;
         (*s).expert = expert as i16;
+        if activating {
+            (*st).pins_claimed += 1;
+        }
+        if reclaim {
+            (*st).cap = ((*st).cap - 1).max((*st).minimum_slots);
+            (*st).mcap = ((*st).mcap - 1).max((*st).minimum_slots);
+        }
         (*s).pinned = 1;
         (*s).prefetched = 0;
         (*s).used = (*st).token;
@@ -2589,6 +2629,9 @@ unsafe fn load_missing_pinned(st: *mut ExpertStore) -> bool {
         let end_pin = start_pin + (*st).npinned;
         for i in start_pin..end_pin {
             let s = (*st).slots.add(i as usize);
+            if (*st).pin_on_use && (*s).pinned == 0 {
+                continue;
+            }
             if !(*s).b.obj.is_null() && (*s).expert >= 0 {
                 continue;
             }
@@ -3562,9 +3605,21 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
         if effective_budget > limit {
             effective_budget = limit;
         }
-        effective_budget = effective_budget.saturating_sub((*st).pinned_bytes);
-
         let total_scored = ((*st).scored_layers as u64) * ((*st).experts as u64);
+        // Keep the direct GPU path when every layer fits. With unequal slot
+        // sizes a single scored eviction may not be enough to activate a pin.
+        (*st).pin_on_use &= (*st).npinned > 0
+            && (*st).sized == 0
+            && pin_size == (*st).slot_size
+            && effective_budget.saturating_sub((*st).pinned_bytes) / (*st).slot_size < total_scored;
+        let initial_pins = if (*st).pin_on_use {
+            0
+        } else {
+            (*st).pinned_bytes
+        };
+        let scored_budget = effective_budget.saturating_sub((*st).pinned_bytes);
+        effective_budget = effective_budget.saturating_sub(initial_pins);
+
         let bound_bytes = if fixed { effective_budget } else { limit };
         (*st).max_slots = (bound_bytes / (*st).slot_size).min(total_scored) as c_int;
         if (*st).max_slots < (*st).minimum_slots {
@@ -3585,17 +3640,25 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
         }
 
         let min_scored_bytes = ((*st).minimum_slots as u64).saturating_mul((*st).slot_size);
-        if fixed && effective_budget < min_scored_bytes {
+        if fixed && scored_budget < min_scored_bytes {
             die_msg(&format!(
                 "an expert cache of {:.1} GiB is too small: a prompt needs {:.1} GiB",
-                effective_budget as f64 / GIB,
+                scored_budget as f64 / GIB,
                 f64::from((*st).minimum_slots) * ((*st).slot_size as f64) / GIB
             ));
         }
 
-        let within = avail.saturating_sub(res.saturating_add((*st).pinned_bytes));
+        let within = avail.saturating_sub(res.saturating_add(initial_pins));
+        let available_slots = effective_budget.min(within) / (*st).slot_size;
+        if (*st).pin_on_use {
+            // Any space beyond all scored experts was never borrowed from draft slots.
+            let spare = available_slots
+                .saturating_sub(total_scored)
+                .min((*st).npinned as u64);
+            (*st).max_cap += spare as c_int;
+        }
         let ceiling = cap_ceiling(st);
-        (*st).cap = (effective_budget.min(within) / (*st).slot_size).min(ceiling as u64) as c_int;
+        (*st).cap = available_slots.min(ceiling as u64) as c_int;
         if (*st).cap < (*st).minimum_slots {
             (*st).cap = (*st).minimum_slots;
         }
@@ -3611,7 +3674,7 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
         };
         let gpu_bound_footprint = footprint.saturating_sub(guard);
         let room = gpu_room(st)
-            .saturating_sub(i64::try_from((*st).pinned_bytes).unwrap_or(i64::MAX))
+            .saturating_sub(i64::try_from(initial_pins).unwrap_or(i64::MAX))
             .saturating_sub(i64::try_from(gpu_bound_footprint).unwrap_or(i64::MAX))
             .saturating_sub((settings.gpu_memory_limit_margin_gib * GIB) as i64);
         let min_i64 = i64::from((*st).minimum_slots).saturating_mul((*st).slot_size as i64);
@@ -3668,7 +3731,6 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
             (*st).nfree += 1;
         }
 
-        let _ = pin_size;
         if !load_missing_pinned(st) {
             die_msg("the memory for the stages' experts is unavailable");
         }
@@ -3724,7 +3786,13 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
         if (*st).npinned != 0 {
             let npinned = (*st).npinned;
             let pinned_gib = (*st).pinned_bytes as f64 / GIB;
-            eprintln!("the stages' {npinned} experts: {pinned_gib:.1} GiB, resident");
+            if (*st).pin_on_use {
+                eprintln!(
+                    "the stages' {npinned} experts: up to {pinned_gib:.1} GiB, pinned on first use"
+                );
+            } else {
+                eprintln!("the stages' {npinned} experts: {pinned_gib:.1} GiB, resident");
+            }
         }
     }
 }
@@ -3987,6 +4055,9 @@ pub unsafe extern "C" fn expert_store_pinned_ready(st: *const ExpertStore) -> c_
         let end_pin = start_pin + (*st).npinned;
         for i in start_pin..end_pin {
             let s = (*st).slots.add(i as usize);
+            if (*st).pin_on_use && (*s).pinned == 0 {
+                continue;
+            }
             if (*s).b.obj.is_null() || (*s).expert < 0 {
                 return 0;
             }
@@ -4573,6 +4644,27 @@ pub(crate) unsafe fn credit_neighbors(st: *mut ExpertStore, credit: &[u16], laye
                 *(*st).score.add(i as usize) += f64::from(n);
             }
         }
+    }
+}
+
+/// Returns unfinished work in whole-expert units for this layer's pending reads.
+///
+/// # Safety
+/// The active pass holds each selected expert at the specified layer.
+pub(crate) unsafe fn pending_work(st: *const ExpertStore, layer: c_int, experts: &[c_int]) -> f64 {
+    // SAFETY: Held slots cannot change. Only the read count can advance concurrently.
+    unsafe {
+        let mut remaining = 0.0;
+        for &e in experts {
+            let i = where_get(st, layer, e);
+            let slot = (*st).slots.add(i as usize);
+            if !(*slot).loading.is_null() {
+                let all = (*slot).npiece;
+                let done = (*slot).read.load(Ordering::Acquire);
+                remaining += f64::from(all.saturating_sub(done)) / f64::from(all.max(1));
+            }
+        }
+        remaining
     }
 }
 
@@ -5918,8 +6010,10 @@ mod tests {
             piece_finished(st, slot, true);
             assert_eq!(expert_store_hold(st, 0, ids.as_ptr(), 1), 1);
             assert_eq!(transfer_benefit(st), 0.8);
+            assert_eq!(pending_work(st, 0, &ids), 0.5);
             piece_finished(st, slot, true);
             expert_store_wait_for_reads(st, 0, ids.as_ptr(), 1);
+            assert_eq!(pending_work(st, 0, &ids), 0.0);
             expert_store_release(st, 0, ids.as_ptr(), 1);
         }
     }
@@ -6743,6 +6837,104 @@ mod tests {
             assert_eq!(expert_store_pinned_ready(st), 1);
             assert_eq!(expert_store_bytes(st), bytes_before);
             assert_eq!(slot_need(st, classify_layer(st, 1)), pinned_size);
+        }
+    }
+
+    /// Full residency and unequal slot sizes both retain eager stage loading.
+    #[test]
+    fn first_use_requires_streaming_and_equal_slots() {
+        let scored = 64 * 1024;
+        for stage in [scored, 4 * scored] {
+            let mut h = TestHarness::new(false);
+            let layout = OwnedLayout::single_span(h.zero_fd, 1, 4, 1, 2, &[scored, stage]);
+            // SAFETY: Each harness owns the layout and all simulated direct reads.
+            unsafe {
+                let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+                pin_stages_on_use(st);
+                expert_store_set_pass_rows(st, 1);
+                let min = expert_store_minimum_bytes(st, 2);
+                let budget = if stage == scored {
+                    min + 2 * (*st).slot_size
+                } else {
+                    min
+                };
+                expert_store_start(st, budget, 2);
+                assert_eq!(expert_store_pinned_ready(st), 1);
+                for id in 0..2 {
+                    assert_eq!(where_get(st, 1, id), (*st).max_slots + id);
+                }
+                assert_eq!(expert_store_bytes(st), 2 * (*st).pinned_slot_size);
+            }
+        }
+    }
+
+    /// A budget large enough for every backbone expert can have spare capacity for a draft pin.
+    #[test]
+    fn stage_with_spare_room_preserves_resident_backbone() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 1, 4, 1, 2, &[65536; 2]);
+        // SAFETY: The isolated harness owns both layers and all slot descriptors.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            pin_stages_on_use(st);
+            expert_store_set_pass_rows(st, 1);
+            expert_store_minimum_bytes(st, 2);
+            let all = [0, 1, 2, 3];
+            let budget = (all.len() as u64 + 1) * (*st).slot_size;
+            expert_store_start(st, budget, 2);
+            expert_store_read_and_wait(st, 0, all.as_ptr(), 4);
+            let id = [0];
+            expert_store_read_and_wait(st, 1, id.as_ptr(), 1);
+            assert_eq!(expert_store_slot_count(st), 4);
+            assert_eq!(expert_store_slot_maximum(st), 4);
+            assert_eq!(expert_store_bytes(st), budget);
+            for e in all {
+                assert!(where_get(st, 0, e) >= 0);
+            }
+            // The second pin uses the remaining budget and must displace one slot.
+            let second = [1];
+            expert_store_read_and_wait(st, 1, second.as_ptr(), 1);
+            assert_eq!(expert_store_slot_count(st), 3);
+            assert_eq!(expert_store_slot_maximum(st), 3);
+            assert_eq!(expert_store_bytes(st), budget);
+        }
+    }
+
+    /// First use reclaims one scored slot. Eviction must restore the same pin without charging it twice.
+    #[test]
+    fn pin_on_use_reclaims_one_slot_and_restores_it_after_eviction() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 2, 4, 1, 2, &[65536; 3]);
+        // SAFETY: The harness owns all slots. No reader or pass can race these checks.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            pin_stages_on_use(st);
+            expert_store_set_pass_rows(st, 1);
+            let budget = expert_store_minimum_bytes(st, 3);
+            expert_store_start(st, budget, 3);
+            assert_eq!(expert_store_pinned_ready(st), 1);
+            assert_eq!(where_get(st, 2, 1), -1);
+            let initial = expert_store_slot_maximum(st);
+            assert_eq!(initial, 4);
+            let all = [0, 1, 2, 3];
+            expert_store_read_and_wait(st, 0, all.as_ptr(), 4);
+            assert_eq!(expert_store_bytes(st), budget);
+            let id = [1];
+            expert_store_read_and_wait(st, 2, id.as_ptr(), 1);
+            let pin = where_get(st, 2, 1);
+            assert_eq!(pin, (*st).max_slots + 1);
+            assert_eq!(expert_store_slot_maximum(st), initial - 1);
+            assert_eq!(expert_store_slot_count(st), initial - 1);
+            assert_eq!(expert_store_bytes(st), budget);
+            expert_store_set_request_running(st, 0);
+            pool_evict((*st).slots.add(pin as usize).cast::<c_void>());
+            assert_eq!(expert_store_pinned_ready(st), 0);
+            assert_eq!(expert_store_restore_pinned(st), 1);
+            assert_eq!(where_get(st, 2, 1), pin);
+            assert_eq!(where_get(st, 2, 0), -1);
+            assert_eq!(expert_store_pinned_ready(st), 1);
+            assert_eq!(expert_store_slot_maximum(st), initial - 1);
+            assert_eq!(expert_store_bytes(st), budget);
         }
     }
 

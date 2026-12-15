@@ -3202,7 +3202,9 @@ unsafe fn read_ahead(l: c_int, m: c_int, pr: *const c_int, mut planner: Option<&
         let fast_ptr = (&raw const step_layer_fast).cast::<u8>();
         if l + 1 < LAYERS && *fast_ptr.add((l + 1) as usize) == 0 {
             let nnext = if let Some(plan) = planner.as_deref_mut() {
-                plan_reads(plan, l + 1, 1, m, &mut next) as c_int
+                let selected = plan_reads(plan, l + 1, 1, m, &mut next) as c_int;
+                plan.keep(l as usize + 1, &mut keep[..nk]);
+                selected
             } else {
                 let width = prediction::prediction_width(l as usize + 1, 0);
                 rank_predictions(pr, m, 0, width, next.as_mut_ptr())
@@ -3335,7 +3337,15 @@ pub(super) fn top_near_misses(
 }
 
 /// Gives cache credit in the same score order as the decode router.
-unsafe fn near_misses(l: c_int, m: c_int, used: &[u8; EXPERTS as usize]) {
+///
+/// # Safety
+/// The active pass holds this layer's experts and all `m` router output rows are complete.
+unsafe fn near_misses(
+    l: c_int,
+    m: c_int,
+    used: &[u8; EXPERTS as usize],
+    mut planner: Option<&mut ReadPlanner>,
+) {
     // SAFETY: Decode selects text tokens. The gate bias covers every expert in this layer.
     unsafe {
         let experts = EXPERTS as usize;
@@ -3349,6 +3359,9 @@ unsafe fn near_misses(l: c_int, m: c_int, used: &[u8; EXPERTS as usize]) {
             let mut scores = [0.0; EXPERTS as usize];
             for ((score, &value), &correction) in scores.iter_mut().zip(row_logits).zip(bias) {
                 *score = router_score(value) + correction;
+            }
+            if let Some(p) = planner.take() {
+                p.observe(l as usize, &scores);
             }
             let mut top = [0usize; NEAR_MISSES as usize];
             let nt = top_near_misses(&scores, used, &mut top);
@@ -3536,10 +3549,19 @@ pub(super) unsafe fn routed_rows(
         ops::retire_unselected(experts_store, l, &need[..nn]);
         ops::expert_store_unprotect_read_aheads(experts_store, l);
         if prompt_pass == 0 && l < LAYERS {
-            near_misses(l, m, &used);
+            near_misses(l, m, &used, planner.as_deref_mut());
         }
         if reading != 0 {
-            keep_clock(f64::from(reading) * read_wait_per_read);
+            let counts = decode_stats;
+            let progress = f64::from(ops::transfer_benefit(experts_store));
+            let units = counts.misses as f64 + counts.prefetch_hits as f64 * (1.0 - progress);
+            let estimate = if prompt_pass == 0 && units > 0.0 && counts.read_s > 0.0 {
+                let remaining = ops::pending_work(experts_store, l, &need[..nn]);
+                counts.read_s * remaining / units
+            } else {
+                f64::from(reading) * read_wait_per_read
+            };
+            keep_clock(estimate);
         }
         if full_ahead(m) {
             // Train only after demand reads for this layer are in flight.
@@ -3564,10 +3586,12 @@ pub(super) unsafe fn routed_rows(
             nready += usize::from(r);
         }
         let split = args.may_split && nready > 0 && nready < nn;
+        // Compact each native wave so late arrivals run only the missing experts.
+        let grouped = m > 1 || (split && (*gk_ptr(l)).up == 0);
         if split {
             *c = ops::gpu_begin(gpu);
             let eo = (l as usize) * ETAB_STRIDE;
-            if m == 1 {
+            if !grouped {
                 fill_entries(c, l, eo, rt, rw.add(RT_WEIGHT_OFFSET), Some(&ready), 1);
                 experts_go(c, l, 0, eo, mf_off(b), hs_off(b), 1);
             } else {
@@ -3598,7 +3622,7 @@ pub(super) unsafe fn routed_rows(
         *ph.add(2) += t2 - t1;
         *ph.add(4) -= t2 - t0;
         *c = ops::gpu_begin(gpu);
-        if m == 1 {
+        if !grouped {
             let mf = mf_off(b);
             let hs = hs_off(b);
             if !split {
@@ -3979,7 +4003,20 @@ unsafe fn draft_inputs(c: *mut GpuCommandBuffer, rows: c_int) {
     }
 }
 
-/// Writes `rows` projected draft KV rows from `KV` into draft stage `d`'s window `ring`.
+/// Bytes of a quantized draft key in its BF16 window representation.
+const DRAFT_KEY_BYTES: usize = HEAD_DIM as usize * BF16_BYTES;
+/// Each stage can verify a full row batch before acceptance.
+const DRAFT_PENDING_BYTES: usize = FEW as usize * DRAFT_KEY_BYTES;
+
+// The capture buffer is free once the draft input projection has consumed it.
+const _: () = assert!(
+    DRAFTS as usize * DRAFT_PENDING_BYTES <= WINDOW as usize * 3 * DIM as usize * F32_BYTES
+);
+
+/// Writes committed draft keys to the window or stages speculative keys until acceptance.
+///
+/// # Safety
+/// The pass owns the command buffer and all active draft projections and rings.
 unsafe fn draft_window(
     c: *mut GpuCommandBuffer,
     ring: *const Buf,
@@ -3990,10 +4027,11 @@ unsafe fn draft_window(
 ) {
     // SAFETY: Single engine thread encodes onto active command buffer `c`.
     unsafe {
+        let staged = verifying != 0;
         let wp = Win {
             pos: p0 as u32,
-            base: 0,
-            modulus: WINDOW as u32,
+            base: if staged { p0 as u32 } else { 0 },
+            modulus: if staged { LINEAR_MOD } else { WINDOW as u32 },
         };
         ops::gpu_select_kernel(c, K_kv_window);
         ops::gpu_bind_buffer(
@@ -4004,7 +4042,12 @@ unsafe fn draft_window(
         );
         ops::gpu_bind_buffer(c, 1, &raw const (*draft_ptr(d)).kv_norm, 0);
         ops::gpu_bind_buffer(c, 2, &raw const cs_base, 0);
-        ops::gpu_bind_buffer(c, 3, ring, 0);
+        if staged {
+            debug_assert!(rows <= FEW);
+            ops::gpu_bind_buffer(c, 3, &raw const MAINH, d as usize * DRAFT_PENDING_BYTES);
+        } else {
+            ops::gpu_bind_buffer(c, 3, ring, 0);
+        }
         ops::gpu_copy_bytes(c, 4, (&raw const wp).cast::<c_void>(), size_of::<Win>());
         ops::gpu_run_kernel(c, [rows as u32, 1, 1], [512, 1, 1]);
     }
@@ -4236,6 +4279,10 @@ unsafe fn front_encode(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) -> u64 {
         ffn_front(c, b, l, None, 0);
         let v = ops::gpu_signal(c, event);
         shared_expert(c, b.m, layer_ptr(l));
+        // All backbone taps are ready. Overlap key projection with the last expert reads.
+        if opt.draft != 0 && l == LAYERS - 1 {
+            draft_encode_step(c, b.m, b.pos);
+        }
         v
     }
 }
@@ -4540,7 +4587,7 @@ pub(super) unsafe fn step_rows(
                     &raw const final_norm,
                 );
                 head_out(c, m, &raw const logits);
-                if opt.draft != 0 && verifying == 0 {
+                if opt.draft != 0 {
                     draft_encode_step(c, m, pos);
                 }
                 model_commit(c);
@@ -4577,15 +4624,15 @@ pub(super) unsafe fn step_rows(
                 }
             }
         }
-        if m == 1
+        if (m == 1 || verifying != 0)
             && nrows == 0
             && other_passes == 0
             && opt.routes_fd < 0
             && ds_opt().substitute <= 0.0
         {
-            // These single-row routes stay unchanged until the next router result.
-            let steps = &raw const route_step[0];
-            let ids = &raw const route_id[0];
+            // The completed routes stay unchanged until the next router result.
+            let steps = &raw const route_step;
+            let ids = &raw const route_id;
             prediction::remember_routes(
                 active as usize,
                 pos,
@@ -4703,9 +4750,6 @@ pub(super) unsafe fn step_rows(
                     &raw const final_norm,
                 );
                 head_out(c, m, &raw const logits);
-                if opt.draft != 0 && verifying == 0 {
-                    draft_encode_step(c, m, pos);
-                }
             }
             if !(*c).buffer.is_null() {
                 model_commit(c);
@@ -5919,15 +5963,17 @@ unsafe fn draft_stage(c: *mut GpuCommandBuffer, d: c_int, pos: c_int, outputs: c
             weighted: 1,
         }];
         route_top(c, m, &dr, 0);
-        shared_expert(c, m, y);
-
         let eo = ((2 * LAYERS + d) as usize) * ETAB_STRIDE;
         let cache_layer = LAYERS + d;
         let mut stage_gen = 0u64;
-        if ds_opt().substitute <= 0.0
+        let resident = ds_opt().substitute <= 0.0
             && ops::expert_store_layer_is_reachable(experts_store, cache_layer, &raw mut stage_gen)
-                != 0
-        {
+                != 0;
+        // When the router must return to the host, let it schedule the missing
+        // weights while the GPU evaluates the shared expert.
+        let routed = (!resident).then(|| ops::gpu_signal(c, event));
+        shared_expert(c, m, y);
+        if resident {
             refresh_layer_addrs(cache_layer, stage_gen);
             hold_layer_if_needed(cache_layer);
             let addr_off =
@@ -5979,7 +6025,7 @@ unsafe fn draft_stage(c: *mut GpuCommandBuffer, d: c_int, pos: c_int, outputs: c
             return;
         }
         model_commit(c);
-        model_sync();
+        model_wait_signal(routed.expect("host-routed stage has a completion signal"));
         let mut need = [0 as c_int; (BLOCK * DRAFT_TOPK) as usize];
         let mut nn = 0usize;
         let rt = RT.ptr.cast::<c_int>();
@@ -6008,7 +6054,13 @@ unsafe fn draft_stage(c: *mut GpuCommandBuffer, d: c_int, pos: c_int, outputs: c
                 }
             }
         }
-        expert_store_read_and_wait(experts_store, cache_layer, need.as_ptr(), nn as c_int);
+        hold_layer_if_needed(cache_layer);
+        if need[..nn]
+            .iter()
+            .any(|&e| ops::expert_store_is_ready(experts_store, cache_layer, e) == 0)
+        {
+            expert_store_read_and_wait(experts_store, cache_layer, need.as_ptr(), nn as c_int);
+        }
         *c = ops::gpu_begin(gpu);
         let ng = build_expert_groups(
             c,
@@ -6224,14 +6276,49 @@ pub unsafe extern "C" fn deepseek_verify(tokens: *const c_int, m: c_int, pos: c_
     }
 }
 
+/// Copies only the accepted keys, splitting once if the sliding window wraps.
+fn commit_draft_keys(window: &mut [u8], staged: &[u8], pos: usize, rows: usize) {
+    let start = pos % WINDOW as usize;
+    let first = rows.min(WINDOW as usize - start) * DRAFT_KEY_BYTES;
+    let offset = start * DRAFT_KEY_BYTES;
+    window[offset..offset + first].copy_from_slice(&staged[..first]);
+    let total = rows * DRAFT_KEY_BYTES;
+    window[..total - first].copy_from_slice(&staged[first..total]);
+}
+
+/// A rejected row must leave the previous key in its ring position, even after a wrap.
+#[cfg(test)]
+#[test]
+fn staged_draft_keys_commit_only_the_prefix() {
+    let staged: Vec<u8> = (0..DRAFT_PENDING_BYTES)
+        .map(|i| (i / DRAFT_KEY_BYTES) as u8)
+        .collect();
+    let mut ring = vec![u8::MAX; WINDOW as usize * DRAFT_KEY_BYTES];
+    for first in [0, WINDOW as usize - 1, WINDOW as usize * 2 - 3] {
+        for keep in 1..=FEW as usize {
+            ring.fill(u8::MAX);
+            commit_draft_keys(&mut ring, &staged, first, keep);
+            for (slot, data) in ring.as_chunks::<DRAFT_KEY_BYTES>().0.iter().enumerate() {
+                let relative = (slot + WINDOW as usize - first % WINDOW as usize) % WINDOW as usize;
+                let expected = if relative < keep {
+                    relative as u8
+                } else {
+                    u8::MAX
+                };
+                assert!(data.iter().all(|&v| v == expected));
+            }
+        }
+    }
+}
+
 /// Commits the `n` accepted verified tokens' Engram history and DSpark draft window keys.
 ///
 /// # Safety
 /// Must follow a matching [`deepseek_verify`] call; `tokens` must hold `n` valid token IDs.
 pub unsafe extern "C" fn deepseek_accept(tokens: *const c_int, n: c_int, pos: c_int) {
-    let mut cmd = empty_cmd();
     // SAFETY: Single engine thread restores `verify_history`, advances `n` tokens, and updates keys.
     unsafe {
+        prediction::accept_routes(active as usize, pos, route_steps, n);
         ptr::copy_nonoverlapping(
             (&raw const verify_history).cast::<i32>(),
             history,
@@ -6244,9 +6331,19 @@ pub unsafe extern "C" fn deepseek_accept(tokens: *const c_int, n: c_int, pos: c_
             *history = *ngram.map.add(tok);
         }
         if opt.draft != 0 {
-            verifying = 1;
-            draft_keys(&raw mut cmd, n, pos);
-            verifying = 0;
+            // The verify call synchronized the GPU. The staged keys are local to this pass.
+            let stored = MAINH;
+            let staged = stored.as_slice::<u8>();
+            for d in 0..DRAFTS {
+                let offset = d as usize * DRAFT_PENDING_BYTES;
+                let ring = (*draft_ptr(d)).ring.as_slice_mut::<u8>();
+                commit_draft_keys(
+                    ring,
+                    &staged[offset..offset + DRAFT_PENDING_BYTES],
+                    pos as usize,
+                    n as usize,
+                );
+            }
         }
     }
 }

@@ -2513,6 +2513,36 @@ fn model_deepseek_prefill_prune() {
             continuation_diff += bytes_differ(f32_as_bytes(ref_slice), f32_as_bytes(step_slice));
         }
 
+        if wide && o.draft != 0 && n + lookup_depth < o.ctx {
+            // A wide lookup can verify more rows than a DSpark proposal. Keep
+            // the sequential prefix and make sure speculative keys stay private.
+            let mut rings = Vec::new();
+            for d in 0..DRAFTS {
+                let ring = (*draft_ptr(d)).ring;
+                rings.push(ring.as_slice::<u8>().to_vec());
+            }
+            deepseek_restore_rewind_point();
+            let rows = lookup_depth as usize + 1;
+            let block: Vec<_> = continuation.iter().copied().cycle().take(rows).collect();
+            let verified = deepseek_verify(block.as_ptr(), rows as c_int, n);
+            assert!(!verified.is_null(), "wide verification was not admitted");
+            let verified_logits = core::slice::from_raw_parts(verified, future.len());
+            assert_eq!(
+                bytes_differ(f32_as_bytes(&future), f32_as_bytes(verified_logits)),
+                0,
+                "wide verification changed target logits"
+            );
+            deepseek_accept(block.as_ptr(), PRUNE_STEPS as c_int, n);
+            for (d, expected) in rings.iter().enumerate() {
+                let ring = (*draft_ptr(d as c_int)).ring;
+                assert_eq!(
+                    bytes_differ(expected, ring.as_slice::<u8>()),
+                    0,
+                    "wide verification changed draft ring {d}"
+                );
+            }
+        }
+
         let mut resume_diff = 0usize;
         if resume {
             opt.family.deepseek.prefill_prune = 0;
