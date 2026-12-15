@@ -152,7 +152,7 @@ const BYTES_PER_GIB: f64 = (1u64 << 30) as f64;
 /// Number of per-pass temporary workspace buffers exempt from garbage fills.
 const PASS_WORK_BUF_COUNT: usize = 12;
 
-/// Model memory budget in GiB for the prefill-pruning check.
+/// Default model memory budget in GiB for the prefill-pruning check.
 const PRUNE_MEMORY_GIB: f64 = 26.0;
 /// Context capacity in tokens for the prefill-pruning check.
 const PRUNE_CTX: c_int = 131_072;
@@ -1446,6 +1446,33 @@ fn model_deepseek_dspark_state() {
         let mut lg = deepseek_forward(tokens.as_ptr(), n, 0);
         let mut rows = [0 as c_int; (BLOCK + 1) as usize];
         rows[0] = sample_greedy(lg, VOCAB);
+        // Each proposal width keeps the full attention window. Check every returned
+        // logit and conditional confidence against the full-block reference.
+        let mut reference = [0; BLOCK as usize];
+        deepseek_propose_drafts(rows[0], n, reference.as_mut_ptr(), BLOCK);
+        let score_start = super::types::DRAFT_IDS;
+        let full_logits =
+            { super::state::DLOG }.as_slice::<u32>()[..BLOCK as usize * VOCAB as usize].to_vec();
+        let full_confidence = (!super::state::confidence_head.obj.is_null()).then(|| {
+            { super::state::DTOK }.as_slice::<u32>()[score_start..score_start + BLOCK as usize]
+                .to_vec()
+        });
+        for width in 1..BLOCK as usize {
+            let mut proposals = [0; BLOCK as usize];
+            deepseek_propose_drafts(rows[0], n, proposals.as_mut_ptr(), width as c_int);
+            assert_eq!(&proposals[..width], &reference[..width]);
+            let span = width * VOCAB as usize;
+            assert!(
+                { super::state::DLOG }.as_slice::<u32>()[..span] == full_logits[..span],
+                "draft logits changed at width {width}"
+            );
+            if let Some(scores) = &full_confidence {
+                assert_eq!(
+                    &{ super::state::DTOK }.as_slice::<u32>()[score_start..score_start + width],
+                    &scores[..width]
+                );
+            }
+        }
         deepseek_save_rewind_point();
 
         let bytes = (*draft_ptr(0)).ring.size;
@@ -2260,6 +2287,7 @@ fn read_prune_rendered_input(path: &str) -> CString {
 /// - `EREMITE_CHECKPOINT`: required DeepSeek checkpoint directory (skips when unset).
 /// - `EREMITE_EXPERTS`: optional GGUF experts override file path.
 /// - `EREMITE_PRUNE_INPUT`: optional rendered prompt path, or `"-"` for standard input.
+/// - `EREMITE_MEMORY_GIB`: optional model memory budget in GiB (default `26`).
 /// - `EREMITE_PRUNE_LONG`: optional boolean selecting the 16,521-token repeating prompt.
 /// - `EREMITE_PRUNE_TOKENS`: optional prompt token count override.
 /// - `EREMITE_PRUNE_CHUNK32`: optional boolean running the pruned prefill with 32,768-token chunks.
@@ -2279,6 +2307,11 @@ fn model_deepseek_prefill_prune() {
         .unwrap_or_else(|err| err.into_inner());
 
     let rendered_path = env_nonempty("EREMITE_PRUNE_INPUT");
+    let memory_gib = env_f64("EREMITE_MEMORY_GIB", PRUNE_MEMORY_GIB);
+    assert!(
+        memory_gib.is_finite() && memory_gib > 0.0,
+        "EREMITE_MEMORY_GIB must be positive"
+    );
     let longer = env_flag("EREMITE_PRUNE_LONG");
     let count = env_i32("EREMITE_PRUNE_TOKENS", 0);
     let chunk32 = env_flag("EREMITE_PRUNE_CHUNK32");
@@ -2352,10 +2385,10 @@ fn model_deepseek_prefill_prune() {
             load_deepseek(
                 c_dir.as_ptr(),
                 &raw const o,
-                PRUNE_MEMORY_GIB,
+                memory_gib,
                 DEFAULT_RESERVE_GIB,
             ),
-            "the model does not fit in {PRUNE_MEMORY_GIB} GiB of model memory"
+            "the model does not fit in {memory_gib} GiB of model memory"
         );
 
         prefill_chunk = PRUNE_CHUNK_16K;

@@ -4104,6 +4104,106 @@ unsafe fn check_ds_mv_fp8_hc_post(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &mu
     }
 }
 
+/// Checks the unnormalized stream mixture and the previous token of each draft.
+///
+/// # Safety
+/// The calling test owns the GPU and a live memory slot for its buffers.
+unsafe fn check_ds_confidence(gpu: *mut Gpu, slot: *mut MemorySlot) {
+    /// Width of a DSpark Markov embedding.
+    const RANK: usize = 256;
+    /// Number of mixture coefficients per hidden row.
+    const MIX: usize = 24;
+    /// Two rows use different tokens and a different stream in each mixture.
+    const ROWS: usize = 2;
+    // SAFETY: The buffers cover both rows, and the command finishes before any host read.
+    unsafe {
+        let dim = DS_DIM as usize;
+        let mut h = gpu_alloc(gpu, slot, ROWS * DS_HC as usize * dim * size_of::<u16>());
+        let mut mix = gpu_alloc(gpu, slot, ROWS * MIX * size_of::<f32>());
+        let mut embed = gpu_alloc(gpu, slot, ROWS * RANK * size_of::<u16>());
+        let mut weights = gpu_alloc(gpu, slot, (dim + RANK) * size_of::<f32>());
+        let mut tokens = gpu_alloc(gpu, slot, ROWS * size_of::<i32>());
+        let out = gpu_alloc(gpu, slot, ROWS * size_of::<f32>());
+        h.zero_fill();
+        mix.zero_fill();
+        embed.zero_fill();
+        weights.zero_fill();
+        h.as_slice_mut::<u16>()[dim - 1] = ref_bf16(3.0);
+        h.as_slice_mut::<u16>()[ROWS * DS_HC as usize * dim - 1] = ref_bf16(-2.0);
+        mix.as_slice_mut::<f32>()[0] = 0.5;
+        mix.as_slice_mut::<f32>()[MIX + DS_HC as usize - 1] = 1.0;
+        embed.as_slice_mut::<u16>()[0] = ref_bf16(4.0);
+        embed.as_slice_mut::<u16>()[RANK] = ref_bf16(1.0);
+        tokens.as_slice_mut::<i32>()[..ROWS].copy_from_slice(&[1, 0]);
+        weights.as_slice_mut::<f32>()[dim - 1] = 2.0;
+        weights.as_slice_mut::<f32>()[dim] = -1.0;
+        let mut cmd = gpu_begin(gpu);
+        gpu_select_kernel(
+            &raw mut cmd,
+            gpu_find_kernel(gpu, c"dspark_confidence".as_ptr()),
+        );
+        for (i, buf) in [&h, &mix, &embed, &tokens, &weights, &out]
+            .into_iter()
+            .enumerate()
+        {
+            gpu_bind_buffer(&raw mut cmd, i as c_int, buf, 0);
+        }
+        gpu_run_kernel(&raw mut cmd, ROWS as u32, 1, 1, RANK as u32, 1, 1);
+        gpu_commit(&raw mut cmd);
+        gpu_sync(gpu);
+        assert_eq!(&out.as_slice::<f32>()[..ROWS], &[2.0, -8.0]);
+        free_all(&mut [h, mix, embed, tokens, weights, out]);
+    }
+}
+
+/// Checks every pair of bytes against the original byte order, including signed zero.
+#[test]
+#[ignore = "requires Metal GPU"]
+fn gpu_deepseek_packed_weights() {
+    /// Each thread checks one possible 16-bit input and a different upper half.
+    const PATTERNS: u32 = 1 << 16;
+    /// Threads per group in the weight-decoding test.
+    const THREADS: u32 = 256;
+    /// Decode adjacent nibbles separately to check the paired implementation.
+    const CHECK: &str = r#"
+kernel void check_ds_weight_codes(device uint *failed [[buffer(0)]],
+                                  uint i [[thread_position_in_grid]]) {
+    uint w = i | ((i ^ 0xA55Au) << 16);
+    float4 a, b;
+    fp4x8_raw(w, a, b);
+    uint bad = any(as_type<uint4>(ds_fp8_pairs(w)) != as_type<uint4>(fp8x4(w))) ? 1u : 0u;
+    for (uint j = 0; j < 4; ++j) {
+        uint byte = (w >> (8 * j)) & 255u;
+        float2 expected = float2(e2m1x2((byte & 15u) | ((byte >> 4) << 16)));
+        float2 actual = j < 2 ? float2(a[2 * j], a[2 * j + 1])
+                              : float2(b[2 * (j - 2)], b[2 * (j - 2) + 1]);
+        if (any(as_type<uint2>(actual) != as_type<uint2>(expected))) bad |= 2u;
+    }
+    failed[i] = bad;
+}
+"#;
+    // SAFETY: One output word per thread. Wait before reading and reclaiming the buffer.
+    unsafe {
+        let memory = memory_new();
+        let slot = memory_shared(memory);
+        let gpu = compile_library(Some(CHECK));
+        let mut failed = gpu_alloc(gpu, slot, PATTERNS as usize * size_of::<u32>());
+        let kernel = gpu_find_kernel(gpu, c"check_ds_weight_codes".as_ptr());
+        let mut cmd = gpu_begin(gpu);
+        gpu_select_kernel(&raw mut cmd, kernel);
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const failed, 0);
+        gpu_run_kernel(&raw mut cmd, PATTERNS / THREADS, 1, 1, THREADS, 1, 1);
+        gpu_commit(&raw mut cmd);
+        gpu_sync(gpu);
+        let mismatch = failed.as_slice::<u32>()[..PATTERNS as usize]
+            .iter()
+            .position(|&v| v != 0);
+        gpu_free(&raw mut failed);
+        memory_free(memory);
+        assert_eq!(mismatch, None);
+    }
+}
+
 /// Tests DeepSeek multi-row matrix-vector products, grouped MXFP4/`IQ1_M` experts, batched `Q6_K` heads, batched attention, prefill kernels, and fused `hc_post`.
 #[test]
 #[ignore = "requires Metal GPU"]
@@ -4121,6 +4221,7 @@ fn gpu_deepseek_decode() {
         check_ds_batched_attention(gpu, slot, &mut rng);
         check_ds_prefill_kernels(gpu, slot, &mut rng);
         check_ds_mv_fp8_hc_post(gpu, slot, &mut rng);
+        check_ds_confidence(gpu, slot);
         memory_free(memory);
     }
 }

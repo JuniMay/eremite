@@ -1088,6 +1088,38 @@ pub(super) unsafe fn expert_store_locate(
     unsafe { real_es_locate(st, layer, expert) }
 }
 
+/// Returns the observed fraction of a useful forecast served by selection time.
+///
+/// # Safety
+/// The engine thread owns the store throughout the call.
+pub(super) unsafe fn transfer_benefit(st: *const ExpertStore) -> f32 {
+    #[cfg(test)]
+    if get_hook(|h| h.es_locate).is_some() {
+        return 1.0;
+    }
+    // SAFETY: The engine still owns the live store.
+    unsafe { crate::engine::expert_store::transfer_benefit(st) }
+}
+
+/// Temporarily credits an expert predicted for an upcoming layer.
+///
+/// # Safety
+/// The caller supplies a live store and a valid routed expert.
+#[inline(always)]
+pub(super) unsafe fn favor_predicted(
+    st: *mut ExpertStore,
+    layer: c_int,
+    expert: c_int,
+    chance: f32,
+) {
+    #[cfg(test)]
+    if get_hook(|h| h.es_locate).is_some() {
+        return;
+    }
+    // SAFETY: The engine still owns this store and layer.
+    unsafe { crate::engine::expert_store::favor_predicted(st, layer, expert, chance) };
+}
+
 /// Starts reads and places eviction holds on `experts[..n]` in `layer`.
 #[inline(always)]
 pub(super) unsafe fn expert_store_hold(
@@ -1167,6 +1199,22 @@ pub(super) unsafe fn expert_store_cancel_read_aheads(
     unsafe { real_es_cancel(st, layer, keep, n) };
 }
 
+/// Stops unnecessary transfers after routing has selected the final experts.
+///
+/// # Safety
+/// The engine thread holds the selected experts in this active layer.
+#[inline(always)]
+pub(super) unsafe fn retire_unselected(st: *mut ExpertStore, layer: c_int, selected: &[c_int]) {
+    #[cfg(test)]
+    if let Some(f) = get_hook(|h| h.es_cancel_read_aheads) {
+        // SAFETY: No reader is active in the mock store.
+        unsafe { f(st, layer, selected.as_ptr(), selected.len() as c_int) };
+        return;
+    }
+    // SAFETY: The engine still holds every selected slot.
+    unsafe { crate::engine::expert_store::retire_unselected(st, layer, selected) };
+}
+
 /// Clears read-ahead protection on the active pass's slots for `layer`.
 #[inline(always)]
 pub(super) unsafe fn expert_store_unprotect_read_aheads(st: *mut ExpertStore, layer: c_int) {
@@ -1180,22 +1228,42 @@ pub(super) unsafe fn expert_store_unprotect_read_aheads(st: *mut ExpertStore, la
     unsafe { real_es_unprotect(st, layer) };
 }
 
-/// Credits near-miss selections `experts[..n]` in `layer`.
+/// Credits predicted usage until the next pass refreshes slot scores.
+///
+/// # Safety
+/// The engine owns the active scored store.
+pub(super) unsafe fn credit_neighbors(st: *mut ExpertStore, credit: &[u16], layer: Option<c_int>) {
+    #[cfg(test)]
+    if get_hook(|h| h.es_locate).is_some() {
+        return;
+    }
+    // SAFETY: This is the current engine's live scored store.
+    unsafe { crate::engine::expert_store::credit_neighbors(st, credit, layer) }
+}
+
+/// Records near misses and the best rank for each selected expert in a decode layer.
+///
+/// # Safety
+/// The caller holds the selected slots in this scored layer of a live store.
 #[inline(always)]
-pub(super) unsafe fn expert_store_credit_near_misses(
+pub(super) unsafe fn finish_decode_layer(
     st: *mut ExpertStore,
     layer: c_int,
-    experts: *const c_int,
-    n: c_int,
+    near: &[c_int],
+    votes: &[u8],
+    counts: &ExpertStoreCounts,
 ) {
     #[cfg(test)]
     if let Some(f) = get_hook(|h| h.es_credit_near_misses) {
-        // SAFETY: Forwarded to active test hook.
-        unsafe { f(st, layer, experts, n) };
+        // SAFETY: The test hook receives the same near misses as a live store.
+        unsafe { f(st, layer, near.as_ptr(), near.len() as c_int) };
         return;
     }
-    // SAFETY: Caller supplies live `st` and valid expert list.
-    unsafe { real_es_credit_near(st, layer, experts, n) };
+    // SAFETY: The engine thread owns this layer and both slices are live for the call.
+    unsafe {
+        real_es_credit_near(st, layer, near.as_ptr(), near.len() as c_int);
+        crate::engine::expert_store::score_completed_layer(st, layer, votes, counts);
+    }
 }
 
 /// Queues predicted read-aheads for `experts[..n]` in `layer` up to `inflight`.

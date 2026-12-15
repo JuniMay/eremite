@@ -3,9 +3,11 @@
 //! Picks the draft count with the highest expected tokens per second.
 //! Expected tokens equal one plus the cumulative rate at which drafts `1..=j`
 //! were all kept, for each `j` up to the candidate count. Each count is
-//! measured `DRAFT_CHOICE_WARM` times in descending rounds before selection
+//! normally measured `DRAFT_CHOICE_WARM` times in descending rounds before selection
 //! starts, and every `DRAFT_CHOICE_EXPLORE`-th chosen pass probes a neighbor
 //! count so measurements track changing text.
+//! Streamed verification first times the base pass and one draft. It explores
+//! one more draft when the observed throughput of the prefix improves.
 
 use core::ffi::{c_double, c_int};
 use core::ptr;
@@ -104,6 +106,83 @@ impl DraftChoice {
         }
     }
 
+    /// Tries single-row verification before expanding beyond a productive prefix.
+    pub(crate) fn next_streamed_count(&mut self, most: c_int) -> c_int {
+        let limit = most.clamp(0, DRAFT_CHOICE_MAX as c_int);
+        if limit <= 1 {
+            return self.next_count(limit);
+        }
+        // Warm the base and first draft together. A wide cold verification
+        // can otherwise evict the prompt before a single pass has been timed.
+        for round in 1..=DRAFT_CHOICE_WARM {
+            for (k, &samples) in self.seconds_n[..=1].iter().enumerate() {
+                if samples < round {
+                    return k as c_int;
+                }
+            }
+        }
+        let mut prefix = 1;
+        let mut tokens = 1.0;
+        let mut best = self.seconds[0].recip();
+        while prefix < limit as usize && self.seconds_n[prefix] >= DRAFT_CHOICE_WARM {
+            tokens += self.kept[prefix];
+            let rate = tokens / self.seconds[prefix];
+            if rate <= best {
+                break;
+            }
+            best = rate;
+            prefix += 1;
+        }
+        self.next_count(prefix as c_int)
+    }
+
+    /// Chooses the fastest prefix using conditional acceptance and the cost of new reads.
+    pub(crate) fn prefix_for_transfers(&self, logits: &[f32], transfer: &[f64]) -> c_int {
+        assert_eq!(transfer.len(), logits.len());
+        let requested = logits.len();
+        // A shortened warm-up or probe would leave the requested width untimed.
+        if self.seconds_n[requested] < DRAFT_CHOICE_WARM
+            || self.passes % DRAFT_CHOICE_EXPLORE == 0
+            || self.seconds[..=logits.len()]
+                .iter()
+                .any(|&t| t <= 0.0 || !t.is_finite())
+            || logits.iter().any(|value| !value.is_finite())
+        {
+            return requested as c_int;
+        }
+        let mut best = 0;
+        let mut rate = self.seconds[0].recip();
+        let mut expected = 1.0;
+        let mut survival = 1.0;
+        let mut cost = self.seconds[0];
+        let use_cost = self.seconds_n[0] >= DRAFT_CHOICE_WARM
+            && self.seconds_n[1] >= DRAFT_CHOICE_WARM
+            && transfer.iter().any(|&t| t != 0.0);
+        for (j, (&logit, &extra)) in logits.iter().zip(transfer).enumerate() {
+            survival /= 1.0 + (-f64::from(logit)).exp();
+            // The checkpoint predicts conditional acceptance. Blend its prefix
+            // estimate with the observed survival under this request's sampler.
+            let observed = self.kept_n[j + 1].max(0) as f64;
+            let prior = f64::from(DRAFT_CHOICE_MEMORY);
+            expected += (prior * survival + observed * self.kept[j + 1]) / (prior + observed);
+            // Only the new experts add work. The transfer floor already includes
+            // the base pass, so do not add it to the observed whole-pass time.
+            cost += extra;
+            let measured = self.seconds[j + 1];
+            let seconds = if use_cost {
+                measured.max(cost)
+            } else {
+                measured
+            };
+            let candidate = expected / seconds;
+            if candidate > rate {
+                rate = candidate;
+                best = (j + 1) as c_int;
+            }
+        }
+        best
+    }
+
     /// Returns a bounded draft count for the next pass under a family ceiling.
     pub fn next_draft_count(&mut self, limit: MaxDrafts) -> DraftCount {
         let chosen = self.next_count(c_int::from(limit.get()));
@@ -169,6 +248,62 @@ pub unsafe extern "C" fn draft_choice_record_pass(
 mod tests {
     use super::*;
     use core::mem::MaybeUninit;
+
+    /// Additional uncached weights can make a high-confidence prefix too expensive.
+    #[test]
+    fn streamed_verification_prices_only_marginal_reads() {
+        let mut choice = DraftChoice::new();
+        for _ in 0..DRAFT_CHOICE_WARM {
+            for (k, t) in [(0, 0.05), (1, 0.06), (2, 0.07)] {
+                choice.record_pass(k, k, t);
+            }
+        }
+        choice.passes = 1;
+        let scores = [10.0, 10.0];
+        assert_eq!(choice.prefix_for_transfers(&scores, &[0.01, 0.0]), 2);
+        assert_eq!(choice.prefix_for_transfers(&scores, &[0.01, 0.10]), 1);
+        assert_eq!(choice.prefix_for_transfers(&scores, &[0.10, 0.10]), 0);
+    }
+
+    /// Verification must time an exploratory width even after an expensive early pass.
+    #[test]
+    fn streamed_probes_refresh_expensive_drafts() {
+        let mut choice = DraftChoice::new();
+        for _ in 0..DRAFT_CHOICE_WARM {
+            choice.record_pass(0, 0, 0.05);
+            choice.record_pass(1, 0, 0.12);
+        }
+        for _ in 1..DRAFT_CHOICE_EXPLORE {
+            assert_eq!(choice.next_streamed_count(5), 0);
+        }
+        let probe = choice.next_streamed_count(5);
+        assert_eq!(probe, 1);
+        assert_eq!(choice.prefix_for_transfers(&[10.0], &[0.01]), probe);
+        choice.record_pass(probe, probe, 0.04);
+        assert_eq!(choice.seconds_n[1], DRAFT_CHOICE_WARM + 1);
+    }
+
+    /// Low conditional confidence limits later tokens even when they score well.
+    #[test]
+    fn confidence_prices_surviving_prefixes_and_keeps_probes() {
+        let mut c = DraftChoice::new();
+        c.seconds[..4].copy_from_slice(&[1.0, 1.2, 1.5, 1.8]);
+        assert_eq!(c.prefix_for_transfers(&[-10.0; 3], &[0.0; 3]), 3);
+        c.seconds_n[..4].fill(DRAFT_CHOICE_WARM);
+        c.passes = 1;
+        assert_eq!(c.prefix_for_transfers(&[-10.0; 3], &[0.0; 3]), 0);
+        assert_eq!(c.prefix_for_transfers(&[10.0, -10.0, 10.0], &[0.0; 3]), 1);
+        assert_eq!(c.prefix_for_transfers(&[10.0; 3], &[0.0; 3]), 3);
+        assert_eq!(c.prefix_for_transfers(&[f32::NAN, 0.0], &[0.0; 2]), 2);
+        c.seconds[1] = 1.6;
+        c.kept_n[1] = DRAFT_CHOICE_MEMORY;
+        c.kept[1] = 0.0;
+        assert_eq!(c.prefix_for_transfers(&[10.0], &[0.0; 1]), 0);
+        c.kept[1] = 1.0;
+        assert_eq!(c.prefix_for_transfers(&[10.0], &[0.0; 1]), 1);
+        c.passes = DRAFT_CHOICE_EXPLORE;
+        assert_eq!(c.prefix_for_transfers(&[-10.0; 3], &[0.0; 3]), 3);
+    }
 
     #[test]
     fn warmup_selection_adaptation_and_exploration_match_policy() {

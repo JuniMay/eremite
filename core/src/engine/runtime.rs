@@ -1198,6 +1198,8 @@ pub struct EremiteStream {
     count: c_int,
     /// Draft count for verify calls.
     drafts: c_int,
+    /// Request timing history copied before this pass can yield to another request.
+    draft_choice: DraftChoice,
     /// Non-zero when verify callers already filled draft tokens.
     proposed: c_int,
     /// Starting sequence position for verify calls.
@@ -3587,14 +3589,18 @@ unsafe fn stream_run(x: *mut EremiteStream) {
             }
             StreamCall::Verify => {
                 let rows = (*x).verify_rows;
-                let drafts = (*x).drafts;
+                let mut drafts = (*x).drafts;
                 let pos = (*x).pos;
                 let state = (*x).states[0];
                 let sampler = (*x).sampler;
                 let q = if (*x).proposed != 0 {
                     ptr::null()
                 } else {
-                    eremite_propose_drafts(m, state, *rows, pos, rows.add(1), drafts, sampler)
+                    let proposal =
+                        eremite_propose_drafts(m, state, *rows, pos, rows.add(1), drafts, sampler);
+                    drafts = (*(*m).ops).verification_prefix(drafts, &(*x).draft_choice);
+                    (*x).drafts = drafts;
+                    proposal
                 };
                 let lg = eremite_verify(m, state, rows.cast_const(), drafts + 1, pos);
                 (*x).logits = lg;
@@ -5330,6 +5336,14 @@ impl ModelHandle {
         unsafe { eremite_drafts_per_pass(self.0.as_ptr()).max(0) as usize }
     }
 
+    /// Selects a proposal width for this model using one request's timing history.
+    pub fn next_draft_count(&self, choice: &mut DraftChoice, room: usize) -> usize {
+        let room = c_int::try_from(room).unwrap_or(c_int::MAX);
+        // SAFETY: The registered model owns a static operations table.
+        let ops = unsafe { &*(*self.0.as_ptr()).ops };
+        usize::from(ops.next_draft_count(choice, room).get())
+    }
+
     /// Returns the maximum rows processed in one verify call.
     pub fn max_verify(&self) -> usize {
         // SAFETY: `self.0` points to a live registered model.
@@ -5904,6 +5918,23 @@ impl StreamHandle {
         pos: usize,
         sampler: &mut SamplerHandle,
     ) {
+        // SAFETY: The caller keeps all arguments valid until verification finishes.
+        unsafe { self.verify_with_choice(state, rows, proposed, pos, sampler, &DraftChoice::new()) }
+    }
+
+    /// Posts verification with the request's measured draft costs.
+    ///
+    /// # Safety
+    /// The stream must be idle. The state, rows and sampler must remain live and exclusive until completion.
+    pub unsafe fn verify_with_choice(
+        &self,
+        state: NonNull<EremiteState>,
+        rows: &mut [i32],
+        proposed: bool,
+        pos: usize,
+        sampler: &mut SamplerHandle,
+        choice: &DraftChoice,
+    ) {
         assert!(
             !rows.is_empty(),
             "a verify call needs at least one token row"
@@ -5918,6 +5949,7 @@ impl StreamHandle {
             (*x).tokens = rows.as_ptr();
             (*x).verify_rows = rows.as_mut_ptr();
             (*x).drafts = drafts;
+            (*x).draft_choice = *choice;
             (*x).proposed = c_int::from(proposed);
             (*x).pos = pos;
             (*x).sampler = sampler.0.as_ptr();
@@ -6048,6 +6080,12 @@ impl StreamHandle {
         // SAFETY: Releases `raw.data` once and clears `raw`.
         unsafe { eremite_video_result_free(&raw mut raw) };
         result
+    }
+
+    /// Returns the number of drafts actually evaluated by the finished verify call.
+    pub fn verified_drafts(&self) -> usize {
+        // SAFETY: The stream owns its result until the next call.
+        unsafe { (*self.0.as_ptr()).drafts.max(0) as usize }
     }
 
     /// Returns the next token sampled by the finished verify call and how many drafts were kept.
@@ -7602,6 +7640,30 @@ mod tests {
             tokenizer_close(t_nested);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// CLI and stream callers use the same model ceiling and timing policy.
+    #[test]
+    fn model_handle_uses_the_registered_draft_policy() {
+        // A different family with the same maximum starts at full width.
+        static OTHER: ModelOps = ModelOps {
+            max_drafts: deepseek_ops.max_drafts,
+            ..ModelOps::empty()
+        };
+        // SAFETY: Only the initialized operations field is read by the handle.
+        let mut raw: Box<EremiteModel> = unsafe { Box::new(core::mem::zeroed()) };
+        raw.ops = &raw const OTHER;
+        let handle = ModelHandle(NonNull::from(&mut *raw));
+        let mut choice = DraftChoice::new();
+        assert_eq!(handle.next_draft_count(&mut choice, usize::MAX), 5);
+        assert_eq!(handle.next_draft_count(&mut choice, 2), 2);
+        raw.ops = &raw const deepseek_ops;
+        let handle = ModelHandle(NonNull::from(&mut *raw));
+        assert_eq!(handle.next_draft_count(&mut choice, 0), 0);
+        assert_eq!(handle.next_draft_count(&mut choice, 5), 0);
+        choice.record_pass(0, 0, 0.08);
+        assert_eq!(handle.next_draft_count(&mut choice, 5), 1);
+        assert_eq!(deepseek_ops.next_draft_count(&mut choice, 5).get(), 1);
     }
 
     #[test]

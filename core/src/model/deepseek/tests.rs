@@ -970,7 +970,7 @@ fn deepseek_decode_path() {
         DEC.commits_at_cancel = -1;
         DEC.is_ready_val = 1;
         cmd = empty_cmd();
-        routed_rows(&raw mut cmd, &b1, 0, r_args);
+        routed_rows(&raw mut cmd, &b1, 0, r_args, None);
         check_eq(DEC.commits, 1);
         check_eq(DEC.commits_at_cancel, 1);
         assert!(cmd.buffer.is_null());
@@ -980,7 +980,7 @@ fn deepseek_decode_path() {
         DEC.commits_at_cancel = -1;
         DEC.is_ready_val = 1;
         cmd = empty_cmd();
-        routed_rows(&raw mut cmd, &b1, LAYERS - 1, r_args);
+        routed_rows(&raw mut cmd, &b1, LAYERS - 1, r_args, None);
         check_eq(DEC.commits, 0);
         check_eq(DEC.commits_at_cancel, 0);
         assert!(!cmd.buffer.is_null());
@@ -991,7 +991,7 @@ fn deepseek_decode_path() {
         DEC.commits_at_cancel = -1;
         DEC.is_ready_val = 0;
         cmd = empty_cmd();
-        routed_rows(&raw mut cmd, &b1, 0, r_args);
+        routed_rows(&raw mut cmd, &b1, 0, r_args, None);
         check_eq(DEC.commits, 0);
         check_eq(DEC.commits_at_cancel, 0);
         assert!(!cmd.buffer.is_null());
@@ -1996,6 +1996,21 @@ fn verification_schedule() {
 // =========================================================================
 // 6. Workspace resize & cooperative passes (`tests/unit/workspace.c`)
 // =========================================================================
+
+/// A single row still needs expert tile padding. Full batches fit both attention buffers.
+#[test]
+fn projection_storage_covers_padding_and_reuses_attention_memory() {
+    use super::state::shared_projection_bytes;
+    use super::types::{HEADS, MB};
+    let attention = (HEADS * HEAD_DIM) as usize * size_of::<f32>();
+    for rows in 1..=MB as usize {
+        let (q, o, staging) = shared_projection_bytes(rows);
+        assert_eq!((q, o), (rows * attention, rows * attention));
+        // The wider GGUF kernel can fetch a full 64-pair tile past the live rows.
+        let padded_pairs = rows * TOPK as usize + 64;
+        assert!(o.max(staging) >= padded_pairs * DIM as usize * size_of::<u16>());
+    }
+}
 
 /// Maximum deferred buffers retained while simulated GPU work is pending.
 const MAX_DEFERRED: usize = 512;

@@ -74,6 +74,10 @@ pub const DRAFT_EXPERTS: c_int = 128;
 pub const DRAFT_TOPK: c_int = 3;
 /// Maximum draft tokens proposed by DSpark per pass.
 pub const BLOCK: c_int = 5;
+/// Markov embedding elements appended to the residual by the confidence head.
+pub(super) const MARKOV_RANK: usize = 256;
+/// The base token and all proposed ids precede confidence logits in the pass buffer.
+pub(super) const DRAFT_IDS: usize = BLOCK as usize + 1;
 /// Noise token ID feeding drafted positions after the first.
 pub const NOISE: c_int = 128_799;
 /// Maximum speculative draft tokens accepted by the target verify pass.
@@ -968,7 +972,7 @@ pub struct RouteParams {
 pub struct MoeTile {
     /// GPU virtual addresses of the expert's three matrices.
     pub p: [u64; 3],
-    /// Starting index in the sorted pair arrays (`PTOK`, `PW`, `XH`, `MHH`, `YK`).
+    /// Starting index in the sorted pairs and their input, hidden and output rows.
     pub start: u32,
     /// Pair count covered by this tile (`<= 32` for MXFP4, `<= 64` for GGUF).
     pub count: u32,

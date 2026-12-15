@@ -958,6 +958,11 @@ impl Model {
         self.raw.drafts_per_pass()
     }
 
+    /// Chooses how many proposals fit this request using the registered model's policy.
+    pub(crate) fn next_draft_count(&self, choice: &mut DraftChoice, room: usize) -> usize {
+        self.raw.next_draft_count(&mut choice.0, room)
+    }
+
     /// Returns how many rows one verify call takes at most: the token and its
     /// drafts.
     pub fn max_verify(&self) -> usize {
@@ -1989,10 +1994,29 @@ impl Stream {
         pos: usize,
         sampler: &mut Sampler,
     ) {
-        // Safety: caller keeps `s`, `rows`, and `sampler` valid until the call completes.
+        // SAFETY: The caller keeps all arguments live until the posted call completes.
+        unsafe { self.0.verify(s.0, rows, proposed, pos, &mut sampler.0) }
+    }
+
+    /// Posts model-generated proposals with the request's measured acceptance and timing.
+    pub(crate) fn verify_with_choice(
+        &self,
+        state: StateHandle,
+        rows: &mut [i32],
+        pos: usize,
+        sampler: &mut Sampler,
+        choice: &DraftChoice,
+    ) {
+        // SAFETY: The call owns the state, rows and sampler until it finishes.
         unsafe {
-            self.0.verify(s.0, rows, proposed, pos, &mut sampler.0);
+            self.0
+                .verify_with_choice(state.0, rows, false, pos, &mut sampler.0, &choice.0)
         }
+    }
+
+    /// Returns how many proposals the model verified in its latest call.
+    pub(crate) fn verified_drafts(&self) -> usize {
+        self.0.verified_drafts()
     }
 
     /// Posts one pass of a decision model: `tokens`, a state's first

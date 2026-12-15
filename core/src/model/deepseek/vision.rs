@@ -1091,6 +1091,7 @@ pub unsafe extern "C" fn deepseek_run_bench() {
                     approx: false,
                     may_split: false,
                 },
+                None,
             );
         });
         let mut ebytes = 0.0f64;

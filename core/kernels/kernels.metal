@@ -55,13 +55,11 @@ inline half2 e2m1x2(uint p) {
   return as_type<half2>(((p & 0x00070007u) << 9) | ((p & 0x00080008u) << 12));
 }
 inline void fp4x8_raw(uint u, thread float4 &a, thread float4 &b) {
-  uint lo = u & 0x0F0F0F0Fu, hi = (u >> 4) & 0x0F0F0F0Fu;
-  half2 h0 = e2m1x2((lo & 0xFFu) | ((hi & 0xFFu) << 16));
-  half2 h1 = e2m1x2(((lo >> 8) & 0xFFu) | (((hi >> 8) & 0xFFu) << 16));
-  half2 h2 = e2m1x2(((lo >> 16) & 0xFFu) | (((hi >> 16) & 0xFFu) << 16));
-  half2 h3 = e2m1x2((lo >> 24) | ((hi >> 24) << 16));
-  a = float4(float2(h0), float2(h1));
-  b = float4(float2(h2), float2(h3));
+  // Align two nibbles a half-word apart with the two halves of each pair.
+  half2 p04 = e2m1x2(u), p15 = e2m1x2(u >> 4);
+  half2 p26 = e2m1x2(u >> 8), p37 = e2m1x2(u >> 12);
+  a = float4(p04.x, p15.x, p26.x, p37.x);
+  b = float4(p04.y, p15.y, p26.y, p37.y);
 }
 inline void fp4x8(uint u, thread float4 &a, thread float4 &b) {
   fp4x8_raw(u, a, b);
@@ -174,6 +172,14 @@ inline void mv_store(float4 acc, threadgroup float4 *part, device float *y, cons
   if (lane < 4 && row < n) y[row + lane] = p.round ? bf(acc[lane]) : acc[lane];
 }
 
+// Decode the even and odd E4M3 bytes in parallel, scaled by 2^-8.
+inline float4 ds_fp8_pairs(uint u) {
+  // Each 16-bit lane holds the same byte position from the two half-words.
+  half2 ac = as_type<half2>(((u & 0x007F007Fu) << 7) | ((u & 0x00800080u) << 8));
+  half2 bd = as_type<half2>(((u & 0x7F007F00u) >> 1) | (u & 0x80008000u));
+  return float4(ac.x, bd.x, ac.y, bd.y);  // times 2^-8
+}
+
 // FP8 E4M3 weights with one UE8M0 scale per 32 x 32 block.
 template <uint N>
 kernel void mv_fp8(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
@@ -199,7 +205,7 @@ kernel void mv_fp8(device const uchar *w [[buffer(0)]], device const uchar *s [[
       float sc = e8m0(sr[c / 2]) * 256.0f;
       float4 x0 = xr[4 * c], x1 = xr[4 * c + 1], x2 = xr[4 * c + 2], x3 = xr[4 * c + 3];
       for (uint r = 0; r < 4; r++) {
-        float4 d = fp8x4(q[r].x) * x0 + fp8x4(q[r].y) * x1 + fp8x4(q[r].z) * x2 + fp8x4(q[r].w) * x3;
+        float4 d = ds_fp8_pairs(q[r].x) * x0 + ds_fp8_pairs(q[r].y) * x1 + ds_fp8_pairs(q[r].z) * x2 + ds_fp8_pairs(q[r].w) * x3;
         acc[r] += (d.x + d.y + d.z + d.w) * sc;
       }
     }
@@ -304,7 +310,7 @@ kernel void mvm_fp8(device const uchar *w [[buffer(0)]], device const uchar *s [
         }
 #pragma unroll
         for (uint r = 0; r < 4; r++) {
-          float4 w0 = fp8x4(q[r].x), w1v = fp8x4(q[r].y), w2v = fp8x4(q[r].z), w3v = fp8x4(q[r].w);
+          float4 w0 = ds_fp8_pairs(q[r].x), w1v = ds_fp8_pairs(q[r].y), w2v = ds_fp8_pairs(q[r].z), w3v = ds_fp8_pairs(q[r].w);
           float4 d0 = w0 * x00 + w1v * x01 + w2v * x02 + w3v * x03;
           a0[r] += (d0.x + d0.y + d0.z + d0.w) * sc;
           if (p.m > 1u) {
@@ -338,7 +344,7 @@ kernel void mvm_fp8(device const uchar *w [[buffer(0)]], device const uchar *s [
       float sc = e8m0(sr[c / 2]) * 256.0f;
 #pragma unroll
       for (uint r = 0; r < 4; r++) {
-        float4 w0 = fp8x4(q[r].x), w1v = fp8x4(q[r].y), w2v = fp8x4(q[r].z), w3v = fp8x4(q[r].w);
+        float4 w0 = ds_fp8_pairs(q[r].x), w1v = ds_fp8_pairs(q[r].y), w2v = ds_fp8_pairs(q[r].z), w3v = ds_fp8_pairs(q[r].w);
         MVM_FP8_ROW_ACC(xr0, a0);
         MVM_FP8_ROW_ACC(xr1, a1);
         MVM_FP8_ROW_ACC(xr2, a2);
@@ -410,8 +416,8 @@ kernel void mvm_fp8_8(device const uchar *w [[buffer(0)]], device const uchar *s
     for (uint c = c_start; c < chunks; c += c_step) {
       uint4 q0 = wr[c], q1 = wr[chunks + c];
       float sc = e8m0(sr[c / 2]) * 256.0f;
-      float4 w00 = fp8x4(q0.x), w01 = fp8x4(q0.y), w02 = fp8x4(q0.z), w03 = fp8x4(q0.w);
-      float4 w10 = fp8x4(q1.x), w11 = fp8x4(q1.y), w12 = fp8x4(q1.z), w13 = fp8x4(q1.w);
+      float4 w00 = ds_fp8_pairs(q0.x), w01 = ds_fp8_pairs(q0.y), w02 = ds_fp8_pairs(q0.z), w03 = ds_fp8_pairs(q0.w);
+      float4 w10 = ds_fp8_pairs(q1.x), w11 = ds_fp8_pairs(q1.y), w12 = ds_fp8_pairs(q1.z), w13 = ds_fp8_pairs(q1.w);
 #define MVM_FP8_2R(xr_ptr, av)                                                                  \
   {                                                                                             \
     float4 x0 = (xr_ptr)[4u * c], x1 = (xr_ptr)[4u * c + 1u],                                   \
@@ -688,7 +694,7 @@ kernel void mv_fp8_hc_post(device const uchar *w [[buffer(0)]], device const uch
       float sc = e8m0(sr[c / 2u]) * 256.0f;
       float4 x0 = xr[4u * c], x1 = xr[4u * c + 1u], x2 = xr[4u * c + 2u], x3 = xr[4u * c + 3u];
       for (uint r = 0; r < 4u; r++) {
-        float4 d = fp8x4(q[r].x) * x0 + fp8x4(q[r].y) * x1 + fp8x4(q[r].z) * x2 + fp8x4(q[r].w) * x3;
+        float4 d = ds_fp8_pairs(q[r].x) * x0 + ds_fp8_pairs(q[r].y) * x1 + ds_fp8_pairs(q[r].z) * x2 + ds_fp8_pairs(q[r].w) * x3;
         acc[r] += (d.x + d.y + d.z + d.w) * sc;
       }
     }
@@ -747,7 +753,7 @@ kernel void mvm_fp8_hc_post(device const uchar *w [[buffer(0)]], device const uc
       float4 x10 = xr1[4u * c], x11 = xr1[4u * c + 1u], x12 = xr1[4u * c + 2u], x13 = xr1[4u * c + 3u];
 #pragma unroll
       for (uint r = 0; r < 4u; r++) {
-        float4 w0 = fp8x4(q[r].x), w1v = fp8x4(q[r].y), w2v = fp8x4(q[r].z), w3v = fp8x4(q[r].w);
+        float4 w0 = ds_fp8_pairs(q[r].x), w1v = ds_fp8_pairs(q[r].y), w2v = ds_fp8_pairs(q[r].z), w3v = ds_fp8_pairs(q[r].w);
         float4 d0 = w0 * x00 + w1v * x01 + w2v * x02 + w3v * x03;
         a0[r] += (d0.x + d0.y + d0.z + d0.w) * sc;
         float4 d1 = w0 * x10 + w1v * x11 + w2v * x12 + w3v * x13;
@@ -2427,6 +2433,25 @@ kernel void markov(device const ushort *embed [[buffer(0)]], device const ushort
   if (lane == 0) logits[v] += s;
 }
 
+// DSpark predicts acceptance from the pre-normalization residual and the
+// previous token's Markov embedding. Each lane handles one embedding element.
+kernel void dspark_confidence(device const bfloat *h [[buffer(0)]], device const float *mix [[buffer(1)]],
+                              device const bfloat *embed [[buffer(2)]], device const int *tokens [[buffer(3)]],
+                              device const float *weight [[buffer(4)]], device float *logits [[buffer(5)]],
+                              uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+  constexpr uint dim = 5120, rank = 256, streams = 4, mix_stride = 24;
+  threadgroup float tmp[rank / 32];
+  h += row * streams * dim;
+  mix += row * mix_stride;
+  float sum = float(embed[uint(tokens[row]) * rank + t]) * weight[dim + t];
+  for (uint d = t; d < dim; d += rank) {
+    float v = bf(mix[0] * h[d] + mix[1] * h[dim + d] + mix[2] * h[2 * dim + d] + mix[3] * h[3 * dim + d]);
+    sum += v * weight[d];
+  }
+  sum = tg_sum(sum, tmp, t, rank);
+  if (t == 0) logits[row] = sum;
+}
+
 // The first index of the largest of n values, into out[0]. One threadgroup
 // of 1024.
 kernel void argmax(device const float *x [[buffer(0)]], device int *out [[buffer(1)]],
@@ -2533,7 +2558,7 @@ inline void fp8_store(threadgroup bfloat *ws, W8 c, uint t) {
   for (uint i = 0; i < 2; i++) {
     threadgroup bfloat4 *d = (threadgroup bfloat4 *)(ws + (t / 4 + 32 * i) * 64 + (t % 4) * 16);
     uint u[4] = {c.q[i].x, c.q[i].y, c.q[i].z, c.q[i].w};
-    for (uint b = 0; b < 4; b++) d[b] = bfloat4(fp8x4(u[b]) * c.sc[i]);
+    for (uint b = 0; b < 4; b++) d[b] = bfloat4(ds_fp8_pairs(u[b]) * c.sc[i]);
   }
 }
 

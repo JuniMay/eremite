@@ -70,7 +70,7 @@ Each entry of the list holds one model's settings:
 | `variant` | MiniMax-H3 Video: checkpoint task variant, `"fl2va"` or `"ref2va"` | `"fl2va"` |
 | `default_size` | MiniMax-H3-Image: the `WIDTHxHEIGHT` of a text-to-image request whose `size` is `auto` or omitted; it must fit the model as it is | `2048x2048`, the default generation canvas |
 | `ctx` | the context in tokens, at most 1048576 and the model's own | the most; a d1 model: its checkpoint's; MiniMax-H3 image and video: 4096; Nemotron-3.5-Transcribe: 65536 |
-| `draft` | the most proposals of the model's draft head per pass: 0 to 5 for DeepSeek, 0 to 7 for Inkling-2-Mini, 0 to 8 for Qwen4-35B-A3B, 0 to 8 for Nemotron-3.5-Transcribe; each pass runs the count that has given the most tokens per second | 0 |
+| `draft` | the maximum proposals per pass. DeepSeek accepts 0 to 5, Inkling-2-Mini 0 to 7, Qwen4-35B-A3B and Nemotron-3.5-Transcribe 0 to 8. The engine measures speed and acceptance to choose how many to verify. | 0 |
 | `lookup` | `off`, or the most context-copy proposals per pass, 1 to 15 | 15 |
 | `ced` | DeepSeek: `off`, or an approximate prefill that replays this many decoder tokens, 128 to 1048576, plus the rewind margin: 8, or the most draft or lookup proposals when more (15 with the default lookup) | `off` |
 | `fp8_kv` | Inkling-2-Mini and Qwen4-35B-A3B: approximate state storing KV caches in FP8 E4M3 with per-head FP16 scales instead of BF16 (about 51% of BF16 KV bytes on Inkling-2-Mini, 54.5% of BF16 KV GPU page bytes and 51.9% on disk on Qwen4-35B-A3B while keeping Qwen4 indexer keys in BF16) | `false` |
@@ -287,10 +287,28 @@ signals warning or critical pressure. The memory view shows the kept floor as
 file cache, the rest as reclaimable file cache, and active guard memory as
 guard pool.
 
-DeepSeek V4.1 Flash always enables lossless packed state rows (exact FP4 +
-scales in about 28% of BF16's bytes) and dependency-pruned prefills whenever
-`ced` is off, and shares full 256-token compressed KV and index-key pages
-copy-on-write across forked branches in memory.
+DeepSeek V4.1 Flash packs state rows losslessly (FP4 and scales in about
+28% of BF16's bytes). Forked branches share full 256-token compressed KV
+and index-key pages until a branch writes to them. With `ced` off, prefill
+keeps the attention state needed for continuation and any saved prefix.
+It skips feed-forward work for rows that no later layer or output needs.
+
+During decoding, DeepSeek predicts which experts to read from storage.
+It learns from actual router selections and measures how much of each
+read finishes before the expert is needed. On a continuous single
+sequence the cache also uses up to 256 previous sets of expert IDs
+to decide which weights to retain. It discards the sequence history
+when the state or position changes unexpectedly. Predictions affect
+read order and eviction. The router still selects the experts.
+
+With `draft` enabled, DeepSeek times plain decoding and single-draft
+verification before trying wider blocks. When the checkpoint has a
+DSpark confidence head, the engine estimates how many drafts to verify
+from acceptance rates, pass times and the cost of extra expert reads.
+An expert shared across rows counts once. The final draft stage
+keeps the whole attention window even when it only computes outputs
+for a prefix. The target model and the request's sampler determine
+the emitted tokens. Context lookup keeps its own proposal policy.
 
 ## GPU sharing
 
