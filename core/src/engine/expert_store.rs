@@ -1022,6 +1022,12 @@ struct Slot {
     holds: c_uint,
     /// Active task group for an in-flight or unreaped load, or null.
     loading: *mut c_void,
+    /// Signals that both input matrices are ready while the down projection may still be loading.
+    inputs: *mut c_void,
+    /// Length of the prefix covering every input byte.
+    input_pieces: usize,
+    /// Count of input pieces pending or discarded.
+    inputs_left: AtomicI32,
     /// Direct-I/O read pieces for the current load.
     piece: [IoPiece; MAX_SLOT_PIECES],
     /// Number of valid entries in `piece`.
@@ -1069,6 +1075,8 @@ pub struct ExpertStore {
     stage_experts: c_int,
     /// Maximum spans per expert.
     parts: c_int,
+    /// Byte range that the second projection reads from a single-span expert.
+    down: core::ops::Range<u64>,
     /// Caller-owned flattened `[layers][experts][parts]` file-span array.
     span: *const FileSpan,
     /// Caller-owned `[layers]` span-count array.
@@ -1750,6 +1758,61 @@ unsafe fn pool_buffer_required(st: *mut ExpertStore, index: c_int, bytes: usize)
 
 // ---- Reader threads, priority ring queue, demand reads, and completion ----
 
+/// Moves only whole pieces contained in the down projection behind both input matrices.
+fn prioritize_inputs(pieces: &mut [IoPiece], offset: u64, down: core::ops::Range<u64>) -> usize {
+    let Some(start) = offset.checked_add(down.start) else {
+        return pieces.len();
+    };
+    let Some(end) = offset.checked_add(down.end) else {
+        return pieces.len();
+    };
+    let first = pieces.partition_point(|p| p.off < start);
+    let last = pieces.partition_point(|p| p.off.saturating_add(p.len) <= end);
+    let count = last.saturating_sub(first);
+    pieces[first..].rotate_left(count);
+    pieces.len() - count
+}
+
+/// Marks successful input reads before any worker releases the main group.
+unsafe fn complete_matrix(s: *mut Slot, k: usize) {
+    // SAFETY: A claimed piece belongs to this group through final completion.
+    unsafe {
+        if !(*s).inputs.is_null()
+            && k < (*s).input_pieces
+            && (*s).inputs_left.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            dispatch_ops::group_leave((*s).inputs);
+        }
+    }
+}
+
+/// Waits for both input matrices and reports whether a down projection is still pending.
+///
+/// # Safety
+/// The engine thread must hold every requested expert until the final read completes.
+pub(crate) unsafe fn wait_inputs(st: *mut ExpertStore, layer: c_int, experts: &[c_int]) -> bool {
+    // SAFETY: Selected mappings stay valid through the hold. No cancelled slot can be selected.
+    unsafe {
+        let t = sys::clock_now();
+        let mut wait = ReadsWait {
+            st,
+            layer,
+            experts: experts.as_ptr(),
+            n: experts.len() as c_int,
+            inputs: true,
+        };
+        if pass_current().is_null() {
+            reads_block((&raw mut wait).cast());
+        } else {
+            yield_for_reads(&mut wait);
+        }
+        (*st).stats.read_s += sys::clock_now() - t;
+        experts
+            .iter()
+            .any(|&e| slot_reading(st, where_get(st, layer, e)))
+    }
+}
+
 /// Marks one piece of slot `s` complete (or dropped), running the optional transform on the last.
 unsafe fn piece_finished(st: *mut ExpertStore, s: *mut Slot, was_read: bool) {
     // SAFETY: Safe for concurrent calls from reader, demand, and cancellation paths.
@@ -1759,6 +1822,9 @@ unsafe fn piece_finished(st: *mut ExpertStore, s: *mut Slot, was_read: bool) {
         }
         let last_piece = (*s).unfinished.fetch_sub(1, Ordering::AcqRel) == 1;
         if last_piece {
+            if !(*s).inputs.is_null() && (*s).inputs_left.load(Ordering::Acquire) != 0 {
+                dispatch_ops::group_leave((*s).inputs);
+            }
             if (*s).background_load != 0 {
                 (*st).prefetching.fetch_sub(1, Ordering::Relaxed);
                 if (*s).decode_load != 0 {
@@ -1873,6 +1939,7 @@ extern "C" fn reader(arg: *mut c_void) -> *mut c_void {
             // SAFETY: Winning `taken[piece_idx]` grants exclusive ownership of this piece.
             unsafe {
                 io_read_piece((*s).piece.as_mut_ptr().add(piece_idx).cast::<c_void>(), 0);
+                complete_matrix(s, piece_idx);
                 ssd_end(SSD_BACKGROUND_IDX, reading);
                 let len = (*s).piece[piece_idx].len;
                 AtomicU64::from_ptr(&raw mut (*st).stats.bytes).fetch_add(len, Ordering::Relaxed);
@@ -1903,6 +1970,7 @@ extern "C" fn read_demand(ctx: *mut c_void) {
         let s = (*st).slots.add(slot_idx);
         let reading = ssd_begin();
         io_read_piece((*s).piece.as_mut_ptr().add(piece_idx).cast::<c_void>(), 0);
+        complete_matrix(s, piece_idx);
         ssd_end(SSD_DEMAND_IDX, reading);
         let len = (*s).piece[piece_idx].len;
         AtomicU64::from_ptr(&raw mut (*st).stats.bytes).fetch_add(len, Ordering::Relaxed);
@@ -1962,6 +2030,10 @@ unsafe fn finish(st: *mut ExpertStore, i: c_int) {
         }
         dispatch_ops::group_wait(g);
         dispatch_ops::group_free(g);
+        if !(*s).inputs.is_null() {
+            dispatch_ops::group_free((*s).inputs);
+            (*s).inputs = ptr::null_mut();
+        }
         (*s).loading = ptr::null_mut();
         if (*s).read.load(Ordering::Acquire) == (*s).npiece && (*s).extent > (*s).written {
             (*s).written = (*s).extent;
@@ -2719,6 +2791,21 @@ unsafe fn start(st: *mut ExpertStore, i: c_int, urgent: bool) {
         (*s).unfinished.store(n, Ordering::Relaxed);
         let group = dispatch_ops::group_new();
         (*s).loading = group;
+        if (*st).pass_layer < 0 && layer < (*st).scored_layers && nspans == 1 && (*st).down.end != 0
+        {
+            let off = (*span_ptr(st, layer, expert, 0)).off;
+            let prefix = prioritize_inputs(
+                &mut (&mut (*s).piece)[..n as usize],
+                off,
+                (*st).down.clone(),
+            );
+            if prefix > 0 && prefix < n as usize {
+                (*s).input_pieces = prefix;
+                (*s).inputs_left.store(prefix as c_int, Ordering::Relaxed);
+                (*s).inputs = dispatch_ops::group_new();
+                dispatch_ops::group_enter((*s).inputs);
+            }
+        }
         for _ in 0..n {
             dispatch_ops::group_enter(group);
         }
@@ -2793,6 +2880,36 @@ struct ReadsWait {
     experts: *const c_int,
     /// Number of experts in `experts`.
     n: c_int,
+    /// Whether to wait only for the first projection.
+    inputs: bool,
+}
+
+/// Chooses a held expert's active completion group for the requested projection.
+unsafe fn read_group(w: *const ReadsWait, i: c_int) -> *mut c_void {
+    // SAFETY: Each selected slot remains held until both projections finish.
+    unsafe {
+        let slot = (*(*w).st).slots.add(i as usize);
+        if (*w).inputs && !(*slot).inputs.is_null() {
+            (*slot).inputs
+        } else {
+            (*slot).loading
+        }
+    }
+}
+
+/// Yields a cooperative pass until its selected groups are complete.
+unsafe fn yield_for_reads(wait: &mut ReadsWait) {
+    let desc = PassWait {
+        ready: Some(reads_ready),
+        block: Some(reads_block),
+        context: ptr::from_mut(wait).cast(),
+        kind: PASS_WAIT_READ,
+        notify: Some(reads_notify),
+    };
+    // SAFETY: The stack context lives until the cooperative call returns.
+    unsafe {
+        pass_wait(&raw const desc);
+    }
 }
 
 /// Pass-wait predicate returning non-zero when every awaited expert finished reading.
@@ -2803,7 +2920,8 @@ unsafe extern "C" fn reads_ready(context: *mut c_void) -> c_int {
         let st = (*w).st;
         for k in 0..(*w).n {
             let e = *(*w).experts.add(k as usize);
-            if slot_reading(st, where_get(st, (*w).layer, e)) {
+            let g = read_group(w, where_get(st, (*w).layer, e));
+            if !g.is_null() && !dispatch_ops::group_done(g) {
                 return 0;
             }
         }
@@ -2820,7 +2938,7 @@ unsafe extern "C" fn reads_block(context: *mut c_void) {
         for k in 0..(*w).n {
             let e = *(*w).experts.add(k as usize);
             let i = where_get(st, (*w).layer, e);
-            let g = (*(*st).slots.add(i as usize)).loading;
+            let g = read_group(w, i);
             if !g.is_null() {
                 dispatch_ops::group_wait(g);
             }
@@ -2837,8 +2955,9 @@ unsafe extern "C" fn reads_notify(context: *mut c_void, event: *mut ThreadsEvent
         for k in (0..(*w).n).rev() {
             let e = *(*w).experts.add(k as usize);
             let i = where_get(st, (*w).layer, e);
-            if slot_reading(st, i) {
-                dispatch_ops::group_notify((*(*st).slots.add(i as usize)).loading, event);
+            let g = read_group(w, i);
+            if !g.is_null() && !dispatch_ops::group_done(g) {
+                dispatch_ops::group_notify(g, event);
                 return;
             }
         }
@@ -3467,6 +3586,28 @@ pub unsafe extern "C" fn expert_store_set_pass_rows(st: *mut ExpertStore, rows: 
                 (*st).mcap = fewest;
             }
         }
+    }
+}
+
+/// Recomputes slot sizes after the model has moved spans into resident storage.
+///
+/// # Safety
+/// The engine exclusively owns this unstarted store and its updated layout.
+/// The new layout must fit the memory reservation for the original layout.
+pub(crate) unsafe fn rescan_layout(
+    st: *mut ExpertStore,
+    layers: c_int,
+    down: core::ops::Range<u64>,
+) {
+    // SAFETY: No slots or readers exist before start. The layer size table is already allocated.
+    unsafe {
+        assert!((*st).slots.is_null());
+        (*st).down = down;
+        (*st).layout_ready = 0;
+        (*st).slot_size = 0;
+        (*st).sized = 0;
+        ptr::write_bytes((*st).layer_bytes, 0, (*st).scored_layers as usize);
+        let _ = expert_store_minimum_bytes(st, layers);
     }
 }
 
@@ -4205,15 +4346,9 @@ pub unsafe extern "C" fn expert_store_wait_for_reads(
                 layer,
                 experts,
                 n,
+                inputs: false,
             };
-            let pass_wait_desc = PassWait {
-                ready: Some(reads_ready),
-                block: Some(reads_block),
-                context: (&raw mut wait).cast::<c_void>(),
-                kind: PASS_WAIT_READ,
-                notify: Some(reads_notify),
-            };
-            pass_wait(&raw const pass_wait_desc);
+            yield_for_reads(&mut wait);
         }
         for k in 0..n {
             let e = *experts.add(k as usize);
@@ -5494,6 +5629,72 @@ mod tests {
     use core::cell::Cell;
     use std::sync::MutexGuard;
 
+    /// Unaligned file starts must keep every piece touching either input matrix in front.
+    #[test]
+    fn projection_order_preserves_boundary_pieces() {
+        let matrix = 5_898_240;
+        let length = 3 * matrix;
+        let mut bytes = vec![0; io_region(length) as usize];
+        for offset in [0, 1, IO_SECTOR_BYTES / 2, IO_SECTOR_BYTES - 1] {
+            let mut storage = [IoPiece::default(); MAX_SLOT_PIECES];
+            let (count, _) = io_split_slice(&mut storage, 0, offset, length, &mut bytes).unwrap();
+            let pieces = &mut storage[..count];
+            let original = pieces.to_vec();
+            let ready = prioritize_inputs(pieces, offset, matrix..2 * matrix);
+            assert!(ready > 0 && ready < count);
+            for (k, p) in pieces.iter().enumerate() {
+                let down_only = p.off >= offset + matrix && p.off + p.len <= offset + 2 * matrix;
+                assert_eq!(k >= ready, down_only);
+            }
+            pieces.sort_unstable_by_key(|p| p.off);
+            for (p, q) in pieces.iter().zip(original) {
+                assert_eq!((p.off, p.len, p.dst), (q.off, q.len, q.dst));
+            }
+            assert_eq!(prioritize_inputs(pieces, offset, matrix..matrix + 1), count);
+        }
+    }
+
+    /// Completion of the first projection is distinct from full completion and from cancellation.
+    #[test]
+    fn input_group_requires_every_input_piece() {
+        // SAFETY: All records are zero-initialized like store slots. No readers are live.
+        unsafe {
+            let st = alloc_zeroed_array::<ExpertStore>(1);
+            let slot = alloc_zeroed_array::<Slot>(1);
+            (*st).slots = slot;
+            for cancel in [false, true] {
+                (*slot).loading = dispatch_ops::group_new();
+                (*slot).inputs = dispatch_ops::group_new();
+                (*slot).input_pieces = 2;
+                (*slot).inputs_left.store(2, Ordering::Relaxed);
+                (*slot).npiece = 3;
+                (*slot).read.store(0, Ordering::Relaxed);
+                (*slot).unfinished.store(3, Ordering::Relaxed);
+                dispatch_ops::group_enter((*slot).inputs);
+                for _ in 0..3 {
+                    dispatch_ops::group_enter((*slot).loading);
+                }
+                complete_matrix(slot, 1);
+                piece_finished(st, slot, true);
+                assert!(!dispatch_ops::group_done((*slot).inputs));
+                if !cancel {
+                    complete_matrix(slot, 0);
+                }
+                piece_finished(st, slot, !cancel);
+                assert_eq!(dispatch_ops::group_done((*slot).inputs), !cancel);
+                assert!(slot_reading(st, 0));
+                complete_matrix(slot, 2);
+                piece_finished(st, slot, true);
+                assert!(dispatch_ops::group_done((*slot).inputs));
+                assert!(!slot_reading(st, 0));
+                finish(st, 0);
+                assert!((*slot).inputs.is_null());
+            }
+            libc::free(slot.cast());
+            libc::free(st.cast());
+        }
+    }
+
     /// Serializes unit tests that touch the process-global store registry and settings.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -6511,6 +6712,7 @@ mod tests {
                 layer: 20,
                 experts: pair.as_ptr(),
                 n: 2,
+                inputs: false,
             };
             reads_notify((&raw mut rw).cast::<c_void>(), ev);
             assert_eq!(reads_ready((&raw mut rw).cast::<c_void>()), 0);

@@ -771,6 +771,50 @@ kernel void mvm_fp8_hc_post(device const uchar *w [[buffer(0)]], device const uc
   mvm_emit_hc_post(a1, 1u, part, mix, res, out, p, row, sg, lane);
 }
 
+// Decode a selected expert's exact E8M0 scale bytes, once per expert per layer.
+// Each group restores one 4096-byte tile. Dense outlier tiles retain the original bytes.
+kernel void expand_expert_scales(device const uint *bank [[buffer(0)]],
+                                 device uint4 *dst [[buffer(1)]],
+                                 device const int *routes [[buffer(2)]],
+                                 constant uint2 &args [[buffer(3)]],
+                                 uint2 tg [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint tile_words = 130, tiles = 270, experts = 384, picks = 6, row_len = 16;
+  uint e = tg.y;
+  if (args.y * picks < experts) {
+    e = routes[(tg.y / picks) * row_len + tg.y % picks];
+    for (uint prev = 0; prev < tg.y / picks; ++prev) {
+      for (uint k = 0; k < picks; ++k) {
+        if (uint(routes[prev * row_len + k]) == e) return;
+      }
+    }
+  }
+  device const uint *tile = bank + ((args.x * experts + e) * tiles + tg.x) * tile_words;
+  device uint4 *out = dst + (e * tiles + tg.x) * 256;
+  uint count = tile[1];
+  device const uint *extra = bank + tile[0];
+  if (count == 1024) {
+    out[tid] = uint4(extra[tid * 4], extra[tid * 4 + 1], extra[tid * 4 + 2], extra[tid * 4 + 3]);
+    return;
+  }
+  uint bits = (tile[2 + tid / 2] >> (16 * (tid & 1))) & 65535;
+  uint4 rows = (uint4(bits) >> uint4(0, 4, 8, 12)) & 15u;
+  uint4 scales = ((rows * 0x00204081u) & 0x01010101u) | 0x78787878u;
+  // Keep patches in group memory so each lane stores one final vector.
+  threadgroup uint4 local_plane[256];
+  if (count) {
+    local_plane[tid] = scales;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = tid; j < count; j += 256) {
+      uint item = extra[j];
+      ((threadgroup uchar *)local_plane)[item >> 8] = uchar(item);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    scales = local_plane[tid];
+  }
+  out[tid] = scales;
+}
+
 // ---- routed experts: MXFP4 codes and scales in cache slots ----
 
 // p: an MXFP4 expert's codes (w1, w2, w3 back to back) and scales; or the

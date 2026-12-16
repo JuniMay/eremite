@@ -2477,8 +2477,59 @@ unsafe fn ffn_front(
     }
 }
 
+/// Gets the scale address of a selected expert after its layer is expanded.
+#[inline]
+unsafe fn scale_address(layer: c_int, expert: c_int, raw: u64) -> u64 {
+    use super::scales::{SCALE_LAYER, SCALE_STAGE, packed};
+    use super::types::EXPERT_S;
+    // SAFETY: The engine owns the fixed buffers. IDs come from the router or the layer table.
+    unsafe {
+        if !packed() {
+            return raw;
+        }
+        let e = expert as u64;
+        if layer < LAYERS {
+            SCALE_LAYER.address + e * u64::from(EXPERT_S)
+        } else {
+            let i = (layer - LAYERS) as u64 * DRAFT_EXPERTS as u64 + e;
+            SCALE_STAGE.address + i * u64::from(EXPERT_S)
+        }
+    }
+}
+
+/// Restores scales after the routing signal while host reads are in flight.
+pub(super) unsafe fn expand_scales(c: *mut GpuCommandBuffer, layer: c_int, m: c_int) {
+    use super::scales::{K_SCALE_LAYER, SCALE_BANK, SCALE_LAYER, packed};
+    // SAFETY: Commands share the ordered engine queue. Each selected expert writes once.
+    unsafe {
+        if !packed() {
+            return;
+        }
+        let args = [layer as u32, m as u32];
+        ops::gpu_select_kernel(c, K_SCALE_LAYER);
+        ops::gpu_bind_buffer(c, 0, &raw const SCALE_BANK, 0);
+        ops::gpu_bind_buffer(c, 1, &raw const SCALE_LAYER, 0);
+        ops::gpu_bind_buffer(c, 2, &raw const RT, 0);
+        ops::gpu_copy_bytes(c, 3, args.as_ptr().cast(), size_of::<[u32; 2]>());
+        ops::gpu_run_kernel(
+            c,
+            [
+                super::scales::TILES_PER_EXPERT as u32,
+                (m * TOPK).min(EXPERTS) as u32,
+                1,
+            ],
+            [256, 1, 1],
+        );
+    }
+}
+
 /// Encodes the dense shared expert (`sh1`, `sh3`, SwiGLU, `sh2`) for `m` rows.
-unsafe fn shared_expert(c: *mut GpuCommandBuffer, m: c_int, y: *const Layer) {
+unsafe fn shared_expert(
+    c: *mut GpuCommandBuffer,
+    m: c_int,
+    y: *const Layer,
+    routed: Option<c_int>,
+) {
     // SAFETY: Single engine thread encodes onto active command buffer `c`.
     unsafe {
         let up_prods = [
@@ -2495,16 +2546,22 @@ unsafe fn shared_expert(c: *mut GpuCommandBuffer, m: c_int, y: *const Layer) {
                 ldy: INTER as u32,
             },
         ];
+        let expand = routed.filter(|_| super::scales::packed());
         products(c, &up_prods, m, &raw const XQ, 0, DIM as u32, 1);
-        ops::gpu_select_kernel(c, K_swiglu);
-        ops::gpu_bind_buffer(c, 0, &raw const SHG, 0);
-        ops::gpu_bind_buffer(c, 1, &raw const SHU, 0);
-        ops::gpu_bind_buffer(c, 2, &raw const SHH, 0);
-        ops::gpu_run_kernel(
-            c,
-            [((m * INTER) as u32) / VEC_ELEMS_PER_TG, 1, 1],
-            [256, 1, 1],
-        );
+        ops::parallel_group_if(c, expand.is_some(), |c| {
+            if let Some(layer) = expand {
+                expand_scales(c, layer, m);
+            }
+            ops::gpu_select_kernel(c, K_swiglu);
+            ops::gpu_bind_buffer(c, 0, &raw const SHG, 0);
+            ops::gpu_bind_buffer(c, 1, &raw const SHU, 0);
+            ops::gpu_bind_buffer(c, 2, &raw const SHH, 0);
+            ops::gpu_run_kernel(
+                c,
+                [((m * INTER) as u32) / VEC_ELEMS_PER_TG, 1, 1],
+                [256, 1, 1],
+            );
+        });
         linear(
             c,
             LinearArgs {
@@ -2690,6 +2747,24 @@ unsafe fn substitute_batch(l: c_int, m: c_int, row: c_int) {
     }
 }
 
+/// Declares the indirect scale plane so Metal tracks the last reader before reuse.
+unsafe fn read_scales(c: *mut GpuCommandBuffer, layer: c_int) {
+    use super::scales::{SCALE_LAYER, SCALE_STAGE, packed};
+    // SAFETY: The active pass retains its scale plane through completion of this command.
+    unsafe {
+        if packed() {
+            ops::gpu_declare_read(
+                c,
+                if layer < LAYERS {
+                    &raw const SCALE_LAYER
+                } else {
+                    &raw const SCALE_STAGE
+                },
+            );
+        }
+    }
+}
+
 /// Dispatches single-row `moe_up` and `moe_down` kernels for row `r` from `ETAB + eo`.
 unsafe fn experts_go(
     c: *mut GpuCommandBuffer,
@@ -2705,6 +2780,7 @@ unsafe fn experts_go(
         let g = gk_ptr(l);
         let gg = (*g).up != 0;
         let r_u = r as usize;
+        read_scales(c, l);
         ops::gpu_select_kernel(c, if gg { (*g).up } else { K_moe_up });
         ops::gpu_bind_buffer(c, 0, &raw const ETAB, eo);
         ops::gpu_bind_buffer(c, 1, &raw const XQ, r_u * (DIM as usize) * F32_BYTES);
@@ -2792,7 +2868,7 @@ unsafe fn fill_entries(
                 ExpertRef {
                     p: [
                         (*b).address + u64::from(at[0]),
-                        (*b).address + u64::from(at[1]),
+                        scale_address(l, idx[k], (*b).address + u64::from(at[1])),
                         (*b).address + u64::from(at[2]),
                     ],
                     weight: wts[k],
@@ -2954,7 +3030,7 @@ unsafe fn build_expert_groups(c: *mut GpuCommandBuffer, args: ExpertGroupArgs<'_
             }
             let p = [
                 (*b).address + u64::from(at[0]),
-                (*b).address + u64::from(at[1]),
+                scale_address(args.l, e, (*b).address + u64::from(at[1])),
                 (*b).address + u64::from(at[2]),
             ];
             while i < np && (pair_key[i] >> PAIR_KEY_EXPERT_SHIFT) as c_int == e {
@@ -2984,8 +3060,8 @@ unsafe fn build_expert_groups(c: *mut GpuCommandBuffer, args: ExpertGroupArgs<'_
     }
 }
 
-/// Dispatches expert-grouped `moe_up_g` and `moe_down_g` kernels over `ng` tiles into `PARTS`.
-unsafe fn experts_go_grouped(c: *mut GpuCommandBuffer, l: c_int, eo: usize, ng: c_int, topk: u32) {
+/// Evaluates grouped input projections after both matrices have arrived.
+unsafe fn grouped_up(c: *mut GpuCommandBuffer, l: c_int, eo: usize, ng: c_int, topk: u32) {
     if ng <= 0 {
         return;
     }
@@ -2993,13 +3069,26 @@ unsafe fn experts_go_grouped(c: *mut GpuCommandBuffer, l: c_int, eo: usize, ng: 
     unsafe {
         let gg = l < LAYERS && (*gk_ptr(l)).up_g != 0;
         let grid_y = ng as u32;
+        read_scales(c, l);
         ops::gpu_select_kernel(c, if gg { (*gk_ptr(l)).up_g } else { K_moe_up_g });
         ops::gpu_bind_buffer(c, 0, &raw const ETAB, eo);
         ops::gpu_bind_buffer(c, 1, &raw const XQ, 0);
         ops::gpu_bind_buffer(c, 2, &raw const MH, 0);
         ops::gpu_copy_bytes(c, 3, (&raw const topk).cast::<c_void>(), size_of::<u32>());
         ops::gpu_run_kernel(c, [(INTER as u32) / 32, grid_y, 1], [256, 1, 1]);
+    }
+}
 
+/// Finishes a grouped wave using its retained activations and complete weight buffers.
+unsafe fn grouped_down(c: *mut GpuCommandBuffer, l: c_int, eo: usize, ng: c_int, topk: u32) {
+    if ng <= 0 {
+        return;
+    }
+    // SAFETY: The first projection and every outstanding transfer precede this dispatch.
+    unsafe {
+        let gg = l < LAYERS && (*gk_ptr(l)).up_g != 0;
+        let grid_y = ng as u32;
+        read_scales(c, l);
         ops::gpu_select_kernel(
             c,
             if gg {
@@ -3013,6 +3102,15 @@ unsafe fn experts_go_grouped(c: *mut GpuCommandBuffer, l: c_int, eo: usize, ng: 
         ops::gpu_bind_buffer(c, 2, &raw const PARTS, 0);
         ops::gpu_copy_bytes(c, 3, (&raw const topk).cast::<c_void>(), size_of::<u32>());
         ops::gpu_run_kernel(c, [(DIM as u32) / 32, grid_y, 1], [256, 1, 1]);
+    }
+}
+
+/// Encodes both grouped projections in sequence when all inputs are ready.
+unsafe fn experts_go_grouped(c: *mut GpuCommandBuffer, l: c_int, eo: usize, ng: c_int, topk: u32) {
+    // SAFETY: Each tile names a held, complete expert.
+    unsafe {
+        grouped_up(c, l, eo, ng, topk);
+        grouped_down(c, l, eo, ng, topk);
     }
 }
 
@@ -3060,7 +3158,7 @@ unsafe fn refresh_layer_addrs(l: c_int, generation: u64) {
             *dst.add(e as usize) = LayerExpertAddr {
                 p: [
                     (*b).address + u64::from(at[0]),
-                    (*b).address + u64::from(at[1]),
+                    scale_address(l, e, (*b).address + u64::from(at[1])),
                     (*b).address + u64::from(at[2]),
                 ],
                 pad: 0,
@@ -3613,6 +3711,34 @@ pub(super) unsafe fn routed_rows(
             model_commit(c);
         }
         let t1 = monotonic_seconds();
+        // A late batch can run its input matrices before the remaining down-projection reads.
+        let started = if split
+            && grouped
+            && other_passes == 0
+            && super::scales::packed()
+            && crate::engine::expert_store::wait_inputs(experts_store, l, &need[..nn])
+        {
+            let eo = late_entries(l, 0);
+            *c = ops::gpu_begin(gpu);
+            let ng = build_expert_groups(
+                c,
+                ExpertGroupArgs {
+                    l,
+                    eo,
+                    m,
+                    topk: TOPK,
+                    rt,
+                    rw,
+                    ready: Some(&ready),
+                    want: 0,
+                },
+            );
+            grouped_up(c, l, eo, ng, TOPK as u32);
+            model_commit(c);
+            Some(ng)
+        } else {
+            None
+        };
         ops::expert_store_wait_for_reads(experts_store, l, need.as_ptr(), nn as c_int);
         let t2 = monotonic_seconds();
         if reading != 0 {
@@ -3639,20 +3765,24 @@ pub(super) unsafe fn routed_rows(
             } else {
                 (l as usize) * ETAB_STRIDE
             };
-            let ng = build_expert_groups(
-                c,
-                ExpertGroupArgs {
-                    l,
-                    eo,
-                    m,
-                    topk: TOPK,
-                    rt,
-                    rw,
-                    ready: if split { Some(&ready) } else { None },
-                    want: 0,
-                },
-            );
-            experts_go_grouped(c, l, eo, ng, TOPK as u32);
+            if let Some(ng) = started {
+                grouped_down(c, l, eo, ng, TOPK as u32);
+            } else {
+                let ng = build_expert_groups(
+                    c,
+                    ExpertGroupArgs {
+                        l,
+                        eo,
+                        m,
+                        topk: TOPK,
+                        rt,
+                        rw,
+                        ready: if split { Some(&ready) } else { None },
+                        want: 0,
+                    },
+                );
+                experts_go_grouped(c, l, eo, ng, TOPK as u32);
+            }
             experts_sum_m(
                 c,
                 m,
@@ -3821,7 +3951,7 @@ unsafe fn routed_batch(
                     *tiles.add(nt1) = MoeTile {
                         p: [
                             (*slot).address + u64::from(at[0]),
-                            (*slot).address + u64::from(at[1]),
+                            scale_address(l, e, (*slot).address + u64::from(at[1])),
                             (*slot).address + u64::from(at[2]),
                         ],
                         start: (start[eu] + off) as u32,
@@ -3837,6 +3967,7 @@ unsafe fn routed_batch(
             ops::gpu_bind_buffer(c, 2, gathered, 0);
             ops::gpu_run_kernel(c, [(DIM as u32) / 4 / VEC_ELEMS_PER_TG, np, 1], [256, 1, 1]);
 
+            read_scales(c, l);
             ops::gpu_select_kernel(c, if gg { (*g).up_m } else { K_moe_up_m_q });
             ops::gpu_bind_buffer(c, 0, &raw const TILES, 0);
             ops::gpu_bind_buffer(c, 1, gathered, 0);
@@ -3882,7 +4013,7 @@ unsafe fn routed_batch(
                 *tiles2.add(nt2) = MoeTile {
                     p: [
                         (*slot).address + u64::from(at[0]),
-                        (*slot).address + u64::from(at[1]),
+                        scale_address(l, e, (*slot).address + u64::from(at[1])),
                         (*slot).address + u64::from(at[2]),
                     ],
                     start: (start[eu] + off) as u32,
@@ -3900,6 +4031,7 @@ unsafe fn routed_batch(
             ops::gpu_run_kernel(c, [(DIM as u32) / 4 / VEC_ELEMS_PER_TG, np, 1], [256, 1, 1]);
         }
         if nt2 > 0 {
+            read_scales(c, l);
             ops::gpu_select_kernel(c, if gg { (*g).up_m } else { K_moe_up_m_q });
             ops::gpu_bind_buffer(c, 0, &raw const TILES, tiles_off);
             ops::gpu_bind_buffer(c, 1, gathered, 0);
@@ -4278,7 +4410,7 @@ unsafe fn front_encode(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) -> u64 {
         attention(c, b, l);
         ffn_front(c, b, l, None, 0);
         let v = ops::gpu_signal(c, event);
-        shared_expert(c, b.m, layer_ptr(l));
+        shared_expert(c, b.m, layer_ptr(l), Some(l));
         // All backbone taps are ready. Overlap key projection with the last expert reads.
         if opt.draft != 0 && l == LAYERS - 1 {
             draft_encode_step(c, b.m, b.pos);
@@ -4321,7 +4453,7 @@ unsafe fn encode_fast_layer(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) {
         capture(c, b, l, 1, 1);
         attention(c, b, l);
         ffn_front(c, b, l, None, 0);
-        shared_expert(c, b.m, layer_ptr(l));
+        shared_expert(c, b.m, layer_ptr(l), Some(l));
         let eo = (l as usize) * ETAB_STRIDE;
         let addr_off = (l as usize) * (EXPERTS as usize) * size_of::<LayerExpertAddr>();
         let rt_off = (l as usize) * (FEW as usize) * RT_ROW_INTS * size_of::<c_int>();
@@ -4362,6 +4494,7 @@ unsafe fn encode_fast_layer(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) {
             );
             ops::gpu_run_kernel(c, [1, 1, 1], [32, 1, 1]);
 
+            read_scales(c, l);
             ops::gpu_select_kernel(c, if gg { (*g).up_g } else { K_moe_up_g });
             ops::gpu_bind_buffer(c, 0, &raw const ETAB, eo);
             ops::gpu_bind_buffer(c, 1, &raw const XQ, 0);
@@ -5382,7 +5515,7 @@ unsafe fn prefill(
                     0
                 };
                 if ffn.m > 0 {
-                    shared_expert(c, ffn.m, layer_ptr(l));
+                    shared_expert(c, ffn.m, layer_ptr(l), Some(l));
                 }
                 model_commit(c);
                 if first_batch {
@@ -5972,7 +6105,7 @@ unsafe fn draft_stage(c: *mut GpuCommandBuffer, d: c_int, pos: c_int, outputs: c
         // When the router must return to the host, let it schedule the missing
         // weights while the GPU evaluates the shared expert.
         let routed = (!resident).then(|| ops::gpu_signal(c, event));
-        shared_expert(c, m, y);
+        shared_expert(c, m, y, None);
         if resident {
             refresh_layer_addrs(cache_layer, stage_gen);
             hold_layer_if_needed(cache_layer);
@@ -6003,6 +6136,7 @@ unsafe fn draft_stage(c: *mut GpuCommandBuffer, d: c_int, pos: c_int, outputs: c
             );
             ops::gpu_run_kernel(c, [1, 1, 1], [32, 1, 1]);
 
+            read_scales(c, cache_layer);
             ops::gpu_select_kernel(c, K_moe_up_g);
             ops::gpu_bind_buffer(c, 0, &raw const ETAB, eo);
             ops::gpu_bind_buffer(c, 1, &raw const XQ, 0);

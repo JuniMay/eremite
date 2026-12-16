@@ -53,6 +53,7 @@ use crate::model::engine_load_moe;
 
 use super::engram::{Engram, engram_init};
 use super::ops;
+use super::scales::{self, SCALE_LAYER};
 use super::traits_impl::DeepSeekModel;
 use super::types::{
     ATT_CHUNKS, ATT_ROWS, AttTarget, BATCH_ROWS, BLOCK, CACHE_LAYERS, CED_MAX_TOKENS, CHUNK, DIM,
@@ -90,13 +91,13 @@ const APART_HEAD_FLOATS: usize = 514;
 /// Number of metadata integers written into every serialized snapshot header.
 const SNAPSHOT_META_LEN: c_int = 2;
 /// Total per-pass variables swapped by cooperative pass scheduling (`pass_own`).
-pub(super) const PASS_OWN_COUNT: usize = 69;
+pub(super) const PASS_OWN_COUNT: usize = 73;
 /// Total temporary resizable workspace buffers (`work_buffers`).
 pub(super) const WORK_BUF_COUNT: usize = 37;
 /// Per-pass temporary workspace buffers (`pass_work_buffers`).
-const PASS_WORK_BUF_COUNT: usize = 12;
+const PASS_WORK_BUF_COUNT: usize = 13;
 /// Per-pass fixed-size buffers duplicated on `deepseek_pass_begin`.
-const PASS_FIXED_BUF_COUNT: usize = 20;
+const PASS_FIXED_BUF_COUNT: usize = 22;
 /// Per-pass request-wide buffers (`pass_request_buffers`).
 const PASS_REQUEST_BUF_COUNT: usize = 9;
 /// Minimum pending compressor row count for small rewind margins.
@@ -874,7 +875,7 @@ macro_rules! pass_var {
     }};
 }
 
-/// Returns the 69 per-pass variable descriptors swapped on cooperative pass switches.
+/// Returns the per-pass variable descriptors swapped on cooperative pass switches.
 pub(super) fn pass_own_vars() -> [PassVariable; PASS_OWN_COUNT] {
     [
         pass_var!(verifying),
@@ -915,12 +916,16 @@ pub(super) fn pass_own_vars() -> [PassVariable; PASS_OWN_COUNT] {
         pass_var!(H1),
         pass_var!(XQ),
         pass_var!(SHO),
+        pass_var!(MH),
         pass_var!(RT),
         pass_var!(GL),
         pass_var!(GP),
         pass_var!(PR),
         pass_var!(PC),
         pass_var!(ETAB),
+        pass_var!(SCALE_LAYER),
+        pass_var!(LAYER_ADDRS),
+        pass_var!(layer_addr_gen),
         pass_var!(ATGT),
         pass_var!(KWTGT),
         pass_var!(FAST_RT),
@@ -992,12 +997,13 @@ pub(super) fn work_buffer_ptrs() -> [*mut Buf; WORK_BUF_COUNT] {
     ]
 }
 
-/// Returns pointers to the 12 per-pass temporary workspace buffers.
+/// Returns pointers to the per-pass temporary workspace buffers.
 fn pass_work_buffer_ptrs() -> [*mut Buf; PASS_WORK_BUF_COUNT] {
     [
         &raw mut H1,
         &raw mut XQ,
         &raw mut SHO,
+        &raw mut MH,
         &raw mut RT,
         &raw mut GL,
         &raw mut GP,
@@ -1010,12 +1016,14 @@ fn pass_work_buffer_ptrs() -> [*mut Buf; PASS_WORK_BUF_COUNT] {
     ]
 }
 
-/// Returns pointers to the 20 per-pass fixed-size buffers copied on `deepseek_pass_begin`.
+/// Returns pointers to the per-pass fixed-size buffers copied on `deepseek_pass_begin`.
 fn pass_fixed_buffer_ptrs() -> [*mut Buf; PASS_FIXED_BUF_COUNT] {
     [
         &raw mut PC,
         &raw mut GPR,
         &raw mut ETAB,
+        &raw mut SCALE_LAYER,
+        &raw mut LAYER_ADDRS,
         &raw mut ATGT,
         &raw mut KWTGT,
         &raw mut FAST_RT,
@@ -1640,7 +1648,7 @@ pub(super) unsafe fn work_plan(rows: c_int, allocate: bool, pass_part: bool) -> 
         plan_buf(
             &raw mut MH,
             mh_rows * (TOPK as usize) * (INTER as usize) * 4,
-            false,
+            true,
         );
         plan_buf(&raw mut TILES, (p / 32 + (EXPERTS as usize)) * 32, true);
         plan_buf(
@@ -1970,6 +1978,7 @@ pub(super) unsafe fn fixed_plan(allocate: bool) -> u64 {
             cs_base = rope_table(opt.ctx, ROPE_BASE_THETA, false);
             cs_comp = rope_table(opt.ctx, ROPE_COMP_THETA, true);
         }
+        bytes += scales::reserved_bytes();
         let mut plan_buf = |buf: *mut Buf, size: usize| {
             bytes += ops::gpu_round_up_to_pages(size) as u64;
             if allocate {
@@ -2271,7 +2280,10 @@ pub(super) unsafe fn prepare_weights(dir: *const c_char, options: *const Options
         cand_words = (opt.ctx / 8 + 31) / 32 + 1;
         expert_store_set_pass_rows(experts_store, 1);
         let total_layers = if opt.draft != 0 { CACHE_LAYERS } else { LAYERS };
-        let _ = expert_store_minimum_bytes(experts_store, total_layers);
+        let original_minimum = expert_store_minimum_bytes(experts_store, total_layers);
+        let minimum =
+            pass_memory(small_work_rows(), fixed_plan(false)).saturating_add(original_minimum);
+        scales::configure(d_opt, minimum);
     }
 }
 
@@ -2452,12 +2464,18 @@ pub(super) unsafe fn pass_memory(rows: c_int, fixed: u64) -> u64 {
     }
 }
 
+/// Fixed workspace includes the separately reclaimable scale reservation.
+pub(super) unsafe fn fixed_workspace_bytes() -> u64 {
+    // SAFETY: The engine owns all live workspace descriptors.
+    unsafe { (*work_slot).payload.saturating_sub(resizable_bytes()) + scales::reserved_bytes() }
+}
+
 /// Updates `required_bytes` for a full prompt chunk pass right after model load.
 pub(super) unsafe fn note_required_bytes() {
     // SAFETY: Called after load with valid `work_slot` and `experts_store`.
     unsafe {
         let total_layers = if opt.draft != 0 { CACHE_LAYERS } else { LAYERS };
-        required_bytes = pass_memory(prefill_chunk, (*work_slot).payload - resizable_bytes())
+        required_bytes = pass_memory(prefill_chunk, fixed_workspace_bytes())
             + expert_store_pass_minimum_bytes(experts_store, prefill_chunk, total_layers);
     }
 }
@@ -3402,6 +3420,16 @@ pub unsafe extern "C" fn deepseek_pass_begin() {
         for buf in pass_fixed_buffer_ptrs() {
             let outer = *buf;
             if outer.size == 0 {
+                continue;
+            }
+            if ptr::eq(buf, &raw mut LAYER_ADDRS) {
+                // Each pass has a different expansion target in its indirect address table.
+                layer_addr_gen = [u64::MAX; CACHE_LAYERS as usize];
+                *buf = resident_alloc(outer.size);
+                continue;
+            }
+            if ptr::eq(buf, &raw mut SCALE_LAYER) {
+                *buf = resident_alloc(outer.size);
                 continue;
             }
             let copy = zeros(outer.size);
