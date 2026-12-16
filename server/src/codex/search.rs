@@ -848,31 +848,9 @@ struct SearxngResult {
 /// Process group id of the SearXNG child active in this server, or 0 when none runs.
 static ACTIVE_SEARXNG_PGID: AtomicI32 = AtomicI32::new(0);
 
-/// Python launcher that starts a daemon thread watching stdin for parent-pipe
-/// EOF before running granian. Closing the pipe on any parent exit or crash
-/// sends SIGTERM to the entire process group, then SIGKILL after a 2 s grace
-/// period if a worker still lingers.
-const SEARXNG_WATCHER: &str = "\
-import os, signal, sys, threading, time\n\
-from granian import cli\n\
-def _watch():\n\
-    try:\n\
-        while os.read(0, 1):\n\
-            pass\n\
-    except OSError:\n\
-        pass\n\
-    try:\n\
-        os.killpg(os.getpgrp(), signal.SIGTERM)\n\
-    except OSError:\n\
-        return\n\
-    time.sleep(2.0)\n\
-    try:\n\
-        os.killpg(os.getpgrp(), signal.SIGKILL)\n\
-    except OSError:\n\
-        pass\n\
-threading.Thread(target=_watch, daemon=True).start()\n\
-sys.argv = ['granian', *sys.argv[1:]]\n\
-sys.exit(cli.entrypoint())\n";
+/// Python launcher that watches the parent pipe and stops Granian when it closes.
+/// Embed the file verbatim so the interpreter sees the original indentation.
+const SEARXNG_WATCHER: &str = include_str!("search/searxng_watcher.py");
 
 /// Stops any SearXNG process group owned by this server before a fatal exit.
 pub extern "C" fn stop_searxng_on_die() {
@@ -939,6 +917,61 @@ fn build_searxng_command(dir: &Path, socket: &Path) -> Result<std::process::Comm
         .args(["--uds-permissions", "384", "searx.webapp:app"])
         .current_dir(dir.join("src"));
     Ok(command)
+}
+
+/// Drains the child's pipe and signals a health check for each burst of startup activity.
+/// Only a known exception class can reach the server log or a search response.
+fn read_searxng_startup(
+    output: impl std::io::Read,
+    events: &tokio::sync::mpsc::Sender<Result<(), String>>,
+) -> Option<&'static str> {
+    use std::io::{BufRead, BufReader, Read};
+
+    /// Exception names safe to report without their messages, paths or tracebacks.
+    const ERRORS: &[&str] = &[
+        "IndentationError",
+        "TabError",
+        "SyntaxError",
+        "ModuleNotFoundError",
+        "ImportError",
+        "PermissionError",
+        "FileNotFoundError",
+        "OSError",
+        "AttributeError",
+        "ValueError",
+        "TypeError",
+        "RuntimeError",
+    ];
+    // The longest exception name and its trailing colon suffice.
+    let limit = ERRORS.iter().map(|name| name.len()).max().unwrap() + 1;
+    let mut reader = BufReader::new(output);
+    let mut prefix = Vec::with_capacity(limit);
+    let mut last = None;
+    while !events.is_closed() {
+        prefix.clear();
+        match reader
+            .by_ref()
+            .take(limit as u64)
+            .read_until(b'\n', &mut prefix)
+        {
+            Ok(0) | Err(_) => return last,
+            Ok(_) => {}
+        }
+        if let Some(&name) = ERRORS.iter().find(|name| {
+            prefix
+                .strip_prefix(name.as_bytes())
+                .is_some_and(|rest| rest.starts_with(b":"))
+        }) {
+            last = Some(name);
+        }
+        if !prefix.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
+            return last;
+        }
+        let _ = events.try_send(Ok(()));
+    }
+    // The server is ready or has given up. Continue draining without retaining output.
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    last
 }
 
 /// What the handles to SearXNG share.
@@ -1034,9 +1067,8 @@ impl Searxng {
         }
     }
 
-    /// Starts SearXNG unless its socket already answers. After each line that
-    /// SearXNG logs, it checks whether the socket answers. It gives up when
-    /// SearXNG exits, or after the time limit.
+    /// Starts SearXNG unless its socket already answers. Startup output triggers
+    /// health checks until the socket answers, the child exits or time runs out.
     async fn start_unless_answering(&self) -> Result<(), String> {
         let _starting = self.0.start_lock.lock().await;
         self.mark_used();
@@ -1050,8 +1082,7 @@ impl Searxng {
         // a stale socket or pid file from an earlier run
         let _ = std::fs::remove_file(&state.socket);
         let _ = std::fs::remove_file(&pid_path);
-        // SearXNG's output and errors go to one pipe. Each line on it starts a
-        // check of the socket.
+        // SearXNG's output and errors go to one pipe.
         let (output, writer) = std::io::pipe().map_err(|e| format!("cannot start SearXNG: {e}"))?;
         let errors = writer
             .try_clone()
@@ -1084,30 +1115,40 @@ impl Searxng {
         ACTIVE_SEARXNG_PGID.store(pgid, Ordering::Release);
         let _ = std::fs::write(&pid_path, format!("{pgid}\n"));
         state.started.notify_one();
-        engine::log(&format!("SearXNG started on {}", state.socket.display()));
-        // A thread reads the pipe while SearXNG runs, so that the pipe never
-        // fills. Then it reaps SearXNG.
-        let (line_sender, mut lines) = tokio::sync::mpsc::unbounded_channel();
+        // One pending health check suffices. Only the final exit message may
+        // wait for the receiver, after the child can no longer fill the pipe.
+        let (sender, mut events) = tokio::sync::mpsc::channel(1);
         std::thread::spawn(move || {
-            for _ in std::io::BufRead::lines(std::io::BufReader::new(output)) {
-                let _ = line_sender.send(());
+            let cause = read_searxng_startup(output, &sender);
+            let status = child.wait();
+            let mut error = String::from("SearXNG exited before it answered");
+            if let Ok(status) = status {
+                error.push_str(&format!(" ({status})"));
             }
-            let _ = child.wait();
+            if let Some(name) = cause {
+                error.push_str(&format!(" ({name})"));
+            }
+            let _ = sender.blocking_send(Err(error));
         });
         let answering = tokio::time::timeout(state.times.timeout, async {
-            while lines.recv().await.is_some() {
+            while let Some(event) = events.recv().await {
+                event?;
                 if self.is_answering().await {
-                    return true;
+                    return Ok(());
                 }
             }
-            false
+            Err("SearXNG startup monitor stopped".to_owned())
         })
         .await;
         match answering {
-            Ok(true) => Ok(()),
-            Ok(false) => {
+            Ok(Ok(())) => {
+                engine::log(&format!("SearXNG started on {}", state.socket.display()));
+                Ok(())
+            }
+            Ok(Err(error)) => {
                 self.stop();
-                Err("SearXNG exited before it answered".into())
+                engine::log(&error);
+                Err(error)
             }
             Err(_) => {
                 self.stop();
@@ -2562,26 +2603,32 @@ mod tests {
         assert_eq!(u.host(), Some(Host::Ipv4(Ipv4Addr::LOCALHOST)));
     }
 
-    /// SearXNG's start returns once SearXNG answers, and the stop ends it. It
-    /// sends no search. Set EREMITE_SEARXNG_DIR to a SearXNG installation to
-    /// run it.
+    /// A real instance must answer its health check and stop without sending a search.
     #[tokio::test]
+    #[ignore = "requires a local SearXNG installation and EREMITE_SEARXNG_DIR"]
     async fn searxng_answers_after_its_start_and_not_after_its_stop() {
-        let Some(dir) = std::env::var_os("EREMITE_SEARXNG_DIR").map(PathBuf::from) else {
-            eprintln!("skipped: set EREMITE_SEARXNG_DIR");
-            return;
-        };
+        let _guard = ACTIVE_PGID_TEST_LOCK.lock().await;
+        let dir = std::env::var_os("EREMITE_SEARXNG_DIR")
+            .map(PathBuf::from)
+            .expect("set EREMITE_SEARXNG_DIR to a SearXNG installation");
         let socket = dir.join(format!("eremite-test-{}.sock", std::process::id()));
-        let searxng = Searxng::new(dir, socket, TEST_TIMES);
+        let pid_file = searxng_pid_path(&socket);
+        assert!(
+            !socket.exists() && !pid_file.exists(),
+            "test socket or PID file already exists"
+        );
+        let searxng = Searxng::new(dir, socket.clone(), TEST_TIMES);
         searxng
             .start_unless_answering()
             .await
             .expect("SearXNG starts");
-        assert!(
-            searxng.is_answering().await,
-            "SearXNG answers after its start"
-        );
+        let answered = searxng.is_answering().await;
         searxng.stop();
+        assert!(answered, "SearXNG answers after its start");
+        assert!(
+            !socket.exists() && !pid_file.exists(),
+            "test socket or PID file left behind"
+        );
         assert!(
             !searxng.is_answering().await,
             "SearXNG answers no more after its stop"
@@ -2655,6 +2702,50 @@ mod tests {
 
     /// Serializes tests that touch process-global `ACTIVE_SEARXNG_PGID`.
     static ACTIVE_PGID_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Long or non-UTF-8 startup output cannot hide a later Python failure.
+    #[test]
+    fn searxng_startup_keeps_only_known_exception_names() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        // Exceed the prefix buffer and include a misleading exception inside the line.
+        let mut output = vec![0xff; KIB];
+        output.extend_from_slice(b"SyntaxError: private data\nUnknownError: private data\n");
+        assert_eq!(read_searxng_startup(&output[..], &sender), None);
+        output.extend_from_slice(b"ModuleNotFoundError: private path");
+        assert_eq!(
+            read_searxng_startup(&output[..], &sender),
+            Some("ModuleNotFoundError")
+        );
+    }
+
+    /// An early exit reports its status and Python error without leaking arbitrary child output.
+    #[tokio::test]
+    async fn searxng_start_failure_redacts_child_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ACTIVE_PGID_TEST_LOCK.lock().await;
+        let dir =
+            std::env::temp_dir().join(format!("eremite-searxng-error-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("venv/bin")).unwrap();
+        std::fs::create_dir(dir.join("src")).unwrap();
+        let script = dir.join("venv/bin/granian");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'untrusted output'\necho 'IndentationError: sensitive detail' >&2\nexit 1\n",
+        ).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = dir.join("eremite.sock");
+        let service = Searxng::new(dir.clone(), socket.clone(), TEST_TIMES);
+        let result = service.start_unless_answering().await;
+        let cleaned = !socket.exists() && !searxng_pid_path(&socket).exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(cleaned);
+        let error = result.unwrap_err();
+        assert!(error.contains("IndentationError"), "{error}");
+        assert!(error.contains("exit status: 1"), "{error}");
+        assert!(!error.contains("sensitive") && !error.contains("untrusted"));
+    }
 
     /// Spawning SearXNG attaches a parent-death pipe to stdin so the child
     /// stays blocked on stdin while the server lives and gets EOF as soon as
@@ -2735,8 +2826,7 @@ mod tests {
         assert_eq!(ACTIVE_SEARXNG_PGID.load(Ordering::Acquire), 0);
     }
 
-    /// When a venv Python interpreter exists beside `granian`, the launcher
-    /// invokes Python with the parent-death watcher script.
+    /// Python must accept the watcher exactly as the server passes it to the interpreter.
     #[test]
     fn build_searxng_command_wraps_with_watcher_when_venv_python_exists() {
         let dir = std::env::temp_dir().join(format!("eremite-searxng-cmd-{}", std::process::id()));
@@ -2752,6 +2842,24 @@ mod tests {
         assert_eq!(args[1], SEARXNG_WATCHER);
         assert!(args.iter().any(|arg| *arg == socket.as_os_str()));
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Compile the argument without importing Granian or starting a process group.
+        let check = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-B",
+                "-S",
+                "-c",
+                "import sys; compile(sys.argv[1], '<watcher>', 'exec')",
+            ])
+            .arg(args[1])
+            .output()
+            .expect("python3 is required to check the SearXNG launcher");
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
     }
 
     /// Live references belong to the session that created them.
