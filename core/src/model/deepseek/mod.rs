@@ -39,6 +39,8 @@ mod ops;
 mod prediction;
 /// Causal dependency plan for pruned DeepSeek decoder prefills.
 pub mod prefill;
+/// Lossless E8M0 storage and lifecycle for native MXFP4 routed experts.
+mod scales;
 /// Global runtime state, checkpoint loading, workspace sizing, states, snapshots, and passes.
 mod state;
 /// Safe typestate and trait wrappers (`DeepSeekModel`).

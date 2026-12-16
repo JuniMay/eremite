@@ -150,7 +150,7 @@ const FNV_PRIME: u64 = 1_099_511_628_211;
 /// Bytes per gibibyte for reporting overwritten shared work volume.
 const BYTES_PER_GIB: f64 = (1u64 << 30) as f64;
 /// Number of per-pass temporary workspace buffers exempt from garbage fills.
-const PASS_WORK_BUF_COUNT: usize = 12;
+const PASS_WORK_BUF_COUNT: usize = 13;
 
 /// Default model memory budget in GiB for the prefill-pruning check.
 const PRUNE_MEMORY_GIB: f64 = 26.0;
@@ -1612,12 +1612,13 @@ impl PassJob {
     }
 }
 
-/// Returns whether workspace buffer pointer `b` is one of the 12 per-pass buffers.
+/// Returns whether workspace buffer pointer `b` is one of the per-pass buffers.
 fn is_pass_work_buf(b: *const Buf) -> bool {
     let per_pass: [*const Buf; PASS_WORK_BUF_COUNT] = [
         &raw const H1,
         &raw const XQ,
         &raw const SHO,
+        &raw const super::state::MH,
         &raw const RT,
         &raw const GL,
         &raw const GP,
@@ -4197,5 +4198,216 @@ fn model_deepseek_prefix_fork() {
             let mut runner = ForkRunner::new(tk, prompt_only, only, suffix_len);
             runner.run(&tokens, randoms as usize);
         }
+    }
+}
+
+/// Compares complete and repeated short-batch scale expansions to the checkpoint bytes.
+#[test]
+#[ignore = "requires a native MXFP4 checkpoint and Metal"]
+fn model_deepseek_scale_bytes() {
+    use super::scales::{SCALE_LAYER, SCALE_STAGE, read_planes};
+    use super::state::expert_span;
+    use super::types::{DRAFT_EXPERTS, EXPERT_S, EXPERTS};
+    use crate::gpu::{gpu_begin, gpu_commit};
+    let Some(checkpoint) = env_nonempty("EREMITE_CHECKPOINT") else {
+        eprintln!("skip: set EREMITE_CHECKPOINT to run model_deepseek_scale_bytes");
+        return;
+    };
+    let _lock = CHECKPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
+    let options = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0, ptr::null());
+    let mut tmp = vec![0; crate::engine::io::io_region(u64::from(EXPERT_S)) as usize];
+    // SAFETY: This test owns the engine and waits before reading or writing shared storage.
+    unsafe {
+        assert!(load_deepseek(
+            dir.as_ptr(),
+            &raw const options,
+            DSPARK_STATE_MEMORY_GIB,
+            DEFAULT_RESERVE_GIB
+        ));
+        assert!(super::scales::packed(), "scale expansion did not activate");
+        let rows = EXPERTS / TOPK;
+        super::state::work_capacity(rows);
+        let mut total = 0;
+        for layer in 0..LAYERS + DRAFTS {
+            let n = if layer < LAYERS {
+                EXPERTS
+            } else {
+                DRAFT_EXPERTS
+            };
+            if layer < LAYERS {
+                let mut c = gpu_begin(gpu);
+                super::kernels::expand_scales(&raw mut c, layer, rows);
+                gpu_commit(&raw mut c);
+                gpu_sync(gpu);
+            }
+            for expert in 0..n {
+                let (raw, _) =
+                    read_planes(expert_span[layer as usize][expert as usize][1], &mut tmp);
+                let src = if layer < LAYERS {
+                    SCALE_LAYER
+                } else {
+                    SCALE_STAGE
+                };
+                let offset =
+                    (expert + (layer - LAYERS).max(0) * DRAFT_EXPERTS) as usize * EXPERT_S as usize;
+                let actual = &src.as_slice::<u8>()[offset..][..raw.len()];
+                if let Some(at) = actual.iter().zip(raw).position(|(x, y)| x != y) {
+                    panic!(
+                        "full layer {layer} expert {expert} offset {at}: expected {} got {}",
+                        raw[at], actual[at]
+                    );
+                }
+                total += raw.len();
+            }
+        }
+        eprintln!("compared {total} raw checkpoint bytes");
+        let partial = 46;
+        for layer in [0, LAYERS / 2, LAYERS - 1] {
+            let mut selected = [false; EXPERTS as usize];
+            for r in 0..partial {
+                for k in 0..TOPK {
+                    let id = (r + k) % EXPERTS;
+                    selected[id as usize] = true;
+                    *RT.ptr
+                        .cast::<c_int>()
+                        .add(r as usize * RT_ROW_INTS + k as usize) = id;
+                }
+            }
+            { SCALE_LAYER }.as_slice_mut::<u8>().fill(0);
+            let mut c = gpu_begin(gpu);
+            super::kernels::expand_scales(&raw mut c, layer, partial);
+            gpu_commit(&raw mut c);
+            gpu_sync(gpu);
+            for (e, &needed) in selected.iter().enumerate() {
+                let offset = e * EXPERT_S as usize;
+                let expanded = SCALE_LAYER;
+                let bytes = &expanded.as_slice::<u8>()[offset..][..EXPERT_S as usize];
+                if needed {
+                    let (expected, _) = read_planes(expert_span[layer as usize][e][1], &mut tmp);
+                    if let Some(at) = bytes.iter().zip(expected).position(|(x, y)| x != y) {
+                        panic!(
+                            "partial layer {layer} expert {e} offset {at}: expected {} got {}",
+                            expected[at], bytes[at]
+                        );
+                    }
+                } else {
+                    assert!(bytes.iter().all(|&b| b == 0));
+                }
+            }
+        }
+    }
+}
+
+/// Runs a short prompt from the same empty state under each scale layout.
+///
+/// # Safety
+/// This test owns the loaded model, active writable state and GPU.
+unsafe fn scale_test_logits() -> Vec<u8> {
+    let input = [1, 2, 3, 4];
+    // SAFETY: Tokens are valid for the entire call and the result holds one vocabulary row.
+    unsafe {
+        deepseek_zero_state();
+        let result = deepseek_forward(input.as_ptr(), input.len() as c_int, 0);
+        assert!(!result.is_null());
+        let row = core::slice::from_raw_parts(result, VOCAB as usize);
+        assert!(row.iter().any(|v| v.is_finite() && *v != 0.0));
+        let bytes = f32_as_bytes(row).to_vec();
+        eprintln!("scale-test logits SHA-256 {}", sha256_hex(&bytes));
+        bytes
+    }
+}
+
+/// A budget that admits the original store must still work without the packed table.
+#[test]
+#[ignore = "requires a native MXFP4 checkpoint and Metal"]
+fn model_deepseek_scale_fallback() {
+    // Covers dense weights, stage pins and a short pass, with too little room for packed scales.
+    const FALLBACK_MEMORY_GIB: f64 = 17.0;
+    let Some(checkpoint) = env_nonempty("EREMITE_CHECKPOINT") else {
+        eprintln!("skip: set EREMITE_CHECKPOINT to run model_deepseek_scale_fallback");
+        return;
+    };
+    let _lock = CHECKPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
+    let options = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0, ptr::null());
+    // SAFETY: This test owns the engine, and the checkpoint and options stay live.
+    unsafe {
+        assert!(load_deepseek(
+            dir.as_ptr(),
+            &raw const options,
+            FALLBACK_MEMORY_GIB,
+            DEFAULT_RESERVE_GIB
+        ));
+        assert!(super::scales::ready());
+        assert!(!super::scales::packed());
+        assert!(super::scales::SCALE_BANK.obj.is_null());
+        assert_eq!(super::state::expert_spans[0], 2);
+        let _ = scale_test_logits();
+    }
+}
+
+/// Idle unload releases the native scale cache and the next request recovers the same logits.
+#[test]
+#[ignore = "requires a native MXFP4 checkpoint and Metal"]
+fn model_deepseek_scale_reload() {
+    use super::scales::{SCALE_BANK, SCALE_LAYER, SCALE_STAGE};
+    use super::state::core_weights;
+    use crate::engine::expert_store::expert_store_wait_for_all_reads;
+    use crate::engine::weights::weight_group_resident_bytes;
+    use crate::memory::memory_unload;
+    use crate::model::{model_load, model_set_request_running};
+
+    let Some(checkpoint) = env_nonempty("EREMITE_CHECKPOINT") else {
+        eprintln!("skip: set EREMITE_CHECKPOINT to run model_deepseek_scale_reload");
+        return;
+    };
+    let _lock = CHECKPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
+    let options = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0, ptr::null());
+    // SAFETY: This process owns the model. All work finishes before the idle transition.
+    unsafe {
+        let memory = memory_new();
+        expert_store_set_memory(
+            memory,
+            MemorySettings {
+                model_gib: DSPARK_STATE_MEMORY_GIB,
+                reserve_gib: DEFAULT_RESERVE_GIB,
+                ..MemorySettings::default()
+            },
+        );
+        let model_gpu = open_gpu(memory);
+        let model = model_open(memory, model_gpu, dir.as_ptr(), &raw const options);
+        assert!(!model.is_null());
+        let account = &raw mut (*model).memory;
+        let run = || {
+            assert!(super::scales::packed() && super::scales::ready());
+            assert!(!SCALE_BANK.obj.is_null() && !SCALE_STAGE.obj.is_null());
+            scale_test_logits()
+        };
+        let before = run();
+        gpu_sync(model_gpu);
+        expert_store_wait_for_all_reads();
+        model_set_request_running(model, 0);
+        let released = memory_unload(account);
+        assert_eq!(weight_group_resident_bytes(core_weights), 0);
+        assert!(!super::scales::ready());
+        eprintln!(
+            "idle release {released} bytes, scale bank {} bytes, draft scales {} bytes",
+            SCALE_BANK.allocated as u64, SCALE_STAGE.allocated as u64
+        );
+        assert!(
+            SCALE_BANK.obj.is_null() && SCALE_STAGE.obj.is_null() && SCALE_LAYER.obj.is_null(),
+            "idle unload kept the expert scales resident after releasing the backbone"
+        );
+        assert_ne!(model_load(model, &raw const options), 0);
+        let after = run();
+        assert!(before == after, "reloading changed the logits");
     }
 }

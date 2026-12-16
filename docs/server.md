@@ -81,6 +81,26 @@ Each entry of the list holds one model's settings:
 | `state_tag` | a name that the model's saved states carry in place of its weights and its `experts`: models of one family whose entries name the same tag, such as two quantizations of one checkpoint, read each other's saved states, which are then approximate; the checkpoint's `config.json` and the settings that shape states (`draft`, `lookup`, `ced`, `fp8_kv`) must still match; a text model's setting | none: the weights name them |
 | `idle_unload` | the model's own `idle_unload` | the server-wide one |
 
+### DeepSeek MXFP4 expert scales
+
+DeepSeek V4.1 Flash automatically packs the native expert scales in RAM
+when the model and server memory limits allow it. Leave `experts` unset
+to use the native checkpoint. A GGUF override uses its own scale format.
+
+The engine reads the scales alongside the dense weights. For each group
+of 32 weights it restores the original scale byte before computation.
+The packed table uses one bit for the common codes 120 and 121 and
+records all other values exactly. If the exception table fills during
+the first load, the engine reads both weights and scales from the
+checkpoint as needed.
+
+The server counts the table and expansion buffers as model workspace.
+Flash-1214 reserves about 2.53 GiB with drafting off or 2.92 GiB with
+drafting on, including the default expansion buffer. Each additional
+active pass uses a separate 405 MiB expansion buffer. An idle model
+unload releases the scale cache. The next load rebuilds it from the
+unchanged checkpoint. No extra files or settings are needed.
+
 ## Requests
 
 A request names its served model by its `id` in `model` (ASCII

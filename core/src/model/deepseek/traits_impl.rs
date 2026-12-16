@@ -49,8 +49,8 @@ use super::state::{
     deepseek_set_state_in_use, deepseek_snapshot_extent, deepseek_snapshot_free,
     deepseek_snapshot_logits, deepseek_snapshot_pos, deepseek_state_bytes, deepseek_state_free,
     deepseek_state_new, dense_bytes, end_token, ensure_prepared, experts_store, fixed_plan,
-    model_buffers_ready, note_required_bytes, opt, parked, pass_memory, pass_work_rows,
-    prefill_chunk, request_capacity, request_rows, required_bytes, resizable_bytes,
+    fixed_workspace_bytes, model_buffers_ready, note_required_bytes, opt, parked, pass_memory,
+    pass_work_rows, prefill_chunk, request_capacity, request_rows, required_bytes,
     resize_shared_work, set_shared_work_demand, shared_work_target, small_work_rows,
     validate_mxfp4_ffn_norms, vision_weights, work_rows, work_slot,
 };
@@ -117,7 +117,9 @@ impl WeightGroupBackend for DeepSeekWeights {
     fn load_buffers(&mut self) -> bool {
         let began = monotonic_seconds();
         // SAFETY: `self.raw` points to the live global `core_weights` group.
-        let ok = unsafe { weight_group_load(self.raw.as_ptr()) != 0 };
+        let ok = unsafe {
+            super::scales::load_with_scales(|| weight_group_load(self.raw.as_ptr()) != 0)
+        };
         self.last_load_seconds = monotonic_seconds() - began;
         ok
     }
@@ -265,7 +267,7 @@ impl ResizableWorkspace for DeepSeekWorkspace {
         // SAFETY: Single engine thread inspects workspace payload and resizable buffers.
         let bytes = unsafe {
             if !work_slot.is_null() && model_buffers_ready != 0 {
-                (*work_slot).payload.saturating_sub(resizable_bytes())
+                fixed_workspace_bytes()
             } else {
                 fixed_plan(false)
             }
@@ -572,6 +574,11 @@ impl ModelFamily for DeepSeekModel {
             }
         }
         Ok(())
+    }
+
+    fn is_loaded(&self) -> bool {
+        // SAFETY: This engine owns the model and only publishes complete scale tables.
+        self.backbone().resident_bytes().get() > 0 && unsafe { super::scales::ready() }
     }
 
     fn memory_summary(&self) -> ModelMemorySummary {

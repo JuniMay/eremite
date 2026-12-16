@@ -2252,7 +2252,7 @@ unsafe extern "C" fn pass_signal_wait_body(_argument: *mut c_void) {
     }
 }
 
-/// Allocates a cooperative [`Pass`] owning DeepSeek's 69 `pass_own` variables.
+/// Allocates a cooperative [`Pass`] owning DeepSeek's `pass_own` variables.
 unsafe fn make_test_pass(
     body: unsafe extern "C" fn(*mut c_void),
     argument: *mut c_void,
