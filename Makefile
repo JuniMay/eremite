@@ -14,7 +14,7 @@ APP_VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml)
 ICON_SIZES := 16 32 128 256 512
 BUNDLE_STAGE := $(BUILD)/bundle/eremite.app
 
-.PHONY: all build cli server app bundle test guard-test gpu-test server-test app-test clippy format format-check clean
+.PHONY: all build cli server app bundle test guard-test gpu-test server-test searxng-check app-test clippy format format-check clean
 
 all: build
 
@@ -52,8 +52,23 @@ guard-test:
 gpu-test:
 	EREMITE_THREADS=$(THREADS) $(CARGO) test --release --locked -p eremite-core --features engine --test gpu -- --ignored --test-threads=1
 
-server-test: server
+server-test: server searxng-check
 	EREMITE_THREADS=$(THREADS) $(CARGO) test --release --locked -p eremite-server
+
+# Check the embedded Python even on machines without SearXNG. An explicit
+# installation path must work, including when the folder is missing.
+searxng-check:
+	@set -e; \
+	if [ -n "$$EREMITE_SEARXNG_DIR" ] || [ -d "$$HOME/.eremite/searxng" ]; then \
+		export EREMITE_SEARXNG_DIR="$${EREMITE_SEARXNG_DIR:-$$HOME/.eremite/searxng}"; \
+		set -- --include-ignored; \
+	else \
+		echo "Skipping live SearXNG check (no installation)."; \
+	fi; \
+	PYTHONDONTWRITEBYTECODE=1 EREMITE_THREADS=$(THREADS) $(CARGO) test --release --locked \
+		-p eremite-server --lib -- --exact --nocapture --test-threads=1 "$$@" \
+		codex::search::tests::build_searxng_command_wraps_with_watcher_when_venv_python_exists \
+		codex::search::tests::searxng_answers_after_its_start_and_not_after_its_stop
 
 app-test:
 	$(CARGO) test --release --locked -p eremite-app
@@ -75,7 +90,7 @@ $(BUILD)/eremite.icns: app/icon/eremite.svg
 	rm -rf $(BUILD)/eremite.iconset
 
 # Pack eremite.app with eremite-server next to eremite-app inside Contents/MacOS.
-bundle: app server $(BUILD)/eremite.icns app/Info.plist
+bundle: searxng-check app server $(BUILD)/eremite.icns app/Info.plist
 	rm -rf $(BUILD)/bundle && mkdir -p $(BUNDLE_STAGE)/Contents/MacOS $(BUNDLE_STAGE)/Contents/Resources
 	cp app/Info.plist $(BUNDLE_STAGE)/Contents/Info.plist
 	plutil -insert CFBundleShortVersionString -string $(APP_VERSION) $(BUNDLE_STAGE)/Contents/Info.plist

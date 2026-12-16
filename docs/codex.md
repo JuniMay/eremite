@@ -157,6 +157,17 @@ The server starts SearXNG on demand over a Unix socket (`searxng_socket`, so it
 uses no TCP port) and stops it on server shutdown, fatal error, parent-process
 exit, or after `searxng_idle` seconds without a search.
 
+`make searxng-check`, `make server-test` and `make bundle` use `python3` to
+check the embedded launcher. With a local installation they also start
+SearXNG on a separate test socket, check `/healthz` and stop it. The check
+sends no search. It skips the live test if the default folder is absent.
+Set `EREMITE_SEARXNG_DIR` to test a different installation or to require the
+live test. A missing or broken installation at that path fails the build.
+
+If SearXNG exits before answering, the server reports the process exit
+status and any recognized Python exception type. It discards the child's
+message and traceback, which may contain private data.
+
 The root settings in `server.json` that control web search are (`docs/server.md`,
 Settings):
 
