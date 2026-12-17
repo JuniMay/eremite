@@ -347,20 +347,21 @@ pub(super) unsafe fn reserved_bytes() -> u64 {
     }
 }
 
-/// Only an unloaded, unpinned backbone can release its scale workspace.
+/// Active requests pin their scales. Required admission may count an idle
+/// backbone and its scales together before evicting either.
 ///
 /// # Safety
 /// The context is the live backbone memory slot on the engine thread.
-unsafe extern "C" fn scales_evictable(context: *mut c_void, _needed: c_int) -> c_int {
+unsafe extern "C" fn scales_evictable(context: *mut c_void, needed: c_int) -> c_int {
     let backbone = context.cast::<MemorySlot>();
     // SAFETY: The backbone slot stays registered for the lifetime of these buffers.
-    unsafe { c_int::from((*backbone).pins == 0 && memory_ready(backbone) == 0) }
+    unsafe { c_int::from((*backbone).pins == 0 && (needed != 0 || memory_ready(backbone) == 0)) }
 }
 
 /// Releases the unreferenced bank and invalidates all indirect scale addresses.
 ///
 /// # Safety
-/// The backbone is unloaded, no pass is active and its commands have finished.
+/// The backbone is unpinned, no pass is active and its commands have finished.
 unsafe extern "C" fn unload_scales(_context: *mut c_void) {
     // SAFETY: The engine alone owns these non-owning descriptors and their backing allocations.
     unsafe {
@@ -486,6 +487,68 @@ pub(super) static mut SCALE_LAYER: Buf = EMPTY_BUF;
 pub(super) static mut SCALE_STAGE: Buf = EMPTY_BUF;
 /// Metal expansion pipeline for the native scale cache.
 pub(super) static mut K_SCALE_LAYER: c_int = 0;
+
+/// Required admission can count an idle model's scales even before its backbone leaves.
+#[test]
+fn idle_scale_admission_preserves_active_weights() {
+    use crate::memory::{
+        MemoryAccount, MemoryAdmission, memory_account_init, memory_admit, memory_free, memory_new,
+        memory_pin, memory_set_limit,
+    };
+
+    /// The controller releases these test reservations without a payload.
+    unsafe extern "C" fn release(_: *mut c_void) {}
+
+    // SAFETY: The local accounts and slots outlive all controller accesses and callbacks.
+    unsafe {
+        let memory = memory_new();
+        let mut model = MemoryAccount::default();
+        let mut other = MemoryAccount::default();
+        let mut backbone = MemorySlot::default();
+        let mut scales = MemorySlot::default();
+        let mut request = MemorySlot::default();
+        memory_account_init(memory, &raw mut model, c"model".as_ptr(), 0);
+        memory_account_init(memory, &raw mut other, c"competitor".as_ptr(), 0);
+        memory_set_limit(memory, 100);
+        for slot in [&raw mut backbone, &raw mut scales, &raw mut request] {
+            let account = if slot == &raw mut request {
+                &raw mut other
+            } else {
+                &raw mut model
+            };
+            memory_slot_init(
+                slot,
+                account,
+                MemoryKind::Model,
+                ptr::null_mut(),
+                c"weights".as_ptr(),
+                Some(release),
+                ptr::null_mut(),
+            );
+        }
+        scales.context = (&raw mut backbone).cast();
+        scales.can_evict = Some(scales_evictable);
+        let resident = [&raw mut backbone, &raw mut scales];
+        let mode = MemoryAdmission::Required;
+        assert_eq!(
+            memory_admit(resident.as_ptr(), [80, 20].as_ptr(), 2, mode),
+            1
+        );
+        memory_set_ready(&raw mut backbone, 1);
+        memory_set_ready(&raw mut scales, 1);
+        let wanted = [&raw mut request];
+        memory_pin(&raw mut backbone, 1);
+        assert_eq!(memory_admit(wanted.as_ptr(), &100, 1, mode), 0);
+        assert_eq!(memory_ready(&raw const backbone), 1);
+        assert_eq!(memory_ready(&raw const scales), 1);
+        memory_pin(&raw mut backbone, 0);
+        assert_eq!(memory_admit(wanted.as_ptr(), &100, 1, mode), 1);
+        assert_eq!(memory_ready(&raw const backbone), 0);
+        assert_eq!(memory_ready(&raw const scales), 0);
+        assert_eq!(memory_usage(memory).committed, 100);
+        memory_free(memory);
+    }
+}
 
 /// Checks the native scale bitmap, exact exceptions and byte fallback at the size boundary.
 #[test]

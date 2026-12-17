@@ -45,8 +45,8 @@ use crate::gpu::{
     gpu_count_uncommitted_in_queue, gpu_find_kernel, gpu_wait_until_finished,
 };
 use crate::memory::{
-    MemoryKind, MemorySlot, memory_host_alloc_required, memory_host_free, memory_pin,
-    memory_slot_init,
+    MemoryKind, MemorySlot, WorkspaceResize, memory_host_alloc_required, memory_host_free,
+    memory_pin, memory_slot_init,
 };
 use crate::model::abi::{DeepSeekOptions, Options};
 use crate::model::engine_load_moe;
@@ -1755,6 +1755,7 @@ pub(super) unsafe fn resize_shared_work(target: c_int, small: c_int, force_shrin
             return;
         }
         let resize_cache = work_rows != 0;
+        let reservation = WorkspaceResize::begin(work_slot);
         for buf in work_buffer_ptrs() {
             if !is_pass_work(buf.cast_const()) {
                 ops::gpu_mark_to_free(buf);
@@ -1762,6 +1763,7 @@ pub(super) unsafe fn resize_shared_work(target: c_int, small: c_int, force_shrin
         }
         let _ = work_plan(target, true, false);
         work_rows = target;
+        drop(reservation);
         if resize_cache {
             ops::expert_store_resize_when_idle(experts_store);
         }
@@ -1775,6 +1777,7 @@ pub(super) unsafe fn work_capacity(mut rows: c_int) {
         let small = small_work_rows();
         rows = rows.clamp(small, MB);
         if rows > pass_work_rows || (rows == small && pass_work_rows > small) {
+            let _reservation = WorkspaceResize::begin(work_slot);
             for buf in pass_work_buffer_ptrs() {
                 ops::gpu_mark_to_free(buf);
             }
@@ -1873,6 +1876,7 @@ pub(super) unsafe fn request_capacity(mut rows: c_int) {
         if rows <= request_rows && !(rows == small && request_rows > small) {
             return;
         }
+        let _reservation = WorkspaceResize::begin(work_slot);
         for buf in pass_request_buffer_ptrs() {
             ops::gpu_mark_to_free(buf);
         }

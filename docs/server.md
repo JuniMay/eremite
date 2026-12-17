@@ -97,9 +97,11 @@ checkpoint as needed.
 The server counts the table and expansion buffers as model workspace.
 Flash-1214 reserves about 2.53 GiB with drafting off or 2.92 GiB with
 drafting on, including the default expansion buffer. Each additional
-active pass uses a separate 405 MiB expansion buffer. An idle model
-unload releases the scale cache. The next load rebuilds it from the
-unchanged checkpoint. No extra files or settings are needed.
+active pass uses a separate 405 MiB expansion buffer. An active request
+pins the scales along with the weights. When another model needs memory,
+the engine can reclaim both from an idle model. The next load rebuilds
+the table from the unchanged checkpoint. No extra files or settings are
+needed.
 
 ## Requests
 
@@ -306,6 +308,27 @@ and empties asynchronously via a macOS memory-pressure listener when macOS
 signals warning or critical pressure. The memory view shows the kept floor as
 file cache, the rest as reclaimable file cache, and active guard memory as
 guard pool.
+
+The expert cache has separate limits for buffers in RAM and buffers mapped
+for the GPU. An expert that loses its mapping stays in RAM until the cache
+evicts it. The next use maps it again without an SSD read. Metal's recommended
+working set limits mappings across all running models. By default the cache
+leaves one eighth of that space free when it starts, preloads or grows.
+If the driver reports less than half that headroom, the cache unmaps
+low-priority experts. It protects active layers, reads and the minimum
+buffers for the next pass. The CLI accepts an explicit headroom in GiB
+with `--gpu-memory-limit-margin`.
+
+When DeepSeek replaces workspace buffers, it can reuse the memory charge
+for buffers it has released. Buffers still in use by the GPU stay charged.
+The engine returns the unused balance after the resize.
+
+When the guard pool is empty, the cache starts returning RAM as available
+memory approaches `reserve`. The early release is bounded by a quarter of
+the smaller of the reserve and the cache growth margin, and by one sixteenth
+of the active cache. If available memory falls further while macOS updates
+its counters, the cache covers the additional shortfall. A repeated reading
+alone does not trigger a second release during that interval.
 
 DeepSeek V4.1 Flash packs state rows losslessly (FP4 and scales in about
 28% of BF16's bytes). Forked branches share full 256-token compressed KV

@@ -131,8 +131,8 @@ usage: eremite -m MODEL [-p PROMPT | -f FILE | --tokens IDS] [options]
                 cache grows only into free memory (default 300)
   --expert-cache-growth-margin GB  room that must stay free above the reserve for an expert cache
                 to grow (default 4)
-  --gpu-memory-limit-margin GB  room kept unused below the GPU's memory limit, for slots the GPU
-                driver still counts after they leave its list (default 3)
+  --gpu-memory-limit-margin GB  headroom for new and recently removed GPU mappings
+                (default: one eighth of the recommended working set)
   --tokens IDS  comma-separated token ids, or @FILE (commas, spaces or newlines between them); run
                 without generation
   --dump-fd FD  write every layer's streams and the logits to FD

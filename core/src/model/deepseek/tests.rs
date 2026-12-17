@@ -2429,6 +2429,104 @@ fn workspace() {
     }
 }
 
+/// A smaller prompt must fit its existing workspace even when no extra RAM is available.
+#[test]
+fn workspace_shrinks_without_new_memory() {
+    use crate::memory::{
+        MemoryAdmission, memory_claim, memory_free, memory_release, memory_set_reserve,
+        memory_usage,
+    };
+    use crate::platform::system_memory::SystemMemoryCounters;
+
+    /// Reports no spare pages after the large prompt.
+    unsafe extern "C" fn no_free_pages() -> SystemMemoryCounters {
+        SystemMemoryCounters::default()
+    }
+
+    /// Charges each buffer through the real workspace account and records any refusal.
+    unsafe fn allocate(_: *mut Gpu, slot: *mut MemorySlot, size: usize) -> Buf {
+        // SAFETY: The serialized test owns the mock buffers and the slot throughout the call.
+        unsafe {
+            let mut b = ws_alloc(size);
+            if memory_claim(slot, size as u64, MemoryAdmission::Required) != 0 {
+                b.memory = slot;
+                b.allocated = size;
+            }
+            b
+        }
+    }
+
+    /// Releases the charge of a completed mock buffer.
+    unsafe fn release(b: *mut Buf) {
+        // SAFETY: All mock command buffers are complete and every claim has one owner.
+        unsafe {
+            if !(*b).memory.is_null() {
+                memory_release((*b).memory, (*b).allocated as u64);
+            }
+            ws_free(b);
+        }
+    }
+
+    let _lock = MODEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hooks = TestHooks {
+        gpu_alloc: Some(allocate),
+        gpu_mark_to_free: Some(release),
+        gpu_set_resident: Some(noop_set_resident),
+        gpu_commit_residency: Some(noop_commit_residency),
+        es_resize_when_idle: Some(ws_idle),
+        ..TestHooks::default()
+    };
+    // SAFETY: The model lock serializes all access. The controller outlives its registered slot.
+    unsafe {
+        reset_model_globals();
+        let _guard = HookGuard::install(&hooks);
+        WS_LIVE = 0;
+        WS_PENDING = 0;
+        let memory = memory_new();
+        let mut account = MaybeUninit::<MemoryAccount>::zeroed();
+        memory_account_init(memory, account.as_mut_ptr(), c"model".as_ptr(), 0);
+        let mut work = empty_memory_slot();
+        memory_slot_init(
+            &raw mut work,
+            account.as_mut_ptr(),
+            MemoryKind::Model,
+            ptr::null_mut(),
+            c"workspace".as_ptr(),
+            None,
+            ptr::null_mut(),
+        );
+        work.automatic = 1;
+        work_slot = &raw mut work;
+        opt.ctx = 4096;
+        cand_words = 17;
+        work_capacity(64);
+        request_capacity(64);
+        let full = memory_usage(memory);
+        memory_set_reserve(memory, 2 << 30, Some(no_free_pages), None);
+        request_capacity(4);
+        let small = memory_usage(memory);
+        let live_bytes = WS_LIVE;
+        for b in pass_request_buffer_ptrs()
+            .into_iter()
+            .chain(work_buffer_ptrs())
+        {
+            release(b);
+        }
+        let end = memory_usage(memory);
+        reset_model_globals();
+        memory_free(memory);
+        assert_eq!(full.refusals, 0);
+        assert!(live_bytes > 0 && (live_bytes as u64) < full.allocated);
+        assert_eq!(
+            small.refusals, 0,
+            "a smaller workspace must not ask for more RAM"
+        );
+        assert_eq!(small.committed, live_bytes as u64);
+        assert_eq!(small.allocated, small.committed);
+        assert_eq!((end.committed, end.allocated), (0, 0));
+    }
+}
+
 // =========================================================================
 // 7. ABI metadata, chat template bytes, and trait bounds
 // =========================================================================
