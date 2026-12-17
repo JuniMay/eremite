@@ -62,8 +62,10 @@ pub const EXPERT_STORE_PASS_VARIABLES: usize = 2;
 const DEFAULT_FREE_PAGES_ONLY_AFTER_SWAPOUT: c_double = 300.0;
 /// Default GiB that must stay free above reserve before an expert cache grows.
 const DEFAULT_EXPERT_CACHE_GROWTH_MARGIN_GIB: c_double = 4.0;
-/// Default GiB kept unused below the GPU memory limit for delayed unmap accounting.
-const DEFAULT_GPU_MEMORY_LIMIT_MARGIN_GIB: c_double = 3.0;
+/// Leave one eighth of Metal's recommended working set for new and recently removed mappings.
+const GPU_HEADROOM_DIV: i64 = 8;
+/// Start returning mappings when half the headroom has been used.
+const GPU_TRIM_DIV: i64 = 2;
 
 /// Default process memory settings applied whenever a field is zero or non-positive.
 pub const EXPERT_STORE_DEFAULT_SETTINGS: MemorySettings = MemorySettings {
@@ -72,7 +74,7 @@ pub const EXPERT_STORE_DEFAULT_SETTINGS: MemorySettings = MemorySettings {
     times: MEMORY_DEFAULT_TIMES,
     free_pages_only_after_swapout: DEFAULT_FREE_PAGES_ONLY_AFTER_SWAPOUT,
     expert_cache_growth_margin_gib: DEFAULT_EXPERT_CACHE_GROWTH_MARGIN_GIB,
-    gpu_memory_limit_margin_gib: DEFAULT_GPU_MEMORY_LIMIT_MARGIN_GIB,
+    gpu_memory_limit_margin_gib: 0.0,
 };
 
 /// Bytes per gibibyte for limit conversion and log formatting.
@@ -250,7 +252,7 @@ pub struct MemorySettings {
     pub free_pages_only_after_swapout: c_double,
     /// GiB that must stay free above the reserve for an expert cache to grow.
     pub expert_cache_growth_margin_gib: c_double,
-    /// GiB kept unused below the GPU working-set limit for recently unmapped slots.
+    /// GPU mapping headroom in GiB. Zero scales it to the device's recommended working set.
     pub gpu_memory_limit_margin_gib: c_double,
 }
 
@@ -862,8 +864,19 @@ static STORES_TABLE: [AtomicPtr<ExpertStore>; STORES] =
 static NSTORES: AtomicUsize = AtomicUsize::new(0);
 /// Mutex serializing store registration in `STORES_TABLE`.
 static STORES_REG_LOCK: Mutex<()> = Mutex::new(());
-/// Monotonic timestamp (IEEE-754 bits) when any store last gave slots back.
-static GAVE_BITS: AtomicU64 = AtomicU64::new(0);
+/// The last reduction shared by all stores while the OS updates its counters.
+struct CacheRelease {
+    /// Monotonic time when the cache reduced its limit.
+    at: f64,
+    /// Available bytes observed before the reduction.
+    available: u64,
+}
+
+/// Pending release shared across stores to avoid returning the same bytes twice.
+static LAST_RELEASE: Mutex<CacheRelease> = Mutex::new(CacheRelease {
+    at: LONG_AGO,
+    available: 0,
+});
 /// Shared `Memory` controller followed by all stores, or null before configuration.
 static CACHE_MEMORY: AtomicPtr<Memory> = AtomicPtr::new(ptr::null_mut());
 /// Cached flag enabling stderr trace lines when `EREMITE_CACHE_TRACE` is set.
@@ -892,16 +905,6 @@ static SSD_TIMING: Mutex<SsdTiming> = Mutex::new(SsdTiming {
 /// Returns a snapshot of the active resolved memory settings.
 fn load_settings() -> MemorySettings {
     *CACHE_SETTINGS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Returns the monotonic timestamp when any store last returned slots.
-fn load_gave() -> f64 {
-    f64::from_bits(GAVE_BITS.load(Ordering::Relaxed))
-}
-
-/// Records the monotonic timestamp when a store returned slots.
-fn store_gave(seconds: f64) {
-    GAVE_BITS.store(seconds.to_bits(), Ordering::Relaxed);
 }
 
 /// Records the start of one expert read and returns its monotonic timestamp.
@@ -1278,11 +1281,21 @@ unsafe fn gpu_target(st: *const ExpertStore) -> i64 {
     }
 }
 
+/// Returns the configured or device-relative headroom in bytes for GPU mappings.
+fn gpu_headroom(target: i64, settings: &MemorySettings) -> i64 {
+    if target == i64::MAX {
+        0
+    } else if settings.gpu_memory_limit_margin_gib > 0.0 {
+        (settings.gpu_memory_limit_margin_gib * GIB) as i64
+    } else {
+        target / GPU_HEADROOM_DIV
+    }
+}
+
 /// Returns recommended GPU working set less cached GPU driver resident bytes.
-unsafe fn gpu_room(st: *mut ExpertStore) -> i64 {
+unsafe fn gpu_room(st: *mut ExpertStore, target: i64) -> i64 {
     // SAFETY: Uses raw pointer access on `st`.
     unsafe {
-        let target = gpu_target(st);
         if target == i64::MAX {
             return i64::MAX;
         }
@@ -3176,6 +3189,55 @@ unsafe fn clear_fresh_slots(st: *mut ExpertStore) {
     }
 }
 
+/// Removes the least valuable GPU mappings without evicting their RAM buffers.
+unsafe fn trim_mappings(st: *mut ExpertStore, below: c_int) {
+    // SAFETY: The engine owns the scored slots. No mapping is removed from a held
+    // layer or from buffers involved in a read, and no slot changes owners here.
+    unsafe {
+        if !over_mcap(st) {
+            return;
+        }
+        let scores = core::slice::from_raw_parts((*st).score, (*st).max_slots as usize);
+        let mut candidates = Vec::with_capacity((*st).nmapped as usize);
+        for idx in 0..scores.len() {
+            let s = (*st).slots.add(idx);
+            if (*s).mapped != 0
+                && c_int::from((*s).layer) < below
+                && !slot_held(st, s)
+                && (*s).loading.is_null()
+                && (*s).prefetched == 0
+            {
+                candidates.push(idx);
+            }
+        }
+        // Match the first minimum of each scan, including ties. Unequal buffers
+        // must leave in score order because each can free a different byte count.
+        let by_score = |&a: &usize, &b: &usize| scores[a].total_cmp(&scores[b]).then(a.cmp(&b));
+        if (*st).sized == 0 {
+            let excess = ((*st).nmapped - (*st).mcap) as usize;
+            if excess < candidates.len() {
+                candidates.select_nth_unstable_by(excess, by_score);
+                candidates.truncate(excess);
+            }
+        } else {
+            candidates.sort_unstable_by(by_score);
+        }
+        for idx in candidates {
+            if !over_mcap(st) {
+                break;
+            }
+            let s = (*st).slots.add(idx);
+            sys::set_resident(&raw const (*s).b, 0);
+            (*s).mapped = 0;
+            (*s).fresh = 0;
+            (*st).nmapped -= 1;
+            (*st).mapped_bytes -= (*s).b.size as u64;
+            (*st).unmaps += 1;
+            (*st).eviction_gen = (*st).eviction_gen.wrapping_add(1);
+        }
+    }
+}
+
 /// Adjusts slot and GPU map ceilings against pressure, local compression, and available memory.
 unsafe fn resize(st: *mut ExpertStore, below: c_int) {
     // SAFETY: Uses raw pointers across memory-policy yields, slot releases, and residency commits.
@@ -3199,8 +3261,9 @@ unsafe fn resize(st: *mut ExpertStore, below: c_int) {
         }
         let comp_delta = own_compressed.saturating_sub((*st).own_compressed);
         (*st).own_compressed = own_compressed;
-        let room = gpu_room(st);
-        let gpu_margin = (settings.gpu_memory_limit_margin_gib * GIB) as i64;
+        let target = gpu_target(st);
+        let room = gpu_room(st, target);
+        let gpu_margin = gpu_headroom(target, &settings);
         let used = used_units(st);
         let mapped = mapped_units(st);
         let ceiling = cap_ceiling(st);
@@ -3215,37 +3278,54 @@ unsafe fn resize(st: *mut ExpertStore, below: c_int) {
             }
         }
         let res = RESERVE.load(Ordering::Relaxed);
-        let low = level >= SystemMemoryPressure::Warning || squeezed || avail < res;
+        // Give the OS a growth step of warning, bounded by one warning-sized
+        // release. The guard pool yields before a live cache loses any slots.
+        let advance = if guard_yielded == 0 && (mem.is_null() || memory_occupied(mem) == 0) {
+            (res.min(growth_margin) / GROWTH_STEP_DIV).min((used / WARNING_GIVE_DIV) as u64 * slot)
+        } else {
+            0
+        };
+        let shortfall = res.saturating_add(advance).saturating_sub(avail);
+        let low = level >= SystemMemoryPressure::Warning || squeezed || shortfall > 0;
         if squeezed {
             (*st).bad = sys::clock_now();
         }
         let old_cap = (*st).cap;
         let old_mcap = (*st).mcap;
         let headroom = avail;
-        if low
-            && (level >= SystemMemoryPressure::Critical
-                || squeezed
-                || sys::clock_now() - load_gave() > freed_memory_delay)
-        {
-            let mut give: i64 = if level >= SystemMemoryPressure::Critical {
-                i64::from(used / CRITICAL_GIVE_DIV)
-            } else if level >= SystemMemoryPressure::Warning || squeezed {
-                i64::from(used / WARNING_GIVE_DIV + 1)
+        if low {
+            (*st).calm = 0;
+            let now = sys::clock_now();
+            let mut last = LAST_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = now - last.at <= freed_memory_delay;
+            let mut give = if level >= SystemMemoryPressure::Critical {
+                used / CRITICAL_GIVE_DIV
+            } else if squeezed || (level >= SystemMemoryPressure::Warning && !pending) {
+                used / WARNING_GIVE_DIV + 1
             } else {
                 0
             };
-            if avail < res && slot > 0 {
-                let short_slots = ((res - avail) / slot) as i64 + 1;
-                if short_slots > give {
-                    give = short_slots;
+            // Even before the previous release shows up, cover any further drop.
+            let need = if pending {
+                shortfall.min(last.available.saturating_sub(avail))
+            } else {
+                shortfall
+            };
+            if slot > 0 {
+                give = give.max(need.div_ceil(slot).min(used as u64) as c_int);
+            }
+            if give > 0 && used > (*st).minimum_slots {
+                let keep = (used - give).max((*st).minimum_slots);
+                if keep < (*st).cap {
+                    (*st).cap = keep;
+                    *last = CacheRelease {
+                        at: now,
+                        available: avail,
+                    };
                 }
             }
-            let next_cap = (i64::from(used) - give).max(i64::from((*st).minimum_slots)) as c_int;
-            (*st).cap = next_cap;
-            (*st).calm = 0;
-            store_gave(sys::clock_now());
-        } else if !low {
-            (*st).calm += 1;
+        } else if guard_yielded == 0 {
+            (*st).calm = (*st).calm.saturating_add(1);
             if (*st).calm >= CALM_GROWTH_TICKS
                 && (*st).cap < ceiling
                 && headroom > res.saturating_add(growth_margin)
@@ -3257,20 +3337,23 @@ unsafe fn resize(st: *mut ExpertStore, below: c_int) {
             }
         }
 
-        if room < 0 && sys::clock_now() - (*st).unmapped > freed_memory_delay && slot > 0 {
-            let excess = room.saturating_neg() / (slot as i64) + 1;
-            (*st).mcap = (i64::from(mapped) - excess).max(i64::from((*st).minimum_slots)) as c_int;
-            (*st).calm_map = 0;
+        // The driver can still count an unmapped buffer. Leave room for that lag
+        // between the point where growth stops and the point where we must shrink.
+        let trim = gpu_margin / GPU_TRIM_DIV;
+        if room < trim && (*st).gpu_driver_at - (*st).unmapped > freed_memory_delay && slot > 0 {
+            let excess = (trim.saturating_sub(room) as u64).div_ceil(slot);
+            let keep = mapped - excess.min(mapped as u64) as c_int;
+            (*st).mcap = (*st).mcap.min(keep.max((*st).minimum_slots));
             (*st).unmapped = sys::clock_now();
-        } else if room >= 0 {
-            (*st).calm_map += 1;
-            if (*st).calm_map >= CALM_GROWTH_TICKS
-                && (*st).mcap < ceiling
-                && room > gpu_margin
-                && slot > 0
-            {
-                let step =
-                    ((room - gpu_margin) / (slot as i64) / (GROWTH_STEP_DIV as i64) + 1) as u64;
+        }
+        // Count growth from actual demand. An empty or partially filled cache
+        // cannot spend the same spare GPU room again on every idle tick.
+        if low || guard_yielded > 0 || room <= gpu_margin || mapped < (*st).mcap {
+            (*st).calm_map = 0;
+        } else {
+            (*st).calm_map = (*st).calm_map.saturating_add(1);
+            if (*st).calm_map >= CALM_GROWTH_TICKS && (*st).mcap < ceiling && slot > 0 {
+                let step = (room - gpu_margin) as u64 / slot / GROWTH_STEP_DIV + 1;
                 (*st).mcap = ((*st).mcap as u64).saturating_add(step).min(ceiling as u64) as c_int;
                 (*st).calm_map = 0;
             }
@@ -3286,37 +3369,7 @@ unsafe fn resize(st: *mut ExpertStore, below: c_int) {
             i = m.prev;
         }
 
-        while over_mcap(st) {
-            let scores = core::slice::from_raw_parts((*st).score, (*st).max_slots as usize);
-            let mut best = -1;
-            let mut lowest = f64::INFINITY;
-            for (idx, &priority) in scores.iter().enumerate() {
-                if best < 0 || priority < lowest {
-                    let s = (*st).slots.add(idx);
-                    if !(*s).b.obj.is_null()
-                        && (*s).mapped != 0
-                        && c_int::from((*s).layer) < below
-                        && !slot_held(st, s)
-                        && (*s).loading.is_null()
-                        && (*s).prefetched == 0
-                    {
-                        best = idx as c_int;
-                        lowest = priority;
-                    }
-                }
-            }
-            if best < 0 {
-                break;
-            }
-            let s = (*st).slots.add(best as usize);
-            sys::set_resident(&raw const (*s).b, 0);
-            (*s).mapped = 0;
-            (*s).fresh = 0;
-            (*st).nmapped -= 1;
-            (*st).mapped_bytes -= (*s).b.size as u64;
-            (*st).unmaps += 1;
-            (*st).eviction_gen = (*st).eviction_gen.wrapping_add(1);
-        }
+        trim_mappings(st, below);
         sys::commit_residency((*st).gpu);
 
         let trace = *CACHE_TRACE.get_or_init(|| std::env::var_os("EREMITE_CACHE_TRACE").is_some());
@@ -3722,7 +3775,8 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
         let counters = read_counters_mem(&mut avail);
         let free = counters.free;
         let gpu_limit = sys::working_set((*st).gpu);
-        let mut limit = gpu_limit;
+        // Unmapped experts stay available in RAM. Metal limits only the mapped subset.
+        let mut limit = u64::MAX;
         if RESERVE.load(Ordering::Relaxed) == 0 {
             expert_store_set_reserve(0.0);
         }
@@ -3814,10 +3868,11 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
             0
         };
         let gpu_bound_footprint = footprint.saturating_sub(guard);
-        let room = gpu_room(st)
+        let target = gpu_target(st);
+        let room = gpu_room(st, target)
             .saturating_sub(i64::try_from(initial_pins).unwrap_or(i64::MAX))
             .saturating_sub(i64::try_from(gpu_bound_footprint).unwrap_or(i64::MAX))
-            .saturating_sub((settings.gpu_memory_limit_margin_gib * GIB) as i64);
+            .saturating_sub(gpu_headroom(target, &settings));
         let min_i64 = i64::from((*st).minimum_slots).saturating_mul((*st).slot_size as i64);
         (*st).mcap = if room > min_i64 {
             (room / ((*st).slot_size as i64)).min(i64::from(ceiling)) as c_int
@@ -3876,7 +3931,7 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
             die_msg("the memory for the stages' experts is unavailable");
         }
 
-        let gpu_left = gpu_room(st);
+        let gpu_left = gpu_room(st, target);
         let guard_after = if !mem.is_null() {
             memory_occupied(mem)
         } else {
@@ -3939,10 +3994,11 @@ pub unsafe extern "C" fn expert_store_start(st: *mut ExpertStore, budget: u64, l
 }
 
 /// Returns whether live OS pressure, swapouts, local compression, RAM margin,
-/// and GPU residency headroom permit preloading `needed_bytes` more expert slots.
+/// and GPU headroom allow the requested new RAM and mapping bytes.
 unsafe fn preload_headroom_ok(
     st: *mut ExpertStore,
     needed_bytes: u64,
+    mapping_bytes: u64,
     start_swapouts: u64,
     start_own_comp: u64,
 ) -> bool {
@@ -3976,8 +4032,8 @@ unsafe fn preload_headroom_ok(
         if target != i64::MAX {
             let driver = i64::try_from(sys::os_gpu_driver()).unwrap_or(i64::MAX);
             let room = target.saturating_sub(driver);
-            let gpu_margin = (settings.gpu_memory_limit_margin_gib * GIB) as i64;
-            let gpu_need = i64::try_from(needed_bytes).unwrap_or(i64::MAX);
+            let gpu_margin = gpu_headroom(target, &settings);
+            let gpu_need = i64::try_from(mapping_bytes).unwrap_or(i64::MAX);
             if room <= gpu_margin.saturating_add(gpu_need) {
                 return false;
             }
@@ -4004,6 +4060,7 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
         }
         let mut all_bytes = 0u64;
         let mut missing_bytes = 0u64;
+        let mut mapping_bytes = 0u64;
         for l in 0..(*st).scored_layers {
             if *(*st).spans.add(l as usize) == 0 {
                 continue;
@@ -4011,26 +4068,17 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
             let slot_sz = sys::round_pages(slot_need_scored(st, ScoredLayer(l)) as usize) as u64;
             all_bytes += ((*st).experts as u64) * slot_sz;
             for e in 0..(*st).experts {
-                if where_get(st, l, e) < 0 {
+                let i = where_get(st, l, e);
+                if i < 0 {
                     missing_bytes += slot_sz;
+                    mapping_bytes += slot_sz;
+                } else if (*(*st).slots.add(i as usize)).mapped == 0 {
+                    mapping_bytes += slot_sz;
                 }
             }
         }
         if all_bytes == 0 {
             return 0;
-        }
-        if missing_bytes == 0 {
-            for l in 0..(*st).scored_layers {
-                for e in 0..(*st).experts {
-                    let i = where_get(st, l, e);
-                    if i >= 0 && (*(*st).slots.add(i as usize)).pinned == 0 {
-                        map_slot(st, i);
-                    }
-                }
-            }
-            sys::commit_residency((*st).gpu);
-            clear_fresh_slots(st);
-            return 1;
         }
         let cap_bytes = ((*st).cap as u64).saturating_mul((*st).slot_size);
         let mcap_bytes = ((*st).mcap as u64).saturating_mul((*st).slot_size);
@@ -4042,6 +4090,11 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
         if !fits_caps {
             return 0;
         }
+        if mapping_bytes == 0 {
+            sys::commit_residency((*st).gpu);
+            clear_fresh_slots(st);
+            return 1;
+        }
         if !(*st).cache_backbone.is_null()
             && memory_room((*(*st).cache_backbone).account) < missing_bytes
         {
@@ -4051,7 +4104,13 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
         let mut start_avail = 0u64;
         let start_swapouts = read_counters_mem(&mut start_avail).swapouts;
         let start_own_comp = sys::os_compressed(false);
-        if !preload_headroom_ok(st, missing_bytes, start_swapouts, start_own_comp) {
+        if !preload_headroom_ok(
+            st,
+            missing_bytes,
+            mapping_bytes,
+            start_swapouts,
+            start_own_comp,
+        ) {
             return 0;
         }
 
@@ -4068,7 +4127,13 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
             let rounded = sys::round_pages(need as usize) as u64;
             let mut e = 0;
             while e < (*st).experts && loaded_all {
-                if !preload_headroom_ok(st, rounded, start_swapouts, start_own_comp) {
+                if !preload_headroom_ok(
+                    st,
+                    rounded.min(missing_bytes),
+                    rounded,
+                    start_swapouts,
+                    start_own_comp,
+                ) {
                     loaded_all = false;
                     break;
                 }
@@ -4078,7 +4143,10 @@ pub unsafe extern "C" fn expert_store_preload_if_fits(st: *mut ExpertStore) -> c
                         loaded_all = false;
                         break;
                     }
-                    if where_get(st, l, e) >= 0 {
+                    let existing = where_get(st, l, e);
+                    if existing >= 0 {
+                        batch[nb] = existing;
+                        nb += 1;
                         e += 1;
                         continue;
                     }
@@ -5843,7 +5911,7 @@ mod tests {
             *CACHE_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) =
                 EXPERT_STORE_DEFAULT_SETTINGS;
             CACHE_MEMORY.store(ptr::null_mut(), Ordering::Release);
-            store_gave(0.0);
+            LAST_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).at = LONG_AGO;
             sys::clear_deferred();
             sys::HOOKS.with(|slot| {
                 *slot.borrow_mut() = Some(sys::Hooks {
@@ -5941,7 +6009,7 @@ mod tests {
             RESERVE.store(0, Ordering::Relaxed);
             *CACHE_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) =
                 EXPERT_STORE_DEFAULT_SETTINGS;
-            store_gave(0.0);
+            LAST_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).at = LONG_AGO;
             if !self.owned_memory.is_null() {
                 // SAFETY: Every slot referencing `owned_memory` was already removed above.
                 unsafe { memory_free(self.owned_memory) };
@@ -6530,6 +6598,313 @@ mod tests {
                 );
                 assert_eq!((*st).nslots, 4, "must stop after layer 0 batch");
             }
+        }
+    }
+
+    /// GPU use can reach the slow range before the driver reports a working-set overrun.
+    #[test]
+    fn gpu_headroom_unmaps_without_eviction_and_recovers() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 4, 4, 1, 0, &[64; 4]);
+        // SAFETY: The harness owns all slots and serves completed reads from the mock layout.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 4);
+            assert_eq!(expert_store_preload_if_fits(st), 1);
+            let bytes = expert_store_bytes(st);
+            let reads = (*expert_store_counts(st)).bytes;
+            {
+                let mut env = MOCK_ENV.lock().unwrap();
+                env.working_set = 215 << 29;
+                env.gpu_driver = 102 << 30;
+                env.now += 10.0;
+            }
+            expert_store_age_and_resize(st);
+            assert_eq!(
+                expert_store_mapped_count(st),
+                2,
+                "keep only the two layers needed for one row"
+            );
+            assert_eq!(expert_store_bytes(st), bytes);
+            assert_eq!(expert_store_slot_count(st), 16);
+            for l in 0..4 {
+                for e in 0..4 {
+                    assert_eq!(expert_store_is_ready(st, l, e), 1);
+                }
+            }
+            {
+                let mut env = MOCK_ENV.lock().unwrap();
+                env.gpu_driver = 1 << 30;
+                env.now += 10.0;
+            }
+            for _ in 0..CALM_GROWTH_TICKS {
+                expert_store_age_and_resize(st);
+            }
+            assert_eq!(expert_store_preload_if_fits(st), 1);
+            assert_eq!(expert_store_mapped_count(st), 16);
+            assert_eq!((*expert_store_counts(st)).bytes, reads);
+        }
+    }
+
+    /// A warm cache must keep its smaller mapping while other GPU clients need memory.
+    #[test]
+    fn gpu_headroom_limits_warm_preload() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 4, 4, 1, 0, &[64; 4]);
+        // SAFETY: The mock layout remains live throughout all resident and streaming calls.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 4);
+            assert_eq!(expert_store_preload_if_fits(st), 1);
+            {
+                let mut env = MOCK_ENV.lock().unwrap();
+                env.gpu_driver = env.working_set + (1 << 30);
+                env.now += 10.0;
+            }
+            expert_store_age_and_resize(st);
+            assert_eq!(expert_store_mapped_count(st), 2);
+            assert_eq!(expert_store_preload_if_fits(st), 0);
+            assert_eq!(expert_store_mapped_count(st), 2);
+            assert_eq!(expert_store_slot_count(st), 16);
+        }
+    }
+
+    /// An idle store has no new demand against which to grow its initial mapping allowance.
+    #[test]
+    fn gpu_headroom_survives_idle_ticks_before_slots_fill() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 40, 384, 6, 0, &[17 << 20; 40]);
+        {
+            let mut env = MOCK_ENV.lock().unwrap();
+            env.working_set = 215 << 29;
+            env.gpu_driver = 3 << 29;
+            env.footprint = 12 << 30;
+            env.free = 108 << 30;
+            env.file = 0;
+        }
+        // SAFETY: Only slot metadata is allocated. The harness supplies the device counters.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_start(st, 92 << 30, 40);
+            let limit = (*st).mcap;
+            assert!(limit < expert_store_slot_limit(st));
+            for _ in 0..CALM_GROWTH_TICKS * 2 {
+                expert_store_resize_when_idle(st);
+            }
+            assert_eq!((*st).mcap, limit);
+        }
+    }
+
+    /// A smaller GPU recommendation must not take space from the host cache.
+    #[test]
+    fn gpu_headroom_keeps_the_ram_budget_independent() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 16, 256, 4, 0, &[8 << 20; 16]);
+        // SAFETY: The harness supplies GPU counters. Startup only reserves metadata for these slots.
+        unsafe {
+            for target in [16 << 30, 0] {
+                MOCK_ENV.lock().unwrap().working_set = target;
+                let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+                let budget = 24 << 30;
+                expert_store_start(st, budget, 16);
+                let ram = (budget / (*st).slot_size) as c_int;
+                assert_eq!(expert_store_slot_limit(st), ram);
+                if target == 0 {
+                    assert_eq!((*st).mcap, ram);
+                } else {
+                    assert!((*st).mcap < ram);
+                }
+            }
+        }
+    }
+
+    /// A successful preload must map experts left in RAM by a previous streaming pass.
+    #[test]
+    fn gpu_headroom_all_resident_includes_warm_and_new_slots() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 4, 4, 1, 0, &[64; 4]);
+        // SAFETY: Expert zero and the four-layer layout are valid throughout this test.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_start(st, 0, 4);
+            expert_store_read_and_wait(st, 0, &0, 1);
+            assert_eq!(expert_store_is_ready(st, 0, 0), 1);
+            assert_eq!(expert_store_mapped_count(st), 0);
+            assert_eq!(expert_store_preload_if_fits(st), 1);
+            assert_eq!(expert_store_mapped_count(st), 16);
+        }
+    }
+
+    /// Streaming may already have mapped all experts without committing the last mappings.
+    #[test]
+    fn gpu_headroom_preload_commits_fresh_buffers() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 2, 2, 1, 0, &[64; 2]);
+        // SAFETY: The layout and offset storage cover every requested layer and expert.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_start(st, 0, 2);
+            let mut at = [0u32; EXPERT_STORE_PARTS];
+            for layer in 0..2 {
+                expert_store_read_and_wait(st, layer, [0, 1].as_ptr(), 2);
+                for e in 0..2 {
+                    let mut fresh = 0;
+                    assert!(
+                        !expert_store_get_buffer(st, layer, e, at.as_mut_ptr(), &raw mut fresh)
+                            .is_null()
+                    );
+                    assert_eq!(fresh, 1);
+                }
+            }
+            assert_eq!(expert_store_preload_if_fits(st), 1);
+            let mut generation = 0;
+            assert_eq!(
+                expert_store_layer_is_reachable(st, 0, &raw mut generation),
+                1
+            );
+        }
+    }
+
+    /// Device-relative mapping space preserves the pass floor and the user-selected RAM ceiling.
+    #[test]
+    fn gpu_headroom_scales_across_working_sets() {
+        for gib in [8u64, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512] {
+            let mut h = TestHarness::new(false);
+            let ram = gib << 30;
+            let gpu = ram * 3 / 4;
+            let driver = ram / 32;
+            let footprint = ram / 8;
+            let budget = ram * 5 / 8;
+            let layout = OwnedLayout::single_span(h.zero_fd, 48, 384, 6, 0, &[ram / 24576; 48]);
+            expert_store_set_reserve(2.0);
+            {
+                let mut env = MOCK_ENV.lock().unwrap();
+                env.working_set = gpu;
+                env.gpu_driver = driver;
+                env.footprint = footprint;
+                env.free = ram - footprint;
+                env.file = 0;
+            }
+            // SAFETY: Only slot metadata uses real memory. All capacities are synthetic.
+            unsafe {
+                let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+                expert_store_start(st, budget, 48);
+                let size = (*st).slot_size;
+                assert_eq!(expert_store_slot_limit(st), (budget / size) as c_int);
+                assert!((*st).mcap >= (*st).minimum_slots);
+                let planned = (*st).mcap as u64 * size + driver + footprint;
+                assert!(
+                    planned <= gpu - gpu / 8 && planned + size > gpu - gpu / 8,
+                    "{gib} GiB"
+                );
+            }
+        }
+    }
+
+    /// A GPU trim keeps held experts and a RAM shortage yields unheld slots before growing back.
+    #[test]
+    fn gpu_headroom_protects_holds_and_yields_under_ram_pressure() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 4, 4, 1, 0, &[64; 4]);
+        // SAFETY: The harness owns the store. Layer zero stays held until explicitly released.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 4);
+            assert_eq!(expert_store_preload_if_fits(st), 1);
+            expert_store_hold_layer(st, 0);
+            {
+                let mut env = MOCK_ENV.lock().unwrap();
+                env.gpu_driver = env.working_set;
+                env.now += 10.0;
+            }
+            expert_store_age_and_resize(st);
+            let mut generation = 0;
+            assert_eq!(
+                expert_store_layer_is_reachable(st, 0, &raw mut generation),
+                1
+            );
+            assert_eq!(expert_store_mapped_count(st), 4);
+            assert_eq!(expert_store_slot_count(st), 16);
+            expert_store_release_layer(st, 0);
+            {
+                let mut env = MOCK_ENV.lock().unwrap();
+                env.gpu_driver = 0;
+                env.pressure = SystemMemoryPressure::Warning;
+                env.now += 10.0;
+            }
+            for _ in 0..CALM_GROWTH_TICKS {
+                expert_store_resize_when_idle(st);
+            }
+            assert_eq!(expert_store_mapped_count(st), 2);
+            assert_eq!((*st).mcap, 2);
+            assert!(expert_store_slot_count(st) < 16);
+            {
+                let mut env = MOCK_ENV.lock().unwrap();
+                env.pressure = SystemMemoryPressure::Critical;
+                env.free = 0;
+                env.now += 10.0;
+            }
+            expert_store_resize_when_idle(st);
+            assert_eq!(expert_store_slot_count(st), 2);
+            {
+                let mut env = MOCK_ENV.lock().unwrap();
+                env.pressure = SystemMemoryPressure::Normal;
+                env.free = 48 << 30;
+                env.now += 10.0;
+            }
+            for _ in 0..CALM_GROWTH_TICKS {
+                expert_store_resize_when_idle(st);
+            }
+            assert_eq!(expert_store_slot_limit(st), 16);
+        }
+    }
+
+    /// An unchanged free-page reading must not cause repeated releases. A larger deficit
+    /// must get a response even before the OS has accounted for a previous release.
+    #[test]
+    fn reserve_responds_to_further_loss_during_release_delay() {
+        let mut h = TestHarness::new(false);
+        expert_store_set_reserve(2.0);
+        let layout = OwnedLayout::single_span(h.zero_fd, 8, 8, 1, 0, &[64; 8]);
+        // SAFETY: The harness owns all slots and controls the clock and page counters.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 8);
+            assert_eq!(expert_store_preload_if_fits(st), 1);
+            let slot = (*st).slot_size;
+            MOCK_ENV.lock().unwrap().free = (2 << 30) - slot;
+            expert_store_age_and_resize(st);
+            let after = expert_store_slot_count(st);
+            assert!(after < 64 && after > 8);
+            expert_store_age_and_resize(st);
+            assert_eq!(expert_store_slot_count(st), after);
+            MOCK_ENV.lock().unwrap().free -= 4 * slot;
+            expert_store_age_and_resize(st);
+            assert_eq!(expert_store_slot_count(st), after - 4);
+            expert_store_age_and_resize(st);
+            assert_eq!(expert_store_slot_count(st), after - 4);
+        }
+    }
+
+    /// The cache gives other programs space before they exhaust the reserve.
+    #[test]
+    fn reserve_yields_before_crossing_the_floor() {
+        let mut h = TestHarness::new(false);
+        expert_store_set_reserve(2.0);
+        let layout = OwnedLayout::single_span(h.zero_fd, 8, 8, 1, 0, &[64; 8]);
+        // SAFETY: The store uses the test harness's mock buffers and page counters.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            expert_store_start(st, 0, 8);
+            assert_eq!(expert_store_preload_if_fits(st), 1);
+            MOCK_ENV.lock().unwrap().free = (2 << 30) + (*st).slot_size;
+            expert_store_age_and_resize(st);
+            assert!(expert_store_slot_count(st) < 64);
+            assert!(expert_store_slot_count(st) >= 16);
         }
     }
 

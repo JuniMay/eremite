@@ -202,7 +202,7 @@ pub struct EremiteProcess {
     pub free_pages_only_after_swapout_seconds: c_double,
     /// Free GiB required above reserve before an expert cache grows (`0` uses default 4 GiB).
     pub expert_cache_growth_margin_gb: c_double,
-    /// GiB kept unused below the GPU working-set limit (`0` uses default 3 GiB).
+    /// GPU mapping headroom in GiB. Zero uses one eighth of the recommended working set.
     pub gpu_memory_limit_margin_gb: c_double,
     /// Non-zero enables the platform backend's releasable guard pool.
     pub occupy_free_memory: c_int,

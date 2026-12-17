@@ -433,6 +433,47 @@ impl BackboneSlotRef {
     }
 }
 
+/// Keeps the existing charge while a workspace replaces buffers. Deferred frees still
+/// count as live payload. Only the amount actually released can fund replacements.
+pub(crate) struct WorkspaceResize {
+    /// Automatic model slot whose charge stays in place until the resize ends.
+    slot: NonNull<MemorySlot>,
+    /// Release policy to restore when replacement finishes.
+    automatic: c_int,
+}
+
+impl WorkspaceResize {
+    /// Retains an automatic workspace's charge while its old buffers are released.
+    ///
+    /// # Safety
+    /// A non-null slot must be a live model workspace owned by this engine thread.
+    /// It must remain registered and in use until the returned guard drops.
+    pub(crate) unsafe fn begin(slot: *mut MemorySlot) -> Option<Self> {
+        let slot = NonNull::new(slot)?;
+        // SAFETY: The engine owns this slot. Do not borrow it across allocation callbacks.
+        unsafe {
+            let automatic = (*slot.as_ptr()).automatic;
+            if automatic == 0 {
+                return None;
+            }
+            debug_assert!((*slot.as_ptr()).kind == MemoryKind::Model);
+            (*slot.as_ptr()).automatic = 0;
+            Some(Self { slot, automatic })
+        }
+    }
+}
+
+impl Drop for WorkspaceResize {
+    /// Returns unused bytes and restores automatic shrinking on future releases.
+    fn drop(&mut self) {
+        // SAFETY: The caller keeps the slot registered throughout the resize.
+        unsafe {
+            (*self.slot.as_ptr()).automatic = self.automatic;
+            memory_shrink(self.slot.as_ptr());
+        }
+    }
+}
+
 /// Live [`AccountAdmission`] adapter backed by a model's [`MemoryAccount`].
 pub struct MemoryAccountAdmission {
     /// Non-null account whose minimum reservation is adjusted during loads and passes.
