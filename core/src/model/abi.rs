@@ -10,7 +10,7 @@ use crate::engine::draft_choice::DraftChoice;
 use crate::engine::expert_store::ExpertStoreCounts;
 use crate::engine::media::Media;
 use crate::engine::pass::{Pass, PassWait};
-use crate::engine::sampling::Sampler;
+use crate::engine::sampling::{DraftPreview, Sampler};
 pub use crate::engine::state_file::{
     ModelSnapshot, ModelState, SNAPSHOT_META_MAX, SNAPSHOT_PARTS_MAX, STATE_REGIONS_MAX,
     SnapshotPart, StateRegion, region_rows, region_stable,
@@ -778,7 +778,63 @@ pub struct ModelOps {
     pub pass_release: Option<unsafe extern "C" fn()>,
 }
 
+/// One pass's proposal policy. Only an eligible DeepSeek pass gets a private draw sequence.
+pub struct DraftPolicy<'a> {
+    /// Operations for this model family.
+    ops: &'a ModelOps,
+    /// Maximum proposals allowed by the settings and the model.
+    limit: MaxDrafts,
+    /// Optional draw sequence copied before proposal.
+    preview: Option<DraftPreview>,
+}
+
+impl DraftPolicy<'_> {
+    /// After timing one plain pass, inspect the available block before choosing a prefix.
+    pub fn next_draft_count(&self, choice: &mut DraftChoice, room: c_int) -> DraftCount {
+        let count = room.clamp(0, c_int::from(self.limit.get()));
+        if self.preview.is_some() && choice.seconds_n[0] > 0 {
+            return self.limit.clamp_count(count as u8);
+        }
+        self.ops.next_draft_count(choice, count)
+    }
+
+    /// Selects the prefix while this pass still owns its proposal logits.
+    ///
+    /// # Safety
+    /// The active pass just proposed `count` drafts for this family and sampler.
+    pub unsafe fn verification_prefix(self, count: c_int, choice: &DraftChoice) -> c_int {
+        // SAFETY: Only the registered DeepSeek family can supply a preview.
+        unsafe {
+            match self.preview {
+                Some(draws) => super::deepseek::preview_prefix(count, draws),
+                None => self.ops.verification_prefix(count, choice),
+            }
+        }
+    }
+}
+
 impl ModelOps {
+    /// Previews unfiltered draws only with native DeepSeek experts and exact routing.
+    ///
+    /// # Safety
+    /// The active member of `options.family` must match this registration.
+    pub unsafe fn draft_policy(&self, options: &Options, sampler: &Sampler) -> DraftPolicy<'_> {
+        let count = options.draft.clamp(0, self.max_drafts);
+        let mut policy = DraftPolicy {
+            ops: self,
+            limit: MaxDrafts::new(count as u8).expect("registered family draft limit"),
+            preview: None,
+        };
+        if self.uses_streamed_drafts() && options.draft > 0 && options.routes_fd < 0 {
+            // SAFETY: The caller supplied options for the registered family.
+            let ds = unsafe { options.family.deepseek };
+            if ds.experts.is_null() && ds.substitute <= 0.0 {
+                policy.preview = DraftPreview::new(sampler);
+            }
+        }
+        policy
+    }
+
     /// Identifies the registered family that schedules drafts by expert read cost.
     fn uses_streamed_drafts(&self) -> bool {
         core::ptr::eq(self, &super::deepseek::deepseek_ops)

@@ -6042,9 +6042,11 @@ impl WorkerModel {
                 } else {
                     let max_drafts = self.model.drafts_per_pass().min(room.max(0) as usize);
                     match generation.draft_choice.as_mut() {
-                        Some(draft_choice) if max_drafts > 0 => {
-                            self.model.next_draft_count(draft_choice, max_drafts)
-                        }
+                        Some(draft_choice) if max_drafts > 0 => self.model.next_draft_count(
+                            draft_choice,
+                            max_drafts,
+                            &generation.sampler,
+                        ),
                         _ => max_drafts,
                     }
                 };

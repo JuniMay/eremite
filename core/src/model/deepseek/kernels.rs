@@ -6370,6 +6370,31 @@ pub unsafe extern "C" fn deepseek_propose_drafts(
     }
 }
 
+/// Stops before a draft that disagrees with the copied draw or risks too much read time.
+///
+/// # Safety
+/// This pass owns the synchronized DSpark IDs and logit rows until target verification.
+pub(crate) unsafe fn preview_prefix(
+    n: c_int,
+    draws: crate::engine::sampling::DraftPreview,
+) -> c_int {
+    assert!((1..=BLOCK).contains(&n));
+    // SAFETY: The draft block covers all n proposals. Both buffers belong to this pass.
+    unsafe {
+        let ids = DTOK;
+        let values = DLOG;
+        let tokens = &ids.as_slice::<c_int>()[1..=n as usize];
+        let rows = &values.as_slice::<f32>()[..n as usize * VOCAB as usize];
+        // Price an extra row by the fraction of target time spent waiting for expert reads.
+        let wait_fraction = if decode_s > 0.0 {
+            (decode_stats.read_s / decode_s).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        draws.prefix(rows, tokens, wait_fraction) as c_int
+    }
+}
+
 /// Returns the most productive prefix of this pass's proposed tokens.
 ///
 /// # Safety

@@ -1294,11 +1294,9 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                 lookup_offered += proposal.count;
                 proposal.count
             } else {
-                let mut picked = c_int::from(
-                    ops_ref
-                        .next_draft_count(&mut choice, drafts.min(room))
-                        .get(),
-                );
+                let policy = ops_ref.draft_policy(&options, &sampler);
+                let mut picked =
+                    c_int::from(policy.next_draft_count(&mut choice, drafts.min(room)).get());
                 if picked != 0 {
                     drafted = true;
                     let propose_fn = ops_ref
@@ -1312,7 +1310,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                         picked,
                         &raw mut sampler,
                     );
-                    picked = ops_ref.verification_prefix(picked, &choice);
+                    picked = policy.verification_prefix(picked, &choice);
                 }
                 if drafts != 0 {
                     chosen[picked as usize] += 1;

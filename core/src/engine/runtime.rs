@@ -3596,9 +3596,10 @@ unsafe fn stream_run(x: *mut EremiteStream) {
                 let q = if (*x).proposed != 0 {
                     ptr::null()
                 } else {
+                    let policy = (*(*m).ops).draft_policy(&(*m).opt, &(*sampler).sp);
                     let proposal =
                         eremite_propose_drafts(m, state, *rows, pos, rows.add(1), drafts, sampler);
-                    drafts = (*(*m).ops).verification_prefix(drafts, &(*x).draft_choice);
+                    drafts = policy.verification_prefix(drafts, &(*x).draft_choice);
                     (*x).drafts = drafts;
                     proposal
                 };
@@ -5348,6 +5349,22 @@ impl ModelHandle {
         // SAFETY: The registered model owns a static operations table.
         let ops = unsafe { &*(*self.0.as_ptr()).ops };
         usize::from(ops.next_draft_count(choice, room).get())
+    }
+
+    /// Selects a proposal width for one request without advancing its sampler.
+    pub fn next_draft_count_for_sampler(
+        &self,
+        choice: &mut DraftChoice,
+        room: usize,
+        sampler: &SamplerHandle,
+    ) -> usize {
+        let room = c_int::try_from(room).unwrap_or(c_int::MAX);
+        // SAFETY: The model owns its family's options. The sampler is idle during planning.
+        unsafe {
+            let model = self.0.as_ptr();
+            let policy = (*(*model).ops).draft_policy(&(*model).opt, &(*sampler.0.as_ptr()).sp);
+            usize::from(policy.next_draft_count(choice, room).get())
+        }
     }
 
     /// Returns the maximum rows processed in one verify call.
@@ -7646,6 +7663,50 @@ mod tests {
             tokenizer_close(t_nested);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The preview shares the request's draft limit and leaves other policies intact.
+    #[test]
+    fn draft_preview_obeys_request_and_model_settings() {
+        static OTHER: ModelOps = ModelOps {
+            max_drafts: deepseek_ops.max_drafts,
+            ..ModelOps::empty()
+        };
+        // SAFETY: These calls only inspect options and the registered operations table.
+        let mut model: Box<EremiteModel> = unsafe { Box::new(core::mem::zeroed()) };
+        model.ops = &raw const deepseek_ops;
+        model.opt.draft = deepseek_ops.max_drafts;
+        model.opt.routes_fd = -1;
+        let handle = ModelHandle(NonNull::from(&mut *model));
+        let plain = SamplerHandle::new(1.0, 1.0, 0, Some(42)).unwrap();
+        let greedy = SamplerHandle::new(0.0, 1.0, 0, Some(42)).unwrap();
+        let mut choice = DraftChoice::new();
+        let width = |s: &SamplerHandle, room, mut history| {
+            handle.next_draft_count_for_sampler(&mut history, room, s)
+        };
+        assert_eq!(width(&plain, 5, choice), 0);
+        choice.record_pass(0, 0, 0.08);
+        assert_eq!(width(&plain, 0, choice), 0);
+        assert_eq!(width(&plain, 2, choice), 2);
+        assert_eq!(width(&plain, usize::MAX, choice), 5);
+        assert_eq!(width(&greedy, 5, choice), 1);
+        model.opt.draft = 2;
+        assert_eq!(width(&plain, 5, choice), 2);
+        model.opt.draft = 0;
+        assert_eq!(width(&plain, 5, choice), 0);
+        model.opt.draft = deepseek_ops.max_drafts;
+        model.opt.routes_fd = 1;
+        assert_eq!(width(&plain, 5, choice), 1);
+        model.opt.routes_fd = -1;
+        model.opt.family.deepseek.substitute = 0.1;
+        assert_eq!(width(&plain, 5, choice), 1);
+        model.opt.family.deepseek.substitute = 0.0;
+        model.opt.family.deepseek.experts = c"experts.gguf".as_ptr();
+        assert_eq!(width(&plain, 5, choice), 1);
+        model.opt.family.deepseek.experts = ptr::null();
+        model.ops = &raw const OTHER;
+        choice.record_pass(5, 5, 0.1);
+        assert_eq!(width(&plain, 5, choice), 4);
     }
 
     /// CLI and stream callers use the same model ceiling and timing policy.
