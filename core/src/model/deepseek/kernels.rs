@@ -3803,9 +3803,11 @@ unsafe fn routed_batch(
     l: c_int,
     ahead: &PromptAhead,
     skip: c_int,
-    inflight: c_int,
+    wait_after_reads: *const PassWait,
     approx: bool,
 ) {
+    // The current and next prompt layers can each need every expert.
+    const PROMPT_INFLIGHT: c_int = 2 * EXPERTS;
     // SAFETY: Single engine thread encodes onto active command buffer `c`.
     unsafe {
         debug_assert!(!small_rows(b.m));
@@ -3845,7 +3847,7 @@ unsafe fn routed_batch(
                 nn += 1;
             }
         }
-        let t0 = monotonic_seconds();
+        let mut t0 = monotonic_seconds();
         let _ = hold_experts(l, need.as_ptr(), nn as c_int);
         credit_prompt_routes(experts_store, l, &count, m);
         // A later batch can still select an unused prediction for this layer.
@@ -3855,7 +3857,7 @@ unsafe fn routed_batch(
         ops::expert_store_unprotect_read_aheads(experts_store, l);
         match ahead {
             PromptAhead::None => {}
-            PromptAhead::All => read_ahead_rows(m, l, PR.ptr.cast(), EXPERTS, inflight),
+            PromptAhead::All => read_ahead_rows(m, l, PR.ptr.cast(), EXPERTS, PROMPT_INFLIGHT),
             PromptAhead::Predict(k, regions) => {
                 for rows in regions.iter().filter(|r| !r.is_empty()) {
                     read_ahead_rows(
@@ -3865,10 +3867,17 @@ unsafe fn routed_batch(
                             .cast::<c_int>()
                             .add(rows.start as usize * PREDICT as usize),
                         *k,
-                        inflight,
+                        PROMPT_INFLIGHT,
                     );
                 }
             }
+        }
+        if !wait_after_reads.is_null() {
+            // This pass owns its route tables. No GPU encoder or mutable
+            // slices of the shared scratch buffers are live across the yield.
+            let before = monotonic_seconds();
+            pass_wait(wait_after_reads);
+            t0 += monotonic_seconds() - before;
         }
         let total_pairs = (m as usize) * (TOPK as usize);
         let rt_slice =
@@ -5529,11 +5538,20 @@ unsafe fn prefill(
                 }
                 held_release();
                 prefix_after(&b, l);
-                if !wait.is_null() {
+                // Start the prompt's reads before yielding to the decoder only
+                // when every pass has room to hold and stage a full layer.
+                let overlap_reads = !wait.is_null()
+                    && other_passes > 0
+                    && !approx
+                    && ffn.m * TOPK >= EXPERTS
+                    && ops::expert_store_slot_count(experts_store)
+                        >= (other_passes + 1).saturating_mul(2 * EXPERTS);
+                if !wait.is_null() && !overlap_reads {
                     pass_wait(wait);
                 }
                 if ffn.m > 0 {
-                    routed_batch(c, &ffn, l, &ahead, skip, 2 * EXPERTS, approx);
+                    let later = if overlap_reads { wait } else { ptr::null() };
+                    routed_batch(c, &ffn, l, &ahead, skip, later, approx);
                     model_commit(c);
                 }
                 row_s += batch_rows;

@@ -1439,8 +1439,12 @@ pub(super) unsafe fn deepseek_expert_store_new(model_gpu: *mut Gpu) -> *mut Expe
     // SAFETY: The span tables are static and the new store has no readers yet.
     unsafe {
         let store = expert_store_new(model_gpu, &raw const layout);
-        crate::engine::expert_store::enable_streamed_decode(store);
-        if opt.draft != 0 && ds_opt().substitute <= 0.0 && ds_opt().experts.is_null() {
+        let native = ds_opt().substitute <= 0.0 && ds_opt().experts.is_null();
+        // Three times the recent credit follows changes in expert demand while retaining older hits.
+        const NATIVE_RECENT_WEIGHT: f64 = 3.0;
+        let recent_weight = if native { NATIVE_RECENT_WEIGHT } else { 1.0 };
+        crate::engine::expert_store::enable_streamed_decode(store, recent_weight);
+        if native && opt.draft != 0 {
             crate::engine::expert_store::pin_stages_on_use(store);
         }
         store

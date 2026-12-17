@@ -1180,6 +1180,8 @@ pub struct ExpertStore {
     escore: *mut f64,
     /// Decode selections and repeated prompt demand used to protect hot slots during prefill.
     dscore: *mut f64,
+    /// Relative weight of recent router choices and near misses.
+    recent_weight: f64,
     /// Credit for a decode selection on the shorter history clock.
     recent_selection: f64,
     /// Newly demanded decode slots since the last pass.
@@ -1894,14 +1896,15 @@ fn read_ahead_ready(overlap_pieces: c_int, decode: bool, demand: c_int, others: 
 ///
 /// # Safety
 /// The engine thread must exclusively own this store before its readers start.
-pub(crate) unsafe fn enable_streamed_decode(st: *mut ExpertStore) {
-    // Equalize the steady-state contributions of the two decay windows.
+pub(crate) unsafe fn enable_streamed_decode(st: *mut ExpertStore, recent_weight: f64) {
+    // Normalize the two decay windows before applying the model's preference.
     let short_decay = 1.0 - (-1.0 / NEAR_HALF_LIFE).exp2();
     let long_decay = 1.0 - (-1.0 / HALF_LIFE).exp2();
     // SAFETY: Only the owning engine thread can change the store before startup.
     unsafe {
         assert!((*st).slots.is_null());
-        (*st).recent_selection = short_decay / (long_decay * NEAR_CREDIT);
+        (*st).recent_weight = recent_weight;
+        (*st).recent_selection = recent_weight * short_decay / (long_decay * NEAR_CREDIT);
     }
 }
 
@@ -3490,6 +3493,7 @@ pub unsafe extern "C" fn expert_store_new(
         (*st).ready_unmaps = alloc_zeroed_array(layers);
         (*st).escore = alloc_zeroed_array(total_experts);
         (*st).dscore = alloc_zeroed_array(total_experts);
+        (*st).recent_weight = 1.0;
         (*st).nscore = alloc_zeroed_array(total_experts);
         (*st).near_weight = 1.0;
         (*st).layer_bytes = alloc_zeroed_array(scored_layers);
@@ -4969,7 +4973,7 @@ pub unsafe extern "C" fn expert_store_credit_near_misses(
         for k in 0..n {
             let e = *experts.add(k as usize);
             let key = expert_key(st, layer, e);
-            *(*st).nscore.add(key) += (*st).near_weight;
+            *(*st).nscore.add(key) += (*st).recent_weight * (*st).near_weight;
             let i = where_get(st, layer, e);
             if (0..(*st).max_slots).contains(&i) {
                 let sc = (*st).score.add(i as usize);
@@ -6153,7 +6157,7 @@ mod tests {
         // SAFETY: The test owns the store and holds its selection while scoring.
         unsafe {
             let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
-            enable_streamed_decode(st);
+            enable_streamed_decode(st, 1.0);
             expert_store_set_pass_rows(st, 1);
             expert_store_start(st, 0, 4);
             advance_score_clock(st);
@@ -6183,7 +6187,7 @@ mod tests {
         // SAFETY: The harness owns the store. Both selections stay held while scoring.
         unsafe {
             let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
-            enable_streamed_decode(st);
+            enable_streamed_decode(st, 1.0);
             expert_store_set_pass_rows(st, 1);
             expert_store_start(st, 0, 4);
             advance_score_clock(st);
@@ -6231,7 +6235,7 @@ mod tests {
         // SAFETY: The harness owns the store, slots and backing file.
         unsafe {
             let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
-            enable_streamed_decode(st);
+            enable_streamed_decode(st, 1.0);
             expert_store_set_pass_rows(st, 1);
             expert_store_start(st, 0, 4);
             expert_store_set_prompt_layer(st, 0);
@@ -6259,6 +6263,39 @@ mod tests {
         }
     }
 
+    /// A stronger short history protects a recent route without changing prompt scoring.
+    #[test]
+    fn recent_weight_only_changes_short_history() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 4, 4, 1, 0, &[64; 4]);
+        // SAFETY: Both mock stores use the same valid layout on the test thread.
+        unsafe {
+            let mut observe = |weight| {
+                let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+                enable_streamed_decode(st, weight);
+                expert_store_set_pass_rows(st, 1);
+                expert_store_start(st, 0, 4);
+                expert_store_set_prompt_layer(st, 0);
+                let old = take(st, ScoredLayer(0), 0, false);
+                let new = take(st, ScoredLayer(0), 1, false);
+                for _ in 0..8 {
+                    mark_used(st, 0, 0, old);
+                }
+                let prompt = expert_priority(st, 0);
+                expert_store_set_prompt_layer(st, -1);
+                mark_used(st, 0, 1, new);
+                expert_store_credit_near_misses(st, 0, &2, 1);
+                advance_score_clock(st);
+                (prompt, victim(st) == old, expert_priority(st, 2))
+            };
+            let original = observe(1.0);
+            let recent = observe(3.0);
+            assert_eq!(recent.0, original.0);
+            assert!(!original.1 && recent.1);
+            assert!(approx_eq(recent.2, 3.0 * original.2));
+        }
+    }
+
     /// Work already claimed by a reader counts only partially until it completes.
     #[test]
     fn forecast_progress_is_measured_before_claiming_demand() {
@@ -6267,7 +6304,7 @@ mod tests {
         // SAFETY: The mock does not spawn readers. Both claims belong to the test.
         unsafe {
             let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
-            enable_streamed_decode(st);
+            enable_streamed_decode(st, 1.0);
             expert_store_set_pass_rows(st, 1);
             expert_store_start(st, 0, 3);
             let ids = [2];

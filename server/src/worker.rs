@@ -1824,6 +1824,49 @@ fn build_disk_status_json(shared: &Shared) -> Value {
 
 // ---- the worker ----
 
+/// Rolling state shared only with requests waiting for this prompt to finish.
+struct QueuedPrefix {
+    /// Model that owns the captured buffers.
+    model: Rc<Model>,
+    /// Busy state whose exact token prefix must match the resume plan.
+    source: state_cache::StateId,
+    /// First position to compute in each waiting request.
+    position: usize,
+    /// Temporary copy of the prefix rings, separate from saved session snapshots.
+    snapshot: SnapshotHandle,
+}
+
+impl Drop for QueuedPrefix {
+    /// Releases the temporary state after admission, including on shutdown.
+    fn drop(&mut self) {
+        self.model.snapshot_free(self.snapshot);
+    }
+}
+
+/// A fork needs at least one shared token and a suffix on both requests.
+fn queued_fork(prompt: &[i32], waiting: &[i32]) -> Option<usize> {
+    let pos = state_cache::count_shared_prefix(prompt, waiting);
+    (pos > 0 && pos < prompt.len() && pos < waiting.len()).then_some(pos)
+}
+
+/// A queued copy can replace replay only on the same source, inside the verified prefix.
+fn use_queued_fork(plan: &mut Plan, owner: state_cache::StateId, at: usize, replay_rows: usize) {
+    if let Plan::Replay { source, from } = plan
+        && *source == owner
+        && *from >= at
+        && *from - at < replay_rows
+    {
+        *from = at;
+    }
+}
+
+/// A joining prompt needs a pair of expert layers beside the stream already decoding.
+fn queued_prefill_limit(slots: usize, experts_per_layer: usize, rows: usize) -> usize {
+    // Each pass can hold its current layer while staging the next one.
+    let pairs = slots.checked_div(experts_per_layer).unwrap_or(0) / 2;
+    pairs.saturating_sub(1).min(rows).max(1)
+}
+
 /// A prefill in progress: its prompt and how far it has run.
 struct Prefill {
     /// The prompt's tokens, with the media expanded.
@@ -1832,6 +1875,10 @@ struct Prefill {
     next_position: usize,
     /// Where the prefill takes a branch snapshot, if anywhere.
     capture_position: Option<usize>,
+    /// Whether the capture belongs only to requests already waiting in the queue.
+    for_queue: bool,
+    /// Whether this prefill continued from the temporary copy of the shared prefix.
+    from_queue: bool,
     /// The position of the rows that the prefill continues, and their stale
     /// rows.
     origin: state_cache::Origin,
@@ -2074,6 +2121,8 @@ struct WorkerModel {
     generations: Vec<Generation>,
     /// Admitted requests that wait for their turn to plan their prefill.
     admitted: VecDeque<Job>,
+    /// Prefix available for the next admission step only.
+    queued_prefix: Option<QueuedPrefix>,
     /// Whether the model is a decision model: it runs decisions, and generates
     /// no text.
     is_decision_model: bool,
@@ -3083,6 +3132,7 @@ impl Worker {
                     ctx: settings.options.ctx as usize,
                     generations: Vec::new(),
                     admitted: VecDeque::new(),
+                    queued_prefix: None,
                     is_decision_model: model.is_decision_model(),
                     admitted_decisions: VecDeque::new(),
                     decision: None,
@@ -4003,6 +4053,7 @@ impl Worker {
         }
         self.finish_running_calls();
         for worker_model in &mut self.models {
+            worker_model.release_queued_prefix(&mut self.states);
             for generation in std::mem::take(&mut worker_model.generations) {
                 worker_model.end_generation(&shared, generation, true, &mut self.states);
             }
@@ -4176,7 +4227,20 @@ impl WorkerModel {
             can_replay: self.model.replay_rows(1).is_some(),
             replay_cost: &cost,
         };
-        states.cache.list_plans(self.model_index, prompt, limits)
+        let mut plans = states.cache.list_plans(self.model_index, prompt, limits);
+        // A sibling can share more tokens than the first branch. Start it at
+        // the captured rings if computing its short suffix costs fewer rows.
+        if let Some(prefix) = &self.queued_prefix
+            && let Some(plan @ Plan::Replay { .. }) = plans.first_mut()
+            && !prompt.iter().any(|&token| token < 0)
+        {
+            let replay = self
+                .model
+                .replay_rows(plan.count_reused_tokens())
+                .unwrap_or(0);
+            use_queued_fork(plan, prefix.source, prefix.position, replay);
+        }
+        plans
     }
 
     /// Counts the bytes that a prompt of `prompt_tokens` tokens adds to the
@@ -4246,19 +4310,139 @@ impl WorkerModel {
         states.cache.limits[self.model_index].bytes = limit.saturating_sub(stats.required_bytes);
     }
 
-    /// Runs one step of the model. Admitted requests start, one at a time after
-    /// the prefills before them. One prefill call starts. The generations that
-    /// are done end. The others start decoding calls.
+    /// Takes one prefix during the normal first prefill only if another text
+    /// request already needs it and the state cache has space without eviction.
+    fn waiting_prefix(
+        &self,
+        shared: &Shared,
+        states: &States,
+        prompt: &[i32],
+        need: u64,
+    ) -> Option<usize> {
+        if !self.generations.is_empty()
+            || self.settings.snapshot_prefill
+            || self
+                .settings
+                .options
+                .deepseek()
+                .is_none_or(|ds| ds.ced != 0)
+            || self.model.prefill_rows().is_some()
+            || self
+                .settings
+                .snapshot_interval
+                .is_some_and(|interval| prompt.len() > interval)
+        {
+            return None;
+        }
+        let (pos, waiting_len) = {
+            let queue = lock(&shared.queue);
+            let next = self
+                .admitted
+                .front()
+                .or_else(|| queue.waiting[self.model_index].front())?;
+            let waiting = &next.request;
+            if next.flags.cancelled.load(Ordering::SeqCst)
+                || !waiting.media.is_empty()
+                || waiting.prompt.len() >= self.ctx
+            {
+                return None;
+            }
+            (queued_fork(prompt, &waiting.prompt)?, waiting.prompt.len())
+        };
+        let limits = &states.cache.limits[self.model_index];
+        let bytes = states
+            .cache
+            .count_model_bytes(self.model_index)
+            .saturating_add(need)
+            .saturating_add(self.model.snapshot_bytes(false))
+            .saturating_add(self.model.state_bytes(None, waiting_len + 1));
+        // A short shared prefix would otherwise need a complete replay.
+        (limits.states >= 2 && bytes <= limits.bytes && self.model.replay_rows(pos) == Some(pos))
+            .then_some(pos)
+    }
+
+    /// Lets short text branches run together when their normal plan replays the same rows.
+    fn can_join_prefill(&self, states: &States, job: &Job) -> bool {
+        let Some(prefix) = &self.queued_prefix else {
+            return false;
+        };
+        let prompt = &job.request.prompt;
+        if !job.request.media.is_empty()
+            || job.flags.cancelled.load(Ordering::SeqCst)
+            || prompt.len() >= self.ctx
+            || prompt.len() <= prefix.position
+        {
+            return false;
+        }
+        let stats = self.model.read_stats();
+        let per_layer = stats.experts_per_layer.max(0) as usize;
+        let selected = self
+            .experts_per_row
+            .checked_div(stats.routed_layers.max(0) as usize)
+            .unwrap_or(0);
+        // Bound each suffix to one layer's worth of unique routes.
+        if selected == 0 || (prompt.len() - prefix.position).saturating_mul(selected) > per_layer {
+            return false;
+        }
+        let limit = queued_prefill_limit(
+            stats.slots.min(stats.cap).max(0) as usize,
+            per_layer,
+            self.model.max_rows(),
+        );
+        let mut started = 0;
+        for active in self.generations.iter().filter_map(|g| g.prefill.as_ref()) {
+            if !active.from_queue
+                || active.must_run_alone
+                || active
+                    .prompt
+                    .len()
+                    .saturating_sub(prefix.position)
+                    .saturating_mul(selected)
+                    > per_layer
+            {
+                return false;
+            }
+            started += 1;
+        }
+        if started >= limit {
+            return false;
+        }
+        let plans = self.list_resume_plans(prompt, states);
+        let Some(plan @ Plan::Replay { source, from }) = plans.first() else {
+            return false;
+        };
+        if *source != prefix.source || *from != prefix.position {
+            return false;
+        }
+        let need = self.count_plan_bytes(plan, None, prompt.len(), states);
+        states
+            .cache
+            .find_eviction(self.model_index, need, true, &[*source])
+            .is_some_and(|eviction| eviction == state_cache::Eviction::default())
+    }
+
+    /// Releases the one-step prefix and its reservation before any sibling executes.
+    fn release_queued_prefix(&mut self, states: &mut States) {
+        if let Some(prefix) = self.queued_prefix.take() {
+            states.cache.clear_reserved_snapshots(prefix.source);
+        }
+    }
+
+    /// Plans the next prompt and any branches of its queued prefix, then starts
+    /// prefill and decoding calls and ends completed requests.
     fn run_step(&mut self, shared: &Shared, admitted: Vec<Job>, states: &mut States) {
         self.update_state_room(states);
         self.admitted.extend(admitted);
-        // A request plans its prefill only after the prefills before it have
-        // ended. It can then resume from their states. So one request at a time
-        // starts its prefill.
+        // Normally wait for earlier prompts before deciding which rows to reuse.
+        // A queued fork already has its source, so it can share the expert reads.
         while !self
             .generations
             .iter()
             .any(|generation| !generation.is_decoding())
+            || self
+                .admitted
+                .front()
+                .is_some_and(|job| self.can_join_prefill(states, job))
         {
             let Some(job) = self.admitted.pop_front() else {
                 break;
@@ -4302,6 +4486,7 @@ impl WorkerModel {
                 self.start_request(shared, job, states);
             }
         }
+        self.release_queued_prefix(states);
         if engine::is_stopping() {
             return;
         }
@@ -4552,7 +4737,8 @@ impl WorkerModel {
     /// carries out the cheapest plan that fits in the state cache, and the
     /// prefill follows. For the same prompt again, the first token comes from
     /// the prompt-end snapshot instead. It runs after the prefills before the
-    /// request have ended. It refuses a request that does not fit.
+    /// request have ended unless they share a queued prefix. It refuses a
+    /// request that does not fit.
     fn start_request(&mut self, shared: &Shared, job: Job, states: &mut States) {
         // A reply has at least one token, so a prompt has at most ctx - 1.
         let most_prompt_tokens = self.ctx - 1;
@@ -4660,8 +4846,22 @@ impl WorkerModel {
             return refuse(job, &message);
         };
         let origin = states.cache.find_origin(&plan, prompt_tokens);
-        let capture_position =
-            plan_capture_position(&plan, prompt_tokens, self.settings.snapshot_prefill);
+        let for_queue = if matches!(plan, Plan::Cold) && media.is_none() {
+            self.waiting_prefix(shared, states, &prompt, need)
+        } else {
+            None
+        };
+        let capture_position = for_queue.or_else(|| {
+            plan_capture_position(&plan, prompt_tokens, self.settings.snapshot_prefill)
+        });
+        let queued_snapshot = match (&plan, &self.queued_prefix) {
+            (Plan::Replay { source, from }, Some(p))
+                if p.source == *source && p.position == *from && media.is_none() =>
+            {
+                Some(p.snapshot)
+            }
+            _ => None,
+        };
         // Pin the saved state that the plan reads, and note its version. The
         // saves that the eviction below makes then leave it unchanged.
         let planned = match plan {
@@ -4728,6 +4928,8 @@ impl WorkerModel {
                 if let Plan::Snapshot { snapshot_pos, .. } = plan {
                     self.model
                         .snapshot_restore(engine_state, states.get_snapshot(source, snapshot_pos));
+                } else if let Some(snapshot) = queued_snapshot {
+                    self.model.snapshot_restore(engine_state, snapshot);
                 }
                 state_id
             }
@@ -4899,7 +5101,7 @@ impl WorkerModel {
                 "greedy"
             }
         ));
-        let replays = plan.starts_with_replay();
+        let replays = plan.starts_with_replay() && queued_snapshot.is_none();
         if let Some(opened) = media.as_mut() {
             // Encode the media that the prefill reaches. A replay computes
             // again from its first position. That position lies before the
@@ -4941,6 +5143,8 @@ impl WorkerModel {
                 prompt,
                 next_position: reused_tokens,
                 capture_position,
+                for_queue: for_queue.is_some(),
+                from_queue: queued_snapshot.is_some(),
                 origin,
                 replays,
                 media,
@@ -5294,17 +5498,27 @@ impl WorkerModel {
         if let Some(at) = call_capture
             && let Some(captured) = captured
         {
-            states.insert_snapshot(state_id, at, captured);
-            let stale = state_cache::count_stale_rows_at(origin, at);
-            states.cache.add_snapshot(
-                state_id,
-                Snapshot {
-                    pos: at,
-                    kind: SnapshotKind::Branch,
-                    bytes: self.model.snapshot_bytes(false),
-                    stale_rows: stale,
-                },
-            );
+            if prefill.for_queue {
+                debug_assert_eq!(end, prompt_tokens);
+                self.queued_prefix = Some(QueuedPrefix {
+                    model: self.model.clone(),
+                    source: state_id,
+                    position: at,
+                    snapshot: captured,
+                });
+            } else {
+                states.insert_snapshot(state_id, at, captured);
+                let stale = state_cache::count_stale_rows_at(origin, at);
+                states.cache.add_snapshot(
+                    state_id,
+                    Snapshot {
+                        pos: at,
+                        kind: SnapshotKind::Branch,
+                        bytes: self.model.snapshot_bytes(false),
+                        stale_rows: stale,
+                    },
+                );
+            }
         }
         let last = end == prompt_tokens;
         let at_interval = self
@@ -5401,7 +5615,13 @@ impl WorkerModel {
         info: PrefillInfo,
         states: &mut States,
     ) {
-        states.cache.clear_reserved_snapshots(generation.state_id);
+        if self
+            .queued_prefix
+            .as_ref()
+            .is_none_or(|p| p.source != generation.state_id)
+        {
+            states.cache.clear_reserved_snapshots(generation.state_id);
+        }
         let prefill = generation.prefill.take().expect("a prefill");
         let prompt_tokens = generation.prompt_tokens;
         let reused_tokens = generation.reused_tokens;
@@ -7086,6 +7306,40 @@ mod tests {
             *MODEL_LINES.lock().unwrap(),
             [(1, "req 6: queued for qwen3.8-27b".to_string())]
         );
+    }
+
+    /// A temporary fork requires two real suffixes and no unverified source positions.
+    #[test]
+    fn queued_forks_only_skip_work_from_the_same_verified_prefix() {
+        assert_eq!(queued_fork(&[1, 2, 3], &[1, 2, 4]), Some(2));
+        assert_eq!(queued_fork(&[1, 2], &[1, 2, 4]), None);
+        assert_eq!(queued_fork(&[1, 2, 4], &[1, 2]), None);
+        assert_eq!(queued_fork(&[1], &[2]), None);
+        let mut plan = Plan::Replay {
+            source: 7,
+            from: 30,
+        };
+        use_queued_fork(&mut plan, 6, 28, 30);
+        assert_eq!(plan.count_reused_tokens(), 30);
+        use_queued_fork(&mut plan, 7, 31, 30);
+        assert_eq!(plan.count_reused_tokens(), 30);
+        use_queued_fork(&mut plan, 7, 28, 2);
+        assert_eq!(plan.count_reused_tokens(), 30);
+        use_queued_fork(&mut plan, 7, 28, 30);
+        assert_eq!(plan.count_reused_tokens(), 28);
+        let mut cold = Plan::Cold;
+        use_queued_fork(&mut cold, 7, 28, 30);
+        assert_eq!(cold, Plan::Cold);
+    }
+
+    /// Extra prompts need their own layers beside the decoder and respect the row limit.
+    #[test]
+    fn queued_prefill_count_respects_the_live_cache() {
+        assert_eq!(queued_prefill_limit(0, 0, 8), 1);
+        assert_eq!(queued_prefill_limit(2 * 384, 384, 8), 1);
+        assert_eq!(queued_prefill_limit(4 * 384, 384, 8), 1);
+        assert_eq!(queued_prefill_limit(8 * 384, 384, 8), 3);
+        assert_eq!(queued_prefill_limit(8 * 384, 384, 2), 2);
     }
 
     /// Six requests take turns in one call of four rows at a time. Each call's
