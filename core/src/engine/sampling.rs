@@ -130,6 +130,54 @@ impl Sampler {
     }
 }
 
+/// A private copy of the draw sequence for estimating draft acceptance.
+/// It owns no references to the request's penalty bitsets.
+pub(crate) struct DraftPreview(Sampler);
+
+impl DraftPreview {
+    /// Copies the random state only for unfiltered, positive-temperature sampling.
+    pub(crate) fn new(source: &Sampler) -> Option<Self> {
+        if !source.is_valid()
+            || source.temperature == 0.0
+            || source.top_p != 1.0
+            || source.top_k != 0
+            || source.min_p != 0.0
+            || source.has_penalties()
+        {
+            return None;
+        }
+        Some(Self(Sampler {
+            temperature: source.temperature,
+            top_p: source.top_p,
+            seed: source.seed,
+            ..Sampler::default()
+        }))
+    }
+
+    /// Counts consecutive proposals supported by both the draw and prefix probability.
+    pub(crate) fn prefix(mut self, rows: &[f32], tokens: &[c_int], min_probability: f64) -> usize {
+        if tokens.is_empty() {
+            return 0;
+        }
+        let vocab = rows.len() / tokens.len();
+        assert!(vocab > 0 && vocab * tokens.len() == rows.len());
+        WORKSPACE.with_borrow_mut(|ws| {
+            let mut probability = 1.0;
+            for (index, (row, &token)) in rows.chunks_exact(vocab).zip(tokens).enumerate() {
+                let dist = ws.distribution(row, &self.0);
+                if ws.draw(dist, &mut self.0) != token {
+                    return index;
+                }
+                probability *= ws.probability[token as usize] / dist.sum;
+                if !probability.is_finite() || probability < min_probability {
+                    return index;
+                }
+            }
+            tokens.len()
+        })
+    }
+}
+
 /// Unnormalized candidate token distribution stored inside a workspace.
 #[derive(Clone, Copy)]
 struct Distribution {
@@ -1030,6 +1078,95 @@ mod tests {
     use core::sync::atomic::{AtomicI32, Ordering};
 
     use crate::base::monotonic_seconds;
+
+    /// Matching projected draws cannot consume a real draw, including after rejection.
+    #[test]
+    fn draft_preview_leaves_target_draws_unchanged() {
+        const VOCAB: usize = 4;
+        let mut sampler = Sampler {
+            temperature: 1.0,
+            top_p: 1.0,
+            ..Sampler::default()
+        };
+        sampler.set_seed(42);
+        let saved = sampler;
+        let logits = [0.0; 3 * VOCAB];
+        let mut reference = sampler;
+        let mut draws = [0; 3];
+        for (token, row) in draws.iter_mut().zip(logits.as_chunks::<VOCAB>().0) {
+            *token = sample_from_logits(row, &mut reference);
+        }
+        // Each token has a quarter of the mass. Two draws survive with probability 1/16.
+        let preview = |ids: &[c_int], floor| {
+            DraftPreview::new(&sampler)
+                .unwrap()
+                .prefix(&logits, ids, floor)
+        };
+        assert_eq!(preview(&draws, 0.0), 3);
+        assert_eq!(preview(&draws, 1.0 / 16.0), 2);
+        assert_eq!(preview(&draws, 0.5), 0);
+        let mut rejected = draws;
+        rejected[1] = (draws[1] + 1) % VOCAB as i32;
+        assert_eq!(preview(&rejected, 0.0), 1);
+        assert_eq!(sampler, saved);
+
+        // The target takes a different second token. It must advance exactly two draws.
+        let mut sequential = saved;
+        let _ = sample_from_logits(&logits[..VOCAB], &mut sequential);
+        let expected = sample_from_logits(&logits[VOCAB..2 * VOCAB], &mut sequential);
+        let mut accepted = -1;
+        // SAFETY: Three rows cover two proposals and the bonus token.
+        let next = unsafe {
+            sample_verify_drafts(
+                logits.as_ptr(),
+                VOCAB as i32,
+                rejected.as_ptr(),
+                2,
+                None,
+                &mut sampler,
+                &mut accepted,
+            )
+        };
+        assert_eq!(accepted, 1);
+        assert_eq!(next, expected);
+        assert_eq!(sampler, sequential);
+    }
+
+    /// A preview is unavailable if filters, penalties or greedy selection change the draw.
+    #[test]
+    fn draft_preview_requires_an_unfiltered_draw() {
+        let plain = Sampler {
+            temperature: 1.0,
+            top_p: 1.0,
+            ..Sampler::default()
+        };
+        assert!(DraftPreview::new(&plain).is_some());
+        for sampler in [
+            Sampler {
+                temperature: 0.0,
+                ..plain
+            },
+            Sampler {
+                top_p: 0.95,
+                ..plain
+            },
+            Sampler { top_k: 5, ..plain },
+            Sampler {
+                min_p: 0.01,
+                ..plain
+            },
+            Sampler {
+                presence_penalty: 0.5,
+                ..plain
+            },
+            Sampler {
+                repetition_penalty: 1.2,
+                ..plain
+            },
+        ] {
+            assert!(DraftPreview::new(&sampler).is_none());
+        }
+    }
 
     /// Stop token inspected by the C callback helper during verification tests.
     static STOP_TOKEN: AtomicI32 = AtomicI32::new(-1);

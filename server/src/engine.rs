@@ -959,8 +959,14 @@ impl Model {
     }
 
     /// Chooses how many proposals fit this request using the registered model's policy.
-    pub(crate) fn next_draft_count(&self, choice: &mut DraftChoice, room: usize) -> usize {
-        self.raw.next_draft_count(&mut choice.0, room)
+    pub(crate) fn next_draft_count(
+        &self,
+        choice: &mut DraftChoice,
+        room: usize,
+        sampler: &Sampler,
+    ) -> usize {
+        self.raw
+            .next_draft_count_for_sampler(&mut choice.0, room, &sampler.0)
     }
 
     /// Returns how many rows one verify call takes at most: the token and its

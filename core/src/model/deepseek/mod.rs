@@ -57,12 +57,12 @@ mod tests;
 
 pub use engram::{Engram, engram_free, engram_init};
 pub use image::{image_open, image_rope};
-pub(crate) use kernels::draft_prefix;
 pub use kernels::{
     deepseek_accept, deepseek_decode_rows, deepseek_forward, deepseek_last_forward_info,
     deepseek_prefill, deepseek_propose_drafts, deepseek_read_routes, deepseek_replay_rows,
     deepseek_replay_start, deepseek_rewind_margin, deepseek_verify,
 };
+pub(crate) use kernels::{draft_prefix, preview_prefix};
 pub use prefill::{PrefillPrune, PruneParams, prefill_prune_plan};
 pub use state::{
     decode_gpu_s, decode_rows, decode_s, decode_stats, deepseek_continue_at, deepseek_dense_bytes,

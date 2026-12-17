@@ -1527,6 +1527,153 @@ fn model_deepseek_dspark_state() {
     }
 }
 
+/// Compares the proposed prefix, sampler state and continuation against single-row decoding.
+#[test]
+#[ignore = "requires local checkpoint"]
+fn model_deepseek_draft_preview() {
+    let Some(checkpoint) = env_nonempty("EREMITE_CHECKPOINT") else {
+        eprintln!("skip: set EREMITE_CHECKPOINT to run model_deepseek_draft_preview");
+        return;
+    };
+    let _lock = CHECKPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
+    let mut options = deepseek_options(DRAFT_ROWS_CTX, BLOCK, 0, 0, ptr::null());
+    options.family.deepseek.packed_state_rows = 1;
+
+    // SAFETY: The lock keeps all three prompts on the same exclusively owned model.
+    unsafe {
+        assert!(load_deepseek(
+            dir.as_ptr(),
+            &raw const options,
+            DRAFT_ROWS_MEMORY_GIB,
+            DEFAULT_RESERVE_GIB
+        ));
+        // Two tokens contribute each packed key in the sparse layers.
+        let pos = 2 * super::types::IDX_TOPK;
+        let tokens: Vec<c_int> = (0..pos).collect();
+        let prompt = deepseek_forward(tokens.as_ptr(), pos, 0);
+        assert!(!prompt.is_null());
+        let first = sample_greedy(prompt, VOCAB);
+        deepseek_save_rewind_point();
+        check_preview(&options, pos, first);
+
+        // Check another prompt after resetting the packed state.
+        deepseek_zero_state();
+        let repeats: Vec<_> = (0..WINDOW).map(|i| i % BLOCK).collect();
+        let prompt = deepseek_forward(repeats.as_ptr(), WINDOW, 0);
+        assert!(!prompt.is_null());
+        let first = sample_greedy(prompt, VOCAB);
+        deepseek_save_rewind_point();
+        check_preview(&options, WINDOW, first);
+
+        // A repeated word in an unfinished reply should exercise accepted proposals.
+        deepseek_zero_state();
+        let tk = tokenizer_open(dir.as_ptr(), deepseek_ops.media_token);
+        let repeat = format!(
+            "{TOK_BOS}{TOK_USER}Repeat the word orange one hundred times separated by spaces.{TOK_ASSISTANT}</think>orange{}",
+            " orange".repeat(24)
+        );
+        let repeat = to_c_string(&repeat, "repeated word");
+        let mut prompt_ids = vec![0; DRAFT_ROWS_CTX as usize];
+        let count =
+            tokenizer_encode_prompt(tk, repeat.as_ptr(), prompt_ids.as_mut_ptr(), DRAFT_ROWS_CTX);
+        crate::engine::tokenizer::tokenizer_close(tk);
+        assert!(count > 0);
+        let prompt = deepseek_forward(prompt_ids.as_ptr(), count, 0);
+        assert!(!prompt.is_null());
+        let first = sample_greedy(prompt, VOCAB);
+        deepseek_save_rewind_point();
+        let accepted = check_preview(&options, count, first);
+        assert!(
+            accepted > 0,
+            "the repeated sequence must exercise an accepted draft"
+        );
+    }
+
+    /// Checks the accepted rows, random state and one continuation after a preview.
+    ///
+    /// # Safety
+    /// The caller owns the loaded model and has saved a rewind point at `pos`.
+    unsafe fn check_preview(options: &Options, pos: c_int, first: c_int) -> c_int {
+        use crate::engine::draft_choice::DraftChoice;
+
+        let mut sampler = Sampler {
+            temperature: 1.0,
+            top_p: 1.0,
+            ..Sampler::default()
+        };
+        sampler.set_seed(CED_SEED);
+        let mut plain = sampler;
+        let mut rows = [0; BLOCK as usize + 1];
+        rows[0] = first;
+        // SAFETY: The checkpoint test owns this state and each output is
+        // copied or consumed before the next call can replace its buffer.
+        unsafe {
+            deepseek_restore_rewind_point();
+            let policy = deepseek_ops.draft_policy(options, &sampler);
+            let proposal = deepseek_ops.propose_drafts.expect("DSpark proposal");
+            let q = proposal(
+                active.cast(),
+                first,
+                pos,
+                rows.as_mut_ptr().add(1),
+                BLOCK,
+                &raw mut sampler,
+            );
+            assert!(q.is_null());
+            let width = policy.verification_prefix(BLOCK, &DraftChoice::new());
+            assert!((0..=BLOCK).contains(&width));
+            assert_eq!(sampler, plain);
+            let verified = deepseek_verify(rows.as_ptr(), width + 1, pos);
+            assert!(!verified.is_null());
+            let mut accepted = 0;
+            let next = sample_verify_drafts(
+                verified,
+                VOCAB,
+                rows.as_ptr().add(1),
+                width,
+                None,
+                &raw mut sampler,
+                &raw mut accepted,
+            );
+            let keep = accepted + 1;
+            let bits = core::slice::from_raw_parts(verified.cast::<u32>(), (keep * VOCAB) as usize)
+                .to_vec();
+            deepseek_accept(rows.as_ptr(), keep, pos);
+            let follow = deepseek_forward(&raw const next, 1, pos + keep);
+            assert!(!follow.is_null());
+            let after = core::slice::from_raw_parts(follow.cast::<u32>(), VOCAB as usize).to_vec();
+            deepseek_restore_rewind_point();
+            let mut token = first;
+            for r in 0..keep {
+                let out = deepseek_forward(&raw const token, 1, pos + r);
+                assert!(!out.is_null());
+                let offset = (r * VOCAB) as usize;
+                assert!(
+                    core::slice::from_raw_parts(out.cast::<u32>(), VOCAB as usize)
+                        == &bits[offset..offset + VOCAB as usize],
+                    "preview changed logits at row {r}"
+                );
+                token = sample_token(out, VOCAB, &raw mut plain);
+            }
+            assert_eq!(token, next);
+            assert_eq!(plain, sampler);
+            let follow = deepseek_forward(&raw const token, 1, pos + keep);
+            assert!(!follow.is_null());
+            assert!(
+                core::slice::from_raw_parts(follow.cast::<u32>(), VOCAB as usize) == &after[..],
+                "preview changed the continuation"
+            );
+            eprintln!(
+                "DSpark preview offered {width}, accepted {accepted}, exact target and continuation logits"
+            );
+            accepted
+        }
+    }
+}
+
 // =========================================================================
 // 4. model_deepseek_passes (ported from tests/model/passes.c)
 // =========================================================================

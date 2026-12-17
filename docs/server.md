@@ -369,12 +369,26 @@ which experts to evict. Older selections still contribute to the score.
 GGUF expert overrides and approximate substitution keep the original
 weights for both histories.
 
-With `draft` enabled, DeepSeek measures plain decoding and single-draft
-verification before trying wider blocks. If the checkpoint includes a
-DSpark confidence head, the engine combines its estimates with the
-request's acceptance history, pass times and the cost of extra expert
-reads. Shared weights count once per block. The engine prepares draft
-keys during the last backbone layer and commits only accepted rows.
+For native DeepSeek weights with exact routing, the engine can preview
+DSpark proposals when `draft` is enabled. This path requires a positive
+temperature, `top_p` of 1, no top-k or minimum probability filter and no
+repetition or presence penalty. After timing a plain pass, the engine
+asks DSpark for up to the configured number of proposals. It copies the
+request's random state and draws from the draft logits in token ID order.
+The engine stops adding proposals at the first disagreement with DSpark's
+top choice or when the cumulative draft probability falls below the
+fraction of target time spent waiting for expert reads. The target model verifies
+the selected prefix with the original sampler. Only target draws advance
+the request's random state. Wider passes can deliver more tokens per
+second with longer gaps between updates.
+
+For other DeepSeek sampling settings, GGUF expert overrides, route
+tracing and approximate routing, the engine measures plain decoding
+and single-draft verification before trying wider blocks. When present,
+the DSpark confidence head supplies estimates that the engine combines
+with acceptance history, pass times and the cost of extra expert reads.
+Shared weights count once per block. In both cases, the engine prepares
+draft keys during the last backbone layer and commits only accepted rows.
 
 For a streamed native checkpoint with substitution off and equal slot
 sizes, DSpark loads each draft expert on first use. The backbone can
