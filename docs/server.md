@@ -344,6 +344,31 @@ part of a verification block enters this history. A change of sequence
 or unexpected position clears it. The model still selects its experts
 with the original router.
 
+When a new DeepSeek text prompt shares a prefix with another request
+already waiting, the worker can copy the rolling state at their fork
+during the first prefill. It does this only for an exact prefill that
+starts from scratch and would otherwise replay the whole prefix. It
+checks the state budget first and never waits for another request to
+arrive. The copy stays in RAM for one admission step and does not become
+a saved session snapshot. With `snapshot_prefill` enabled, the worker
+uses the configured snapshot policy instead.
+
+Short branches of the same prefix can prefill together while the first
+request decodes. The worker bounds the group by the live expert slots,
+the model's row limit and room for each branch's state. Longer branches,
+media requests and unrelated prompts follow the normal queue.
+
+During a large prefill, DeepSeek can start reading the prompt's experts
+before yielding the GPU to a decoder. It does this only when each active
+pass has room for two full layers of experts. The decoder keeps its turn
+before the prompt runs its expert computation.
+
+With native MXFP4 weights and exact routing, the cache gives recent
+selections and near misses three times their usual weight when choosing
+which experts to evict. Older selections still contribute to the score.
+GGUF expert overrides and approximate substitution keep the original
+weights for both histories.
+
 With `draft` enabled, DeepSeek measures plain decoding and single-draft
 verification before trying wider blocks. If the checkpoint includes a
 DSpark confidence head, the engine combines its estimates with the

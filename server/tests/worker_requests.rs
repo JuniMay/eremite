@@ -236,7 +236,7 @@ fn requests_run_to_their_end_and_report_their_events() {
     );
     let refused = run(&prompt, &[RED_PNG.to_vec()], GREEDY, MAX_TOKENS).last;
     assert!(
-        matches!(&refused, Some(worker::Event::Refused(message)) if message == "the prompt's image places and its 1 media differ"),
+        matches!(&refused, Some(worker::Event::Refused(message)) if message == "the prompt's media places and its 1 media differ"),
         "{refused:?}"
     );
 
