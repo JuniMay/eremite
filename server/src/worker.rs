@@ -33,6 +33,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::http::StatusCode;
+use eremite_core::view::samples::Measurements;
 use eremite_core::view::status::{Speculation, Timing, Totals};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -661,6 +662,39 @@ impl ModelStatus {
         }
         timing
     }
+
+    /// Counts live and completed work for the shared throughput calculation.
+    fn measurements(&self, now: Instant) -> Measurements {
+        let stats = &self.stats;
+        Measurements {
+            generated_tokens: self.totals.generated_tokens
+                + self
+                    .requests
+                    .iter()
+                    .map(|r| r.generated_tokens as u64)
+                    .sum::<u64>(),
+            prefilled_tokens: self.totals.prefilled_tokens,
+            timing: self.timing(now),
+            target_seconds: stats.decode_seconds,
+            gpu_seconds: stats.decode_gpu_seconds,
+            read_wait_seconds: stats.decode.read_s,
+            expert_read_bytes: stats.cache.bytes,
+            decode_read_bytes: stats.decode.bytes,
+            sources: expert_sources(&stats.decode),
+            speculation: self.speculation,
+        }
+    }
+}
+
+/// The five kinds of expert selection in wire order.
+fn expert_sources(counts: &CacheCounts) -> [u64; 5] {
+    [
+        counts.row_own,
+        counts.row_ahead,
+        counts.row_late,
+        counts.row_sub,
+        counts.row_ssd,
+    ]
 }
 
 /// A request of a model, for the model's status.
@@ -1621,6 +1655,7 @@ pub fn build_model_status_json(model_index: usize) -> Value {
     let status = lock(&shared_model.status);
     let stats = status.stats;
     let now = Instant::now();
+    let work = status.measurements(now);
     let server_timing = lock(&shared.clocks).read(now);
     // The status rounds idle times to whole seconds. It rounds other seconds
     // and memory GiB to tenths, and state and disk GiB to thousandths. Why
@@ -1677,10 +1712,10 @@ pub fn build_model_status_json(model_index: usize) -> Value {
         "phase": phase,
         "phase_seconds": round(phase_seconds, 1),
         "decoding": status.requests.iter().filter(|r| r.status == "decoding").count(),
-        "request": shown.map_or(0,|r| r.id),
-        "prompt_tokens": shown.map_or(0,|r| r.prompt_tokens),
-        "reused_tokens": shown.map_or(0,|r| r.reused_tokens),
-        "generated_tokens": shown.map_or(0,|r| r.generated_tokens),
+        "request": shown.map_or(0, |r| r.id),
+        "prompt_tokens": shown.map_or(0, |r| r.prompt_tokens),
+        "reused_tokens": shown.map_or(0, |r| r.reused_tokens),
+        "generated_tokens": shown.map_or(0, |r| r.generated_tokens),
         "waiting": waiting,
         "requests": build_requests_json(&requests, now),
         "sessions": sessions,
@@ -1704,8 +1739,9 @@ pub fn build_model_status_json(model_index: usize) -> Value {
             "required": stats.required_bytes,
         },
         "totals": status.totals,
-        "timing": status.timing(now),
+        "timing": work.timing,
         "server_timing": server_timing,
+        "throughput": work.rates(),
         "plans": status.plan_counts,
         "ced_depth": options.deepseek().map_or(0, |deepseek| deepseek.ced),
         "lookup_depth": options.lookup,
@@ -1791,15 +1827,10 @@ fn build_engine_counters_json(stats: &engine::Stats) -> Value {
         "experts_per_row": stats.experts_per_row,
         "routed_layers": stats.routed_layers,
         "experts_per_layer": stats.experts_per_layer,
-        "decode_expert_sources": [
-            decode.row_own,
-            decode.row_ahead,
-            decode.row_late,
-            decode.row_sub,
-            decode.row_ssd,
-        ],
+        "decode_expert_sources": expert_sources(decode),
         "prefill_rows": stats.prefill_rows,
         "prefill_read_bytes": stats.prefill.bytes,
+        "decode_read_bytes": stats.decode.bytes,
         "prefill_layer": stats.prefill_layer,
         "prefill_rows_now": stats.prefill_rows_now,
         "generated_images": stats.generated_images,
@@ -1948,8 +1979,8 @@ struct Prefill {
     completed_tokens: usize,
     /// Elapsed wall seconds since `started_at` when `completed_tokens` finished.
     completed_seconds: f64,
-    /// The expert cache's counters when the prefill started.
-    expert_counts_at_start: CacheCounts,
+    /// Model-wide prefill bytes at the start of this prompt.
+    read_bytes_at_start: u64,
     /// Whether its calls run only while no other prefill call runs. It is set
     /// when its working memory did not fit beside another prefill's.
     must_run_alone: bool,
@@ -5178,7 +5209,7 @@ impl WorkerModel {
                 started_at: now,
                 completed_tokens: 0,
                 completed_seconds: 0.0,
-                expert_counts_at_start: self.model.read_stats().cache,
+                read_bytes_at_start: self.model.read_stats().prefill.bytes,
                 must_run_alone: false,
             }),
             pos: prompt_tokens,
@@ -5655,7 +5686,11 @@ impl WorkerModel {
         let now = Instant::now();
         let prefill_seconds = (now - prefill.started_at).as_secs_f64();
         let stats = self.model.read_stats();
-        let read = (stats.cache.bytes - prefill.expert_counts_at_start.bytes) as f64 / GB;
+        let read = stats
+            .prefill
+            .bytes
+            .saturating_sub(prefill.read_bytes_at_start) as f64
+            / GB;
         if reused_tokens < prompt_tokens {
             let replayed = if prefill.replays {
                 format!(
@@ -5678,7 +5713,7 @@ impl WorkerModel {
             // 1e-9 keeps the rate finite when no time passed. Why 1e-9 exactly
             // is unknown.
             self.log_line(&format!(
-                "req {}: prefill of {} tokens in {prefill_seconds:.2} s ({:.0} tokens/s), {read:.2} GB of experts read{replayed}",
+                "req {}: prefill of {} tokens in {prefill_seconds:.2} s ({:.0} tokens/s), {read:.2} GB of model prefill reads{replayed}",
                 generation.job.id,
                 prompt_tokens - reused_tokens,
                 (prompt_tokens - reused_tokens) as f64 / prefill_seconds.max(1e-9)
@@ -5736,7 +5771,7 @@ impl WorkerModel {
         generation.decode_started_at = Some(now);
         generation.progress_logged_at = now;
         generation.turn = self.turns.take(1).start;
-        generation.expert_counts_at_decode_start = stats.cache;
+        generation.expert_counts_at_decode_start = stats.decode;
         states.publish_states(shared);
     }
 
@@ -5872,24 +5907,25 @@ impl WorkerModel {
             status.drafts_per_pass = self.model.drafts_per_pass();
             status.finish_text(shared, &generation, ended_at);
         }
-        let expert_counts = stats.cache;
+        let expert_counts = stats.decode;
         let decode_seconds = generation
             .decode_started_at
             .map_or(0.0, |start| ended_at.duration_since(start).as_secs_f64());
-        let hits = expert_counts.hits - generation.expert_counts_at_decode_start.hits
-            + expert_counts.prefetch_hits
-            - generation.expert_counts_at_decode_start.prefetch_hits;
-        let misses = expert_counts.misses - generation.expert_counts_at_decode_start.misses;
-        let experts = if self.experts_per_row > 0 {
-            // 100 turns the share of hits into a percent.
+        // Overlapping replies share expert transfers, so these are model-wide deltas.
+        let before = generation.expert_counts_at_decode_start;
+        let sources = expert_sources(&expert_counts);
+        let previous = expert_sources(&before);
+        let reads = expert_counts.bytes.saturating_sub(before.bytes);
+        let share = eremite_core::view::samples::find_hit_share(std::array::from_fn(|i| {
+            sources[i].saturating_sub(previous[i])
+        }));
+        let experts = share.map_or_else(String::new, |hit| {
             format!(
-                "; experts {:.1}% hit, {:.2} GB read",
-                100.0 * hits as f64 / ((hits + misses).max(1)) as f64,
-                (expert_counts.bytes - generation.expert_counts_at_decode_start.bytes) as f64 / GB
+                "; model target experts {:.1}% hit, {:.2} GB read",
+                hit * 100.0,
+                reads as f64 / GB
             )
-        } else {
-            String::new()
-        };
+        });
         // 1e-9 keeps the rate finite when no time passed. Why 1e-9 exactly is
         // unknown.
         self.log_line(&format!(
@@ -7581,11 +7617,13 @@ mod tests {
             pressure: 1,
             ..engine::Stats::default()
         };
+        stats.decode.bytes = 9_876_543_210;
         stats.decode.row_own = 222;
         stats.decode.row_ssd = 11;
         stats.cache.bytes = 291_000_000_123;
         let counters = build_engine_counters_json(&stats);
         assert_eq!(counters["layers"], 43);
+        assert_eq!(counters["decode_read_bytes"], stats.decode.bytes);
         assert_eq!(counters["decode_expert_sources"], json!([222, 0, 0, 0, 11]));
         assert_eq!(counters["prefill_layer"], 31);
         assert_eq!(counters["expert_read_bytes"], 291_000_000_123u64);
