@@ -2,6 +2,9 @@
 resolver = "3"
 members = ["core", "server", "app"]
 
+[workspace.dependencies]
+clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+
 [profile.dev]
 debug = 0
 

@@ -87,6 +87,10 @@ The bundle is signed locally and uses Homebrew libraries on the build Mac.
 Closing the window leaves the app running in the menu bar. Quitting stops
 the server.
 
+For the standalone CLI, run `make cli` and then `build/eremite --help`.
+Use `build/eremite -m "$MODEL" -p "Hello"` with `MODEL` set to a local
+checkpoint directory.
+
 ## Supported models
 
 | Model | Input | Output |

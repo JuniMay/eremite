@@ -9,7 +9,7 @@ publish = false
 async-stream = "0.3"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 # The command line: --config FILE and --help.
-clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+clap.workspace = true
 data-url = "0.3"
 deepseek-recipe = "=0.2.0"
 # Core engine runtime and shared status views.

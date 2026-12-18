@@ -189,8 +189,9 @@ safetensors files. The first three keys are required for image and video.
 | `minimax-h3-image` | 4,096 | — | — |
 | `minimax-h3-video` | 4,096 | — | — |
 
-These are server defaults. The [standalone CLI](../core/src/bin/eremite.rs)
+These are server defaults. The [standalone CLI](../core/src/bin/eremite/args.rs)
 starts with lookup off. Use `--lookup 15` to match the chat server.
+Run `build/eremite --help` for the CLI defaults and model-specific options.
 
 ## Requests
 
