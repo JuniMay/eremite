@@ -117,10 +117,9 @@ pub struct PruneParams {
 
 /// Computes the block-aligned decoder rows kept for a prompt chunk described by `p`.
 ///
-/// Decoder layers mix positions only inside a causal sliding window, so a row
-/// affects the prompt end or saved prefix end only within a halo of
-/// `window + rewind + (stages + 1) * (window - 1)` positions. Kept bounds snap
-/// to multiples of `block` so matrix batches retain aligned shapes.
+/// The last layer needs its window and rewind keys. Each later layer
+/// adds `window - 1` earlier inputs to this layer's requirements. Round
+/// both ends out to whole matrix tiles for the prompt and the saved prefix.
 pub const fn prefill_prune_plan(p: PruneParams) -> PrefillPrune {
     if p.count <= 0 {
         return PrefillPrune {
@@ -142,7 +141,7 @@ pub const fn prefill_prune_plan(p: PruneParams) -> PrefillPrune {
     }
     let block = p.block as i64;
     let count = p.count as i64;
-    let halo = p.window as i64 + p.rewind as i64 + (p.stages as i64 + 1) * (p.window as i64 - 1);
+    let halo = p.window as i64 + p.rewind as i64 + p.stages as i64 * (p.window as i64 - 1);
     let tail = p.end as i64 - halo - p.start as i64;
     let saved = p.prefix as i64 - p.start as i64;
     let before = saved - halo;
@@ -278,6 +277,31 @@ mod tests {
         assert_eq!(plan.output_rows(8..16, 0, None), 12..16);
         assert_eq!(plan.output_rows(8..16, 14, None), 14..16);
         assert_eq!(plan.output_rows(8..16, 0, Some(15)), 15..16);
+    }
+
+    /// Only later layers extend the window needed at the prefix and prompt ends.
+    #[test]
+    fn final_layer_keeps_one_window_plus_rewind() {
+        // Separate the two regions and remove matrix tile padding.
+        let p = PruneParams {
+            start: 0,
+            count: 64,
+            end: 64,
+            prefix: 32,
+            stages: 0,
+            window: 8,
+            rewind: 2,
+            block: 1,
+        };
+        let ring = p.window + p.rewind;
+        for stages in 0..=2 {
+            let plan = prefill_prune_plan(PruneParams { stages, ..p });
+            let needed = ring + stages * (p.window - 1);
+            assert_eq!(plan.suffix_rows, needed);
+            assert_eq!(plan.prefix_begin, p.prefix - needed);
+            assert_eq!(plan.prefix_end, p.prefix);
+            assert_eq!(plan.kept, 2 * needed);
+        }
     }
 
     /// Maximum simulated layers plus input row slot (`0..=5`).

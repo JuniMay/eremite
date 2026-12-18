@@ -566,6 +566,49 @@ unsafe fn dec_cancel_ahead(_st: *mut ExpertStore, _l: c_int, _k: *const c_int, _
 unsafe fn dec_read_ahead(_st: *mut ExpertStore, _l: c_int, _e: *const c_int, _n: c_int, _i: c_int) {
 }
 
+/// An exact prompt prefetches leading choices and repeated lower-ranked choices.
+/// Approximate execution and decoding retain their full candidate lists.
+#[test]
+fn prompt_read_ahead_requires_support_for_lower_ranks() {
+    use super::kernels::read_ahead_rows;
+
+    /// Captured expert IDs for each call to the store.
+    static CALLS: Mutex<Vec<Vec<c_int>>> = Mutex::new(Vec::new());
+
+    /// Copies the list before the scheduler releases its scratch space.
+    unsafe fn record(_: *mut ExpertStore, _: c_int, ids: *const c_int, count: c_int, _: c_int) {
+        // SAFETY: The scheduler provides a live list of exactly count IDs.
+        let items = unsafe { core::slice::from_raw_parts(ids, count as usize) };
+        CALLS.lock().unwrap().push(items.to_vec());
+    }
+
+    let mut rows = [[-1; PREDICT as usize]; 2];
+    // Expert 2 appears in both rows. The single votes for 3 and 5 are weak.
+    rows[0][..3].copy_from_slice(&[1, 2, 3]);
+    rows[1][..3].copy_from_slice(&[4, 5, 2]);
+    let hooks = TestHooks {
+        es_read_ahead: Some(record),
+        ..TestHooks::default()
+    };
+    let _lock = MODEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: The lock protects the model globals. The rows and hooks outlive all calls.
+    unsafe {
+        reset_model_globals();
+        let _guard = HookGuard::install(&hooks);
+        for (prompt, substitute) in [(1, 0.0), (1, 0.5), (0, 0.0)] {
+            prompt_pass = prompt;
+            opt.family.deepseek.substitute = substitute;
+            read_ahead_rows(rows.len() as c_int, 0, rows.as_ptr().cast(), 3, INFLIGHT);
+        }
+        reset_model_globals();
+    }
+    let got = core::mem::take(&mut *CALLS.lock().unwrap());
+    assert_eq!(
+        got,
+        [vec![1, 2, 4], vec![1, 2, 3, 4, 5], vec![1, 2, 3, 4, 5]]
+    );
+}
+
 /// Returns simulated `expert_store_is_ready`.
 unsafe fn dec_is_ready(_st: *mut ExpertStore, _l: c_int, _e: c_int) -> c_int {
     // SAFETY: Protected by `MODEL_TEST_LOCK`.
