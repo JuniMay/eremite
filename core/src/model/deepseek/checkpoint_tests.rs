@@ -16,8 +16,8 @@ use std::sync::Mutex;
 
 use crate::base::{is_shutdown_requested, monotonic_seconds};
 use crate::engine::expert_store::{
-    ExpertStore, MemorySettings, expert_store_bytes, expert_store_set_memory,
-    expert_store_set_prompt_layer as real_expert_store_set_prompt_layer,
+    ExpertStore, ExpertStoreCounts, MemorySettings, expert_store_bytes, expert_store_counts,
+    expert_store_set_memory, expert_store_set_prompt_layer as real_expert_store_set_prompt_layer,
     expert_store_unprotect_read_aheads as real_expert_store_unprotect_read_aheads,
 };
 use crate::engine::pass::{
@@ -48,7 +48,7 @@ use super::ops::{HookGuard, TestHooks};
 use super::state::{
     CAND, EROW, GL, GP, H1, PR, PTOK, PW, RT, SHO, TILES, TP, WIN, XQ, active, cand_words,
     ced_active, ced_compact, ced_first, comp_row_bytes, decode_rows, draft_ptr, ds_opt,
-    expert_stats, experts_store, forward_info, gpu, history, key_row_bytes, layer_ptr, logits, opt,
+    experts_store, forward_info, gpu, history, key_row_bytes, layer_ptr, logits, opt,
     prefill_chunk, prefill_n, prompt_pass, replay_margin, ring_rows, saved_bytes, work_buffer_ptrs,
 };
 use super::types::{
@@ -105,7 +105,7 @@ const CED_CHECK_LAYER: c_int = ENCODER_LAST_LAYER;
 /// Minimum elapsed seconds divisor preventing division by zero in decode rate.
 const CED_MIN_SECONDS: f64 = 1e-9;
 
-/// Model memory budget in GiB for the batched draft-ring check.
+/// Default model memory budget in GiB for the batched draft-ring check.
 const DRAFT_ROWS_MEMORY_GIB: f64 = 46.0;
 /// Context capacity in tokens for the batched draft-ring check.
 const DRAFT_ROWS_CTX: c_int = 4096;
@@ -372,6 +372,16 @@ fn env_f64(name: &str, default: f64) -> f64 {
             .parse::<f64>()
             .unwrap_or_else(|err| panic!("invalid float for {name}={raw}: {err}")),
     }
+}
+
+/// Reads the model budget in GiB for a checkpoint test.
+fn checkpoint_memory_gib(default: f64) -> f64 {
+    let gib = env_f64("EREMITE_MEMORY_GIB", default);
+    assert!(
+        gib.is_finite() && gib > 0.0,
+        "EREMITE_MEMORY_GIB must be positive"
+    );
+    gib
 }
 
 /// Converts `text` into a NUL-terminated [`CString`], panicking with `label` on interior NULs.
@@ -905,7 +915,7 @@ unsafe fn ced_benchmark(
         } else {
             0
         };
-        let c0 = *expert_stats();
+        let c0 = expert_store_counts(experts_store);
         let g0 = gpu_times(gpu).busy_seconds;
         let t0 = monotonic_seconds();
         let mut lg = ced_forward_prompt(tokens.as_ptr(), prompt_n);
@@ -915,7 +925,7 @@ unsafe fn ced_benchmark(
         let t1 = monotonic_seconds();
         let g1 = gpu_times(gpu).busy_seconds;
         let plan = deepseek_last_forward_info();
-        let c1 = *expert_stats();
+        let c1 = expert_store_counts(experts_store);
         let rows0 = decode_rows;
         let slots0 = expert_store_bytes(experts_store);
         let mut minimum = slots0;
@@ -980,7 +990,7 @@ unsafe fn ced_benchmark(
 
         let t2 = monotonic_seconds();
         let g2 = gpu_times(gpu).busy_seconds;
-        let c2 = *expert_stats();
+        let c2 = expert_store_counts(experts_store);
         let emitted_bytes = core::slice::from_raw_parts(
             tokens.as_ptr().add(prompt_n as usize).cast::<u8>(),
             (generated as usize) * size_of::<c_int>(),
@@ -1320,6 +1330,7 @@ fn model_deepseek_ced() {
 /// Environment variables:
 /// - `EREMITE_CHECKPOINT`: required DeepSeek checkpoint directory (skips when unset).
 /// - `EREMITE_EXPERTS`: optional GGUF experts override file path.
+/// - `EREMITE_MEMORY_GIB` sets an optional model budget in GiB.
 #[test]
 #[ignore = "requires local checkpoint"]
 fn model_deepseek_draft_rows() {
@@ -1331,6 +1342,7 @@ fn model_deepseek_draft_rows() {
         .lock()
         .unwrap_or_else(|err| err.into_inner());
 
+    let memory_gib = checkpoint_memory_gib(DRAFT_ROWS_MEMORY_GIB);
     let c_dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
     let experts = env_nonempty("EREMITE_EXPERTS").map(|p| to_c_string(&p, "EREMITE_EXPERTS"));
     let experts_ptr = experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
@@ -1352,10 +1364,10 @@ fn model_deepseek_draft_rows() {
             load_deepseek(
                 c_dir.as_ptr(),
                 &raw const o,
-                DRAFT_ROWS_MEMORY_GIB,
+                memory_gib,
                 DEFAULT_RESERVE_GIB,
             ),
-            "the model does not fit in {DRAFT_ROWS_MEMORY_GIB} GiB of model memory"
+            "the model does not fit in {memory_gib} GiB of model memory"
         );
 
         let mut st = [deepseek_state_new(), deepseek_state_new()];
@@ -1366,7 +1378,19 @@ fn model_deepseek_draft_rows() {
             deepseek_set_state_in_use(st[s]);
             next[s] = sample_greedy(deepseek_forward(tokens.as_ptr(), len[s], 0), VOCAB);
             deepseek_save_rewind_point();
+            let counters = deepseek_ops.read_counters.unwrap();
+            let mut before = ModelCounters::default();
+            let mut after = ModelCounters::default();
+            counters(&raw mut before);
             let _ = deepseek_forward(&raw const next[s], 1, len[s]);
+            counters(&raw mut after);
+            let selections = after.cache.decode_uses - before.cache.decode_uses;
+            assert_eq!(selections, (LAYERS * TOPK) as u64);
+            assert_eq!(
+                after.decode.decode_uses - before.decode.decode_uses,
+                selections,
+                "decode counters must include the same selections as the live store"
+            );
             let mut stage_copies = Vec::with_capacity(DRAFTS as usize);
             for d in 0..DRAFTS {
                 let ring = (*draft_ptr(d)).ring;
@@ -1407,6 +1431,7 @@ fn model_deepseek_draft_rows() {
 /// Environment variables:
 /// - `EREMITE_CHECKPOINT`: required DeepSeek checkpoint directory (skips when unset).
 /// - `EREMITE_EXPERTS`: optional GGUF experts override file path.
+/// - `EREMITE_MEMORY_GIB` sets an optional model budget in GiB.
 #[test]
 #[ignore = "requires local checkpoint"]
 fn model_deepseek_dspark_state() {
@@ -1418,6 +1443,7 @@ fn model_deepseek_dspark_state() {
         .lock()
         .unwrap_or_else(|err| err.into_inner());
 
+    let memory_gib = checkpoint_memory_gib(DSPARK_STATE_MEMORY_GIB);
     let c_dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
     let experts = env_nonempty("EREMITE_EXPERTS").map(|p| to_c_string(&p, "EREMITE_EXPERTS"));
     let experts_ptr = experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
@@ -1437,10 +1463,10 @@ fn model_deepseek_dspark_state() {
             load_deepseek(
                 c_dir.as_ptr(),
                 &raw const o,
-                DSPARK_STATE_MEMORY_GIB,
+                memory_gib,
                 DEFAULT_RESERVE_GIB,
             ),
-            "the model does not fit in {DSPARK_STATE_MEMORY_GIB} GiB of model memory"
+            "the model does not fit in {memory_gib} GiB of model memory"
         );
 
         let mut lg = deepseek_forward(tokens.as_ptr(), n, 0);
@@ -1547,7 +1573,7 @@ fn model_deepseek_draft_preview() {
         assert!(load_deepseek(
             dir.as_ptr(),
             &raw const options,
-            DRAFT_ROWS_MEMORY_GIB,
+            checkpoint_memory_gib(DRAFT_ROWS_MEMORY_GIB),
             DEFAULT_RESERVE_GIB
         ));
         // Two tokens contribute each packed key in the sparse layers.
@@ -2323,6 +2349,29 @@ fn model_deepseek_passes() {
         let both = monotonic_seconds() - t2;
         let both_busy = gpu_times(model_gpu).busy_seconds - busy2;
 
+        // Suspended calls share one store. Each selection belongs to one computed row.
+        let selections =
+            |s: ExpertStoreCounts| s.row_own + s.row_ahead + s.row_late + s.row_sub + s.row_ssd;
+        let computed = after.decode_rows - before.decode_rows;
+        let actual = selections(after.cache) - selections(before.cache);
+        let reported = selections(after.decode) - selections(before.decode);
+        let read = after.cache.bytes - before.cache.bytes;
+        let decode_read = after.decode.bytes - before.decode.bytes;
+        let prefill_read = after.prefill.bytes - before.prefill.bytes;
+        println!(
+            "interleaved {computed} rows, {reported} of {actual} selections, {decode_read} decode and {prefill_read} prefill bytes of {read} total"
+        );
+        assert_eq!(actual, computed * (LAYERS * TOPK) as u64);
+        assert_eq!(
+            reported, actual,
+            "interleaved calls counted a selection more than once"
+        );
+        assert!(
+            decode_read + prefill_read <= read,
+            "phase totals exceeded completed reads"
+        );
+        assert_eq!(selections(after.prefill), selections(before.prefill));
+
         let mut worst_slowdown = 0.0f64;
         let mut worst_pass = 0usize;
         for (i, (solo, pair)) in alone.iter().zip(together.iter()).enumerate() {
@@ -2453,11 +2502,7 @@ fn model_deepseek_prefill_prune() {
         .unwrap_or_else(|err| err.into_inner());
 
     let rendered_path = env_nonempty("EREMITE_PRUNE_INPUT");
-    let memory_gib = env_f64("EREMITE_MEMORY_GIB", PRUNE_MEMORY_GIB);
-    assert!(
-        memory_gib.is_finite() && memory_gib > 0.0,
-        "EREMITE_MEMORY_GIB must be positive"
-    );
+    let memory_gib = checkpoint_memory_gib(PRUNE_MEMORY_GIB);
     let longer = env_flag("EREMITE_PRUNE_LONG");
     let count = env_i32("EREMITE_PRUNE_TOKENS", 0);
     let chunk32 = env_flag("EREMITE_PRUNE_CHUNK32");

@@ -9,17 +9,15 @@ use std::path::Path;
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds};
 use crate::bytes::{ModelBytes, PassRows};
 use crate::engine::expert_store::{
-    EXPERT_STORE_PASS_VARIABLES, ExpertLayout, ExpertPlace, ExpertStore, ExpertStoreCounts,
-    ExpertStoreHandle, FileSpan, expert_store_bytes, expert_store_bytes_without_slot,
-    expert_store_cancel_read_aheads, expert_store_count_use, expert_store_counts,
+    EXPERT_STORE_PASS_VARIABLES, ExpertInterval, ExpertLayout, ExpertPhase, ExpertStore,
+    ExpertStoreHandle, FileSpan, RouteSource, expert_store_active_counts, expert_store_bytes,
+    expert_store_bytes_without_slot, expert_store_cancel_read_aheads, expert_store_count_use,
     expert_store_credit_near_misses, expert_store_eviction_generation, expert_store_get_buffer,
     expert_store_hold, expert_store_locate, expert_store_mapped_count, expert_store_minimum_bytes,
     expert_store_new, expert_store_read_ahead, expert_store_release, expert_store_resize_in_prompt,
     expert_store_set_backbone, expert_store_set_other_passes, expert_store_set_prompt_layer,
-    expert_store_set_request_running, expert_store_slot_bytes, expert_store_slot_count,
-    expert_store_slot_limit, expert_store_slot_maximum, expert_store_start_reads,
-    expert_store_unprotect_read_aheads, expert_store_wait_for_reads,
-    expert_store_write_pass_variables,
+    expert_store_set_request_running, expert_store_slot_count, expert_store_unprotect_read_aheads,
+    expert_store_wait_for_reads, expert_store_write_pass_variables, top_unselected,
 };
 use crate::engine::media::Media;
 use crate::engine::pass::{Pass, PassVariable, PassWait, pass_new, pass_set_variables, pass_wait};
@@ -33,9 +31,9 @@ use crate::engine::weights::{
 };
 use crate::gpu::{
     Buf, Gpu, GpuCommandBuffer, MetalConcurrentBackend, gpu_alloc, gpu_bind_buffer,
-    gpu_commit_residency, gpu_copy_bytes, gpu_find_kernel, gpu_free, gpu_last_committed,
-    gpu_mark_to_free, gpu_round_up_to_pages, gpu_run_kernel, gpu_select_kernel, gpu_set_resident,
-    gpu_times, gpu_try_alloc_required, gpu_wait_until_finished,
+    gpu_check_finished, gpu_commit_residency, gpu_copy_bytes, gpu_find_kernel, gpu_free,
+    gpu_last_committed, gpu_mark_to_free, gpu_round_up_to_pages, gpu_run_kernel, gpu_select_kernel,
+    gpu_set_resident, gpu_times, gpu_try_alloc_required, gpu_wait_until_finished,
 };
 use crate::memory::{
     BackboneSlotRef, MemoryAccountAdmission, MemoryKind, MemoryRole, MemorySlot, memory_slot_init,
@@ -135,14 +133,6 @@ const MOE_MM_MIN_ROWS: usize = 17;
 const STREAM_PREFETCH_INFLIGHT: c_int = (2 * Q4_TOPK) as c_int;
 /// Maximum in-flight read-ahead experts during prompt streaming.
 const PROMPT_PREFETCH_INFLIGHT: c_int = Q4_EXPERTS as c_int;
-/// Route source code for a resident expert hit.
-const ROUTE_SRC_MEMORY: u8 = 0;
-/// Route source code for a completed read-ahead hit.
-const ROUTE_SRC_AHEAD: u8 = 1;
-/// Route source code for an in-flight read-ahead hit.
-const ROUTE_SRC_LATE: u8 = 2;
-/// Route source code for an on-demand SSD read.
-const ROUTE_SRC_SSD: u8 = 4;
 /// Logits projection mode skipping `lm_head`.
 const LOGITS_NONE: c_int = 0;
 /// Logits projection mode computing only the final token row.
@@ -971,32 +961,6 @@ static mut DECODE_GPU_SECONDS: f64 = 0.0;
 static mut PREFILL_LAYER_NOW: c_int = 0;
 /// Active prompt row count reported to status views (`0` when idle).
 static mut PREFILL_ROWS_NOW: c_int = 0;
-/// Zero-initialized `ExpertStoreCounts` constant for static initialization.
-const ZERO_STORE_COUNTS: ExpertStoreCounts = ExpertStoreCounts {
-    hits: 0,
-    misses: 0,
-    prefetch_hits: 0,
-    prefetches: 0,
-    bytes: 0,
-    evictions: 0,
-    late: 0,
-    cancelled: 0,
-    substituted: 0,
-    remaps: 0,
-    given_back: 0,
-    decode_uses: 0,
-    row_own: 0,
-    row_ahead: 0,
-    row_late: 0,
-    row_sub: 0,
-    row_ssd: 0,
-    row_unique: 0,
-    read_s: 0.0,
-};
-/// Aggregate expert-store counts captured on decode passes.
-static mut DECODE_STORE_COUNTS: ExpertStoreCounts = ZERO_STORE_COUNTS;
-/// Aggregate expert-store counts captured on prefill passes.
-static mut PREFILL_STORE_COUNTS: ExpertStoreCounts = ZERO_STORE_COUNTS;
 /// Most recently recorded prefill chunk plan.
 static mut LAST_PLAN: ModelPlan = ModelPlan {
     chunks: 0,
@@ -1018,7 +982,7 @@ static mut LAST_ROUTE_IDS: [[u16; Q4_LAYERS * Q4_TOPK]; Q4_MAX_BATCH_ROWS] =
     [[0; Q4_LAYERS * Q4_TOPK]; Q4_MAX_BATCH_ROWS];
 /// Last recorded route source codes per decode batch row `[8][40 * 8]`.
 static mut LAST_ROUTE_SRCS: [[u8; Q4_LAYERS * Q4_TOPK]; Q4_MAX_BATCH_ROWS] =
-    [[ROUTE_SRC_MEMORY; Q4_LAYERS * Q4_TOPK]; Q4_MAX_BATCH_ROWS];
+    [[RouteSource::Memory as u8; Q4_LAYERS * Q4_TOPK]; Q4_MAX_BATCH_ROWS];
 /// Per-layer decode step numbers matching [`LAST_ROUTE_STEPS`] when that layer's route was recorded.
 static mut LAST_ROUTE_STEP: [[u64; Q4_LAYERS]; Q4_MAX_BATCH_ROWS] =
     [[0; Q4_LAYERS]; Q4_MAX_BATCH_ROWS];
@@ -1073,6 +1037,80 @@ const fn buf_addr(b: &Buf) -> u64 {
     b.address + (b.off as u64)
 }
 
+/// Collects already completed GPU work before taking a timing boundary.
+///
+/// # Safety
+/// The engine thread owns the active GPU and the completion queue.
+unsafe fn completed_gpu_seconds() -> f64 {
+    // SAFETY: Collecting finished commands never waits for an unfinished pass.
+    unsafe {
+        gpu_check_finished(GPU);
+        gpu_times(GPU).busy_seconds
+    }
+}
+
+/// Distinct experts for one layer, in router order, and a mask for near-miss credit.
+struct Selection {
+    /// Selected IDs up to the number of distinct experts.
+    ids: [c_int; Q4_EXPERTS],
+    /// Number of filled IDs.
+    len: usize,
+    /// One for each ID stored in the list.
+    used: [u8; Q4_EXPERTS],
+}
+
+impl Selection {
+    /// Gathers the IDs once even when several verification rows share an expert.
+    fn new(routes: &[u32]) -> Self {
+        let mut selection = Self {
+            ids: [0; Q4_EXPERTS],
+            len: 0,
+            used: [0; Q4_EXPERTS],
+        };
+        for &id in routes {
+            if selection.used[id as usize] == 0 {
+                selection.used[id as usize] = 1;
+                selection.ids[selection.len] = id as c_int;
+                selection.len += 1;
+            }
+        }
+        selection
+    }
+
+    /// Counts each row's choices and credits resident hits once per distinct expert.
+    ///
+    /// # Safety
+    /// The engine owns the completed rows for this layer and its live store.
+    unsafe fn record(&self, store: *mut ExpertStore, layer: usize, routes: &[u32], resident: bool) {
+        // SAFETY: The rows are complete. Streamed holds account for their own demand.
+        unsafe {
+            let stats = expert_store_active_counts(store);
+            (*stats).row_unique += self.len as u64;
+            for (r, row) in routes.as_chunks::<Q4_TOPK>().0.iter().enumerate() {
+                for (k, &id) in row.iter().enumerate() {
+                    let source = if resident {
+                        RouteSource::Memory
+                    } else {
+                        RouteSource::from(expert_store_locate(store, layer as c_int, id as c_int))
+                    };
+                    source.count(stats);
+                    if r < Q4_MAX_BATCH_ROWS {
+                        let slot = layer * Q4_TOPK + k;
+                        LAST_ROUTE_IDS[r][slot] = id as u16;
+                        LAST_ROUTE_SRCS[r][slot] = source as u8;
+                    }
+                }
+                if r < Q4_MAX_BATCH_ROWS {
+                    LAST_ROUTE_STEP[r][layer] = LAST_ROUTE_STEPS;
+                }
+            }
+            if resident {
+                expert_store_count_use(store, layer as c_int, self.ids.as_ptr(), self.len as c_int);
+            }
+        }
+    }
+}
+
 /// Waits for the current pass's last committed GPU command buffer and releases held experts.
 unsafe fn model_sync() {
     // SAFETY: Runs on the engine thread owning `WORK`, `LAST_COMMITTED`, and `HELD`.
@@ -1114,33 +1152,6 @@ unsafe fn commit_enc(enc: ConcurrentCommandEncoder<MetalConcurrentBackend>) -> u
         LAST_COMMITTED = seq;
         seq
     }
-}
-
-/// Accumulates deltas from `after - before` into `dst` store counter totals.
-fn add_store_delta(
-    dst: &mut ExpertStoreCounts,
-    before: ExpertStoreCounts,
-    after: ExpertStoreCounts,
-) {
-    dst.hits += after.hits.saturating_sub(before.hits);
-    dst.misses += after.misses.saturating_sub(before.misses);
-    dst.prefetch_hits += after.prefetch_hits.saturating_sub(before.prefetch_hits);
-    dst.prefetches += after.prefetches.saturating_sub(before.prefetches);
-    dst.bytes += after.bytes.saturating_sub(before.bytes);
-    dst.evictions += after.evictions.saturating_sub(before.evictions);
-    dst.late += after.late.saturating_sub(before.late);
-    dst.cancelled += after.cancelled.saturating_sub(before.cancelled);
-    dst.substituted += after.substituted.saturating_sub(before.substituted);
-    dst.remaps += after.remaps.saturating_sub(before.remaps);
-    dst.given_back += after.given_back.saturating_sub(before.given_back);
-    dst.decode_uses += after.decode_uses.saturating_sub(before.decode_uses);
-    dst.row_own += after.row_own.saturating_sub(before.row_own);
-    dst.row_ahead += after.row_ahead.saturating_sub(before.row_ahead);
-    dst.row_late += after.row_late.saturating_sub(before.row_late);
-    dst.row_sub += after.row_sub.saturating_sub(before.row_sub);
-    dst.row_ssd += after.row_ssd.saturating_sub(before.row_ssd);
-    dst.row_unique += after.row_unique.saturating_sub(before.row_unique);
-    dst.read_s += (after.read_s - before.read_s).max(0.0);
 }
 
 /// Fills precomputed partial RoPE inverse frequency table (`32` FP32 entries).
@@ -3285,11 +3296,16 @@ unsafe fn run_forward(
         // Restrict zero-sync single-command-buffer decode to decode/verify passes so prompt
         // passes always run `expert_store_resize_in_prompt` safely between committed layers.
         let fast_all_resident = is_decode_stat && can_run_all_resident() && m < MOE_MM_MIN_ROWS;
-        let before_counts = if !store.is_null() {
-            *expert_store_counts(store)
-        } else {
-            ExpertStoreCounts::default()
-        };
+        let _phase = (!store.is_null()).then(|| {
+            ExpertInterval::begin(
+                store,
+                if is_decode_stat {
+                    ExpertPhase::Decode
+                } else {
+                    ExpertPhase::Prefill
+                },
+            )
+        });
 
         let mut enc = Some(MetalConcurrentBackend::begin(GPU));
         {
@@ -3321,8 +3337,7 @@ unsafe fn run_forward(
 
         let mut ptr_scratch = [0u64; Q4_MAX_BATCH_ROWS];
         let mut ptr_scratch2 = [0u64; Q4_MAX_BATCH_ROWS];
-        let record_routes = is_decode_stat && is_batch && m <= Q4_MAX_BATCH_ROWS;
-        if record_routes {
+        if is_decode_stat {
             LAST_ROUTE_STEPS = LAST_ROUTE_STEPS.wrapping_add(1);
             if LAST_ROUTE_STEPS == 0 {
                 LAST_ROUTE_STEPS = 1;
@@ -4004,7 +4019,7 @@ unsafe fn run_forward(
             });
 
             let sw_count = (m * Q4_SHARED_INTER) as u32;
-            let route_ids_off = if fast_all_resident && record_routes {
+            let route_ids_off = if fast_all_resident {
                 l * m * Q4_TOPK * size_of::<u32>()
             } else {
                 0
@@ -4099,57 +4114,26 @@ unsafe fn run_forward(
                 let rwts =
                     core::slice::from_raw_parts(WORK.route_wts.ptr.cast::<f32>(), m * Q4_TOPK);
 
-                let mut seen = [false; Q4_EXPERTS];
-                let mut uniq = [0 as c_int; Q4_EXPERTS];
-                let mut nuniq = 0usize;
-                for &id in rids {
-                    let eu = id as usize;
-                    if !seen[eu] {
-                        seen[eu] = true;
-                        uniq[nuniq] = id as c_int;
-                        nuniq += 1;
-                    }
-                }
-
+                let selection = Selection::new(rids);
                 let resident_now = can_run_all_resident();
+                if is_decode_stat {
+                    selection.record(store, l, rids, resident_now);
+                }
                 let addr_buf: *const Buf = if resident_now {
-                    if record_routes {
-                        for r in 0..m {
-                            for k in 0..Q4_TOPK {
-                                let eid = rids[r * Q4_TOPK + k] as u16;
-                                LAST_ROUTE_IDS[r][l * Q4_TOPK + k] = eid;
-                                LAST_ROUTE_SRCS[r][l * Q4_TOPK + k] = ROUTE_SRC_MEMORY;
-                            }
-                            LAST_ROUTE_STEP[r][l] = LAST_ROUTE_STEPS;
-                        }
-                    }
                     &raw const LAYER_ADDR_BUFS[l]
                 } else {
-                    if record_routes {
-                        for r in 0..m {
-                            for k in 0..Q4_TOPK {
-                                let eid = rids[r * Q4_TOPK + k] as c_int;
-                                let place = expert_store_locate(store, l as c_int, eid);
-                                LAST_ROUTE_IDS[r][l * Q4_TOPK + k] = eid as u16;
-                                LAST_ROUTE_SRCS[r][l * Q4_TOPK + k] = match place {
-                                    ExpertPlace::InMemory => ROUTE_SRC_MEMORY,
-                                    ExpertPlace::ReadAhead => ROUTE_SRC_AHEAD,
-                                    ExpertPlace::BeingReadAhead => ROUTE_SRC_LATE,
-                                    ExpertPlace::OnSsd => ROUTE_SRC_SSD,
-                                };
-                            }
-                            LAST_ROUTE_STEP[r][l] = LAST_ROUTE_STEPS;
-                        }
-                    }
-
+                    let uniq = &selection.ids[..selection.len];
+                    let nuniq = uniq.len();
                     expert_store_cancel_read_aheads(
                         store,
                         l as c_int,
                         uniq.as_ptr(),
                         nuniq as c_int,
                     );
+                    // Holding starts and counts each distinct request. Protect the selected
+                    // slots before prefetch or a cooperative wait can change the cache.
                     let pending =
-                        expert_store_start_reads(store, l as c_int, uniq.as_ptr(), nuniq as c_int);
+                        expert_store_hold(store, l as c_int, uniq.as_ptr(), nuniq as c_int);
                     // Opportunistically read ahead the next layer's same expert subset while waiting.
                     if l + 1 < Q4_LAYERS && pending > 0 {
                         let inflight = if is_decode_stat {
@@ -4174,31 +4158,19 @@ unsafe fn run_forward(
                         );
                     }
                     expert_store_unprotect_read_aheads(store, l as c_int);
-                    expert_store_hold(store, l as c_int, uniq.as_ptr(), nuniq as c_int);
                     HELD.layer = l as c_int;
                     HELD.n = nuniq as c_int;
-                    HELD.experts[..nuniq].copy_from_slice(&uniq[..nuniq]);
+                    HELD.experts[..nuniq].copy_from_slice(uniq);
 
-                    expert_store_count_use(store, l as c_int, uniq.as_ptr(), nuniq as c_int);
                     if is_decode_stat && m == 1 {
                         let rlog = core::slice::from_raw_parts(
                             WORK.route_logits.ptr.cast::<f32>(),
                             Q4_EXPERTS,
                         );
                         let mut near = [0 as c_int; NEAR_MISS_TOP];
-                        let mut n_near = 0usize;
-                        let mut cands: [(f32, usize); Q4_EXPERTS] =
-                            core::array::from_fn(|i| (rlog[i], i));
-                        cands.sort_by(|a, b| b.0.total_cmp(&a.0));
-                        for &(_, idx) in &cands {
-                            if !seen[idx] {
-                                near[n_near] = idx as c_int;
-                                n_near += 1;
-                                if n_near == NEAR_MISS_TOP {
-                                    break;
-                                }
-                            }
-                        }
+                        let n_near = top_unselected(rlog, &selection.used, &mut near, |a, b| {
+                            a.total_cmp(&b).is_gt()
+                        });
                         if n_near > 0 {
                             expert_store_credit_near_misses(
                                 store,
@@ -4214,7 +4186,7 @@ unsafe fn run_forward(
                         Q4_EXPERTS,
                     );
                     let mut any_fresh = false;
-                    for &eid in &uniq[..nuniq] {
+                    for &eid in uniq {
                         let mut at = [0u32; Q4_EXPERT_MATRICES];
                         let mut fresh = 0 as c_int;
                         let bp = expert_store_get_buffer(
@@ -4438,21 +4410,15 @@ unsafe fn run_forward(
         }
         gpu_wait_until_finished(GPU, end_seq);
         LAST_COMMITTED = 0;
-        if fast_all_resident && record_routes {
+        if fast_all_resident {
             let all_rids = core::slice::from_raw_parts(
                 WORK.route_ids.ptr.cast::<u32>(),
                 Q4_LAYERS * m * Q4_TOPK,
             );
             for l in 0..Q4_LAYERS {
-                let layer_base = l * m * Q4_TOPK;
-                for r in 0..m {
-                    for k in 0..Q4_TOPK {
-                        LAST_ROUTE_IDS[r][l * Q4_TOPK + k] =
-                            all_rids[layer_base + r * Q4_TOPK + k] as u16;
-                        LAST_ROUTE_SRCS[r][l * Q4_TOPK + k] = ROUTE_SRC_MEMORY;
-                    }
-                    LAST_ROUTE_STEP[r][l] = LAST_ROUTE_STEPS;
-                }
+                let base = l * m * Q4_TOPK;
+                let layer = &all_rids[base..base + m * Q4_TOPK];
+                Selection::new(layer).record(store, l, layer, true);
             }
         }
         if let Some(ref mut sv) = staged_vis {
@@ -4483,18 +4449,9 @@ unsafe fn run_forward(
             }
         }
 
-        if !store.is_null() {
-            if !is_decode_stat {
-                expert_store_set_prompt_layer(store, -1);
-                PREFILL_LAYER_NOW = 0;
-            }
-            let after_counts = *expert_store_counts(store);
-            let dst_counts = if is_decode_stat {
-                &raw mut DECODE_STORE_COUNTS
-            } else {
-                &raw mut PREFILL_STORE_COUNTS
-            };
-            add_store_delta(&mut *dst_counts, before_counts, after_counts);
+        if !store.is_null() && !is_decode_stat {
+            expert_store_set_prompt_layer(store, -1);
+            PREFILL_LAYER_NOW = 0;
         }
         true
     }
@@ -4558,24 +4515,12 @@ unsafe extern "C" fn q4_read_counters(out: *mut ModelCounters) {
                 weight_group_resident_bytes(TEXT_WEIGHTS_RAW)
             },
             required_bytes: REQUIRED_BYTES,
-            decode: DECODE_STORE_COUNTS,
-            prefill: PREFILL_STORE_COUNTS,
             experts: TOTAL_BACKBONE_EXPERTS as c_int,
             ..ModelCounters::default()
         };
         c.set_routed_geometry(Q4_ROUTED_GEOMETRY);
         if !EXPERT_STORE_RAW.is_null() {
-            c.cache = *expert_store_counts(EXPERT_STORE_RAW);
-            c.cache_bytes = expert_store_bytes(EXPERT_STORE_RAW);
-            c.slot_bytes = expert_store_slot_bytes(EXPERT_STORE_RAW);
-            c.cache_slots = expert_store_slot_count(EXPERT_STORE_RAW);
-            c.mapped = expert_store_mapped_count(EXPERT_STORE_RAW);
-            c.cap = expert_store_slot_limit(EXPERT_STORE_RAW);
-            c.max_slots = expert_store_slot_maximum(EXPERT_STORE_RAW);
-            let mut uncached_count = 0 as c_int;
-            c.uncached_bytes =
-                expert_store_bytes_without_slot(EXPERT_STORE_RAW, &raw mut uncached_count);
-            c.uncached = uncached_count;
+            c.read_expert_store(EXPERT_STORE_RAW);
         }
         *out = c;
     }
@@ -5128,7 +5073,7 @@ pub(super) unsafe extern "C" fn q4_decode_rows(
         }
 
         let t0 = monotonic_seconds();
-        let g0 = gpu_times(GPU).busy_seconds;
+        let g0 = completed_gpu_seconds();
         let ok = run_forward(
             &states[..m_u],
             tokens,
@@ -5143,7 +5088,7 @@ pub(super) unsafe extern "C" fn q4_decode_rows(
             &[],
         );
         let dt = (monotonic_seconds() - t0).max(0.0);
-        let dg = (gpu_times(GPU).busy_seconds - g0).max(0.0);
+        let dg = (completed_gpu_seconds() - g0).max(0.0);
         if !ok {
             return ptr::null();
         }
@@ -5203,7 +5148,7 @@ pub(super) unsafe extern "C" fn q4_verify(
         }
 
         let t0 = monotonic_seconds();
-        let g0 = gpu_times(GPU).busy_seconds;
+        let g0 = completed_gpu_seconds();
         let ok = run_forward(
             &[s],
             tokens,
@@ -5218,13 +5163,14 @@ pub(super) unsafe extern "C" fn q4_verify(
             &[],
         );
         let dt = (monotonic_seconds() - t0).max(0.0);
-        let dg = (gpu_times(GPU).busy_seconds - g0).max(0.0);
+        let dg = (completed_gpu_seconds() - g0).max(0.0);
         if !ok {
             return ptr::null();
         }
         WORK.verify_state = s;
         WORK.verify_pos = pos;
         WORK.verify_count = m_u;
+        DECODE_ROWS += m_u as u64;
         DECODE_SECONDS += dt;
         DECODE_GPU_SECONDS += dg;
         WORK.logits.ptr.cast::<c_float>().cast_const()
@@ -5290,7 +5236,7 @@ pub(super) unsafe extern "C" fn q4_accept(
         }
 
         let t0 = monotonic_seconds();
-        let g0 = gpu_times(GPU).busy_seconds;
+        let g0 = completed_gpu_seconds();
         let mut enc = MetalConcurrentBackend::begin(GPU);
 
         // Step 1: update layer-1 PLE conv, all 30 GDN convs (in-place into verify_gdn_qkv), and all 10 QSA tails in parallel.
@@ -5330,12 +5276,12 @@ pub(super) unsafe extern "C" fn q4_accept(
                 is_batch: 0,
                 write_state: 1,
             };
-            for gi in 0..Q4_GDN_LAYERS {
+            for (gi, weights) in wb.gdn.iter().enumerate() {
                 let qoff = gi * Q4_MAX_VERIFY * Q4_GDN_CONV_DIM * size_of::<f32>();
                 gpu_select_kernel(c, KERNELS.gdn_conv_silu);
                 gpu_bind_buffer(c, 0, &raw const WORK.verify_gdn_qkv, qoff);
                 gpu_bind_buffer(c, 1, &raw const WORK.verify_gdn_qkv, qoff);
-                gpu_bind_buffer(c, 2, &raw const wb.gdn[gi].conv1d, 0);
+                gpu_bind_buffer(c, 2, &raw const weights.conv1d, 0);
                 gpu_bind_buffer(
                     c,
                     3,
@@ -5399,15 +5345,15 @@ pub(super) unsafe extern "C" fn q4_accept(
                 rows: n_u as u32,
                 write_state: 1,
             };
-            for gi in 0..Q4_GDN_LAYERS {
+            for (gi, weights) in wb.gdn.iter().enumerate() {
                 let qoff = gi * Q4_MAX_VERIFY * Q4_GDN_CONV_DIM * size_of::<f32>();
                 let aboff = gi * Q4_MAX_VERIFY * Q4_GDN_VH * size_of::<f32>();
                 gpu_select_kernel(c, KERNELS.gdn_recurrent_seq);
                 gpu_bind_buffer(c, 0, &raw const WORK.verify_gdn_qkv, qoff);
                 gpu_bind_buffer(c, 1, &raw const WORK.verify_gdn_a, aboff);
                 gpu_bind_buffer(c, 2, &raw const WORK.verify_gdn_b, aboff);
-                gpu_bind_buffer(c, 3, &raw const wb.gdn[gi].a_log, 0);
-                gpu_bind_buffer(c, 4, &raw const wb.gdn[gi].dt_bias, 0);
+                gpu_bind_buffer(c, 3, &raw const weights.a_log, 0);
+                gpu_bind_buffer(c, 4, &raw const weights.dt_bias, 0);
                 gpu_bind_buffer(c, 5, &raw const (*s).gdn_ssm, gi * GDN_SSM_LAYER_BYTES);
                 gpu_bind_buffer(c, 6, &raw const WORK.gdn_out, 0);
                 bind_val(c, 7, &vp);
@@ -5443,9 +5389,8 @@ pub(super) unsafe extern "C" fn q4_accept(
         WORK.verify_pos = -1;
         WORK.verify_count = 0;
 
-        DECODE_ROWS += n_u as u64;
         DECODE_SECONDS += (monotonic_seconds() - t0).max(0.0);
-        DECODE_GPU_SECONDS += (gpu_times(GPU).busy_seconds - g0).max(0.0);
+        DECODE_GPU_SECONDS += (completed_gpu_seconds() - g0).max(0.0);
     }
 }
 
@@ -6422,7 +6367,7 @@ mod tests {
             for l in 0..Q4_LAYERS {
                 for k in 0..Q4_TOPK {
                     LAST_ROUTE_IDS[0][l * Q4_TOPK + k] = (l * Q4_TOPK + k) as u16;
-                    LAST_ROUTE_SRCS[0][l * Q4_TOPK + k] = ROUTE_SRC_MEMORY;
+                    LAST_ROUTE_SRCS[0][l * Q4_TOPK + k] = RouteSource::Memory as u8;
                 }
                 LAST_ROUTE_STEP[0][l] = 42;
             }
@@ -6437,7 +6382,7 @@ mod tests {
             assert!(read_routes(0, row));
             assert_eq!(ids[0], 0);
             assert_eq!(ids[slots - 1], (slots - 1) as u16);
-            assert!(sources.iter().all(|&s| s == ROUTE_SRC_MEMORY));
+            assert!(sources.iter().all(|&s| s == RouteSource::Memory as u8));
 
             // Out-of-range row must return false.
             let row = RouteRowMut::new(Q4_ROUTED_GEOMETRY, &mut ids, &mut sources).expect("exact");

@@ -5,7 +5,6 @@
 //! NVFP4/MXFP8 routed experts, optional FP8 E4M3 KV cache, MTP draft head,
 //! and vision encoder.
 
-use core::cmp::Ordering;
 use core::ffi::{CStr, c_char, c_double, c_float, c_int, c_void};
 use core::mem::{MaybeUninit, size_of};
 use core::ptr;
@@ -19,17 +18,16 @@ use serde_json::Value;
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds};
 use crate::bytes::PassRows;
 use crate::engine::expert_store::{
-    EXPERT_STORE_PARTS, EXPERT_STORE_PASS_VARIABLES, ExpertLayout, ExpertPlace, ExpertStore,
-    ExpertStoreCounts, FileSpan, PassVariable as EsPassVariable, expert_store_bytes,
-    expert_store_bytes_without_slot, expert_store_cancel_read_aheads, expert_store_count_use,
-    expert_store_counts, expert_store_credit_near_misses, expert_store_get_buffer,
+    EXPERT_STORE_PARTS, EXPERT_STORE_PASS_VARIABLES, ExpertInterval, ExpertLayout, ExpertPhase,
+    ExpertPlace, ExpertStore, ExpertStoreCounts, FileSpan, PassVariable as EsPassVariable,
+    RouteSource, expert_store_active_counts, expert_store_bytes, expert_store_cancel_read_aheads,
+    expert_store_count_use, expert_store_credit_near_misses, expert_store_get_buffer,
     expert_store_hold, expert_store_hold_layer, expert_store_layer_is_reachable,
-    expert_store_locate, expert_store_mapped_count, expert_store_new, expert_store_read_ahead,
-    expert_store_release, expert_store_release_layer, expert_store_resize_in_prompt,
-    expert_store_set_backbone, expert_store_set_other_passes, expert_store_set_prompt_layer,
-    expert_store_set_request_running, expert_store_slot_bytes, expert_store_slot_count,
-    expert_store_slot_limit, expert_store_slot_maximum, expert_store_unprotect_read_aheads,
-    expert_store_wait_for_reads, expert_store_write_pass_variables,
+    expert_store_locate, expert_store_new, expert_store_read_ahead, expert_store_release,
+    expert_store_release_layer, expert_store_resize_in_prompt, expert_store_set_backbone,
+    expert_store_set_other_passes, expert_store_set_prompt_layer, expert_store_set_request_running,
+    expert_store_unprotect_read_aheads, expert_store_wait_for_reads,
+    expert_store_write_pass_variables, near_miss_ids, sigmoid_score,
 };
 use crate::engine::kv_pages::{
     KvPageLayout, KvPageTable, kv_page_backend_gpu, kv_page_layout_init, kv_page_table_bytes,
@@ -367,14 +365,6 @@ const NEAR_MISSES: usize = INK2_TOPK as usize;
 const PREFILL_BULK_ROWS: c_int = 64;
 /// Maximum decode/verify rows retained in the latest route inspection table.
 const ROUTE_DECODE_CAP: usize = INK2_MAX_VERIFY as usize;
-/// Route source code for an expert already resident from demand.
-const ROUTE_SOURCE_MEMORY: u8 = 0;
-/// Route source code for an expert served from a completed read-ahead.
-const ROUTE_SOURCE_AHEAD: u8 = 1;
-/// Route source code for an expert whose read-ahead finished while waiting.
-const ROUTE_SOURCE_LATE: u8 = 2;
-/// Route source code for an expert loaded on demand from SSD.
-const ROUTE_SOURCE_SSD: u8 = 4;
 
 /// Byte length of one KV short-convolution ring (`19 * 1024 * 4`).
 const CONV_KV_RING_BYTES: usize =
@@ -541,31 +531,6 @@ const fn empty_memory_slot() -> MemorySlot {
         can_evict: None,
         evict: None,
         context: ptr::null_mut(),
-    }
-}
-
-/// Returns a zeroed [`ExpertStoreCounts`] record for static initialization.
-const fn empty_counts() -> ExpertStoreCounts {
-    ExpertStoreCounts {
-        hits: 0,
-        misses: 0,
-        prefetch_hits: 0,
-        prefetches: 0,
-        bytes: 0,
-        evictions: 0,
-        late: 0,
-        cancelled: 0,
-        substituted: 0,
-        remaps: 0,
-        given_back: 0,
-        decode_uses: 0,
-        row_own: 0,
-        row_ahead: 0,
-        row_late: 0,
-        row_sub: 0,
-        row_ssd: 0,
-        row_unique: 0,
-        read_s: 0.0,
     }
 }
 
@@ -1153,10 +1118,6 @@ pub(super) struct GlobalState {
     pub prefill_layer_now: c_int,
     /// Active prompt token count including replay estimate (`0` when idle).
     pub prefill_rows_now: c_int,
-    /// Expert-store deltas accumulated across decode/verify passes.
-    pub decode_stats: ExpertStoreCounts,
-    /// Expert-store deltas accumulated across prefill passes.
-    pub prefill_stats: ExpertStoreCounts,
     /// Routed expert IDs from the latest decode/verify step.
     pub route_id: [[[u16; INK2_TOPK as usize]; INK2_TOTAL_LAYERS as usize]; ROUTE_DECODE_CAP],
     /// Route source codes from the latest decode/verify step.
@@ -1223,8 +1184,6 @@ impl GlobalState {
             decode_gpu_seconds_total: 0.0,
             prefill_layer_now: 0,
             prefill_rows_now: 0,
-            decode_stats: empty_counts(),
-            prefill_stats: empty_counts(),
             route_id: [[[0; INK2_TOPK as usize]; INK2_TOTAL_LAYERS as usize]; ROUTE_DECODE_CAP],
             route_from: [[[0; INK2_TOPK as usize]; INK2_TOTAL_LAYERS as usize]; ROUTE_DECODE_CAP],
             route_step: [[0; INK2_TOTAL_LAYERS as usize]; ROUTE_DECODE_CAP],
@@ -2759,34 +2718,7 @@ pub(super) unsafe fn ensure_work(rows: c_int, logits_rows: c_int) {
 #[inline]
 unsafe fn expert_stats() -> *mut ExpertStoreCounts {
     // SAFETY: Caller invokes only once `experts_store` has been created.
-    unsafe { expert_store_counts((*global()).experts_store) }
-}
-
-/// Adds the expert store counter deltas accumulated since `before` into `sum`.
-unsafe fn stats_add(sum: *mut ExpertStoreCounts, before: &ExpertStoreCounts) {
-    // SAFETY: `sum` and `expert_stats()` are distinct valid counter records.
-    unsafe {
-        let c = expert_stats();
-        (*sum).hits += (*c).hits - before.hits;
-        (*sum).misses += (*c).misses - before.misses;
-        (*sum).prefetch_hits += (*c).prefetch_hits - before.prefetch_hits;
-        (*sum).prefetches += (*c).prefetches - before.prefetches;
-        (*sum).bytes += (*c).bytes - before.bytes;
-        (*sum).evictions += (*c).evictions - before.evictions;
-        (*sum).late += (*c).late - before.late;
-        (*sum).cancelled += (*c).cancelled - before.cancelled;
-        (*sum).substituted += (*c).substituted - before.substituted;
-        (*sum).remaps += (*c).remaps - before.remaps;
-        (*sum).given_back += (*c).given_back - before.given_back;
-        (*sum).decode_uses += (*c).decode_uses - before.decode_uses;
-        (*sum).row_own += (*c).row_own - before.row_own;
-        (*sum).row_ahead += (*c).row_ahead - before.row_ahead;
-        (*sum).row_late += (*c).row_late - before.row_late;
-        (*sum).row_sub += (*c).row_sub - before.row_sub;
-        (*sum).row_ssd += (*c).row_ssd - before.row_ssd;
-        (*sum).row_unique += (*c).row_unique - before.row_unique;
-        (*sum).read_s += (*c).read_s - before.read_s;
-    }
+    unsafe { expert_store_active_counts((*global()).experts_store) }
 }
 
 /// Live [`EngineModel`] singleton executing `load_moe`, `prepare_moe_pass`, and `run_idle_work`.
@@ -2928,58 +2860,28 @@ unsafe fn credit_near_misses(l: c_int, rows: c_int, used: &[u8; INK2_EXPERTS as 
     // SAFETY: Router logits and biases are resident after GPU sync.
     unsafe {
         let g = global();
-        let bias = (*g).layers[l as usize].router_bias.ptr.cast::<f32>();
-        let logits_base = (*pass_local()).work.route_logits.ptr.cast::<f32>();
-        let mut list = [0 as c_int; INK2_EXPERTS as usize];
-        let mut n = 0usize;
-        let mut listed = [0u8; INK2_EXPERTS as usize];
-        for r in 0..rows as usize {
-            let lg = logits_base.add(r * (INK2_EXPERTS as usize));
-            let mut key = [0.0f32; INK2_EXPERTS as usize];
-            for (e, slot) in key.iter_mut().enumerate() {
-                *slot = 1.0 / (1.0 + (-*lg.add(e)).exp()) + *bias.add(e);
-            }
-            let mut top = [0usize; NEAR_MISSES];
-            let mut nt = 0usize;
-            for (e, &score) in key.iter().enumerate() {
-                if used[e] != 0
-                    || (nt == NEAR_MISSES
-                        && score.partial_cmp(&key[top[nt - 1]]) != Some(Ordering::Greater))
-                {
-                    continue;
-                }
-                let mut k = if nt < NEAR_MISSES {
-                    let pos = nt;
-                    nt += 1;
-                    pos
-                } else {
-                    nt - 1
-                };
-                while k > 0 && score > key[top[k - 1]] {
-                    top[k] = top[k - 1];
-                    k -= 1;
-                }
-                top[k] = e;
-            }
-            for &e in top.iter().take(nt) {
-                if listed[e] == 0 {
-                    listed[e] = 1;
-                    list[n] = e as c_int;
-                    n += 1;
-                }
-            }
-        }
+        let bias = &*(*g).layers[l as usize]
+            .router_bias
+            .ptr
+            .cast::<[f32; INK2_EXPERTS as usize]>();
+        let logits = core::slice::from_raw_parts(
+            (*pass_local())
+                .work
+                .route_logits
+                .ptr
+                .cast::<[f32; INK2_EXPERTS as usize]>(),
+            rows as usize,
+        );
+        let mut list = [0; INK2_EXPERTS as usize];
+        let n = near_miss_ids::<{ INK2_EXPERTS as usize }, NEAR_MISSES>(
+            logits,
+            bias,
+            used,
+            &mut list,
+            sigmoid_score,
+            |_| {},
+        );
         expert_store_credit_near_misses((*g).experts_store, l, list.as_ptr(), n as c_int);
-    }
-}
-
-/// Converts an [`ExpertPlace`] location into the route inspection source code.
-const fn expert_place_to_route_source(place: ExpertPlace) -> u8 {
-    match place {
-        ExpertPlace::InMemory => ROUTE_SOURCE_MEMORY,
-        ExpertPlace::ReadAhead => ROUTE_SOURCE_AHEAD,
-        ExpertPlace::BeingReadAhead => ROUTE_SOURCE_LATE,
-        ExpertPlace::OnSsd => ROUTE_SOURCE_SSD,
     }
 }
 
@@ -3012,18 +2914,15 @@ unsafe fn flush_fast_visits(fast_visits: &mut [u8; INK2_TOTAL_LAYERS as usize], 
                     }
                     used[e as usize] = 1;
                     let place = expert_store_locate(store, l, e as c_int);
-                    if place == ExpertPlace::ReadAhead {
-                        (*st).row_ahead += 1;
+                    let source = if place == ExpertPlace::ReadAhead {
+                        RouteSource::Ahead
                     } else {
-                        (*st).row_own += 1;
-                    }
+                        RouteSource::Memory
+                    };
+                    source.count(st);
                     if r < ROUTE_DECODE_CAP {
                         (*g).route_id[r][v][k] = e as u16;
-                        (*g).route_from[r][v][k] = if place == ExpertPlace::ReadAhead {
-                            ROUTE_SOURCE_AHEAD
-                        } else {
-                            ROUTE_SOURCE_MEMORY
-                        };
+                        (*g).route_from[r][v][k] = source as u8;
                         (*g).route_step[r][v] = (*g).route_steps;
                     }
                 }
@@ -4373,15 +4272,11 @@ unsafe fn run_visit_moe_streaming_decode(
                 }
                 used[e as usize] = 1;
                 let place = expert_store_locate(store, l, e as c_int);
-                match place {
-                    ExpertPlace::InMemory => (*st).row_own += 1,
-                    ExpertPlace::ReadAhead => (*st).row_ahead += 1,
-                    ExpertPlace::BeingReadAhead => (*st).row_late += 1,
-                    ExpertPlace::OnSsd => (*st).row_ssd += 1,
-                }
+                let source = RouteSource::from(place);
+                source.count(st);
                 if r < ROUTE_DECODE_CAP {
                     (*g).route_id[r][v][k] = e as u16;
-                    (*g).route_from[r][v][k] = expert_place_to_route_source(place);
+                    (*g).route_from[r][v][k] = source as u8;
                     (*g).route_step[r][v] = (*g).route_steps;
                 }
             }
@@ -5588,8 +5483,6 @@ unsafe extern "C" fn ink2_read_counters(c: *mut ModelCounters) {
             layers: INK2_TOTAL_LAYERS,
             dense_bytes,
             required_bytes: (*g).required_bytes,
-            decode: (*g).decode_stats,
-            prefill: (*g).prefill_stats,
             experts: INK2_PHYS_LAYERS * INK2_EXPERTS,
             ..ModelCounters::default()
         };
@@ -5598,14 +5491,7 @@ unsafe extern "C" fn ink2_read_counters(c: *mut ModelCounters) {
         if store.is_null() {
             return;
         }
-        (*c).cache = *expert_stats();
-        (*c).cache_bytes = expert_store_bytes(store);
-        (*c).slot_bytes = expert_store_slot_bytes(store);
-        (*c).cache_slots = expert_store_slot_count(store);
-        (*c).mapped = expert_store_mapped_count(store);
-        (*c).cap = expert_store_slot_limit(store);
-        (*c).max_slots = expert_store_slot_maximum(store);
-        (*c).uncached_bytes = expert_store_bytes_without_slot(store, &raw mut (*c).uncached);
+        (*c).read_expert_store(store);
     }
 }
 
@@ -5741,7 +5627,7 @@ pub(super) unsafe extern "C" fn ink2_prefill(
                 ptr::write_bytes((*s).mtp.frnn.ptr, 0, INK2_MTP_FRNN_BYTES);
             }
         }
-        let c0 = *expert_stats();
+        let _phase = ExpertInterval::begin((*g).experts_store, ExpertPhase::Prefill);
         let mut stopped = false;
         let mut pos = start;
         while pos < n {
@@ -5831,7 +5717,6 @@ pub(super) unsafe extern "C" fn ink2_prefill(
                 stream_prefill_chunk_done(wait, pos);
             }
         }
-        stats_add(&raw mut (*g).prefill_stats, &c0);
         (*g).prefill_layer_now = 0;
         (*g).prefill_rows_now = 0;
         if stopped {
@@ -5872,7 +5757,7 @@ pub(super) unsafe extern "C" fn ink2_decode_rows(
         let Ok(pass_guard) = em.prepare_moe_pass(&mut admission, req_rows, false) else {
             return ptr::null();
         };
-        let c0 = *expert_stats();
+        let _phase = ExpertInterval::begin((*g).experts_store, ExpertPhase::Decode);
         let t0 = monotonic_seconds();
         let g0 = gpu_times((*g).gpu);
         (*g).route_steps += 1;
@@ -5895,7 +5780,6 @@ pub(super) unsafe extern "C" fn ink2_decode_rows(
             wait: ptr::null(),
         });
         drop(pass_guard);
-        stats_add(&raw mut (*g).decode_stats, &c0);
         let g1 = gpu_times((*g).gpu);
         (*g).decode_rows_count += m as u64;
         (*g).decode_seconds_total += monotonic_seconds() - t0;
@@ -5960,7 +5844,7 @@ pub(super) unsafe extern "C" fn ink2_verify(
         let Ok(pass_guard) = em.prepare_moe_pass(&mut admission, req_rows, false) else {
             return ptr::null();
         };
-        let c0 = *expert_stats();
+        let _phase = ExpertInterval::begin((*g).experts_store, ExpertPhase::Decode);
         let t0 = monotonic_seconds();
         let g0 = gpu_times((*g).gpu);
         (*g).route_steps += 1;
@@ -5979,7 +5863,6 @@ pub(super) unsafe extern "C" fn ink2_verify(
             wait: ptr::null(),
         });
         drop(pass_guard);
-        stats_add(&raw mut (*g).decode_stats, &c0);
         let g1 = gpu_times((*g).gpu);
         (*g).decode_rows_count += m as u64;
         (*g).decode_seconds_total += monotonic_seconds() - t0;

@@ -56,7 +56,7 @@ pub const EXPERT_STORE_RESERVE_GIB_MIN: c_int = 2;
 /// Maximum configurable GiB kept available to other programs.
 pub const EXPERT_STORE_RESERVE_GIB_MAX: c_int = 1024;
 /// Number of per-pass variables exported for cooperative pass switching.
-pub const EXPERT_STORE_PASS_VARIABLES: usize = 2;
+pub const EXPERT_STORE_PASS_VARIABLES: usize = 3;
 
 /// Default seconds after swap-out during which an expert cache grows only into free pages.
 const DEFAULT_FREE_PAGES_ONLY_AFTER_SWAPOUT: c_double = 300.0;
@@ -238,6 +238,122 @@ pub struct ExpertStoreCounts {
     pub read_s: c_double,
 }
 
+impl ExpertStoreCounts {
+    /// Empty counters for a model before its first pass.
+    pub(crate) const ZERO: Self = Self {
+        hits: 0,
+        misses: 0,
+        prefetch_hits: 0,
+        prefetches: 0,
+        bytes: 0,
+        evictions: 0,
+        late: 0,
+        cancelled: 0,
+        substituted: 0,
+        remaps: 0,
+        given_back: 0,
+        decode_uses: 0,
+        row_own: 0,
+        row_ahead: 0,
+        row_late: 0,
+        row_sub: 0,
+        row_ssd: 0,
+        row_unique: 0,
+        read_s: 0.0,
+    };
+
+    /// Combines disjoint work into one total for the whole cache.
+    fn add(&mut self, part: &Self) {
+        self.hits += part.hits;
+        self.misses += part.misses;
+        self.prefetch_hits += part.prefetch_hits;
+        self.prefetches += part.prefetches;
+        self.bytes += part.bytes;
+        self.evictions += part.evictions;
+        self.late += part.late;
+        self.cancelled += part.cancelled;
+        self.substituted += part.substituted;
+        self.remaps += part.remaps;
+        self.given_back += part.given_back;
+        self.decode_uses += part.decode_uses;
+        self.row_own += part.row_own;
+        self.row_ahead += part.row_ahead;
+        self.row_late += part.row_late;
+        self.row_sub += part.row_sub;
+        self.row_ssd += part.row_ssd;
+        self.row_unique += part.row_unique;
+        self.read_s += part.read_s;
+    }
+}
+
+/// The phase that requested a selection or started a transfer.
+/// Zero-initialized stores and slots start outside an inference pass.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpertPhase {
+    /// Weight loading, draft preparation and idle work.
+    Other = 0,
+    /// Processing the prompt.
+    Prefill,
+    /// Target decoding and verification, including rejected rows.
+    Decode,
+}
+
+/// One counter block for each possible owner of an expert operation.
+const PHASE_COUNT: usize = ExpertPhase::Decode as usize + 1;
+
+/// Only completed bytes are updated by background reader threads.
+#[repr(C)]
+struct PhaseCounts {
+    /// Counters owned by the engine thread.
+    engine: ExpertStoreCounts,
+    /// Bytes that finished for reads started in this phase.
+    completed: AtomicU64,
+}
+
+impl PhaseCounts {
+    /// Takes a consistent copy of the engine counters with the latest completed byte count.
+    fn snapshot(&self) -> ExpertStoreCounts {
+        ExpertStoreCounts {
+            bytes: self.completed.load(Ordering::Relaxed),
+            ..self.engine
+        }
+    }
+}
+
+/// Restores the previous accounting phase when the active pass returns.
+#[must_use]
+pub(crate) struct ExpertInterval {
+    /// Stable phase slot swapped with the cooperative pass.
+    owner: *mut ExpertPhase,
+    /// Phase to restore on exit.
+    previous: ExpertPhase,
+}
+
+impl ExpertInterval {
+    /// Directs subsequent store events to one phase, including across cooperative waits.
+    ///
+    /// # Safety
+    /// The engine owns this store until the guard drops on the same pass.
+    pub(crate) unsafe fn begin(store: *mut ExpertStore, phase: ExpertPhase) -> Self {
+        // SAFETY: The engine changes the phase only while running its owning pass.
+        unsafe {
+            let owner = &raw mut (*store).phase;
+            Self {
+                owner,
+                previous: owner.replace(phase),
+            }
+        }
+    }
+}
+
+impl Drop for ExpertInterval {
+    fn drop(&mut self) {
+        // SAFETY: The owning pass has resumed with its phase slot restored.
+        unsafe { *self.owner = self.previous };
+    }
+}
+
 /// Process-wide memory limits, reserve, timing intervals, and growth margins.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -268,6 +384,119 @@ pub enum ExpertPlace {
     ReadAhead = 2,
     /// Assigned a read-ahead slot whose read is still in flight.
     BeingReadAhead = 3,
+}
+
+/// The source code for one selection in the route display and row counters.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouteSource {
+    /// Resident from prior demand.
+    Memory = 0,
+    /// Read ahead in time.
+    Ahead = 1,
+    /// Still being read when needed.
+    Late = 2,
+    /// Replaced by a resident expert.
+    Substitute = 3,
+    /// Requested from the SSD on demand.
+    Ssd = 4,
+}
+
+impl From<ExpertPlace> for RouteSource {
+    fn from(place: ExpertPlace) -> Self {
+        match place {
+            ExpertPlace::InMemory => Self::Memory,
+            ExpertPlace::ReadAhead => Self::Ahead,
+            ExpertPlace::BeingReadAhead => Self::Late,
+            ExpertPlace::OnSsd => Self::Ssd,
+        }
+    }
+}
+
+impl RouteSource {
+    /// Whether the row used a transfer, including a completed prefetch.
+    pub(crate) const fn transferred(self) -> bool {
+        matches!(self, Self::Ahead | Self::Late | Self::Ssd)
+    }
+
+    /// Counts one selection without borrowing the concurrently updated byte count.
+    ///
+    /// # Safety
+    /// The engine thread owns the row counters of the live store.
+    #[inline]
+    pub(crate) unsafe fn count(self, stats: *mut ExpertStoreCounts) {
+        // SAFETY: Only the engine updates these five fields.
+        unsafe {
+            match self {
+                Self::Memory => (*stats).row_own += 1,
+                Self::Ahead => (*stats).row_ahead += 1,
+                Self::Late => (*stats).row_late += 1,
+                Self::Substitute => (*stats).row_sub += 1,
+                Self::Ssd => (*stats).row_ssd += 1,
+            }
+        }
+    }
+}
+
+/// Ranks at most K unused experts. Equal scores keep the lower expert ID first.
+#[inline]
+pub(crate) fn top_unselected<const K: usize>(
+    scores: &[f32],
+    used: &[u8],
+    out: &mut [i32; K],
+    higher: impl Fn(f32, f32) -> bool,
+) -> usize {
+    const { assert!(K > 0) };
+    debug_assert_eq!(scores.len(), used.len());
+    let mut best = [0.0; K];
+    let mut count = 0;
+    for (e, (&score, &busy)) in scores.iter().zip(used).enumerate() {
+        if busy != 0 || (count == K && !higher(score, best[K - 1])) {
+            continue;
+        }
+        let mut rank = count.min(K - 1);
+        while rank > 0 && higher(score, best[rank - 1]) {
+            out[rank] = out[rank - 1];
+            best[rank] = best[rank - 1];
+            rank -= 1;
+        }
+        out[rank] = e as i32;
+        best[rank] = score;
+        count = (count + 1).min(K);
+    }
+    count
+}
+
+/// Collects each row's closest unselected experts once, in row and rank order.
+pub(crate) fn near_miss_ids<const N: usize, const K: usize>(
+    logits: &[[f32; N]],
+    bias: &[f32; N],
+    used: &[u8; N],
+    out: &mut [i32; N],
+    score: impl Fn(f32) -> f32,
+    mut observe: impl FnMut(&[f32; N]),
+) -> usize {
+    let mut listed = [false; N];
+    let mut n = 0;
+    for row in logits {
+        let scores = core::array::from_fn(|i| score(row[i]) + bias[i]);
+        observe(&scores);
+        let mut top = [0; K];
+        let len = top_unselected(&scores, used, &mut top, |a, b| a > b);
+        for &id in &top[..len] {
+            if !listed[id as usize] {
+                listed[id as usize] = true;
+                out[n] = id;
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Scores a router logit before the per-expert bias on sigmoid routers.
+pub(crate) fn sigmoid_score(logit: f32) -> f32 {
+    1.0 / (1.0 + (-logit).exp())
 }
 
 use crate::engine::io::{IoPiece, io_read_piece, io_split_slice};
@@ -1015,6 +1244,8 @@ struct Slot {
     fresh: c_int,
     /// Non-zero while this slot index is queued for residency-commit flag clearing.
     fresh_listed: u8,
+    /// Requesting phase, fixed until the last outstanding piece completes.
+    phase: ExpertPhase,
     /// Non-zero while registered in the GPU queue's residency sets.
     mapped: c_int,
     /// Non-zero after this buffer has been mapped at least once.
@@ -1064,8 +1295,10 @@ pub struct ExpertStore {
     gpu: *mut Gpu,
     /// Count of other concurrent passes with GPU work besides the running one.
     other_passes: AtomicI32,
-    /// Cumulative hit, miss, read-ahead, byte, and timing counters.
-    stats: ExpertStoreCounts,
+    /// Active phase, parked and restored with the other pass variables.
+    phase: ExpertPhase,
+    /// Store-wide counters separated by the phase that initiated each operation.
+    traffic: [PhaseCounts; PHASE_COUNT],
     /// Total layers described by the layout.
     layers: c_int,
     /// Number of layers sharing the score-evicted slot pool.
@@ -1638,7 +1871,7 @@ unsafe fn map_slot(st: *mut ExpertStore, i: c_int) {
         (*st).nmapped += 1;
         (*st).mapped_bytes += (*s).b.size as u64;
         if (*s).mapped_once != 0 {
-            (*st).stats.remaps += 1;
+            (*expert_store_active_counts(st)).remaps += 1;
         }
         (*s).mapped_once = 1;
     }
@@ -1676,7 +1909,7 @@ unsafe fn release(st: *mut ExpertStore, i: c_int) {
         *(*st).free_list.add(top) = i;
         (*st).nfree += 1;
         (*st).nslots -= 1;
-        (*st).stats.evictions += 1;
+        (*expert_store_active_counts(st)).evictions += 1;
         (*st).eviction_gen = (*st).eviction_gen.wrapping_add(1);
     }
 }
@@ -1736,7 +1969,7 @@ unsafe extern "C" fn pool_evict(context: *mut c_void) {
         } else {
             release(st, index);
         }
-        (*st).stats.given_back += 1;
+        (*expert_store_active_counts(st)).given_back += 1;
         sys::commit_residency((*st).gpu);
     }
 }
@@ -1821,7 +2054,7 @@ pub(crate) unsafe fn wait_inputs(st: *mut ExpertStore, layer: c_int, experts: &[
         } else {
             yield_for_reads(&mut wait);
         }
-        (*st).stats.read_s += sys::clock_now() - t;
+        (*expert_store_active_counts(st)).read_s += sys::clock_now() - t;
         experts
             .iter()
             .any(|&e| slot_reading(st, where_get(st, layer, e)))
@@ -1958,7 +2191,7 @@ extern "C" fn reader(arg: *mut c_void) -> *mut c_void {
                 complete_matrix(s, piece_idx);
                 ssd_end(SSD_BACKGROUND_IDX, reading);
                 let len = (*s).piece[piece_idx].len;
-                AtomicU64::from_ptr(&raw mut (*st).stats.bytes).fetch_add(len, Ordering::Relaxed);
+                count_completed(st, s, len);
                 piece_finished(st, s, true);
             }
         }
@@ -1989,7 +2222,7 @@ extern "C" fn read_demand(ctx: *mut c_void) {
         complete_matrix(s, piece_idx);
         ssd_end(SSD_DEMAND_IDX, reading);
         let len = (*s).piece[piece_idx].len;
-        AtomicU64::from_ptr(&raw mut (*st).stats.bytes).fetch_add(len, Ordering::Relaxed);
+        count_completed(st, s, len);
         piece_finished(st, s, true);
         let before = (*st).demand.fetch_sub(1, Ordering::SeqCst);
         if before == 1 || before == (*st).overlap_pieces {
@@ -2593,7 +2826,7 @@ unsafe fn take(st: *mut ExpertStore, layer: ScoredLayer, expert: c_int, optional
                 debug_assert!((*st).cancelled_empty > 0);
                 (*st).cancelled_empty -= 1;
             }
-            (*st).stats.evictions += 1;
+            (*expert_store_active_counts(st)).evictions += 1;
             (*st).eviction_gen = (*st).eviction_gen.wrapping_add(1);
             if (*s).mapped != 0 {
                 sys::set_resident(&raw const (*s).b, 0);
@@ -2802,6 +3035,7 @@ unsafe fn start(st: *mut ExpertStore, i: c_int, urgent: bool) {
         (*s).read.store(0, Ordering::Relaxed);
         let background = !urgent;
         let decode_load = background && (*st).pass_layer < 0;
+        (*s).phase = (*st).phase;
         (*s).background_load = c_int::from(background);
         (*s).decode_load = c_int::from(decode_load);
         (*s).unfinished.store(n, Ordering::Relaxed);
@@ -2878,7 +3112,7 @@ unsafe fn mark_used(st: *mut ExpertStore, layer: c_int, expert: c_int, i: c_int)
         };
         if (*st).pass_layer < 0 {
             *(*st).dscore.add(key) += (*st).weight;
-            (*st).stats.decode_uses += 1;
+            (*expert_store_active_counts(st)).decode_uses += 1;
         }
     }
 }
@@ -3160,7 +3394,7 @@ unsafe fn discard_pieces(
             *(*st).score.add(i as usize) = f64::NEG_INFINITY;
             unlink_slot(st, i);
             push_back(st, i);
-            (*st).stats.cancelled += 1;
+            (*expert_store_active_counts(st)).cancelled += 1;
         }
         if nr > 0 {
             let slots = (*st).slots;
@@ -3367,7 +3601,7 @@ unsafe fn resize(st: *mut ExpertStore, below: c_int) {
             let m = *(*st).meta.add(i as usize);
             if c_int::from(m.layer) < below && !meta_held(st, &m) {
                 release(st, i);
-                (*st).stats.given_back += 1;
+                (*expert_store_active_counts(st)).given_back += 1;
             }
             i = m.prev;
         }
@@ -3520,13 +3754,67 @@ pub unsafe extern "C" fn expert_store_eviction_generation(st: *const ExpertStore
     unsafe { (*st).eviction_gen }
 }
 
-/// Returns a pointer to the store's cumulative counter block.
+/// Returns the current phase's engine counters for a synchronous update.
 ///
 /// # Safety
-/// `st` must point to a live `ExpertStore`.
-pub unsafe extern "C" fn expert_store_counts(st: *mut ExpertStore) -> *mut ExpertStoreCounts {
-    // SAFETY: Caller supplies a live `ExpertStore`.
-    unsafe { &raw mut (*st).stats }
+/// The engine owns the live store. The returned pointer must stay on the current pass.
+#[inline]
+pub(crate) unsafe fn expert_store_active_counts(st: *mut ExpertStore) -> *mut ExpertStoreCounts {
+    // SAFETY: The phase tag indexes a fixed block. Readers only update the separate atomic.
+    unsafe { &raw mut (*st).traffic[(*st).phase as usize].engine }
+}
+
+/// Credits a completed read to the phase that issued it, even after its pass yielded.
+///
+/// # Safety
+/// The reader owns a piece of this slot until it signals completion.
+#[inline]
+unsafe fn count_completed(st: *const ExpertStore, slot: *const Slot, bytes: u64) {
+    // SAFETY: Both the store and the slot's phase remain stable until the final piece completes.
+    unsafe {
+        (*st).traffic[(*slot).phase as usize]
+            .completed
+            .fetch_add(bytes, Ordering::Relaxed)
+    };
+}
+
+/// Reads one phase's cumulative counters.
+///
+/// # Safety
+/// The engine thread owns the live store and its non-atomic fields.
+pub(crate) unsafe fn expert_store_phase_counts(
+    st: *const ExpertStore,
+    phase: ExpertPhase,
+) -> ExpertStoreCounts {
+    // SAFETY: Only the atomic byte counter can change during the snapshot.
+    unsafe { (*st).traffic[phase as usize].snapshot() }
+}
+
+/// Returns the total, prefill and decode counters from one sample of each phase.
+///
+/// # Safety
+/// The engine thread owns this live store.
+pub(crate) unsafe fn expert_store_breakdown(
+    st: *const ExpertStore,
+) -> (ExpertStoreCounts, ExpertStoreCounts, ExpertStoreCounts) {
+    // SAFETY: The phases are disjoint and the engine owns all three counter blocks.
+    unsafe {
+        let prefill = expert_store_phase_counts(st, ExpertPhase::Prefill);
+        let decode = expert_store_phase_counts(st, ExpertPhase::Decode);
+        let mut total = expert_store_phase_counts(st, ExpertPhase::Other);
+        total.add(&prefill);
+        total.add(&decode);
+        (total, prefill, decode)
+    }
+}
+
+/// Reads a snapshot of all cumulative expert-store counters.
+///
+/// # Safety
+/// The engine thread owns this live store.
+pub unsafe fn expert_store_counts(st: *const ExpertStore) -> ExpertStoreCounts {
+    // SAFETY: Only the background byte counters can change during the snapshot.
+    unsafe { expert_store_breakdown(st).0 }
 }
 
 /// Configures the shared `Memory` controller limit, reserve, timings, and cache margins.
@@ -4340,7 +4628,7 @@ pub unsafe extern "C" fn expert_store_start_reads(
                         };
                         i = pinned.0;
                         restored_stage = true;
-                        (*st).stats.misses += 1;
+                        (*expert_store_active_counts(st)).misses += 1;
                         mark_used(st, layer, e, i);
                         reading += c_int::from(slot_reading(st, i));
                         continue;
@@ -4373,16 +4661,16 @@ pub unsafe extern "C" fn expert_store_start_reads(
                     claim(st, i);
                 }
                 if (*s).prefetched != 0 {
-                    (*st).stats.prefetch_hits += 1;
+                    (*expert_store_active_counts(st)).prefetch_hits += 1;
                     if is_pending {
-                        (*st).stats.late += 1;
+                        (*expert_store_active_counts(st)).late += 1;
                     }
                 } else {
-                    (*st).stats.hits += 1;
+                    (*expert_store_active_counts(st)).hits += 1;
                 }
                 is_pending
             } else {
-                (*st).stats.misses += 1;
+                (*expert_store_active_counts(st)).misses += 1;
                 if (*st).pass_layer < 0 && (*st).recent_selection != 0.0 {
                     (*st).demand_fills += 1;
                 }
@@ -4426,7 +4714,7 @@ pub unsafe extern "C" fn expert_store_wait_for_reads(
             let e = *experts.add(k as usize);
             finish(st, where_get(st, layer, e));
         }
-        (*st).stats.read_s += sys::clock_now() - t;
+        (*expert_store_active_counts(st)).read_s += sys::clock_now() - t;
     }
 }
 
@@ -4471,9 +4759,9 @@ pub unsafe extern "C" fn expert_store_count_use(
                 push_front(st, i);
             }
             if (*s).prefetched != 0 {
-                (*st).stats.prefetch_hits += 1;
+                (*expert_store_active_counts(st)).prefetch_hits += 1;
             } else {
-                (*st).stats.hits += 1;
+                (*expert_store_active_counts(st)).hits += 1;
             }
             mark_used(st, layer, e, i);
         }
@@ -4575,7 +4863,7 @@ pub unsafe extern "C" fn expert_store_release_layer(st: *mut ExpertStore, layer:
     }
 }
 
-/// Writes the store's two per-pass variables (`pass_layer` and `serving`) into `out`.
+/// Writes the prompt layer, serving layer and accounting phase for cooperative switching.
 ///
 /// # Safety
 /// `st` must point to a live `ExpertStore` and `out` to at least `EXPERT_STORE_PASS_VARIABLES` items.
@@ -4592,6 +4880,10 @@ pub unsafe extern "C" fn expert_store_write_pass_variables(
         *out.add(1) = PassVariable {
             address: (&raw mut (*st).serving).cast::<c_void>(),
             bytes: core::mem::size_of::<c_int>(),
+        };
+        *out.add(2) = PassVariable {
+            address: (&raw mut (*st).phase).cast::<c_void>(),
+            bytes: core::mem::size_of::<ExpertPhase>(),
         };
     }
 }
@@ -4740,7 +5032,7 @@ pub unsafe extern "C" fn expert_store_read_ahead(
                 memory_touch(&raw mut (*s).memory);
             }
             start(st, i, false);
-            (*st).stats.prefetches += 1;
+            (*expert_store_active_counts(st)).prefetches += 1;
         }
     }
 }
@@ -5277,32 +5569,8 @@ impl ExpertStoreHandle {
 
     /// Returns a snapshot of the store's counters, loading `bytes` atomically.
     pub fn counts(&self) -> ExpertStoreCounts {
-        // SAFETY: Engine thread owns non-atomic fields; `bytes` is read atomically.
-        unsafe {
-            let s = &raw mut (*self.raw.as_ptr()).stats;
-            let bytes = AtomicU64::from_ptr(&raw mut (*s).bytes).load(Ordering::Relaxed);
-            ExpertStoreCounts {
-                hits: (*s).hits,
-                misses: (*s).misses,
-                prefetch_hits: (*s).prefetch_hits,
-                prefetches: (*s).prefetches,
-                bytes,
-                evictions: (*s).evictions,
-                late: (*s).late,
-                cancelled: (*s).cancelled,
-                substituted: (*s).substituted,
-                remaps: (*s).remaps,
-                given_back: (*s).given_back,
-                decode_uses: (*s).decode_uses,
-                row_own: (*s).row_own,
-                row_ahead: (*s).row_ahead,
-                row_late: (*s).row_late,
-                row_sub: (*s).row_sub,
-                row_ssd: (*s).row_ssd,
-                row_unique: (*s).row_unique,
-                read_s: (*s).read_s,
-            }
-        }
+        // SAFETY: The engine thread owns the store and its non-atomic fields.
+        unsafe { expert_store_counts(self.raw.as_ptr()) }
     }
 
     /// Sets how many other passes currently hold GPU work beside the running pass.
@@ -5580,7 +5848,7 @@ impl ExpertStoreHandle {
         (bytes, count as usize)
     }
 
-    /// Returns the two per-pass variables swapped by the cooperative pass scheduler.
+    /// Returns the per-pass variables swapped by the cooperative pass scheduler.
     pub fn write_pass_variables(&self) -> [PassVariable; EXPERT_STORE_PASS_VARIABLES] {
         let mut out = [PassVariable {
             address: ptr::null_mut(),
@@ -5700,6 +5968,142 @@ mod tests {
     };
     use core::cell::Cell;
     use std::sync::MutexGuard;
+
+    /// Route display codes and row totals must describe the same source.
+    #[test]
+    fn route_source_matches_transfer_and_status() {
+        let mut counts = ExpertStoreCounts::ZERO;
+        for (code, source) in [
+            RouteSource::from(ExpertPlace::InMemory),
+            RouteSource::from(ExpertPlace::ReadAhead),
+            RouteSource::from(ExpertPlace::BeingReadAhead),
+            RouteSource::Substitute,
+            RouteSource::from(ExpertPlace::OnSsd),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(source as usize, code);
+            assert_eq!(source.transferred(), matches!(code, 1 | 2 | 4));
+            // SAFETY: The test owns this stack record.
+            unsafe { source.count(&raw mut counts) };
+        }
+        assert_eq!(
+            [
+                counts.row_own,
+                counts.row_ahead,
+                counts.row_late,
+                counts.row_sub,
+                counts.row_ssd
+            ],
+            [1; 5]
+        );
+    }
+
+    /// Bounded ranking must preserve total-order ties, signed zeros and NaNs.
+    #[test]
+    fn bounded_ranking_matches_a_stable_sort() {
+        let scores = [
+            f32::NAN,
+            1.0,
+            1.0,
+            -0.0,
+            0.0,
+            f32::INFINITY,
+            -f32::NAN,
+            -3.0,
+        ];
+        for mask in 0..=u8::MAX {
+            let used: [u8; 8] = core::array::from_fn(|i| (mask >> i) & 1);
+            let mut sorted: Vec<i32> = (0..8).filter(|&i| used[i as usize] == 0).collect();
+            sorted.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]));
+            let mut top = [0; 4];
+            let n = top_unselected(&scores, &used, &mut top, |a, b| a.total_cmp(&b).is_gt());
+            assert_eq!(top[..n], sorted[..sorted.len().min(top.len())]);
+        }
+    }
+
+    /// Repeated near misses earn one vote. Selected experts never earn another.
+    #[test]
+    fn near_misses_follow_the_biased_router_only_once() {
+        let rows = [[1.0, -3.0, 0.0, 6.0], [2.0, 4.0, -3.0, 5.0]];
+        let mut ids = [-1; 4];
+        let n = near_miss_ids::<4, 2>(
+            &rows,
+            &[0.0, 0.0, 0.4, 0.0],
+            &[0, 0, 0, 2],
+            &mut ids,
+            sigmoid_score,
+            |_| {},
+        );
+        assert_eq!(&ids[..n], &[2, 0, 1]);
+    }
+
+    /// Each engine event contributes once. A delayed I/O completion stays with its issuer.
+    #[test]
+    fn overlapping_phases_count_each_field_once() {
+        let mut live = ExpertStoreCounts {
+            hits: 1,
+            misses: 2,
+            prefetch_hits: 3,
+            prefetches: 4,
+            bytes: 5,
+            evictions: 6,
+            late: 7,
+            cancelled: 8,
+            substituted: 9,
+            remaps: 10,
+            given_back: 11,
+            decode_uses: 12,
+            row_own: 13,
+            row_ahead: 14,
+            row_late: 15,
+            row_sub: 16,
+            row_ssd: 17,
+            row_unique: 18,
+            read_s: 0.25,
+        };
+        // SAFETY: The test owns zeroed store and slot allocations and starts no readers.
+        unsafe {
+            let store = alloc_zeroed_array::<ExpertStore>(1);
+            let pending = alloc_zeroed_array::<Slot>(1);
+            let expected = live;
+            let bytes = live.bytes;
+            live.bytes = 0;
+            {
+                let _prompt = ExpertInterval::begin(store, ExpertPhase::Prefill);
+                *expert_store_active_counts(store) = live;
+                (*pending).phase = (*store).phase;
+                {
+                    let _decode = ExpertInterval::begin(store, ExpertPhase::Decode);
+                    (*expert_store_active_counts(store)).hits += 1;
+                    count_completed(store, pending, bytes);
+                }
+                assert_eq!((*store).phase, ExpertPhase::Prefill);
+            }
+            assert_eq!((*store).phase, ExpertPhase::Other);
+            (*expert_store_active_counts(store)).misses += 1;
+            let (all, prefill, decode) = expert_store_breakdown(store);
+            assert_eq!(prefill, expected);
+            assert_eq!(
+                decode,
+                ExpertStoreCounts {
+                    hits: 1,
+                    ..ExpertStoreCounts::ZERO
+                }
+            );
+            assert_eq!(
+                all,
+                ExpertStoreCounts {
+                    hits: expected.hits + 1,
+                    misses: expected.misses + 1,
+                    ..expected
+                }
+            );
+            libc::free(pending.cast());
+            libc::free(store.cast());
+        }
+    }
 
     /// Unaligned file starts must keep every piece touching either input matrix in front.
     #[test]
@@ -6361,7 +6765,7 @@ mod tests {
             );
             piece_finished(st, s, true);
             assert_eq!(victim(st), i);
-            assert_eq!((*st).stats.cancelled, 1);
+            assert_eq!(expert_store_counts(st).cancelled, 1);
             assert_eq!((*st).prefetching.load(Ordering::Relaxed), 1);
             release(st, i);
             assert_eq!(discard_unstarted(st, 1, ptr::null(), 0), 1);
@@ -6393,8 +6797,8 @@ mod tests {
             expert_store_set_prompt_layer(st, -1);
             advance_score_clock(st);
             assert_eq!(victim(st), cold);
-            assert_eq!((*st).stats.hits, 0);
-            assert_eq!((*st).stats.decode_uses, 0);
+            assert_eq!(expert_store_counts(st).hits, 0);
+            assert_eq!(expert_store_counts(st).decode_uses, 0);
         }
     }
 
@@ -6650,7 +7054,7 @@ mod tests {
             expert_store_start(st, 0, 4);
             assert_eq!(expert_store_preload_if_fits(st), 1);
             let bytes = expert_store_bytes(st);
-            let reads = (*expert_store_counts(st)).bytes;
+            let reads = expert_store_counts(st).bytes;
             {
                 let mut env = MOCK_ENV.lock().unwrap();
                 env.working_set = 215 << 29;
@@ -6680,7 +7084,7 @@ mod tests {
             }
             assert_eq!(expert_store_preload_if_fits(st), 1);
             assert_eq!(expert_store_mapped_count(st), 16);
-            assert_eq!((*expert_store_counts(st)).bytes, reads);
+            assert_eq!(expert_store_counts(st).bytes, reads);
         }
     }
 
@@ -7108,7 +7512,7 @@ mod tests {
             let keep = [0, 1];
             expert_store_cancel_read_aheads(st, 20, keep.as_ptr(), 2);
             assert_eq!((*st).decode_prefetching.load(Ordering::Relaxed), 2);
-            assert_eq!((*st).stats.cancelled, 6);
+            assert_eq!(expert_store_counts(st).cancelled, 6);
             assert_eq!(expert_store_has_slot(st, 20, 0), 1);
             assert_eq!(expert_store_has_slot(st, 20, 2), 0);
 
@@ -7248,7 +7652,7 @@ mod tests {
             assert_eq!(expert_store_mapped_count(st), 0);
             assert_eq!(MOCK_ENV.lock().unwrap().residency_removed, 1);
             assert!(!expert_store_get_buffer(st, 2, 1, at.as_mut_ptr(), &raw mut fresh).is_null());
-            assert_eq!((*st).stats.remaps, 1);
+            assert_eq!(expert_store_counts(st).remaps, 1);
             assert_eq!(MOCK_ENV.lock().unwrap().residency_added, 2);
 
             // Unrelated system-wide compression does not shrink the cache; process-local

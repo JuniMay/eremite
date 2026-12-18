@@ -5,7 +5,6 @@
 //! states, rolling snapshots, audio perception integration, auxiliary CTC word
 //! alignment, and cooperative Metal forward passes.
 
-use core::cmp::Ordering;
 use core::ffi::{CStr, c_char, c_double, c_float, c_int, c_void};
 use core::mem::size_of;
 use core::ptr;
@@ -17,18 +16,17 @@ use std::path::Path;
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds};
 use crate::bytes::{ModelBytes, PassRows};
 use crate::engine::expert_store::{
-    EXPERT_STORE_PARTS, EXPERT_STORE_PASS_VARIABLES, ExpertLayout, ExpertPlace, ExpertStore,
-    ExpertStoreCounts, ExpertStoreHandle, FileSpan, PassVariable as EsPassVariable,
-    expert_store_bytes, expert_store_bytes_without_slot, expert_store_cancel_read_aheads,
-    expert_store_count_use, expert_store_counts, expert_store_credit_near_misses,
+    EXPERT_STORE_PARTS, EXPERT_STORE_PASS_VARIABLES, ExpertInterval, ExpertLayout, ExpertPhase,
+    ExpertPlace, ExpertStore, ExpertStoreCounts, ExpertStoreHandle, FileSpan,
+    PassVariable as EsPassVariable, RouteSource, expert_store_active_counts, expert_store_bytes,
+    expert_store_cancel_read_aheads, expert_store_count_use, expert_store_credit_near_misses,
     expert_store_get_buffer, expert_store_hold, expert_store_hold_layer,
-    expert_store_layer_is_reachable, expert_store_locate, expert_store_mapped_count,
-    expert_store_new, expert_store_pass_minimum_bytes, expert_store_read_ahead,
-    expert_store_release, expert_store_release_layer, expert_store_resize_in_prompt,
-    expert_store_set_backbone, expert_store_set_other_passes, expert_store_set_prompt_layer,
-    expert_store_set_request_running, expert_store_slot_bytes, expert_store_slot_count,
-    expert_store_slot_limit, expert_store_slot_maximum, expert_store_unprotect_read_aheads,
-    expert_store_wait_for_reads, expert_store_write_pass_variables,
+    expert_store_layer_is_reachable, expert_store_locate, expert_store_new,
+    expert_store_pass_minimum_bytes, expert_store_read_ahead, expert_store_release,
+    expert_store_release_layer, expert_store_resize_in_prompt, expert_store_set_backbone,
+    expert_store_set_other_passes, expert_store_set_prompt_layer, expert_store_set_request_running,
+    expert_store_unprotect_read_aheads, expert_store_wait_for_reads,
+    expert_store_write_pass_variables, near_miss_ids, sigmoid_score,
 };
 use crate::engine::kv_pages::{
     KvPageLayout, KvPageTable, kv_page_backend_gpu, kv_page_layout_init, kv_page_table_bytes,
@@ -90,12 +88,12 @@ use ctc::{
     nemo_ctc_open, nemo_ctc_pin, nemo_ctc_weight_bytes,
 };
 use params::{
-    ArgmaxPair, AttnDecodeParam, AttnLayer, AttnPrefillParam, EMPTY_BUF, EMPTY_COUNTS,
-    EMPTY_FILE_SPAN, ExpertRef, Fp8ExpertRef, Fp8Lin, Fp8LinParam, KvTarget, LayerDesc, LayerKind,
-    MambaLayer, MambaParam, MambaTarget, MmParam, MoeCombineParam, MoeLayer, MoeParam, MtpEhParam,
-    MtpModel, MvParam, MvmParam, NormParam, Nvfp4Lin, Nvfp4LinParam, QkvParam, RouteParam,
-    UnembedParam, align_up, bf16_to_f32, c_alloc_zeroed, f32_to_bf16, fnv1a_bytes, get_tensor,
-    to_weight_tensor, write_c_error,
+    ArgmaxPair, AttnDecodeParam, AttnLayer, AttnPrefillParam, EMPTY_BUF, EMPTY_FILE_SPAN,
+    ExpertRef, Fp8ExpertRef, Fp8Lin, Fp8LinParam, KvTarget, LayerDesc, LayerKind, MambaLayer,
+    MambaParam, MambaTarget, MmParam, MoeCombineParam, MoeLayer, MoeParam, MtpEhParam, MtpModel,
+    MvParam, MvmParam, NormParam, Nvfp4Lin, Nvfp4LinParam, QkvParam, RouteParam, UnembedParam,
+    align_up, bf16_to_f32, c_alloc_zeroed, f32_to_bf16, fnv1a_bytes, get_tensor, to_weight_tensor,
+    write_c_error,
 };
 
 pub use params::{
@@ -245,14 +243,6 @@ const NEAR_MISSES: usize = NEMO_TOPK;
 const PREFILL_BULK_ROWS: usize = 64;
 /// Maximum decode batch rows tracked in the route-history table.
 const ROUTE_DECODE_CAP: usize = NEMO_MAX_BATCH_ROWS;
-/// Route source code for an expert found resident from prior demand.
-const ROUTE_SOURCE_MEMORY: u8 = 0;
-/// Route source code for an expert satisfied by a completed read-ahead.
-const ROUTE_SOURCE_AHEAD: u8 = 1;
-/// Route source code for an expert whose read-ahead was still in flight.
-const ROUTE_SOURCE_LATE: u8 = 2;
-/// Route source code for an expert fetched on demand from disk.
-const ROUTE_SOURCE_SSD: u8 = 4;
 /// In-flight read-ahead multiplier covering two layers of routed experts.
 const BULK_PREFETCH_INFLIGHT: c_int = (2 * NEMO_EXPERTS) as c_int;
 
@@ -965,10 +955,6 @@ static mut PREFILL_LAYER_NOW: c_int = 0;
 static mut PREFILL_ROWS_NOW: c_int = 0;
 /// Computed full-chunk prefill memory requirement in bytes.
 static mut REQUIRED_BYTES: u64 = 0;
-/// Expert-store counter deltas attributed to decode and verify passes.
-static mut DECODE_STATS: ExpertStoreCounts = EMPTY_COUNTS;
-/// Expert-store counter deltas attributed to prompt prefill passes.
-static mut PREFILL_STATS: ExpertStoreCounts = EMPTY_COUNTS;
 /// Monotonic counter incremented on every decode or verify step.
 static mut ROUTE_STEPS: u64 = 0;
 /// Step stamp recorded for each decode row and MoE layer.
@@ -1091,34 +1077,7 @@ unsafe fn model_sync() {
 /// Returns a raw pointer to the expert store's live counter structure.
 unsafe fn expert_stats() -> *mut ExpertStoreCounts {
     // SAFETY: `EXPERT_STORE_RAW` is non-null whenever runtime counters are read.
-    unsafe { expert_store_counts(EXPERT_STORE_RAW) }
-}
-
-/// Adds counter deltas since `c0` from the live expert store into `dst`.
-unsafe fn stats_add(dst: *mut ExpertStoreCounts, c0: &ExpertStoreCounts) {
-    // SAFETY: Both `dst` and the store's counter block are valid on the engine thread.
-    unsafe {
-        let now_c = *expert_stats();
-        (*dst).hits += now_c.hits - c0.hits;
-        (*dst).misses += now_c.misses - c0.misses;
-        (*dst).prefetch_hits += now_c.prefetch_hits - c0.prefetch_hits;
-        (*dst).prefetches += now_c.prefetches - c0.prefetches;
-        (*dst).bytes += now_c.bytes - c0.bytes;
-        (*dst).evictions += now_c.evictions - c0.evictions;
-        (*dst).late += now_c.late - c0.late;
-        (*dst).cancelled += now_c.cancelled - c0.cancelled;
-        (*dst).substituted += now_c.substituted - c0.substituted;
-        (*dst).remaps += now_c.remaps - c0.remaps;
-        (*dst).given_back += now_c.given_back - c0.given_back;
-        (*dst).decode_uses += now_c.decode_uses - c0.decode_uses;
-        (*dst).row_own += now_c.row_own - c0.row_own;
-        (*dst).row_ahead += now_c.row_ahead - c0.row_ahead;
-        (*dst).row_late += now_c.row_late - c0.row_late;
-        (*dst).row_sub += now_c.row_sub - c0.row_sub;
-        (*dst).row_ssd += now_c.row_ssd - c0.row_ssd;
-        (*dst).row_unique += now_c.row_unique - c0.row_unique;
-        (*dst).read_s += now_c.read_s - c0.read_s;
-    }
+    unsafe { expert_store_active_counts(EXPERT_STORE_RAW) }
 }
 
 /// Returns pointers to all 40 resizable `Buf` slots in `w` (excluding `logits`).
@@ -2672,62 +2631,22 @@ unsafe fn fill_streaming_table(cmd: *mut GpuCommandBuffer, m: usize, need: &[c_i
 unsafe fn credit_near_misses(m: usize, rows: usize, used: &[u8; NEMO_EXPERTS]) {
     // SAFETY: Reads finished `WORK.route_logits` and resident `router_bias`.
     unsafe {
-        let bias = (*(&raw const MOE_LAYERS).cast::<MoeLayer>().add(m))
+        let bias = &*(*(&raw const MOE_LAYERS).cast::<MoeLayer>().add(m))
             .router_bias
             .ptr
-            .cast::<f32>();
-        let logits_base = WORK.route_logits.ptr.cast::<f32>();
-        let mut list: [c_int; NEMO_EXPERTS] = [0; NEMO_EXPERTS];
-        let mut n = 0usize;
-        let mut listed = [0u8; NEMO_EXPERTS];
-
-        for r in 0..rows {
-            let lg = logits_base.add(r * NEMO_EXPERTS);
-            let mut key = [0.0f32; NEMO_EXPERTS];
-            for (e, slot) in key.iter_mut().enumerate() {
-                *slot = 1.0f32 / (1.0f32 + (-*lg.add(e)).exp()) + *bias.add(e);
-            }
-            let mut top = [0usize; NEAR_MISSES];
-            let mut nt = 0usize;
-            for e in 0..NEMO_EXPERTS {
-                if used[e] != 0
-                    || (nt == NEAR_MISSES
-                        && key[e].partial_cmp(&key[top[nt - 1]]) != Some(Ordering::Greater))
-                {
-                    continue;
-                }
-                let mut k = if nt < NEAR_MISSES {
-                    let prev = nt;
-                    nt += 1;
-                    prev
-                } else {
-                    nt - 1
-                };
-                while k > 0 && key[e] > key[top[k - 1]] {
-                    top[k] = top[k - 1];
-                    k -= 1;
-                }
-                top[k] = e;
-            }
-            for &winner in &top[..nt] {
-                if listed[winner] == 0 {
-                    listed[winner] = 1;
-                    list[n] = winner as c_int;
-                    n += 1;
-                }
-            }
-        }
+            .cast::<[f32; NEMO_EXPERTS]>();
+        let logits =
+            core::slice::from_raw_parts(WORK.route_logits.ptr.cast::<[f32; NEMO_EXPERTS]>(), rows);
+        let mut list = [0; NEMO_EXPERTS];
+        let n = near_miss_ids::<NEMO_EXPERTS, NEAR_MISSES>(
+            logits,
+            bias,
+            used,
+            &mut list,
+            sigmoid_score,
+            |_| {},
+        );
         expert_store_credit_near_misses(EXPERT_STORE_RAW, m as c_int, list.as_ptr(), n as c_int);
-    }
-}
-
-/// Maps an `ExpertPlace` location to its public route-inspection source code.
-const fn place_to_source(place: ExpertPlace) -> u8 {
-    match place {
-        ExpertPlace::InMemory => ROUTE_SOURCE_MEMORY,
-        ExpertPlace::ReadAhead => ROUTE_SOURCE_AHEAD,
-        ExpertPlace::BeingReadAhead => ROUTE_SOURCE_LATE,
-        ExpertPlace::OnSsd => ROUTE_SOURCE_SSD,
     }
 }
 
@@ -2760,18 +2679,15 @@ unsafe fn flush_fast_layers(fast_moe: &mut [u8; NEMO_MOE_LAYERS], rows: usize) {
                     }
                     used[e as usize] = 1;
                     let place = expert_store_locate(store, m as c_int, e as c_int);
-                    if place == ExpertPlace::ReadAhead {
-                        (*st).row_ahead += 1;
+                    let source = if place == ExpertPlace::ReadAhead {
+                        RouteSource::Ahead
                     } else {
-                        (*st).row_own += 1;
-                    }
+                        RouteSource::Memory
+                    };
+                    source.count(st);
                     if r < ROUTE_DECODE_CAP {
                         (*id_base.add(r))[m][k] = e as u16;
-                        (*from_base.add(r))[m][k] = if place == ExpertPlace::ReadAhead {
-                            ROUTE_SOURCE_AHEAD
-                        } else {
-                            ROUTE_SOURCE_MEMORY
-                        };
+                        (*from_base.add(r))[m][k] = source as u8;
                         (*step_base.add(r))[m] = step_now;
                     }
                 }
@@ -4402,15 +4318,11 @@ unsafe fn run_moe_layer(
                     }
                     used[e as usize] = 1;
                     let place = expert_store_locate(store, m_idx as c_int, e as c_int);
-                    match place {
-                        ExpertPlace::InMemory => (*st).row_own += 1,
-                        ExpertPlace::ReadAhead => (*st).row_ahead += 1,
-                        ExpertPlace::BeingReadAhead => (*st).row_late += 1,
-                        ExpertPlace::OnSsd => (*st).row_ssd += 1,
-                    }
+                    let source = RouteSource::from(place);
+                    source.count(st);
                     if r < ROUTE_DECODE_CAP {
                         (*id_base.add(r))[m_idx][k] = e as u16;
-                        (*from_base.add(r))[m_idx][k] = place_to_source(place);
+                        (*from_base.add(r))[m_idx][k] = source as u8;
                         (*step_base.add(r))[m_idx] = step_now;
                     }
                 }
@@ -5492,8 +5404,6 @@ unsafe extern "C" fn nemo_read_counters(c: *mut ModelCounters) {
             layers: NEMO_LAYERS as c_int,
             dense_bytes: summary.dense_bytes.get(),
             required_bytes: summary.required_bytes.get(),
-            decode: DECODE_STATS,
-            prefill: PREFILL_STATS,
             experts: (NEMO_MOE_LAYERS * NEMO_EXPERTS) as c_int,
             ..ModelCounters::default()
         };
@@ -5502,14 +5412,7 @@ unsafe extern "C" fn nemo_read_counters(c: *mut ModelCounters) {
         if store.is_null() {
             return;
         }
-        (*c).cache = *expert_stats();
-        (*c).cache_bytes = expert_store_bytes(store);
-        (*c).slot_bytes = expert_store_slot_bytes(store);
-        (*c).cache_slots = expert_store_slot_count(store);
-        (*c).mapped = expert_store_mapped_count(store);
-        (*c).cap = expert_store_slot_limit(store);
-        (*c).max_slots = expert_store_slot_maximum(store);
-        (*c).uncached_bytes = expert_store_bytes_without_slot(store, &raw mut (*c).uncached);
+        (*c).read_expert_store(store);
     }
 }
 
@@ -5593,7 +5496,7 @@ pub(super) unsafe extern "C" fn nemo_prefill(
         }
 
         PREFILL_ROWS_NOW = n - from;
-        let c0 = *expert_stats();
+        let _phase = ExpertInterval::begin(EXPERT_STORE_RAW, ExpertPhase::Prefill);
         let mut stopped = false;
         let mut pos = from;
         while pos < n {
@@ -5657,7 +5560,6 @@ pub(super) unsafe extern "C" fn nemo_prefill(
                 *captured = nemo_snapshot_take(ms, capture, ptr::null());
             }
         }
-        stats_add(&raw mut PREFILL_STATS, &c0);
         PREFILL_LAYER_NOW = 0;
         PREFILL_ROWS_NOW = 0;
         if stopped {
@@ -5698,7 +5600,7 @@ pub(super) unsafe extern "C" fn nemo_decode_rows(
         let Ok(pass_guard) = em.prepare_moe_pass(&mut admission, req_rows, false) else {
             return ptr::null();
         };
-        let c0 = *expert_stats();
+        let _phase = ExpertInterval::begin(EXPERT_STORE_RAW, ExpertPhase::Decode);
         let t0 = monotonic_seconds();
         let g0 = gpu_times(GPU);
         ROUTE_STEPS += 1;
@@ -5728,7 +5630,6 @@ pub(super) unsafe extern "C" fn nemo_decode_rows(
             wait: ptr::null(),
         });
         drop(pass_guard);
-        stats_add(&raw mut DECODE_STATS, &c0);
         let g1 = gpu_times(GPU);
         DECODE_ROWS_COUNT += m_u as u64;
         DECODE_SECONDS_TOTAL += monotonic_seconds() - t0;
@@ -6235,7 +6136,7 @@ pub(super) unsafe extern "C" fn nemo_verify(
         WORK.verify_pos = pos;
         WORK.verify_count = count_u;
 
-        let c0 = *expert_stats();
+        let _phase = ExpertInterval::begin(EXPERT_STORE_RAW, ExpertPhase::Decode);
         let t0 = monotonic_seconds();
         let g0 = gpu_times(GPU);
         ROUTE_STEPS += 1;
@@ -6251,7 +6152,6 @@ pub(super) unsafe extern "C" fn nemo_verify(
             wait: ptr::null(),
         });
         drop(pass_guard);
-        stats_add(&raw mut DECODE_STATS, &c0);
         let g1 = gpu_times(GPU);
         DECODE_ROWS_COUNT += count_u as u64;
         DECODE_SECONDS_TOTAL += monotonic_seconds() - t0;

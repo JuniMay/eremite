@@ -5,7 +5,7 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::AtomicI32;
 
-use crate::engine::expert_store::{ExpertStoreCounts, FileSpan, PassVariable as StorePassVariable};
+use crate::engine::expert_store::{FileSpan, PassVariable as StorePassVariable};
 use crate::engine::gguf::{
     GG_IQ1_M, GG_IQ1_S, GG_IQ2_S, GG_IQ2_XS, GG_IQ2_XXS, GG_IQ3_XXS, GG_Q2_K,
 };
@@ -1137,31 +1137,6 @@ pub const fn empty_cmd() -> GpuCommandBuffer {
         concurrent: 0,
         parallel_depth: 0,
         needs_barrier: 0,
-    }
-}
-
-/// All-zero empty expert store counter block.
-pub const fn empty_store_counts() -> ExpertStoreCounts {
-    ExpertStoreCounts {
-        hits: 0,
-        misses: 0,
-        prefetch_hits: 0,
-        prefetches: 0,
-        bytes: 0,
-        evictions: 0,
-        late: 0,
-        cancelled: 0,
-        substituted: 0,
-        remaps: 0,
-        given_back: 0,
-        decode_uses: 0,
-        row_own: 0,
-        row_ahead: 0,
-        row_late: 0,
-        row_sub: 0,
-        row_ssd: 0,
-        row_unique: 0,
-        read_s: 0.0,
     }
 }
 

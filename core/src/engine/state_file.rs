@@ -1732,8 +1732,8 @@ mod tests {
             if need <= self.cap {
                 return;
             }
-            for i in 0..REGIONS {
-                self.rows[i].resize(flat_region_bytes(i, need), UNINIT_ROW_FILL);
+            for (i, row) in self.rows.iter_mut().enumerate() {
+                row.resize(flat_region_bytes(i, need), UNINIT_ROW_FILL);
             }
             self.cap = need;
         }

@@ -66,7 +66,7 @@ use super::types::{
     HEAD_DIM, HEADS, HeldExperts, IDX_DIM, INFLIGHT, INTER, KERNEL_ROWS, KvWinTarget, LAYERS,
     Layer, LayerExpertAddr, Lin, MB, OGROUPS, ORANK, PREDICT, PrefixCapture, Prod, QRANK, REWIND,
     STREAM_BYTES, State, TOPK, VERIFY_DRAFTS, VOCAB, WINDOW, empty_cmd, empty_memory_slot,
-    empty_options, empty_store_counts,
+    empty_options,
 };
 use super::{DeepSeekModel, deepseek_ops, ds_chat, ds_state_free};
 
@@ -146,8 +146,8 @@ unsafe fn reset_model_globals() {
         ngram = Engram::zeroed();
         head = Lin::zeroed();
         head_q6 = EMPTY_BUF;
-        decode_stats = empty_store_counts();
-        prefill_stats = empty_store_counts();
+        decode_stats = ExpertStoreCounts::ZERO;
+        prefill_stats = ExpertStoreCounts::ZERO;
         decode_rows = 0;
         prefill_rows = 0;
         decode_gpu_s = 0.0;
@@ -286,7 +286,7 @@ impl DecodeHarness {
             kernel_hits: [0; 16],
             xmalloc_calls: 0,
             last_async_priority: ThreadsPriority::Initiated,
-            es_counts: empty_store_counts(),
+            es_counts: ExpertStoreCounts::ZERO,
             dummy_buf: EMPTY_BUF,
             bias_buf: EMPTY_BUF,
         }
@@ -2600,8 +2600,9 @@ fn top_near_misses_ranks_ties_and_ignores_used_and_nan() {
     gate_logits[20] = 7.0;
     gate_logits[30] = 9.0;
     gate_logits[40] = f32::NAN;
-    let mut out = [0usize; super::types::NEAR_MISSES as usize];
-    let nt = super::kernels::top_near_misses(&gate_logits, &used, &mut out);
+    let mut out = [0; super::types::NEAR_MISSES as usize];
+    let nt =
+        crate::engine::expert_store::top_unselected(&gate_logits, &used, &mut out, |a, b| a > b);
     assert_eq!(nt, super::types::NEAR_MISSES as usize);
     assert_eq!(out[0], 30);
     assert_eq!(out[1], 10);

@@ -7,7 +7,7 @@ use core::sync::atomic::AtomicI32;
 
 use crate::bytes::{DraftCount, MaxDrafts, RouteRowMut, RoutedGeometry};
 use crate::engine::draft_choice::DraftChoice;
-use crate::engine::expert_store::ExpertStoreCounts;
+use crate::engine::expert_store::{self, ExpertStore, ExpertStoreCounts};
 use crate::engine::media::Media;
 use crate::engine::pass::{Pass, PassWait};
 use crate::engine::sampling::{DraftPreview, Sampler};
@@ -247,6 +247,25 @@ pub struct ModelCounters {
 }
 
 impl ModelCounters {
+    /// Reads the expert slots and all phases from the same live store.
+    ///
+    /// # Safety
+    /// The engine thread owns the store and no operation here can suspend the pass.
+    pub(crate) unsafe fn read_expert_store(&mut self, store: *mut ExpertStore) {
+        // SAFETY: The caller keeps the store live and exclusively owns this output record.
+        unsafe {
+            (self.cache, self.prefill, self.decode) = expert_store::expert_store_breakdown(store);
+            self.cache_bytes = expert_store::expert_store_bytes(store);
+            self.slot_bytes = expert_store::expert_store_slot_bytes(store);
+            self.cache_slots = expert_store::expert_store_slot_count(store);
+            self.mapped = expert_store::expert_store_mapped_count(store);
+            self.cap = expert_store::expert_store_slot_limit(store);
+            self.max_slots = expert_store::expert_store_slot_maximum(store);
+            self.uncached_bytes =
+                expert_store::expert_store_bytes_without_slot(store, &raw mut self.uncached);
+        }
+    }
+
     /// Populates `routed_layers`, `experts_per_layer`, and `experts_per_row`
     /// from one validated [`RoutedGeometry`].
     pub fn set_routed_geometry(&mut self, geometry: RoutedGeometry) {
