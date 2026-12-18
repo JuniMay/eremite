@@ -1,7 +1,6 @@
 //! What the terminal UI keeps of the history window: one sample of every
 //! model's status for each column of the history charts. The samples live in
-//! the view's memory only. The figures "now" and "recent" are means over the
-//! samples of their windows.
+//! the view's memory only. Windowed rates use totals over measured intervals.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -46,15 +45,17 @@ impl Windows {
 /// A model's figures in one sample, since the sample before.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelSample {
+    /// Work since the previous poll, including both proposal sources.
+    pub interval: Measurements,
     /// The tokens per second that the model decoded. None while it decoded
     /// nothing.
     pub decoding: Option<f64>,
     /// The prompt tokens per second that it prefilled. None while it
     /// prefilled nothing.
     pub prefill: Option<f64>,
-    /// The share of the decoded rows' experts that were ready when needed.
+    /// Cache hits including reads already in flight.
     pub hit: Option<f64>,
-    /// The milliseconds that each decoded row waited for expert reads.
+    /// Milliseconds waiting for expert reads per token, or per row for older servers.
     pub read_wait_ms: Option<f64>,
     /// What each of the model's running requests did, by its number.
     pub requests: Vec<(u64, Activity)>,
@@ -65,45 +66,27 @@ pub struct ModelSample {
     /// The denoising steps per second that it ran, of images and videos.
     /// None while it ran none.
     pub steps: Option<f64>,
-    /// Draft-head verify passes finished since the sample before.
-    pub draft_passes: u64,
-    /// Draft-head tokens offered since the sample before.
-    pub draft_offered: u64,
-    /// Draft-head tokens accepted since the sample before.
-    pub draft_accepted: u64,
-    /// Context-lookup verify passes finished since the sample before.
-    pub lookup_passes: u64,
-    /// Context-lookup tokens offered since the sample before.
-    pub lookup_offered: u64,
-    /// Context-lookup tokens accepted since the sample before.
-    pub lookup_accepted: u64,
 }
 
 impl ModelSample {
-    /// Returns the draft-head acceptance share in this sample, or None when no
-    /// draft tokens were offered.
+    /// Returns the share of accepted draft tokens.
     pub fn draft_acceptance(&self) -> Option<f64> {
-        find_acceptance_share(self.draft_offered, self.draft_accepted)
+        self.interval.rates().draft_acceptance
     }
 
-    /// Returns the context-lookup acceptance share in this sample, or None
-    /// when no lookup tokens were offered.
+    /// Returns the share of accepted lookup tokens.
     pub fn lookup_acceptance(&self) -> Option<f64> {
-        find_acceptance_share(self.lookup_offered, self.lookup_accepted)
+        self.interval.rates().lookup_acceptance
     }
 
-    /// Returns `(passes, offered, accepted)` for draft-head verification.
+    /// Returns the draft passes, offers and acceptances.
     pub fn draft_counts(&self) -> (u64, u64, u64) {
-        (self.draft_passes, self.draft_offered, self.draft_accepted)
+        self.interval.speculation.draft_counts()
     }
 
-    /// Returns `(passes, offered, accepted)` for context-lookup verification.
+    /// Returns the lookup passes, offers and acceptances.
     pub fn lookup_counts(&self) -> (u64, u64, u64) {
-        (
-            self.lookup_passes,
-            self.lookup_offered,
-            self.lookup_accepted,
-        )
+        self.interval.speculation.lookup_counts()
     }
 }
 
@@ -112,6 +95,8 @@ impl ModelSample {
 pub struct Sample {
     /// Time since the previous poll in seconds.
     pub seconds: f64,
+    /// Combined work across models using the common wall clock.
+    pub interval: Measurements,
     /// When the sample was taken: seconds since the view started.
     pub at: f64,
     /// Each model's figures, in the configured order.
@@ -127,34 +112,31 @@ impl Sample {
     /// Returns the sum of `figure` over the models that have it, or None when
     /// none has it.
     pub fn sum_models(&self, figure: impl Fn(&ModelSample) -> Option<f64>) -> Option<f64> {
-        let known: Vec<f64> = self.models.iter().filter_map(figure).collect();
-        (!known.is_empty()).then(|| known.iter().sum())
+        self.models.iter().filter_map(figure).reduce(|a, b| a + b)
     }
 
     /// Returns the sum of `(passes, offered, accepted)` draft-head counts
     /// across every model in this sample.
     pub fn draft_counts(&self) -> (u64, u64, u64) {
-        sum_triples(self.models.iter().map(ModelSample::draft_counts))
+        self.interval.speculation.draft_counts()
     }
 
     /// Returns the sum of `(passes, offered, accepted)` context-lookup counts
     /// across every model in this sample.
     pub fn lookup_counts(&self) -> (u64, u64, u64) {
-        sum_triples(self.models.iter().map(ModelSample::lookup_counts))
+        self.interval.speculation.lookup_counts()
     }
 
     /// Returns the token-weighted draft-head acceptance share across all
     /// models in this sample, or None when none offered draft tokens.
     pub fn draft_acceptance(&self) -> Option<f64> {
-        let (_, offered, accepted) = self.draft_counts();
-        find_acceptance_share(offered, accepted)
+        self.interval.rates().draft_acceptance
     }
 
     /// Returns the token-weighted context-lookup acceptance share across all
     /// models in this sample, or None when none offered lookup tokens.
     pub fn lookup_acceptance(&self) -> Option<f64> {
-        let (_, offered, accepted) = self.lookup_counts();
-        find_acceptance_share(offered, accepted)
+        self.interval.rates().lookup_acceptance
     }
 
     /// Returns what request `id` of the model at `model` did in the sample, or
@@ -364,57 +346,33 @@ impl std::iter::Sum for Measurements {
     }
 }
 
-/// A model's counters at a sample. The next sample takes the differences.
+/// Other counters needed to compare consecutive polls.
 #[derive(Clone, Copy, Debug, Default)]
 struct Counters {
-    /// The tokens that the model's requests generated.
-    generated_tokens: u64,
-    /// Prompt tokens of ended prefills that completed all layers.
-    ended_prefill_tokens: u64,
-    /// Wall-clock seconds of ended prefills.
-    ended_prefill_seconds: f64,
-    /// The seconds of its decoding calls.
-    decode_seconds: f64,
-    /// The seconds in which the GPU was busy with them.
-    decode_gpu_seconds: f64,
-    /// The rows that its decoding computed.
-    decode_rows: u64,
-    /// The seconds that the decoded rows waited for expert reads.
-    read_wait_seconds: f64,
-    /// The decoded rows' experts by where each one was.
-    sources: [u64; 5],
-    /// The bytes of experts that the model read.
-    expert_read_bytes: u64,
+    /// Cumulative text generation counters.
+    text: Measurements,
+    /// Computed rows for the legacy read wait display.
+    rows: u64,
     /// Whether a request of the model prefilled or decoded.
     worked: bool,
     /// The images and videos that the model finished.
     made: u64,
     /// The denoising steps that it ran, of images and videos.
     denoise_steps: u64,
-    /// Cumulative speculative verification counters.
-    speculation: Speculation,
 }
 
 impl Counters {
     /// Returns the counters of `status`.
-    fn of(status: &ModelStatus) -> Counters {
-        Counters {
-            generated_tokens: status.count_generated_tokens(),
-            ended_prefill_tokens: status.totals.prefilled_tokens,
-            ended_prefill_seconds: status.totals.prefill_seconds,
-            decode_seconds: status.model_decode.seconds,
-            decode_gpu_seconds: status.model_decode.main_queue_gpu_seconds,
-            decode_rows: status.model_decode.computed_rows,
-            read_wait_seconds: status.model_decode.read_wait_seconds,
-            sources: status.engine_counters.decode_expert_sources,
-            expert_read_bytes: status.engine_counters.expert_read_bytes,
+    fn of(status: &ModelStatus) -> Self {
+        Self {
+            text: Measurements::of(status),
+            rows: status.model_decode.computed_rows,
             worked: status
                 .requests
                 .iter()
                 .any(|request| request.status != Activity::Waiting),
             made: status.engine_counters.generated_images + status.engine_counters.generated_videos,
             denoise_steps: status.engine_counters.image_steps + status.engine_counters.video_steps,
-            speculation: status.speculation,
         }
     }
 }
@@ -428,6 +386,8 @@ pub struct Samples {
     pub samples: VecDeque<Sample>,
     /// Each model's counters at the latest sample.
     counters: Vec<Counters>,
+    /// Shared clock from the previous poll.
+    server_timing: Option<Timing>,
     /// Each decoding request's generated tokens at the samples of the now
     /// window, by the request's number: when, and how many.
     tracks: HashMap<u64, VecDeque<(f64, u64)>>,
@@ -440,6 +400,7 @@ impl Samples {
             windows,
             samples: VecDeque::new(),
             counters: Vec::new(),
+            server_timing: None,
             tracks: HashMap::new(),
         }
     }
@@ -479,80 +440,63 @@ impl Samples {
             };
             if compared {
                 let then = self.counters[i];
-                sample.decoding = (now.generated_tokens > then.generated_tokens
-                    || has_activity(status, Activity::Decoding))
-                .then(|| {
-                    now.generated_tokens.saturating_sub(then.generated_tokens) as f64 / seconds
-                });
-                sample.prefill = find_prefill_speed(status, *now, then);
-                let sources: [u64; 5] =
-                    std::array::from_fn(|k| now.sources[k].saturating_sub(then.sources[k]));
-                sample.hit = find_hit_share(sources);
-                let rows = now.decode_rows.saturating_sub(then.decode_rows);
-                sample.read_wait_ms = (rows > 0).then(|| {
-                    (now.read_wait_seconds - then.read_wait_seconds).max(0.0) / rows as f64
-                        * MILLISECONDS_PER_SECOND
-                });
+                let mut delta = now.text.since(then.text);
+                // Older status records have no decode clock. Use the actual poll span.
+                if status.timing.is_none() {
+                    delta.timing.decode_seconds =
+                        if delta.generated_tokens > 0 || has_activity(status, Activity::Decoding) {
+                            seconds
+                        } else {
+                            0.0
+                        };
+                }
+                let rates = delta.rates();
+                sample.decoding = rates.decode_tokens_per_second;
+                sample.prefill = rates
+                    .prefill_tokens_per_second
+                    .or_else(|| live_prefill_rate(status));
+                sample.hit = rates.expert_hit_fraction;
+                sample.read_wait_ms = if status.timing.is_some() {
+                    rates.read_wait_ms_per_token
+                } else {
+                    ratio(
+                        delta.read_wait_seconds * MILLISECONDS_PER_SECOND,
+                        now.rows.saturating_sub(then.rows) as f64,
+                    )
+                };
                 sample.made = now.made.saturating_sub(then.made);
                 let steps = now.denoise_steps.saturating_sub(then.denoise_steps);
                 sample.steps = (steps > 0 || has_activity(status, Activity::Generating))
                     .then(|| steps as f64 / seconds);
-                sample.draft_passes = now
-                    .speculation
-                    .draft_passes
-                    .saturating_sub(then.speculation.draft_passes);
-                sample.draft_offered = now
-                    .speculation
-                    .draft_offered
-                    .saturating_sub(then.speculation.draft_offered);
-                sample.draft_accepted = now
-                    .speculation
-                    .draft_accepted
-                    .saturating_sub(then.speculation.draft_accepted);
-                sample.lookup_passes = now
-                    .speculation
-                    .lookup_passes
-                    .saturating_sub(then.speculation.lookup_passes);
-                sample.lookup_offered = now
-                    .speculation
-                    .lookup_offered
-                    .saturating_sub(then.speculation.lookup_offered);
-                sample.lookup_accepted = now
-                    .speculation
-                    .lookup_accepted
-                    .saturating_sub(then.speculation.lookup_accepted);
+                sample.interval = delta;
             }
             models.push(sample);
         }
-        let (mut gpu_busy, mut ssd_read) = (None, None);
+        let mut total: Measurements = models.iter().map(|m| m.interval).sum();
+        let server_timing = statuses.first().and_then(|s| s.server_timing);
         if compared {
-            let then = &self.counters;
-            let decode_seconds: f64 = (0..counters.len())
-                .map(|i| counters[i].decode_seconds - then[i].decode_seconds)
-                .sum();
-            let gpu_seconds: f64 = (0..counters.len())
-                .map(|i| counters[i].decode_gpu_seconds - then[i].decode_gpu_seconds)
-                .sum();
-            gpu_busy =
-                (decode_seconds > 0.0).then(|| (gpu_seconds / decode_seconds).clamp(0.0, 1.0));
-            let worked = (0..counters.len()).any(|i| counters[i].worked || then[i].worked);
-            let read: u64 = (0..counters.len())
-                .map(|i| {
-                    counters[i]
-                        .expert_read_bytes
-                        .saturating_sub(then[i].expert_read_bytes)
-                })
-                .sum();
-            ssd_read = worked.then(|| read as f64 / GB / seconds);
+            if let Some((now, then)) = server_timing.zip(self.server_timing) {
+                total.timing = now.since(then);
+            } else if statuses.iter().all(|s| s.timing.is_none()) {
+                let worked = total.expert_read_bytes > 0
+                    || counters.iter().chain(&self.counters).any(|c| c.worked);
+                total.timing.active_seconds = if worked { seconds } else { 0.0 };
+                if total.timing.decode_seconds > 0.0 {
+                    total.timing.decode_seconds = seconds;
+                }
+            }
         }
+        let rates = total.rates();
         self.track_requests(at, statuses);
         self.counters = counters;
+        self.server_timing = server_timing;
         self.samples.push_back(Sample {
             at,
             models,
             seconds: seconds.max(0.0),
-            gpu_busy,
-            ssd_read,
+            interval: total,
+            gpu_busy: rates.target_gpu_fraction,
+            ssd_read: rates.expert_gb_per_second,
         });
         let kept = CHART_COLUMNS
             .max(self.windows.count_samples(self.windows.recent))
@@ -606,6 +550,18 @@ impl Samples {
             .iter()
             .rev()
             .take_while(move |s| end - s.at < seconds)
+    }
+
+    /// Returns rates from the window's summed counters for a model or the whole server.
+    pub fn rates(&self, seconds: f64, model: Option<usize>) -> Rates {
+        let totals: Measurements = self
+            .recent(seconds)
+            .filter_map(|sample| match model {
+                Some(i) => sample.models.get(i).map(|m| m.interval),
+                None => Some(sample.interval),
+            })
+            .sum();
+        totals.rates()
     }
 
     /// Weights sampled values by actual time between polls.
@@ -663,19 +619,13 @@ pub fn find_kept_per_pass(passes: u64, accepted: u64) -> Option<f64> {
 /// Returns cumulative `(passes, offered, accepted)` draft-head counts across
 /// `statuses`.
 pub fn find_draft_counts_since_start(statuses: &[&ModelStatus]) -> (u64, u64, u64) {
-    sum_triples(statuses.iter().map(|status| {
-        let s = status.speculation;
-        (s.draft_passes, s.draft_offered, s.draft_accepted)
-    }))
+    sum_triples(statuses.iter().map(|s| s.speculation.draft_counts()))
 }
 
 /// Returns cumulative `(passes, offered, accepted)` context-lookup counts
 /// across `statuses`.
 pub fn find_lookup_counts_since_start(statuses: &[&ModelStatus]) -> (u64, u64, u64) {
-    sum_triples(statuses.iter().map(|status| {
-        let s = status.speculation;
-        (s.lookup_passes, s.lookup_offered, s.lookup_accepted)
-    }))
+    sum_triples(statuses.iter().map(|s| s.speculation.lookup_counts()))
 }
 
 /// Returns the token-weighted draft-head acceptance share since the start
@@ -700,30 +650,14 @@ fn has_activity(status: &ModelStatus, activity: Activity) -> bool {
         .any(|request| request.status == activity)
 }
 
-/// Returns a model's completed all-layer prefill throughput in tokens per
-/// second for one sample, combining active prefilling requests that have
-/// completed at least one full-layer chunk with prefills that ended since the
-/// previous sample. Returns None when no all-layer tokens completed.
-fn find_prefill_speed(status: &ModelStatus, now: Counters, then: Counters) -> Option<f64> {
-    let mut rate = 0.0;
-    let mut known = false;
-    for request in &status.requests {
-        if request.status == Activity::Prefill
-            && let Some(speed) = request.prefill_speed()
-        {
-            rate += speed;
-            known = true;
-        }
-    }
-    let ended_tokens = now
-        .ended_prefill_tokens
-        .saturating_sub(then.ended_prefill_tokens);
-    let ended_seconds = (now.ended_prefill_seconds - then.ended_prefill_seconds).max(0.0);
-    if ended_tokens > 0 && ended_seconds > 0.0 {
-        rate += ended_tokens as f64 / ended_seconds;
-        known = true;
-    }
-    known.then_some(rate)
+/// Current request estimates only apply when no prompt finished this interval.
+fn live_prefill_rate(status: &ModelStatus) -> Option<f64> {
+    status
+        .requests
+        .iter()
+        .filter(|r| r.status == Activity::Prefill)
+        .filter_map(|r| r.prefill_speed())
+        .reduce(|a, b| a + b)
 }
 
 /// Fraction of expert selections that hit the cache or a pending prefetch.
@@ -1062,6 +996,49 @@ mod tests {
         assert_eq!(find_gpu_busy_since_start(&[status]), Some(0.5));
     }
 
+    /// The first token can be sampled directly from cached logits between polls.
+    #[test]
+    fn metrics_cached_reply_needs_no_target_call() {
+        let mut samples = Samples::new(WINDOWS);
+        let idle: ModelStatus = serde_json::from_str(r#"{"timing":{}}"#).unwrap();
+        let done = serde_json::from_str(
+            r#"{
+            "totals":{"generated_tokens":1,"reused_tokens":662,"prompt_tokens":662},
+            "timing":{"decode_seconds":0.125,"active_seconds":0.125}
+        }"#,
+        )
+        .unwrap();
+        samples.add_sample(0.0, &[idle]);
+        samples.add_sample(0.5, std::slice::from_ref(&done));
+        assert_eq!(samples.samples[1].models[0].decoding, Some(8.0));
+        assert_eq!(find_decoding_since_start(&[&done]), Some(8.0));
+        assert_eq!(find_prefill_since_start(&[&done]), None);
+    }
+
+    /// The server elapsed time already includes both models and both phases.
+    #[test]
+    fn metrics_read_throughput_includes_work_between_polls() {
+        let mut samples = Samples::new(WINDOWS);
+        let idle: ModelStatus =
+            serde_json::from_str(r#"{"timing":{},"server_timing":{}}"#).unwrap();
+        let done: ModelStatus = serde_json::from_str(
+            r#"{
+            "timing":{"decode_seconds":2.0,"prefill_seconds":2.0,"active_seconds":3.0},
+            "server_timing":{"decode_seconds":3.0,"prefill_seconds":4.0,"active_seconds":4.0},
+            "engine_counters":{"expert_read_bytes":3000000000},
+            "totals":{"generated_tokens":30,"prefilled_tokens":100,"prefill_seconds":2.5}
+        }"#,
+        )
+        .unwrap();
+        samples.add_sample(0.0, &[idle.clone(), idle]);
+        let both = [done.clone(), done];
+        samples.add_sample(5.0, &both);
+        assert_eq!(samples.samples[1].ssd_read, Some(1.5));
+        assert_eq!(find_ssd_read_since_start(&both), Some(1.5));
+        assert_eq!(find_decoding_since_start(&[&both[0], &both[1]]), Some(20.0));
+        assert_eq!(find_prefill_since_start(&[&both[0]]), Some(50.0));
+    }
+
     /// A verify pass can run more rows than the number of tokens it emits.
     #[test]
     fn metrics_read_wait_uses_emitted_tokens_with_wall_timing() {
@@ -1087,6 +1064,21 @@ mod tests {
         assert_eq!(samples.find_mean(0.5, |s| s.models[0].decoding), Some(20.0));
         samples.add_sample(10.0, &[status(Vec::new(), 25, 0)]);
         assert_eq!(samples.find_mean(5.0, |s| s.models[0].decoding), None);
+    }
+
+    /// A finished prefill and the next one are separate observations.
+    #[test]
+    fn metrics_prefill_does_not_sum_successive_request_rates() {
+        let mut samples = Samples::new(WINDOWS);
+        let idle = serde_json::from_str(r#"{"timing":{}}"#).unwrap();
+        let next = serde_json::from_str(r#"{
+            "timing":{"prefill_seconds":1.0},
+            "totals":{"prefilled_tokens":100,"prefill_seconds":1.0},
+            "requests":[{"request":2,"status":"prefill","prefilled_tokens":50,"prefill_seconds":0.5}]
+        }"#).unwrap();
+        samples.add_sample(0.0, &[idle]);
+        samples.add_sample(1.5, &[next]);
+        assert_eq!(samples.samples[1].models[0].prefill, Some(100.0));
     }
 
     #[test]
