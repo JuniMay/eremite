@@ -14,10 +14,7 @@ use eremite_core::engine::expert_store::{
     EXPERT_STORE_RESERVE_GIB_DEFAULT, EXPERT_STORE_RESERVE_GIB_MAX, EXPERT_STORE_RESERVE_GIB_MIN,
     ExpertStoreCounts, MemorySettings, expert_store_set_memory,
 };
-use eremite_core::engine::lookup::{
-    ContextDraft, context_lookup_append, context_lookup_free, context_lookup_new,
-    context_lookup_propose, context_lookup_record_verification,
-};
+use eremite_core::engine::lookup::{ContextDraft, ContextLookup};
 use eremite_core::engine::media::{Media, media_expand_prompt, media_span_length};
 use eremite_core::engine::sampling::{
     Sampler, sample_greedy, sample_token, sample_verify_sampled_drafts, sampler_set_seed,
@@ -1073,9 +1070,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                     top_k: 0,
                     ..Sampler::default()
                 };
-                let propose_fn = ops_ref
-                    .propose_drafts
-                    .unwrap_or_else(|| die_msg("model family missing propose_drafts callback"));
+                let propose_fn = ops_ref.draft_proposer();
                 let verify_fn = ops_ref
                     .verify
                     .unwrap_or_else(|| die_msg("model family missing verify callback"));
@@ -1240,17 +1235,17 @@ fn run_cli(raw_args: &[CString]) -> i32 {
         let mut accepted: c_int = 0;
         let mut cur_tok = sample_token(logits, vocab, &raw mut sampler);
 
-        let lookup = if options.lookup != 0 {
-            let table = context_lookup_new(options.ctx);
-            if table.is_null() || context_lookup_append(table, tokens.as_ptr(), n) == 0 {
+        let mut lookup = if options.lookup != 0 {
+            let mut table =
+                ContextLookup::with_window(options.ctx as usize, ops_ref.lookup_window())
+                    .unwrap_or_else(|| die_msg("cannot initialize context lookup"));
+            if !table.append(&tokens[..n as usize]) {
                 die_msg("cannot initialize context lookup");
             }
-            table
+            Some(table)
         } else {
-            ptr::null_mut()
+            None
         };
-
-        let mut lookup_window = ops_ref.lookup_window();
         let mut lookup_attempts: c_int = 0;
         let mut lookup_passes: c_int = 0;
         let mut lookup_offered: c_int = 0;
@@ -1276,20 +1271,18 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             let room = (ntokens - generated - 1)
                 .min(options.ctx - pos - 1)
                 .min(verify_rows - 1);
-            let mut proposal = ContextDraft::default();
-            if !lookup.is_null() {
-                if context_lookup_append(lookup, &raw const cur_tok, 1) == 0 {
+            let proposal = if let Some(table) = &mut lookup {
+                if !table.append(&[cur_tok]) {
                     die_msg("context lookup exceeds the configured context");
                 }
-                proposal = context_lookup_propose(lookup, options.lookup.min(room));
-                if let Some(window) = lookup_window.as_mut() {
-                    window.limit(&mut proposal);
-                }
                 lookup_attempts += 1;
-            }
+                table.propose_for_pass(options.lookup.min(room))
+            } else {
+                ContextDraft::default()
+            };
             let k = if proposal.count != 0 {
                 let count_u = proposal.count as usize;
-                rows[1..=count_u].copy_from_slice(&proposal.tokens[..count_u]);
+                rows[1..=count_u].copy_from_slice(proposal.as_slice());
                 lookup_passes += 1;
                 lookup_offered += proposal.count;
                 proposal.count
@@ -1299,9 +1292,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                     c_int::from(policy.next_draft_count(&mut choice, drafts.min(room)).get());
                 if picked != 0 {
                     drafted = true;
-                    let propose_fn = ops_ref
-                        .propose_drafts
-                        .unwrap_or_else(|| die_msg("model family missing propose_drafts callback"));
+                    let propose_fn = ops_ref.draft_proposer();
                     proposal_probabilities = propose_fn(
                         st,
                         cur_tok,
@@ -1347,20 +1338,14 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             if drafts != 0 && proposal.count == 0 && (!drafted || k > 0) {
                 choice.record_pass(k, a, monotonic_seconds() - pass_start);
             }
-            if !lookup.is_null()
-                && a != 0
-                && context_lookup_append(lookup, rows.as_ptr().add(1), a) == 0
-            {
-                die_msg("context lookup exceeds the configured context");
-            }
-            if proposal.count != 0 {
-                if !lookup.is_null() {
-                    let _ = context_lookup_record_verification(lookup, k, a);
+            if let Some(table) = &mut lookup {
+                if a > 0 && !table.append(&rows[1..=a as usize]) {
+                    die_msg("context lookup exceeds the configured context");
                 }
-                if let Some(window) = lookup_window.as_mut() {
-                    window.record(k, a);
+                if proposal.count != 0 {
+                    table.record_verification(k, a);
+                    lookup_kept += a;
                 }
-                lookup_kept += a;
             }
             let current_cache = model_cache_bytes(model);
             if current_cache < cache_min {
@@ -1387,7 +1372,6 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             pos += a + 1;
             cur_tok = next;
         }
-        context_lookup_free(lookup);
 
         if generated == 0 && shutdown_requested() != 0 {
             eprintln!("generation interrupted before decoding");

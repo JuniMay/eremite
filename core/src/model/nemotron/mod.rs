@@ -6624,7 +6624,7 @@ pub static nemotron_ops: ModelOps = ModelOps {
     fit_image_size: None,
     generate_video: None,
     read_video_limits: None,
-    propose_drafts: Some(nemo_propose_drafts),
+    propose_drafts: Some(crate::model::abi::DraftHead::timed(nemo_propose_drafts)),
     verify: Some(nemo_verify),
     accept: Some(nemo_accept),
     set_history: None,

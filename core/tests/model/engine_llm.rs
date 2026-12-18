@@ -15,9 +15,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eremite_core::base::monotonic_seconds;
+use eremite_core::engine::draft_choice::DraftChoice;
 use eremite_core::engine::expert_store::{
     EXPERT_STORE_RESERVE_GIB_MAX, MemorySettings, expert_store_set_memory,
 };
+use eremite_core::engine::lookup::ContextLookup;
 use eremite_core::engine::media::{Media, media_expand_prompt, media_free};
 use eremite_core::engine::runtime::{
     EREMITE_ABI, EREMITE_IMAGE_BACKGROUND_TRANSPARENT, EREMITE_IMAGE_ERROR_BYTES,
@@ -26,26 +28,23 @@ use eremite_core::engine::runtime::{
     EremiteImageRequest, EremiteImageResult, EremiteInkling2Config, EremiteMinimaxH3Config,
     EremiteMinimaxH3VideoConfig, EremiteModel, EremiteProcess, EremiteSnapshot, EremiteState,
     EremiteStats, EremiteStream, EremiteVideoRequest, EremiteVideoResult, eremite_accept,
-    eremite_decide, eremite_decode_rows, eremite_draft_choice_free, eremite_draft_choice_new,
-    eremite_draft_choice_next_count, eremite_draft_choice_record_pass, eremite_drafts_per_pass,
-    eremite_drain, eremite_find_added_token, eremite_generate_image,
-    eremite_idle_work_interval_seconds, eremite_image_fit_size, eremite_image_model_limits,
-    eremite_image_read_size, eremite_image_result_free, eremite_init, eremite_is_decision_model,
-    eremite_is_image_model, eremite_is_loaded, eremite_is_stop_token, eremite_load,
-    eremite_lookup_append, eremite_lookup_free, eremite_lookup_new, eremite_lookup_propose,
-    eremite_max_rows, eremite_max_verify, eremite_media_close, eremite_media_encode,
-    eremite_media_expand, eremite_media_open, eremite_model_tokenizer, eremite_open,
-    eremite_prefill, eremite_propose_drafts, eremite_read_memory, eremite_read_stats,
-    eremite_refresh_stats, eremite_rewind_margin, eremite_run_streams, eremite_sample,
-    eremite_sample_verify_drafts, eremite_sampler_free, eremite_sampler_new,
-    eremite_set_memory_limit, eremite_set_request_running, eremite_snapshot_bytes,
-    eremite_snapshot_free, eremite_snapshot_restore, eremite_snapshot_take, eremite_state_bytes,
-    eremite_state_copy, eremite_state_free, eremite_state_identity, eremite_state_new,
-    eremite_stream_cancel, eremite_stream_decide, eremite_stream_decode_rows, eremite_stream_free,
-    eremite_stream_generate_image, eremite_stream_generate_video, eremite_stream_image_result,
-    eremite_stream_logits, eremite_stream_new, eremite_stream_prefill, eremite_stream_video_result,
-    eremite_token_bytes, eremite_token_kind, eremite_tokenize, eremite_unload, eremite_verify,
-    eremite_video_result_free, eremite_vocab_size, eremite_wake,
+    eremite_decide, eremite_decode_rows, eremite_drafts_per_pass, eremite_drain,
+    eremite_find_added_token, eremite_generate_image, eremite_idle_work_interval_seconds,
+    eremite_image_fit_size, eremite_image_model_limits, eremite_image_read_size,
+    eremite_image_result_free, eremite_init, eremite_is_decision_model, eremite_is_image_model,
+    eremite_is_loaded, eremite_is_stop_token, eremite_load, eremite_max_rows, eremite_max_verify,
+    eremite_media_close, eremite_media_encode, eremite_media_expand, eremite_media_open,
+    eremite_model_tokenizer, eremite_open, eremite_prefill, eremite_propose_drafts,
+    eremite_read_memory, eremite_read_stats, eremite_refresh_stats, eremite_rewind_margin,
+    eremite_run_streams, eremite_sample, eremite_sample_verify_drafts, eremite_sampler_free,
+    eremite_sampler_new, eremite_set_memory_limit, eremite_set_request_running,
+    eremite_snapshot_bytes, eremite_snapshot_free, eremite_snapshot_restore, eremite_snapshot_take,
+    eremite_state_bytes, eremite_state_copy, eremite_state_free, eremite_state_identity,
+    eremite_state_new, eremite_stream_cancel, eremite_stream_decide, eremite_stream_decode_rows,
+    eremite_stream_free, eremite_stream_generate_image, eremite_stream_generate_video,
+    eremite_stream_image_result, eremite_stream_logits, eremite_stream_new, eremite_stream_prefill,
+    eremite_stream_video_result, eremite_token_bytes, eremite_token_kind, eremite_tokenize,
+    eremite_unload, eremite_verify, eremite_video_result_free, eremite_vocab_size, eremite_wake,
 };
 use eremite_core::engine::sampling::sample_greedy;
 use eremite_core::engine::state_file::{
@@ -1330,29 +1329,21 @@ fn model_engine() {
             for (i, slot) in history.iter_mut().enumerate() {
                 *slot = pattern[i % pattern.len()];
             }
-            let mut drafts = [0i32; 15];
-            let lookup = eremite_lookup_new(1024);
-            let appended =
-                !lookup.is_null() && eremite_lookup_append(lookup, history.as_ptr(), 40) != 0;
-            let proposed = if appended {
-                eremite_lookup_propose(lookup, 15, drafts.as_mut_ptr())
-            } else {
-                0
-            };
+            let mut lookup = ContextLookup::new(1024).expect("valid context capacity");
+            let appended = lookup.append(&history);
+            let proposed = lookup.propose_for_pass(15);
             checks.check(
-                proposed > 0 && drafts[0] == pattern[0],
+                appended && proposed.as_slice().first() == Some(&pattern[0]),
                 "a context lookup proposes what followed the last tokens before",
             );
-            eremite_lookup_free(lookup);
 
-            let choice = eremite_draft_choice_new();
-            let count = eremite_draft_choice_next_count(choice, 2);
-            eremite_draft_choice_record_pass(choice, count, count, 0.01);
+            let mut choice = DraftChoice::new();
+            let count = choice.next_count(2);
+            choice.record_pass(count, count, 0.01);
             checks.check(
                 (0..=2).contains(&count),
                 "the draft-count chooser picks 0 to the most drafts",
             );
-            eremite_draft_choice_free(choice);
 
             let mut first = [0u8; STATE_IDENTITY_BYTES];
             let mut second = [0u8; STATE_IDENTITY_BYTES];
@@ -5760,7 +5751,7 @@ fn model_inkling2() {
                 ptr::null_mut(),
                 ptr::null(),
             );
-            let choice = eremite_draft_choice_new();
+            let mut choice = DraftChoice::new();
             let mut ctok = argmax_token(core::slice::from_raw_parts(clg, vocab));
             let mut cpos = nc;
             let mut cgen = 0usize;
@@ -5770,11 +5761,7 @@ fn model_inkling2() {
             while cgen < BENCH_MTP_STEPS {
                 let room = BENCH_MTP_STEPS - cgen - 1;
                 let most = room.min(MTP_DRAFTS) as c_int;
-                let k = if most > 0 {
-                    eremite_draft_choice_next_count(choice, most)
-                } else {
-                    0
-                };
+                let k = if most > 0 { choice.next_count(most) } else { 0 };
                 let p0 = monotonic_seconds();
                 let mut kept: c_int = 0;
                 let nxt = if k > 0 {
@@ -5809,7 +5796,7 @@ fn model_inkling2() {
                     argmax_token(core::slice::from_raw_parts(dl, vocab))
                 };
                 if most > 0 {
-                    eremite_draft_choice_record_pass(choice, k, kept, monotonic_seconds() - p0);
+                    choice.record_pass(k, kept, monotonic_seconds() - p0);
                 }
                 cgen += (kept + 1) as usize;
                 cpos += kept + 1;
@@ -5829,7 +5816,6 @@ fn model_inkling2() {
                 mtp_tps > plain_tps,
                 "MTP speculative decoding beats plain decode speed",
             );
-            eremite_draft_choice_free(choice);
             eremite_state_free(m, sc);
             eremite_sampler_free(greedy);
 

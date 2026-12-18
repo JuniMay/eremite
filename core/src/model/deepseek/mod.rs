@@ -62,7 +62,6 @@ pub use kernels::{
     deepseek_prefill, deepseek_propose_drafts, deepseek_read_routes, deepseek_replay_rows,
     deepseek_replay_start, deepseek_rewind_margin, deepseek_verify,
 };
-pub(crate) use kernels::{draft_prefix, preview_prefix};
 pub use prefill::{PrefillPrune, PruneParams, prefill_prune_plan};
 pub use state::{
     decode_gpu_s, decode_rows, decode_s, decode_stats, deepseek_continue_at, deepseek_dense_bytes,
@@ -355,6 +354,34 @@ unsafe extern "C" fn ds_rows(
             return deepseek_forward(tokens, 1, *pos);
         }
         deepseek_decode_rows(states.cast_mut().cast::<*mut State>(), tokens, pos, m)
+    }
+}
+
+/// Native, exact expert routing supports estimating acceptance from DSpark logits.
+///
+/// # Safety
+/// The active options must belong to this DeepSeek registration.
+unsafe fn allows_draft_preview(options: &crate::model::abi::Options) -> bool {
+    // SAFETY: The engine passes this registration's options.
+    let ds = unsafe { options.family.deepseek };
+    ds.experts.is_null() && ds.substitute <= 0.0
+}
+
+/// Selects a block prefix by draw agreement or by conditional acceptance scores.
+///
+/// # Safety
+/// The active pass owns all synchronized draft rows through `count`.
+unsafe fn select_draft_prefix(
+    count: c_int,
+    choice: &crate::engine::draft_choice::DraftChoice,
+    draws: Option<crate::engine::sampling::DraftPreview>,
+) -> c_int {
+    // SAFETY: Both selectors read only the active pass's completed proposal.
+    unsafe {
+        match draws {
+            Some(preview) => kernels::preview_prefix(count, preview),
+            None => kernels::draft_prefix(count, choice),
+        }
     }
 }
 
@@ -683,7 +710,13 @@ pub static deepseek_ops: ModelOps = ModelOps {
     fit_image_size: None,
     generate_video: None,
     read_video_limits: None,
-    propose_drafts: Some(ds_draft),
+    propose_drafts: Some(crate::model::abi::DraftHead {
+        propose: ds_draft,
+        schedule: crate::model::abi::DraftSchedule::Streamed {
+            allows_preview: allows_draft_preview,
+            select: select_draft_prefix,
+        },
+    }),
     verify: Some(ds_verify),
     accept: Some(ds_accept),
     set_history: Some(ds_seek),

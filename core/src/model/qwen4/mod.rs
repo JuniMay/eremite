@@ -6325,7 +6325,7 @@ pub static qwen4_ops: ModelOps = ModelOps {
     prefill: Some(q4_prefill),
     replay_rows: Some(q4_replay_rows),
     decode_rows: Some(q4_decode_rows),
-    propose_drafts: Some(q4_propose_drafts),
+    propose_drafts: Some(crate::model::abi::DraftHead::timed(q4_propose_drafts)),
     verify: Some(q4_verify),
     accept: Some(q4_accept),
     set_history: Some(q4_set_history),
