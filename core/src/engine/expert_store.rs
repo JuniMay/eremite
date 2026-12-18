@@ -137,8 +137,8 @@ const PRELOAD_BATCH: usize = 32;
 const PASS_WAIT_OTHER: c_int = 0;
 /// Wait category for direct-I/O read waits inside a cooperative pass.
 const PASS_WAIT_READ: c_int = 2;
-/// Multiplier for the minimum two-layer working set required per pass.
-const MIN_PASS_LAYERS: c_int = 2;
+/// Reserve space for the current layer and read-ahead for the next one by default.
+const DEFAULT_PASS_LAYERS: c_int = 2;
 /// Index of demand read time in the shared SSD timing array.
 const SSD_DEMAND_IDX: usize = 0;
 /// Index of background read-ahead time in the shared SSD timing array.
@@ -1295,8 +1295,10 @@ pub struct ExpertStore {
     gpu: *mut Gpu,
     /// Count of other concurrent passes with GPU work besides the running one.
     other_passes: AtomicI32,
-    /// Active phase, parked and restored with the other pass variables.
+    /// Active phase, saved and restored with the other pass variables.
     phase: ExpertPhase,
+    /// A single pass releases a layer before holding experts from the next one.
+    sequential_layers: bool,
     /// Store-wide counters separated by the phase that initiated each operation.
     traffic: [PhaseCounts; PHASE_COUNT],
     /// Total layers described by the layout.
@@ -1349,7 +1351,7 @@ pub struct ExpertStore {
     cache_backbone: *mut MemorySlot,
     /// Non-zero while a request runs and recent/current slots are spared.
     cache_busy: c_int,
-    /// Minimum slot units required for two layers of the configured pass rows.
+    /// Slots reserved for the experts the active passes can hold at once.
     minimum_slots: c_int,
     /// Monotonic timestamp of the last cache-growth admission probe.
     last_pool_growth: f64,
@@ -1721,13 +1723,20 @@ unsafe fn cap_ceiling(st: *const ExpertStore) -> c_int {
     }
 }
 
-/// Returns the minimum two-layer slot count needed for passes of `rows` rows.
+/// Returns the minimum slot count needed for passes of `rows` rows.
 #[inline]
 unsafe fn pass_slots(st: *const ExpertStore, rows: c_int) -> c_int {
-    // SAFETY: Reads `chosen` and `experts`.
+    // SAFETY: Reads the live store's layout and peer count on the engine thread.
     unsafe {
         let selected = rows.saturating_mul((*st).chosen).min((*st).experts);
-        MIN_PASS_LAYERS * selected
+        let slots = DEFAULT_PASS_LAYERS * selected;
+        // Keep headroom for read-ahead on small passes. A lone sequential
+        // pass never needs more than one entire layer to make progress.
+        if (*st).sequential_layers && (*st).other_passes.load(Ordering::Relaxed) == 0 {
+            slots.min((*st).experts)
+        } else {
+            slots
+        }
     }
 }
 
@@ -2138,6 +2147,19 @@ pub(crate) unsafe fn enable_streamed_decode(st: *mut ExpertStore, recent_weight:
         assert!((*st).slots.is_null());
         (*st).recent_weight = recent_weight;
         (*st).recent_selection = recent_weight * short_decay / (long_decay * NEAR_CREDIT);
+    }
+}
+
+/// Allows one full layer to satisfy a single pass's expert reservation.
+///
+/// # Safety
+/// The engine must own the unstarted store. Each pass must release its
+/// current layer before holding the next. Read-ahead must be optional.
+pub(crate) unsafe fn use_sequential_layers(st: *mut ExpertStore) {
+    // SAFETY: The engine owns the store exclusively before startup.
+    unsafe {
+        assert!((*st).slots.is_null());
+        (*st).sequential_layers = true;
     }
 }
 
@@ -3733,7 +3755,7 @@ pub unsafe extern "C" fn expert_store_new(
         (*st).layer_bytes = alloc_zeroed_array(scored_layers);
         let lists: Box<[Vec<c_int>]> = vec![Vec::new(); layers].into_boxed_slice();
         (*st).prefetch_lists = Box::into_raw(lists).cast::<Vec<c_int>>();
-        (*st).minimum_slots = MIN_PASS_LAYERS * l.experts;
+        (*st).minimum_slots = DEFAULT_PASS_LAYERS * l.experts;
     }
 
     STORES_TABLE[cur].store(st, Ordering::Release);
@@ -7421,6 +7443,43 @@ mod tests {
             stderr.contains("expert_store_start called twice on an active store"),
             "unexpected stderr: {stderr}"
         );
+    }
+
+    /// Only a lone sequential pass can reuse one layer's worth of slots.
+    #[test]
+    fn sequential_layers_reuse_slots_and_protect_concurrent_passes() {
+        let mut h = TestHarness::new(false);
+        let all = [0, 1, 2, 3];
+        let n = all.len() as c_int;
+        let layout = OwnedLayout::single_span(h.zero_fd, 2, n, 1, 0, &[IO_SECTOR_BYTES; 2]);
+        // SAFETY: The harness owns the store. It completes reads synchronously
+        // and releases each layer before taking the next one.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            let two_layers = expert_store_pass_minimum_bytes(st, n, 2);
+            let small = expert_store_pass_minimum_bytes(st, 1, 2);
+            use_sequential_layers(st);
+            assert_eq!(expert_store_pass_minimum_bytes(st, 1, 2), small);
+            expert_store_set_other_passes(st, 1);
+            assert_eq!(expert_store_pass_minimum_bytes(st, n, 2), two_layers);
+            expert_store_set_other_passes(st, 0);
+            expert_store_set_pass_rows(st, n);
+            assert_eq!(expert_store_minimum_bytes(st, 2), two_layers / 2);
+            expert_store_start(st, 0, 2);
+            (*st).cap = n;
+            for layer in 0..2 {
+                expert_store_hold(st, layer, all.as_ptr(), n);
+                expert_store_wait_for_reads(st, layer, all.as_ptr(), n);
+                if layer == 0 {
+                    expert_store_read_ahead(st, 1, all.as_ptr(), n, n);
+                }
+                for e in all {
+                    assert_eq!(expert_store_has_slot(st, layer, e), 1);
+                }
+                assert_eq!(expert_store_slot_count(st), n);
+                expert_store_release(st, layer, all.as_ptr(), n);
+            }
+        }
     }
 
     #[test]

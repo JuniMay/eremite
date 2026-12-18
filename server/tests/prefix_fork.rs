@@ -1,4 +1,4 @@
-//! Requests through HTTP to a DeepSeek checkpoint.
+//! Prefix reuse through HTTP with DeepSeek and Qwen4 checkpoints.
 //!
 //! A prompt too long for the context is refused with its token count. The
 //! model's status follows a running prefill, and quitting stops a long prefill.
@@ -17,7 +17,9 @@
 //! A growing generation frees room in the cache before it grows. A session
 //! stays while its idle model unloads (idle_unload).
 //!
-//! Set EREMITE_CHECKPOINT to the checkpoint directory. EREMITE_EXPERTS
+//! The 8 GiB Qwen4 snapshot test uses EREMITE_QWEN4_MODEL and runs with
+//! both draft and lookup enabled. For DeepSeek, set EREMITE_CHECKPOINT
+//! to the checkpoint directory. EREMITE_EXPERTS
 //! optionally selects GGUF experts; otherwise the tests use native MXFP4. The
 //! tests run one model process at a time (they share a lock):
 //!
@@ -283,6 +285,65 @@ fn last_prefill(server: &Server) -> i64 {
     server.status()["last_prefill"]["tokens"]
         .as_i64()
         .unwrap_or(-1)
+}
+
+/// Qwen4 must save the first interval snapshot and reuse it on a fork
+/// even when the last prompt chunk filled the expert cache.
+#[test]
+#[ignore = "requires EREMITE_QWEN4_MODEL and Metal"]
+fn qwen4_draft_snapshot_fits_after_prefill() {
+    use eremite_core::model::qwen4::params::Q4_PREFILL_CHUNK;
+
+    // Number of prompt tokens between periodic snapshots.
+    const INTERVAL: usize = 8192;
+    // This budget fits a full prompt chunk and one layer of experts.
+    const BUDGET_GIB: u64 = 8;
+    let _guard = one_model();
+    let setup = Setup {
+        checkpoint: std::env::var("EREMITE_QWEN4_MODEL").expect("Qwen4 checkpoint"),
+        experts: None,
+        server: common::server_binary(),
+        cli: common::cli_binary(),
+    };
+    let server = start_server_with(
+        &setup,
+        json!({"memory": BUDGET_GIB, "reserve": 2, "snapshot_interval": INTERVAL}),
+        json!({"draft": 5, "lookup": 15}),
+    );
+    // Each repetition is one Qwen4 token. Leave a full chunk to process
+    // after the snapshot so a stale expert reservation is observable.
+    let prefix = " a".repeat(INTERVAL + Q4_PREFILL_CHUNK);
+    let ask = |suffix: &str| {
+        chat(
+            &server,
+            &json!({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": format!("{prefix}{suffix}")}],
+                "temperature": 1, "top_p": 1, "top_k": 0, "seed": 42,
+                "reasoning_effort": "high", "max_tokens": 8
+            }),
+        )
+    };
+    let first = ask(" Count the letters.");
+    let tokens = first["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+    assert!(tokens >= INTERVAL + Q4_PREFILL_CHUNK);
+    let status = server.settled(1);
+    assert_eq!(status["drafts"], 5);
+    assert_eq!(status["lookup_depth"], 15);
+    let snapshots = status["sessions"][0]["snapshots"].as_array().unwrap();
+    assert!(snapshots.iter().any(|s| s["position"] == INTERVAL));
+    assert_eq!(status["last_prefill"]["prefix_tokens"], INTERVAL);
+    assert_eq!(
+        status["last_prefill"]["chunks"],
+        (tokens - INTERVAL).div_ceil(Q4_PREFILL_CHUNK),
+        "the remaining prompt should fit at the normal chunk width"
+    );
+    let fork = ask(" Identify the letter.");
+    assert_eq!(hit(&fork), INTERVAL as i64);
+    let status = server.settled(2);
+    let memory = &status["model_memory_budget"];
+    assert_eq!(memory["limit"], BUDGET_GIB << 30);
+    assert!(memory["peak"].as_u64().unwrap() <= BUDGET_GIB << 30);
 }
 
 /// Returns the conversation's text, from the repository's own documents: a long
