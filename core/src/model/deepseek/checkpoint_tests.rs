@@ -311,13 +311,7 @@ unsafe fn load_deepseek(
 }
 
 /// Builds a quiet DeepSeek [`Options`] record with dumps and route logs disabled.
-fn deepseek_options(
-    ctx: c_int,
-    draft: c_int,
-    lookup: c_int,
-    ced: c_int,
-    experts: *const c_char,
-) -> Options {
+fn deepseek_options(ctx: c_int, draft: c_int, lookup: c_int, ced: c_int) -> Options {
     Options {
         ctx,
         dump_fd: -1,
@@ -329,7 +323,6 @@ fn deepseek_options(
         family: FamilyOptions {
             deepseek: DeepSeekOptions {
                 substitute: 0.0,
-                experts,
                 ced,
                 prefill_prune: 0,
                 packed_state_rows: 0,
@@ -1036,7 +1029,6 @@ unsafe fn ced_benchmark(
 /// Environment variables:
 /// - `EREMITE_CHECKPOINT`: required DeepSeek checkpoint directory (skips when unset).
 /// - `EREMITE_PROMPT_FILE`: required prompt file path, or `"-"` for standard input (skips when unset).
-/// - `EREMITE_EXPERTS`: optional GGUF experts override file path.
 /// - `EREMITE_CED_CHAT`: optional boolean; when true, encodes the prompt verbatim without the chat wrapper.
 /// - `EREMITE_CED_STEPS`: optional teacher-forced step count in `1..=64` (default `16`).
 /// - `EREMITE_CED_DESCRIBE`: optional boolean; when true, prints setup JSON and exits before loading.
@@ -1087,8 +1079,6 @@ fn model_deepseek_ced() {
             depth
         }
     };
-    let experts = env_nonempty("EREMITE_EXPERTS").map(|p| to_c_string(&p, "EREMITE_EXPERTS"));
-    let experts_ptr = experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
 
     assert!(
         (1..=CED_MAX_STEPS).contains(&steps),
@@ -1158,7 +1148,7 @@ fn model_deepseek_ced() {
             return;
         }
 
-        let o = deepseek_options(CED_CTX, dspark_depth, 0, runtime_ced, experts_ptr);
+        let o = deepseek_options(CED_CTX, dspark_depth, 0, runtime_ced);
         assert!(
             load_deepseek(c_dir.as_ptr(), &raw const o, memory_gib, reserve_gib),
             "the model does not fit in {memory_gib} GiB of model memory"
@@ -1330,7 +1320,6 @@ fn model_deepseek_ced() {
 ///
 /// Environment variables:
 /// - `EREMITE_CHECKPOINT`: required DeepSeek checkpoint directory (skips when unset).
-/// - `EREMITE_EXPERTS`: optional GGUF experts override file path.
 /// - `EREMITE_MEMORY_GIB` sets an optional model budget in GiB.
 #[test]
 #[ignore = "requires local checkpoint"]
@@ -1345,9 +1334,7 @@ fn model_deepseek_draft_rows() {
 
     let memory_gib = checkpoint_memory_gib(DRAFT_ROWS_MEMORY_GIB);
     let c_dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
-    let experts = env_nonempty("EREMITE_EXPERTS").map(|p| to_c_string(&p, "EREMITE_EXPERTS"));
-    let experts_ptr = experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
-    let o = deepseek_options(DRAFT_ROWS_CTX, DRAFT_ROWS_DEPTH, 0, 0, experts_ptr);
+    let o = deepseek_options(DRAFT_ROWS_CTX, DRAFT_ROWS_DEPTH, 0, 0);
     let prompt =
         c"Write a short story about a lighthouse keeper who discovers a message in a bottle.";
     let mut tokens = [0 as c_int; DRAFT_ROWS_PROMPT_CAP];
@@ -1431,7 +1418,6 @@ fn model_deepseek_draft_rows() {
 ///
 /// Environment variables:
 /// - `EREMITE_CHECKPOINT`: required DeepSeek checkpoint directory (skips when unset).
-/// - `EREMITE_EXPERTS`: optional GGUF experts override file path.
 /// - `EREMITE_MEMORY_GIB` sets an optional model budget in GiB.
 #[test]
 #[ignore = "requires local checkpoint"]
@@ -1446,14 +1432,12 @@ fn model_deepseek_dspark_state() {
 
     let memory_gib = checkpoint_memory_gib(DSPARK_STATE_MEMORY_GIB);
     let c_dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
-    let experts = env_nonempty("EREMITE_EXPERTS").map(|p| to_c_string(&p, "EREMITE_EXPERTS"));
-    let experts_ptr = experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
     let prompt_text = format!(
         "{TOK_BOS}{TOK_USER}Write a short deterministic task scheduler. Preserve dependency order and cancel queued work when a required input fails.{TOK_ASSISTANT}</think>"
     );
     let c_prompt = to_c_string(&prompt_text, "dspark prompt");
     let mut tokens = vec![0 as c_int; DSPARK_STATE_CTX as usize];
-    let o = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0, experts_ptr);
+    let o = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0);
 
     // SAFETY: Serialized by `CHECKPOINT_TEST_LOCK`; all pointers stay valid across verify passes.
     unsafe {
@@ -1566,7 +1550,7 @@ fn model_deepseek_draft_preview() {
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
-    let mut options = deepseek_options(DRAFT_ROWS_CTX, BLOCK, 0, 0, ptr::null());
+    let mut options = deepseek_options(DRAFT_ROWS_CTX, BLOCK, 0, 0);
     options.family.deepseek.packed_state_rows = 1;
 
     // SAFETY: The lock keeps all three prompts on the same exclusively owned model.
@@ -1715,7 +1699,7 @@ fn model_deepseek_packed_verification() {
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
-    let mut options = deepseek_options(DRAFT_ROWS_CTX, BLOCK, 0, 0, ptr::null());
+    let mut options = deepseek_options(DRAFT_ROWS_CTX, BLOCK, 0, 0);
     options.family.deepseek.packed_state_rows = 1;
     // At 2:1 compression the first two target rows see 512 and 513 keys.
     let pos = 2 * super::types::IDX_TOPK;
@@ -2268,7 +2252,6 @@ unsafe fn run_jobs_phased(jobs: &mut [PassJob; 2], cfg: &PassesConfig, garbage_f
 /// Environment variables:
 /// - `EREMITE_CHECKPOINT`: required checkpoint directory (skips when unset).
 /// - `EREMITE_TEXT_FILE`: required input text file path (skips when unset).
-/// - `EREMITE_EXPERTS`: optional GGUF experts override file path.
 /// - `EREMITE_MEMORY_GIB`: optional model memory budget in GiB (default `40`).
 /// - `EREMITE_PASSES_TOKENS`: optional prompt length per pass in tokens (default `600`).
 /// - `EREMITE_PASSES_DECODE`: optional decode step count per pass (default `16`).
@@ -2317,9 +2300,7 @@ fn model_deepseek_passes() {
 
     let c_dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
     let c_text = read_text_file_cstr(&text_path);
-    let experts = env_nonempty("EREMITE_EXPERTS").map(|p| to_c_string(&p, "EREMITE_EXPERTS"));
-    let experts_ptr = experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
-    let mut o = deepseek_options(PASSES_CTX, drafts_wanted, 0, 0, experts_ptr);
+    let mut o = deepseek_options(PASSES_CTX, drafts_wanted, 0, 0);
     if verbose {
         o.quiet = 0;
     }
@@ -2550,7 +2531,6 @@ fn read_prune_rendered_input(path: &str) -> CString {
 ///
 /// Environment variables:
 /// - `EREMITE_CHECKPOINT`: required DeepSeek checkpoint directory (skips when unset).
-/// - `EREMITE_EXPERTS`: optional GGUF experts override file path.
 /// - `EREMITE_PRUNE_INPUT`: optional rendered prompt path, or `"-"` for standard input.
 /// - `EREMITE_MEMORY_GIB`: optional model memory budget in GiB (default `26`).
 /// - `EREMITE_PRUNE_LONG`: optional boolean selecting the 16,521-token repeating prompt.
@@ -2585,12 +2565,10 @@ fn model_deepseek_prefill_prune() {
     let wide = env_flag("EREMITE_PRUNE_WIDE");
     let resume = env_flag("EREMITE_PRUNE_RESUME");
     let no_draft = env_flag("EREMITE_PRUNE_NO_DRAFT");
-    let experts = env_nonempty("EREMITE_EXPERTS").map(|p| to_c_string(&p, "EREMITE_EXPERTS"));
-    let experts_ptr = experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
 
     let draft_depth = if no_draft { 0 } else { PRUNE_DEFAULT_DRAFT };
     let lookup_depth = if wide { PRUNE_WIDE_LOOKUP } else { 0 };
-    let o = deepseek_options(PRUNE_CTX, draft_depth, lookup_depth, 0, experts_ptr);
+    let o = deepseek_options(PRUNE_CTX, draft_depth, lookup_depth, 0);
 
     let mut n = if count != 0 {
         count
@@ -2870,7 +2848,6 @@ fn model_deepseek_prefill_prune() {
 ///
 /// Environment variables:
 /// - `EREMITE_CHECKPOINT`: required DeepSeek checkpoint directory (skips when unset).
-/// - `EREMITE_EXPERTS`: optional GGUF experts override file path.
 #[test]
 #[ignore = "requires local checkpoint"]
 fn model_deepseek_prefill_state() {
@@ -2883,9 +2860,7 @@ fn model_deepseek_prefill_state() {
         .unwrap_or_else(|err| err.into_inner());
 
     let c_dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
-    let experts = env_nonempty("EREMITE_EXPERTS").map(|p| to_c_string(&p, "EREMITE_EXPERTS"));
-    let experts_ptr = experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
-    let o = deepseek_options(PREFILL_STATE_CTX, 0, 0, 0, experts_ptr);
+    let o = deepseek_options(PREFILL_STATE_CTX, 0, 0, 0);
 
     let mut pattern = [0 as c_int; PREFILL_STATE_PATTERN_CAP];
     let mut tokens = [0 as c_int; PREFILL_STATE_TOKENS];
@@ -4384,7 +4359,6 @@ fn parse_fork_positions(raw: &str) -> Vec<c_int> {
 /// Environment variables:
 /// - `EREMITE_CHECKPOINT`: required DeepSeek checkpoint directory (skips when unset).
 /// - `EREMITE_TEXT_FILE`: required input text file path (skips when unset).
-/// - `EREMITE_EXPERTS`: optional GGUF experts override file path.
 /// - `EREMITE_MEMORY_GIB`: optional model memory budget in GiB (default `40`).
 /// - `EREMITE_FORK_MODE`: optional mode `"fork"` or `"measure"` (default `"fork"`).
 /// - `EREMITE_FORK_RENDERED`: optional boolean encoding the input as a rendered prompt.
@@ -4432,11 +4406,9 @@ fn model_deepseek_prefix_fork() {
     };
 
     let c_dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
-    let experts = env_nonempty("EREMITE_EXPERTS").map(|p| to_c_string(&p, "EREMITE_EXPERTS"));
-    let experts_ptr = experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
-    let o = deepseek_options(FORK_CTX, draft, 0, ced, experts_ptr);
+    let o = deepseek_options(FORK_CTX, draft, 0, ced);
 
-    // SAFETY: Serialized by `CHECKPOINT_TEST_LOCK`; `c_dir` and `experts` outlive all model calls.
+    // SAFETY: Serialized by `CHECKPOINT_TEST_LOCK`; `c_dir` outlives all model calls.
     unsafe {
         let tk = tokenizer_open(c_dir.as_ptr(), deepseek_ops.media_token);
         let mut tokens = read_fork_tokens(tk, &text_path, rendered);
@@ -4477,7 +4449,7 @@ fn model_deepseek_scale_bytes() {
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
-    let options = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0, ptr::null());
+    let options = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0);
     let mut tmp = vec![0; crate::engine::io::io_region(u64::from(EXPERT_S)) as usize];
     // SAFETY: This test owns the engine and waits before reading or writing shared storage.
     unsafe {
@@ -4594,7 +4566,7 @@ fn model_deepseek_scale_fallback() {
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
-    let options = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0, ptr::null());
+    let options = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0);
     // SAFETY: This test owns the engine, and the checkpoint and options stay live.
     unsafe {
         assert!(load_deepseek(
@@ -4630,7 +4602,7 @@ fn model_deepseek_scale_reload() {
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
-    let options = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0, ptr::null());
+    let options = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0);
     // SAFETY: This process owns the model. All work finishes before the idle transition.
     unsafe {
         let memory = memory_new();
@@ -4753,8 +4725,7 @@ mod boundary {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let dir = to_c_string(&path, "EREMITE_CHECKPOINT");
-        let mut options =
-            deepseek_options(DRAFT_ROWS_CTX, BLOCK, PRUNE_WIDE_LOOKUP, 0, ptr::null());
+        let mut options = deepseek_options(DRAFT_ROWS_CTX, BLOCK, PRUNE_WIDE_LOOKUP, 0);
         options.family.deepseek.packed_state_rows = 1;
         let mut pos = 2 * IDX_TOPK - 1;
         let prompt: Vec<_> = (0..pos).collect();

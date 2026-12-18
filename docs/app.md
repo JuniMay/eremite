@@ -398,8 +398,7 @@ model of the catalog, turns the switch red at a first click and goes at a
 second.
 A served model's settings show under its heading, in up to five groups:
 
-- Model: the name that requests give, and the experts that replace the
-  checkpoint's, from the catalog's quantizations on disk;
+- Model lets you set the name used in requests.
 - Memory: its own memory in GiB, 0 for none; the most states that it keeps
   in memory; whether to snapshot after every prefill; its snapshot interval in
   tokens or off; the name under which it shares its saved states with the other
@@ -603,8 +602,7 @@ which the app holds from its build: the catalog, not the app's code, names
 the models. For each part, the catalog gives its size and what it downloads:
 from each of the part's repositories on Hugging Face, the files whose paths
 its include patterns match, or every file, less those that its exclude
-patterns match, such as the last shard of a GGUF set, whose Engram tables
-eremite reads from the checkpoint. Library reads no status, so it shows
+patterns match. Library reads no status, so it shows
 whether or not the server runs.
 
 The models folder is the one that `build/eremite-app --models FOLDER` names,
@@ -648,12 +646,10 @@ capitals and below its baseline, so that the four margins look the same.
 Its two lines stand closer together than that, so that they read together.
 
 The catalog also names each model that the server can serve from a family's
-parts, with the parts that it needs, the parts that it may also use (its
-options, such as other quantizations of its experts), and its entry in the
-models file; a server test reads each entry as a model's entry. Settings
-serves them (The Models page). A part lists the settings that its files can
-fill (its fills): for each, the entry's key, what its choice says, and the
-file. A new family's choices come from its catalog entry alone.
+parts. It lists required and optional parts and the entry for the models
+file. A server test validates each entry. The Models page lists the files
+available for each setting using the keys, labels and paths in the
+catalog.
 
 ## Downloads
 

@@ -2,8 +2,7 @@
 //! served model's object, its kind and its live status, the control's status,
 //! and the windows of the app's figures and charts. The test asks a server of
 //! the checkpoint over HTTP, and is skipped without EREMITE_CHECKPOINT.
-//! EREMITE_EXPERTS optionally selects GGUF experts, and EREMITE_SERVER picks
-//! the server binary (default build/eremite-server):
+//! EREMITE_SERVER selects the server binary.
 //!
 //!     EREMITE_CHECKPOINT=DIR cargo test --release \
 //!       --manifest-path server/Cargo.toml --test status -- --nocapture
@@ -18,7 +17,7 @@ use common::{Server, build_config, http, one_model};
 #[test]
 fn the_status_route_answers_over_http() {
     let Ok(checkpoint) = std::env::var("EREMITE_CHECKPOINT") else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _model = one_model();
@@ -30,12 +29,10 @@ fn the_status_route_answers_over_http() {
     let key = format!("status-test-{}-{port}-key", std::process::id());
     // No saved states: the test writes nothing to the SSD. The history window
     // is not the default, so the answer shows that it follows the setting.
-    let experts = std::env::var("EREMITE_EXPERTS").ok();
     let config = build_config(
         port,
         json!({"memory": 56, "state_disk": 0, "tui_history_window": 90}),
         &checkpoint,
-        experts.as_deref(),
         json!({}),
     );
     let _server = Server::start(&program, &config, &key, port);

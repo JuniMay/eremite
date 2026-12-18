@@ -1,9 +1,8 @@
 //! Verify calls keep the tokens that plain decoding gives. With greedy
 //! sampling, the tokens that the draft head's drafts and the context-copy
 //! proposals let through are the tokens of one decoding call per token. Set
-//! EREMITE_CHECKPOINT to a DeepSeek V4.1 checkpoint's directory, and
-//! EREMITE_EXPERTS to GGUF experts if wanted; without EREMITE_CHECKPOINT, the
-//! test is skipped.
+//! EREMITE_CHECKPOINT to a DeepSeek V4.1 checkpoint's directory.
+//! Without EREMITE_CHECKPOINT, the test is skipped.
 use eremite_server::engine::{self, Lookup, Model, Sampler, StateHandle, Stream};
 
 /// The tokens that each way of decoding gives after the prompt.
@@ -105,14 +104,13 @@ fn verify_calls_keep_the_tokens_of_plain_decoding() {
                 None,
                 None
             ));
-            let mut options = engine::Options {
+            let options = engine::Options {
                 model: checkpoint,
                 ctx: CTX as i32,
                 draft: DRAFTS,
                 lookup: PROPOSALS,
                 ..Default::default()
             };
-            options.deepseek_mut().unwrap().experts = std::env::var("EREMITE_EXPERTS").ok();
             let model = Model::open(&options).expect("the checkpoint opens");
             model.load().expect("the model loads");
             assert_eq!(model.drafts_per_pass(), DRAFTS as usize);

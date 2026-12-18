@@ -1045,41 +1045,31 @@ mod tests {
         std::fs::write(path, vec![0u8; bytes]).unwrap();
     }
 
-    /// A routed experts part fetches its set's shards, but not the last
-    /// shard of a set of two to nine, whose Engram tables eremite reads from
-    /// the checkpoint.
+    /// Exclusion patterns take priority over included files in the same folder.
     #[test]
-    fn an_experts_part_leaves_out_its_sets_last_shard() {
-        let catalog = read_catalog().unwrap();
-        let part = catalog
-            .families
-            .iter()
-            .flat_map(|family| &family.parts)
-            .find(|part| part.id == "experts-ud-iq2-xxs")
-            .unwrap();
-        let shard = |path: &str| HubFile {
+    fn download_filters_exclude_matching_files() {
+        let fetch = Fetch {
+            repository: "maker/model".into(),
+            include: vec!["weights/*".into()],
+            exclude: vec!["weights/*.tmp".into()],
+        };
+        let files = [
+            "weights/a.safetensors",
+            "weights/b.safetensors",
+            "weights/partial.tmp",
+            "other/a.safetensors",
+            "README.md",
+        ]
+        .map(|path| HubFile {
             path: path.into(),
             bytes: 1,
             digest: None,
-        };
-        let listing = [
-            shard("UD-IQ2_XXS/set-00001-of-00003.gguf"),
-            shard("UD-IQ2_XXS/set-00002-of-00003.gguf"),
-            shard("UD-IQ2_XXS/set-00003-of-00003.gguf"),
-            shard("UD-IQ1_M/set-00001-of-00002.gguf"),
-            shard("README.md"),
-        ];
-        let taken: Vec<String> = select_files(&part.download[0], &listing)
+        });
+        let selected: Vec<_> = select_files(&fetch, &files)
             .into_iter()
             .map(|file| file.path)
             .collect();
-        assert_eq!(
-            taken,
-            [
-                "UD-IQ2_XXS/set-00001-of-00003.gguf",
-                "UD-IQ2_XXS/set-00002-of-00003.gguf"
-            ]
-        );
+        assert_eq!(selected, ["weights/a.safetensors", "weights/b.safetensors"]);
     }
 
     /// A download keeps whole files and files longer than the Hub's, stages

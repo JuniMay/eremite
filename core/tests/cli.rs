@@ -34,6 +34,14 @@ fn help_and_usage() {
     }
 }
 
+/// Supplying an external expert path must fail before the CLI opens the model.
+#[test]
+fn rejects_external_expert_paths() {
+    let output = cli(&["-m", "unused", "--experts", "unused", "-p", "test"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--experts"));
+}
+
 /// Invalid option values report the actual limits before opening a checkpoint.
 #[test]
 fn cli_options_report_valid_ranges() {

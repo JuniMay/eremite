@@ -2,7 +2,7 @@
 //! snapshots, and cooperative pass lifecycle for DeepSeek V4.1 Flash.
 
 use core::f64::consts::PI;
-use core::ffi::{CStr, c_char, c_double, c_int, c_void};
+use core::ffi::{c_char, c_double, c_int, c_void};
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::AtomicU8;
@@ -14,10 +14,6 @@ use crate::engine::expert_store::{
     PassVariable as StorePassVariable, expert_store_minimum_bytes, expert_store_new,
     expert_store_pass_minimum_bytes, expert_store_set_backbone, expert_store_set_pass_rows,
     expert_store_set_request_running, expert_store_write_pass_variables,
-};
-use crate::engine::gguf::{
-    GG_Q6_K, GgufTensor, gguf_files_add, gguf_files_find, gguf_files_free, gguf_files_new,
-    gguf_tensor_fits,
 };
 use crate::engine::io::io_read_rows_memory;
 use crate::engine::kv_pages::{
@@ -36,9 +32,9 @@ use crate::engine::safetensors::{
 use crate::engine::state_file::{SnapshotPart, StateRegion};
 use crate::engine::state_growth::StateGrowthPolicy;
 use crate::engine::weights::{
-    Tensor as WeightTensor, WeightGroup, weight_group_add_alias, weight_group_add_product,
-    weight_group_add_tensor, weight_group_add_vector, weight_group_new, weight_group_remove,
-    weight_group_required_bytes, weight_group_resident_bytes, weight_group_slot,
+    WeightGroup, weight_group_add_alias, weight_group_add_product, weight_group_add_tensor,
+    weight_group_add_vector, weight_group_new, weight_group_required_bytes,
+    weight_group_resident_bytes, weight_group_slot,
 };
 use crate::gpu::{
     Buf, Gpu, GpuClockKeeper, GpuCommandBuffer, GpuEvent, gpu_clock_keeper_new,
@@ -58,16 +54,16 @@ use super::traits_impl::DeepSeekModel;
 use super::types::{
     ATT_CHUNKS, ATT_ROWS, AttTarget, BATCH_ROWS, BLOCK, CACHE_LAYERS, CED_TOKENS, CHUNK, DIM,
     DRAFT_EXPERTS, DRAFTS, DS_KV_PAGE_TOKENS, DeepSeekForwardInfo, EMPTY_BUF, EMPTY_FILE_SPAN,
-    EMPTY_TENSOR, ENGRAM_DIM, ENGRAM_ROWS, ETAB_STRIDE, EXPERT_S, EXPERT_W, EXPERTS, FEW,
-    GG_CODE_SPECS, GGUF_BLOCK_ELEMS, GGUF_Q6_K_BLOCK_BYTES, GgKernels, HC, HEAD_DIM, HEADS,
-    HISTORY_LEN, HeldExperts, IDX_DIM, IDX_HEADS, IDX_TOPK, IMAGE_MARKER_COUNT, INDEX_SOURCES,
-    INDIRECT_WORDS_PER_LAYER, INTER, KERNEL_ROWS, KV_SOURCES, KV_TABLE_ALIGN_PAGES,
-    KV_TABLE_MAX_GROW_PAGES, KV_TABLE_START_PAGES, KvWinTarget, LAYER_RATIOS, LAYERS, Layer,
-    LayerExpertAddr, Lin, MB, MIX, MXFP4_STAGE_LIMIT, MXFP4_STAGE_MARGIN, NOISE, OGROUPS, ORANK,
-    PACKED_COMP_ROW_BYTES, PACKED_KEY_ROW_BYTES, PASS_STACK_BYTES, PHASE_BUCKETS, PREDICT,
-    PassWorkDemand, PrefixCapture, QB_ROWS, QRANK, REWIND, RT_ROW_INTS, SCORE_BUF_TARGET_BYTES,
-    STREAM_BYTES, SignalWait, Snapshot, State, TOPK, VERIFY_DRAFTS, VOCAB, VitState, WINDOW, XB_K,
-    empty_memory_slot, empty_options, from_store_pass_var, to_weight_tensor,
+    EMPTY_TENSOR, ENGRAM_DIM, ENGRAM_ROWS, ETAB_STRIDE, EXPERT_S, EXPERT_SPANS, EXPERT_W, EXPERTS,
+    FEW, HC, HEAD_DIM, HEADS, HISTORY_LEN, HeldExperts, IDX_DIM, IDX_HEADS, IDX_TOPK,
+    IMAGE_MARKER_COUNT, INDEX_SOURCES, INDIRECT_WORDS_PER_LAYER, INTER, KERNEL_ROWS, KV_SOURCES,
+    KV_TABLE_ALIGN_PAGES, KV_TABLE_MAX_GROW_PAGES, KV_TABLE_START_PAGES, KvWinTarget, LAYER_RATIOS,
+    LAYERS, Layer, LayerExpertAddr, Lin, MB, MIX, MOE_TILE_ROWS, MXFP4_STAGE_LIMIT,
+    MXFP4_STAGE_MARGIN, NOISE, OGROUPS, ORANK, PACKED_COMP_ROW_BYTES, PACKED_KEY_ROW_BYTES,
+    PASS_STACK_BYTES, PHASE_BUCKETS, PREDICT, PassWorkDemand, PrefixCapture, QB_ROWS, QRANK,
+    REWIND, RT_ROW_INTS, SCORE_BUF_TARGET_BYTES, STREAM_BYTES, SignalWait, Snapshot, State, TOPK,
+    VERIFY_DRAFTS, VOCAB, VitState, WINDOW, XB_K, empty_memory_slot, empty_options,
+    from_store_pass_var, to_weight_tensor,
 };
 
 /// Initial allocation capacity for the active-pass shared workspace demand array.
@@ -106,17 +102,15 @@ const MIN_PENDING_ROWS: c_int = 16;
 const WIDE_PENDING_ROWS: c_int = 32;
 /// Alignment multiple in rows for matrix input staging `XB`.
 const XB_ROW_ALIGN: usize = 128;
-/// Extra pair rows for the widest grouped expert tile.
-const MOE_PAIR_PAD: usize = 64;
 /// Extra host scratch bytes budgeted per layer row inside `pass_memory`.
 const LAYER_ROW_HOST_SCRATCH: u64 = 64;
 
 /// Exported file spans `[layer][expert][part]` read by DeepSeek's expert store.
 #[allow(non_upper_case_globals)]
-pub static mut expert_span: [[[FileSpan; 3]; EXPERTS as usize]; CACHE_LAYERS as usize] =
-    [[[EMPTY_FILE_SPAN; 3]; EXPERTS as usize]; CACHE_LAYERS as usize];
+pub static mut expert_span: [[[FileSpan; EXPERT_SPANS]; EXPERTS as usize]; CACHE_LAYERS as usize] =
+    [[[EMPTY_FILE_SPAN; EXPERT_SPANS]; EXPERTS as usize]; CACHE_LAYERS as usize];
 
-/// Exported per-layer span count (`2` for native MXFP4, `3` for GGUF, `0` unset).
+/// File spans to read per expert. Packed scales need only the codes.
 #[allow(non_upper_case_globals)]
 pub static mut expert_spans: [c_int; CACHE_LAYERS as usize] = [0; CACHE_LAYERS as usize];
 
@@ -510,12 +504,6 @@ pub(super) static mut K_moe_up_m_q: c_int = 0;
 /// Pipeline ID for `moe_down_m`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut K_moe_down_m: c_int = 0;
-/// Pipeline ID for `gg_gather`.
-#[allow(non_upper_case_globals)]
-pub(super) static mut K_gg_gather: c_int = 0;
-/// Pipeline ID for `act_quant_h`.
-#[allow(non_upper_case_globals, dead_code)]
-pub(super) static mut K_act_quant_h: c_int = 0;
 /// Pipeline ID for `gather_mxfp4`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut K_gather_mxfp4: c_int = 0;
@@ -689,24 +677,9 @@ pub(super) static mut prefix_taps: Buf = EMPTY_BUF;
 #[allow(non_upper_case_globals)]
 pub(super) static mut prefix_drings: [Buf; DRAFTS as usize] = [EMPTY_BUF; DRAFTS as usize];
 
-/// Per-layer GGUF expert kernel indices (`up == 0` means native MXFP4).
-#[allow(non_upper_case_globals)]
-pub(super) static mut gk: [GgKernels; LAYERS as usize] = [GgKernels::zeroed(); LAYERS as usize];
 /// Routed expert cache handle.
 #[allow(non_upper_case_globals)]
 pub(super) static mut experts_store: *mut ExpertStore = ptr::null_mut();
-/// Optional GGUF `Q6_K` output head replacing `head.w`.
-#[allow(non_upper_case_globals)]
-pub(super) static mut head_q6: Buf = EMPTY_BUF;
-/// Pipeline ID for 1-row `Q6_K` head (`gg_head1`).
-#[allow(non_upper_case_globals)]
-pub(super) static mut K_gg_head1: c_int = 0;
-/// Pipeline ID for up-to-4-row `Q6_K` head (`gg_head4`).
-#[allow(non_upper_case_globals)]
-pub(super) static mut K_gg_head4: c_int = 0;
-/// Pipeline ID for up-to-8-row `Q6_K` head (`gg_head8`).
-#[allow(non_upper_case_globals)]
-pub(super) static mut K_gg_head8: c_int = 0;
 
 /// Allocated row capacity of the current pass's private work buffers.
 #[allow(non_upper_case_globals)]
@@ -840,13 +813,6 @@ pub(super) fn layer_ptr(l: c_int) -> *mut Layer {
 pub(super) fn draft_ptr(d: c_int) -> *mut Layer {
     // SAFETY: Caller passes `0 <= d < DRAFTS`.
     unsafe { (&raw mut D).cast::<Layer>().add(d as usize) }
-}
-
-/// Returns a raw pointer to `gk[l]`.
-#[inline(always)]
-pub(super) fn gk_ptr(l: c_int) -> *mut GgKernels {
-    // SAFETY: Caller passes `0 <= l < LAYERS`.
-    unsafe { (&raw mut gk).cast::<GgKernels>().add(l as usize) }
 }
 
 /// Returns a copy of the active [`DeepSeekOptions`] union variant.
@@ -1376,17 +1342,15 @@ pub(super) unsafe fn load_lin(line: *mut Lin, stem: &str) {
     }
 }
 
-/// Populates native checkpoint MXFP4 spans for every layer without GGUF overrides.
+/// Populates native checkpoint MXFP4 spans for every layer.
 pub(super) unsafe fn deepseek_mxfp4_spans(index: *const TensorIndex) {
     // SAFETY: Writes into `expert_span` and `expert_spans` within `CACHE_LAYERS x EXPERTS`.
     unsafe {
         let spans_ptr = (&raw mut expert_spans).cast::<c_int>();
-        let table_ptr = (&raw mut expert_span).cast::<[[FileSpan; 3]; EXPERTS as usize]>();
+        let table_ptr =
+            (&raw mut expert_span).cast::<[[FileSpan; EXPERT_SPANS]; EXPERTS as usize]>();
         for l in 0..CACHE_LAYERS {
             let lu = l as usize;
-            if *spans_ptr.add(lu) != 0 {
-                continue;
-            }
             let count = if l < LAYERS { EXPERTS } else { DRAFT_EXPERTS };
             for e in 0..count {
                 let (w_name, s_name) = if l < LAYERS {
@@ -1414,10 +1378,8 @@ pub(super) unsafe fn deepseek_mxfp4_spans(index: *const TensorIndex) {
                     off: s.off,
                     len: u64::from(EXPERT_S),
                 };
-                if e == count - 1 {
-                    *spans_ptr.add(lu) = 2;
-                }
             }
+            *spans_ptr.add(lu) = EXPERT_SPANS as c_int;
         }
     }
 }
@@ -1433,7 +1395,7 @@ pub(super) unsafe fn deepseek_expert_store_new(model_gpu: *mut Gpu) -> *mut Expe
         experts: EXPERTS,
         chosen: TOPK,
         stage_experts: DRAFT_EXPERTS,
-        parts: 3,
+        parts: EXPERT_SPANS as c_int,
         span: (&raw const expert_span).cast::<FileSpan>(),
         spans: (&raw const expert_spans).cast::<c_int>(),
         extra: 0,
@@ -1443,121 +1405,21 @@ pub(super) unsafe fn deepseek_expert_store_new(model_gpu: *mut Gpu) -> *mut Expe
     // SAFETY: The span tables are static and the new store has no readers yet.
     unsafe {
         let store = expert_store_new(model_gpu, &raw const layout);
-        let native = ds_opt().substitute <= 0.0 && ds_opt().experts.is_null();
+        let exact = ds_opt().substitute <= 0.0;
         // Three times the recent credit follows changes in expert demand while retaining older hits.
         const NATIVE_RECENT_WEIGHT: f64 = 3.0;
-        let recent_weight = if native { NATIVE_RECENT_WEIGHT } else { 1.0 };
+        let recent_weight = if exact { NATIVE_RECENT_WEIGHT } else { 1.0 };
         crate::engine::expert_store::enable_streamed_decode(store, recent_weight);
-        if native && opt.draft != 0 {
+        if exact && opt.draft != 0 {
             crate::engine::expert_store::pin_stages_on_use(store);
         }
         store
     }
 }
 
-/// Loads `--experts` GGUF quantization overrides for all 40 backbone layers and optional `Q6_K` head.
-unsafe fn gguf_experts(path: *const c_char) {
-    const MAT_NAMES: [&str; 3] = ["gate", "up", "down"];
-    // SAFETY: Caller supplies a valid NUL-terminated GGUF path and initialized `gpu`/`core_weights`.
-    unsafe {
-        let path_str = CStr::from_ptr(path).to_string_lossy();
-        let files = gguf_files_new();
-        gguf_files_add(files, path);
-        let spans_ptr = (&raw mut expert_spans).cast::<c_int>();
-        let table_ptr = (&raw mut expert_span).cast::<[[FileSpan; 3]; EXPERTS as usize]>();
-        for l in 0..LAYERS {
-            let mut code = [0usize; 3];
-            for (k, mat) in MAT_NAMES.iter().enumerate() {
-                let name = format!("blk.{l}.ffn_{mat}_exps.weight");
-                let cname = CString::new(name.as_str()).unwrap_or_else(|_| die_msg("invalid name"));
-                let mut t = GgufTensor::default();
-                if gguf_files_find(files, cname.as_ptr(), &raw mut t) == 0 {
-                    die_msg(&format!("{path_str}: no tensor {name}"));
-                }
-                let in_dim = if k < 2 { DIM } else { INTER } as u64;
-                let out_dim = if k < 2 { INTER } else { DIM } as u64;
-                let Some(c_idx) = GG_CODE_SPECS
-                    .iter()
-                    .position(|g| g.ggml_type == t.ggml_type)
-                else {
-                    die_msg(&format!(
-                        "{path_str}: {name} is in ggml type {}, which this engine does not decode",
-                        t.ggml_type
-                    ));
-                };
-                if t.ne[0] != in_dim || t.ne[1] != out_dim || t.ne[2] != EXPERTS as u64 {
-                    die_msg(&format!(
-                        "{path_str}: {name} is not [{in_dim}, {out_dim}, {EXPERTS}]"
-                    ));
-                }
-                let len =
-                    out_dim * (in_dim / GGUF_BLOCK_ELEMS) * u64::from(GG_CODE_SPECS[c_idx].bytes);
-                let total_len = (EXPERTS as u64).checked_mul(len);
-                if total_len.is_none_or(|tot| gguf_tensor_fits(&raw const t, tot) == 0) {
-                    die_msg(&format!("{path_str}: {name} extends past end of file"));
-                }
-                for e in 0..EXPERTS as usize {
-                    let entry = (*table_ptr.add(l as usize)).as_mut_ptr().add(e);
-                    (*entry)[k] = FileSpan {
-                        fd: t.fd,
-                        off: t.off + (e as u64) * len,
-                        len,
-                    };
-                }
-                code[k] = c_idx;
-            }
-            if code[0] != code[1] {
-                die_msg(&format!(
-                    "{path_str}: layer {l}'s w1 and w3 are in different codes"
-                ));
-            }
-            *spans_ptr.add(l as usize) = 3;
-            let g = gk_ptr(l);
-            (*g).up = gpu_find_kernel(gpu, GG_CODE_SPECS[code[0]].kernels[0].as_ptr());
-            (*g).down = gpu_find_kernel(gpu, GG_CODE_SPECS[code[2]].kernels[1].as_ptr());
-            (*g).up_g = gpu_find_kernel(gpu, GG_CODE_SPECS[code[0]].kernels[2].as_ptr());
-            (*g).down_g = gpu_find_kernel(gpu, GG_CODE_SPECS[code[2]].kernels[3].as_ptr());
-            (*g).up_m = gpu_find_kernel(gpu, GG_CODE_SPECS[code[0]].kernels[4].as_ptr());
-            (*g).down_m = gpu_find_kernel(gpu, GG_CODE_SPECS[code[2]].kernels[5].as_ptr());
-        }
-
-        let mut h = GgufTensor::default();
-        if gguf_files_find(files, c"output.weight".as_ptr(), &raw mut h) != 0
-            && h.ggml_type == GG_Q6_K
-            && h.ne[0] == DIM as u64
-            && h.ne[1] == VOCAB as u64
-        {
-            let len = (VOCAB as u64) * ((DIM as u64) / GGUF_BLOCK_ELEMS) * GGUF_Q6_K_BLOCK_BYTES;
-            if gguf_tensor_fits(&raw const h, len) == 0 {
-                die_msg(&format!(
-                    "{path_str}: output.weight extends past end of file"
-                ));
-            }
-            weight_group_remove(core_weights, &raw mut head.w);
-            weight_group_add_tensor(
-                core_weights,
-                &raw mut head_q6,
-                WeightTensor {
-                    fd: h.fd,
-                    off: h.off,
-                    size: len,
-                    dtype: 0,
-                    shape: [0; 5],
-                    ndim: 0,
-                },
-                1,
-            );
-            K_gg_head1 = gpu_find_kernel(gpu, c"gg_head1".as_ptr());
-            K_gg_head4 = gpu_find_kernel(gpu, c"gg_head4".as_ptr());
-            K_gg_head8 = gpu_find_kernel(gpu, c"gg_head8".as_ptr());
-        }
-        gguf_files_free(files);
-    }
-}
-
 /// Bytes of padded expert inputs for a grouped projection.
 pub(super) const fn gathered_bytes(rows: usize) -> usize {
-    (rows * TOPK as usize + MOE_PAIR_PAD) * DIM as usize * size_of::<u16>()
+    (rows * TOPK as usize + MOE_TILE_ROWS) * DIM as usize * size_of::<u16>()
 }
 
 /// Sizes the buffers reused by sequential Engram, attention and expert dispatches.
@@ -1661,7 +1523,7 @@ pub(super) unsafe fn work_plan(rows: c_int, allocate: bool, pass_part: bool) -> 
         plan_buf(&raw mut TILES, (p / 32 + (EXPERTS as usize)) * 32, true);
         plan_buf(
             &raw mut MHH,
-            (p + MOE_PAIR_PAD) * (INTER as usize) * 2,
+            (p + MOE_TILE_ROWS) * (INTER as usize) * 2,
             false,
         );
 
@@ -2078,6 +1940,86 @@ pub(super) unsafe fn fixed_plan(allocate: bool) -> u64 {
     }
 }
 
+/// Startup pipelines in load order. Only the engine thread writes the IDs.
+const STARTUP_KERNELS: &[(*mut c_int, &core::ffi::CStr)] = &[
+    (&raw mut K_mm_fp8, c"mm_fp8"),
+    (&raw mut K_mm_bf16, c"mm_bf16"),
+    (&raw mut K_mv_fp8, c"mv_fp8"),
+    (&raw mut K_mv_bf16, c"mv_bf16"),
+    (&raw mut K_mvm_fp8, c"mvm_fp8"),
+    (&raw mut K_mvm_fp8_8, c"mvm_fp8_8"),
+    (&raw mut K_mvm_bf16, c"mvm_bf16"),
+    (&raw mut K_mv_fp8_3, c"mv_fp8_3"),
+    (&raw mut K_mv_bf16_3, c"mv_bf16_3"),
+    (&raw mut K_mvm_fp8_3, c"mvm_fp8_3"),
+    (&raw mut K_mvm_fp8_8_3, c"mvm_fp8_8_3"),
+    (&raw mut K_mvm_bf16_3, c"mvm_bf16_3"),
+    (&raw mut K_mv_fp8_hc_post, c"mv_fp8_hc_post"),
+    (&raw mut K_mvm_fp8_hc_post, c"mvm_fp8_hc_post"),
+    (&raw mut K_moe_up, c"moe_up"),
+    (&raw mut K_moe_down, c"moe_down"),
+    (&raw mut K_moe_up_g, c"moe_up_g"),
+    (&raw mut K_moe_down_g, c"moe_down_g"),
+    (&raw mut K_moe_up_m, c"moe_up_m"),
+    (&raw mut K_moe_up_m_q, c"moe_up_m_q"),
+    (&raw mut K_moe_down_m, c"moe_down_m"),
+    (&raw mut K_gather_mxfp4, c"gather_mxfp4"),
+    (&raw mut K_act_quant_mxfp4, c"act_quant_mxfp4"),
+    (&raw mut K_moe_combine, c"moe_combine"),
+    (&raw mut K_moe_parts, c"moe_parts"),
+    (&raw mut K_moe_parts_m, c"moe_parts_m"),
+    (&raw mut K_resolve_experts_row, c"resolve_experts_row"),
+    (&raw mut K_resolve_expert_groups, c"resolve_expert_groups"),
+    (&raw mut K_act_quant, c"act_quant"),
+    (&raw mut K_embed, c"embed"),
+    (&raw mut K_rmsnorm, c"rmsnorm"),
+    (&raw mut K_hc_mix, c"hc_mix"),
+    (&raw mut K_hc_pre_norm, c"hc_pre_norm"),
+    (&raw mut K_hc_post, c"hc_post"),
+    (&raw mut K_swiglu, c"swiglu"),
+    (&raw mut K_kv_window, c"kv_window"),
+    (&raw mut K_kv_window_batch, c"kv_window_batch"),
+    (&raw mut K_compress, c"compress"),
+    (&raw mut K_index_key, c"index_key"),
+    (&raw mut K_gather_selected_kv, c"gather_selected_kv"),
+    (&raw mut K_index_score, c"index_score"),
+    (&raw mut K_index_topk, c"index_topk"),
+    (&raw mut K_attn_out, c"attn_out"),
+    (&raw mut K_attn_out_batch, c"attn_out_batch"),
+    (&raw mut K_attend_scores, c"attend_scores"),
+    (&raw mut K_attend_values, c"attend_values"),
+    (&raw mut K_attend_combine, c"attend_combine"),
+    (&raw mut K_attend_scores_batch, c"attend_scores_batch"),
+    (&raw mut K_attend_values_batch, c"attend_values_batch"),
+    (&raw mut K_attend_combine_batch, c"attend_combine_batch"),
+    (&raw mut K_route, c"route"),
+    (&raw mut K_engram_rows, c"engram_rows"),
+    (&raw mut K_engram_gate, c"engram_gate"),
+    (&raw mut K_copy_rows, c"copy_rows"),
+    (&raw mut K_copy_keys, c"copy_keys"),
+    (&raw mut K_attend_m, c"attend_m"),
+    (&raw mut K_hc_mean, c"hc_mean"),
+    (&raw mut K_markov, c"markov"),
+    (&raw mut K_dspark_confidence, c"dspark_confidence"),
+    (&raw mut K_argmax, c"argmax"),
+    (&raw mut K_cand_topk, c"cand_topk"),
+    (&raw mut K_x_bf16, c"x_bf16"),
+    (&raw mut K_q_rope, c"q_rope"),
+    (&raw mut K_vit_bias, c"vit_bias"),
+    (&raw mut K_vit_norm, c"vit_norm"),
+    (&raw mut K_vit_rope, c"vit_rope"),
+    (&raw mut K_vit_heads, c"vit_heads"),
+    (&raw mut K_vit_attn, c"vit_attn"),
+    (&raw mut K_vit_swiglu, c"vit_swiglu"),
+    (&raw mut K_vit_add, c"vit_add"),
+    (&raw mut K_vit_unfold, c"vit_unfold"),
+];
+
+/// Names required to open a native checkpoint, in registration order.
+pub fn startup_kernel_names() -> impl Iterator<Item = &'static core::ffi::CStr> {
+    STARTUP_KERNELS.iter().map(|&(_, name)| name)
+}
+
 /// Validates options, initializes Engram, looks up Metal kernels, and registers weights and spans.
 pub(super) unsafe fn prepare_weights(dir: *const c_char, options: *const Options) {
     // SAFETY: Runs once on first model open/load with live `gpu`, `work_slot`, `dir`, `options`.
@@ -2098,79 +2040,9 @@ pub(super) unsafe fn prepare_weights(dir: *const c_char, options: *const Options
         }
         engram_init(&raw mut ngram, dir);
 
-        K_mm_fp8 = gpu_find_kernel(gpu, c"mm_fp8".as_ptr());
-        K_mm_bf16 = gpu_find_kernel(gpu, c"mm_bf16".as_ptr());
-        K_mv_fp8 = gpu_find_kernel(gpu, c"mv_fp8".as_ptr());
-        K_mv_bf16 = gpu_find_kernel(gpu, c"mv_bf16".as_ptr());
-        K_mvm_fp8 = gpu_find_kernel(gpu, c"mvm_fp8".as_ptr());
-        K_mvm_fp8_8 = gpu_find_kernel(gpu, c"mvm_fp8_8".as_ptr());
-        K_mvm_bf16 = gpu_find_kernel(gpu, c"mvm_bf16".as_ptr());
-        K_mv_fp8_3 = gpu_find_kernel(gpu, c"mv_fp8_3".as_ptr());
-        K_mv_bf16_3 = gpu_find_kernel(gpu, c"mv_bf16_3".as_ptr());
-        K_mvm_fp8_3 = gpu_find_kernel(gpu, c"mvm_fp8_3".as_ptr());
-        K_mvm_fp8_8_3 = gpu_find_kernel(gpu, c"mvm_fp8_8_3".as_ptr());
-        K_mvm_bf16_3 = gpu_find_kernel(gpu, c"mvm_bf16_3".as_ptr());
-        K_mv_fp8_hc_post = gpu_find_kernel(gpu, c"mv_fp8_hc_post".as_ptr());
-        K_mvm_fp8_hc_post = gpu_find_kernel(gpu, c"mvm_fp8_hc_post".as_ptr());
-        K_moe_up = gpu_find_kernel(gpu, c"moe_up".as_ptr());
-        K_moe_down = gpu_find_kernel(gpu, c"moe_down".as_ptr());
-        K_moe_up_g = gpu_find_kernel(gpu, c"moe_up_g".as_ptr());
-        K_moe_down_g = gpu_find_kernel(gpu, c"moe_down_g".as_ptr());
-        K_moe_up_m = gpu_find_kernel(gpu, c"moe_up_m".as_ptr());
-        K_moe_up_m_q = gpu_find_kernel(gpu, c"moe_up_m_q".as_ptr());
-        K_moe_down_m = gpu_find_kernel(gpu, c"moe_down_m".as_ptr());
-        K_gg_gather = gpu_find_kernel(gpu, c"gg_gather".as_ptr());
-        K_act_quant_h = gpu_find_kernel(gpu, c"act_quant_h".as_ptr());
-        K_gather_mxfp4 = gpu_find_kernel(gpu, c"gather_mxfp4".as_ptr());
-        K_act_quant_mxfp4 = gpu_find_kernel(gpu, c"act_quant_mxfp4".as_ptr());
-        K_moe_combine = gpu_find_kernel(gpu, c"moe_combine".as_ptr());
-        K_moe_parts = gpu_find_kernel(gpu, c"moe_parts".as_ptr());
-        K_moe_parts_m = gpu_find_kernel(gpu, c"moe_parts_m".as_ptr());
-        K_resolve_experts_row = gpu_find_kernel(gpu, c"resolve_experts_row".as_ptr());
-        K_resolve_expert_groups = gpu_find_kernel(gpu, c"resolve_expert_groups".as_ptr());
-        K_act_quant = gpu_find_kernel(gpu, c"act_quant".as_ptr());
-        K_embed = gpu_find_kernel(gpu, c"embed".as_ptr());
-        K_rmsnorm = gpu_find_kernel(gpu, c"rmsnorm".as_ptr());
-        K_hc_mix = gpu_find_kernel(gpu, c"hc_mix".as_ptr());
-        K_hc_pre_norm = gpu_find_kernel(gpu, c"hc_pre_norm".as_ptr());
-        K_hc_post = gpu_find_kernel(gpu, c"hc_post".as_ptr());
-        K_swiglu = gpu_find_kernel(gpu, c"swiglu".as_ptr());
-        K_kv_window = gpu_find_kernel(gpu, c"kv_window".as_ptr());
-        K_kv_window_batch = gpu_find_kernel(gpu, c"kv_window_batch".as_ptr());
-        K_compress = gpu_find_kernel(gpu, c"compress".as_ptr());
-        K_index_key = gpu_find_kernel(gpu, c"index_key".as_ptr());
-        K_gather_selected_kv = gpu_find_kernel(gpu, c"gather_selected_kv".as_ptr());
-        K_index_score = gpu_find_kernel(gpu, c"index_score".as_ptr());
-        K_index_topk = gpu_find_kernel(gpu, c"index_topk".as_ptr());
-        K_attn_out = gpu_find_kernel(gpu, c"attn_out".as_ptr());
-        K_attn_out_batch = gpu_find_kernel(gpu, c"attn_out_batch".as_ptr());
-        K_attend_scores = gpu_find_kernel(gpu, c"attend_scores".as_ptr());
-        K_attend_values = gpu_find_kernel(gpu, c"attend_values".as_ptr());
-        K_attend_combine = gpu_find_kernel(gpu, c"attend_combine".as_ptr());
-        K_attend_scores_batch = gpu_find_kernel(gpu, c"attend_scores_batch".as_ptr());
-        K_attend_values_batch = gpu_find_kernel(gpu, c"attend_values_batch".as_ptr());
-        K_attend_combine_batch = gpu_find_kernel(gpu, c"attend_combine_batch".as_ptr());
-        K_route = gpu_find_kernel(gpu, c"route".as_ptr());
-        K_engram_rows = gpu_find_kernel(gpu, c"engram_rows".as_ptr());
-        K_engram_gate = gpu_find_kernel(gpu, c"engram_gate".as_ptr());
-        K_copy_rows = gpu_find_kernel(gpu, c"copy_rows".as_ptr());
-        K_copy_keys = gpu_find_kernel(gpu, c"copy_keys".as_ptr());
-        K_attend_m = gpu_find_kernel(gpu, c"attend_m".as_ptr());
-        K_hc_mean = gpu_find_kernel(gpu, c"hc_mean".as_ptr());
-        K_markov = gpu_find_kernel(gpu, c"markov".as_ptr());
-        K_dspark_confidence = gpu_find_kernel(gpu, c"dspark_confidence".as_ptr());
-        K_argmax = gpu_find_kernel(gpu, c"argmax".as_ptr());
-        K_cand_topk = gpu_find_kernel(gpu, c"cand_topk".as_ptr());
-        K_x_bf16 = gpu_find_kernel(gpu, c"x_bf16".as_ptr());
-        K_q_rope = gpu_find_kernel(gpu, c"q_rope".as_ptr());
-        K_vit_bias = gpu_find_kernel(gpu, c"vit_bias".as_ptr());
-        K_vit_norm = gpu_find_kernel(gpu, c"vit_norm".as_ptr());
-        K_vit_rope = gpu_find_kernel(gpu, c"vit_rope".as_ptr());
-        K_vit_heads = gpu_find_kernel(gpu, c"vit_heads".as_ptr());
-        K_vit_attn = gpu_find_kernel(gpu, c"vit_attn".as_ptr());
-        K_vit_swiglu = gpu_find_kernel(gpu, c"vit_swiglu".as_ptr());
-        K_vit_add = gpu_find_kernel(gpu, c"vit_add".as_ptr());
-        K_vit_unfold = gpu_find_kernel(gpu, c"vit_unfold".as_ptr());
+        for &(slot, name) in STARTUP_KERNELS {
+            slot.write(gpu_find_kernel(gpu, name.as_ptr()));
+        }
 
         checkpoint = tensor_index_open(dir);
         core_weights = weight_group_new(
@@ -2286,9 +2158,6 @@ pub(super) unsafe fn prepare_weights(dir: *const c_char, options: *const Options
                 load_buf(marker_base.add(i), get_tensor(checkpoint, marker));
             }
         }
-        if !d_opt.experts.is_null() {
-            gguf_experts(d_opt.experts);
-        }
         deepseek_mxfp4_spans(checkpoint);
         cand_words = (opt.ctx / 8 + 31) / 32 + 1;
         expert_store_set_pass_rows(experts_store, 1);
@@ -2332,9 +2201,6 @@ pub(super) unsafe fn ensure_prepared(
 pub(super) unsafe fn validate_mxfp4_ffn_norms() {
     // SAFETY: Reads resident FP32 `ffn_norm` buffers across all layers.
     unsafe {
-        if !ds_opt().experts.is_null() {
-            return;
-        }
         let sqrt_dim = (DIM as f32).sqrt();
         for l in 0..LAYERS {
             let y = layer_ptr(l);

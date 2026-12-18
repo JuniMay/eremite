@@ -34,20 +34,19 @@ use super::state::{
     ETAB, FAST_RT, GL, GP, GPR, H1, HS, IK, IMG, INDIRECT, IW, K_act_quant, K_argmax,
     K_attend_combine, K_attend_combine_batch, K_attend_m, K_attend_scores, K_attend_scores_batch,
     K_attend_values, K_attend_values_batch, K_attn_out, K_attn_out_batch, K_cand_topk, K_compress,
-    K_copy_keys, K_copy_rows, K_embed, K_engram_gate, K_engram_rows, K_gather_mxfp4, K_gg_gather,
-    K_gg_head1, K_gg_head4, K_gg_head8, K_hc_mean, K_hc_mix, K_hc_post, K_hc_pre_norm, K_index_key,
-    K_index_score, K_index_topk, K_kv_window, K_kv_window_batch, K_markov, K_mm_bf16, K_mm_fp8,
-    K_moe_combine, K_moe_down, K_moe_down_g, K_moe_down_m, K_moe_parts, K_moe_parts_m, K_moe_up,
-    K_moe_up_g, K_moe_up_m_q, K_mv_bf16, K_mv_bf16_3, K_mv_fp8, K_mv_fp8_3, K_mv_fp8_hc_post,
-    K_mvm_bf16, K_mvm_bf16_3, K_mvm_fp8, K_mvm_fp8_3, K_mvm_fp8_8, K_mvm_fp8_8_3,
-    K_mvm_fp8_hc_post, K_q_rope, K_resolve_expert_groups, K_resolve_experts_row, K_rmsnorm,
-    K_route, K_swiglu, K_x_bf16, KV, KWTGT, LAT, LAYER_ADDRS, MA, MAINH, MF, MH, MHH, MXA, MXN,
-    MXQ, O, OA, PART, PARTS, PC, PR, PT, PTOK, PW, Q, QA, QI, QR, QRQ, RT, SC, SEL, SHG, SHH, SHO,
-    SHU, SUB_READ, TILES, TP, WIN, X, XB, XP, XQ, active, all_logits, begin_ds_cmd,
-    begin_ds_detached, bind, bound, bounded, bounded_first, cand_words, ced_active, ced_compact,
-    ced_first, cs_base, cs_comp, decode_gpu_s, decode_rows, decode_s, decode_stats,
-    deepseek_continue_at, deepseek_snapshot_free, draft_norm, draft_ptr, ds_opt, embed_t, event,
-    expert_stats, experts_store, final_norm, forward_info, gk_ptr, gpu, head, head_q6, held,
+    K_copy_keys, K_copy_rows, K_embed, K_engram_gate, K_engram_rows, K_gather_mxfp4, K_hc_mean,
+    K_hc_mix, K_hc_post, K_hc_pre_norm, K_index_key, K_index_score, K_index_topk, K_kv_window,
+    K_kv_window_batch, K_markov, K_mm_bf16, K_mm_fp8, K_moe_combine, K_moe_down, K_moe_down_g,
+    K_moe_down_m, K_moe_parts, K_moe_parts_m, K_moe_up, K_moe_up_g, K_moe_up_m_q, K_mv_bf16,
+    K_mv_bf16_3, K_mv_fp8, K_mv_fp8_3, K_mv_fp8_hc_post, K_mvm_bf16, K_mvm_bf16_3, K_mvm_fp8,
+    K_mvm_fp8_3, K_mvm_fp8_8, K_mvm_fp8_8_3, K_mvm_fp8_hc_post, K_q_rope, K_resolve_expert_groups,
+    K_resolve_experts_row, K_rmsnorm, K_route, K_swiglu, K_x_bf16, KV, KWTGT, LAT, LAYER_ADDRS, MA,
+    MAINH, MF, MH, MHH, MXA, MXN, MXQ, O, OA, PART, PARTS, PC, PR, PT, PTOK, PW, Q, QA, QI, QR,
+    QRQ, RT, SC, SEL, SHG, SHH, SHO, SHU, SUB_READ, TILES, TP, WIN, X, XB, XP, XQ, active,
+    all_logits, begin_ds_cmd, begin_ds_detached, bind, bound, bounded, bounded_first, cand_words,
+    ced_active, ced_compact, ced_first, cs_base, cs_comp, decode_gpu_s, decode_rows, decode_s,
+    decode_stats, deepseek_continue_at, deepseek_snapshot_free, draft_norm, draft_ptr, ds_opt,
+    embed_t, event, expert_stats, experts_store, final_norm, forward_info, gpu, head, held,
     held_layers, held_release, history, keep_clock, layer_addr_gen, layer_ptr, logits, main_norm,
     main_proj, markov_embed, markov_head, model_commit, model_sync, model_wait_signal, ngram,
     nrows, opt, other_passes, pending_rows, phase_s, prefill_chunk, prefill_layer, prefill_n,
@@ -113,10 +112,6 @@ const PARTS_ROW_SLOTS: usize = 8;
 const DUMP_ROUTE_BYTES: usize = 48;
 /// Maximum keep-array length inside [`substitute`].
 const SUB_KEEP_CAP: usize = 8;
-/// Tile size in pairs for native MXFP4 grouped prefill MoE.
-const MOE_TILE_MXFP4: c_int = 32;
-/// Tile size in pairs for GGUF grouped prefill MoE.
-const MOE_TILE_GGUF: c_int = 64;
 /// Number of frequency-pair bytes per draft row step in `cs_base` (`32 * 8`).
 const DRAFT_CS_ROW_BYTES: usize = 32 * 8;
 /// Bit shift packing expert ID into `build_expert_groups` sort keys.
@@ -662,48 +657,20 @@ pub(super) unsafe fn linear(c: *mut GpuCommandBuffer, args: LinearArgs) {
 pub(super) unsafe fn head_out(c: *mut GpuCommandBuffer, m: c_int, y: *const Buf) {
     // SAFETY: Single engine thread encodes onto active command buffer `c`.
     unsafe {
-        if head_q6.obj.is_null() {
-            linear(
-                c,
-                LinearArgs {
-                    w: &raw const head,
-                    m,
-                    input: &raw const X,
-                    in_off: 0,
-                    lda: DIM as u32,
-                    out: y,
-                    out_off: 0,
-                    ldy: VOCAB as u32,
-                    round: 0,
-                },
-            );
-            return;
-        }
-        ops::parallel_group_if(c, m > KERNEL_ROWS, |pc| {
-            let mut first = 0;
-            while first < m {
-                let n = (m - first).min(KERNEL_ROWS) as u32;
-                let kernel = if n == 1 {
-                    K_gg_head1
-                } else if n <= 4 {
-                    K_gg_head4
-                } else {
-                    K_gg_head8
-                };
-                ops::gpu_select_kernel(pc, kernel);
-                ops::gpu_bind_buffer(pc, 0, &raw const head_q6, 0);
-                ops::gpu_bind_buffer(
-                    pc,
-                    1,
-                    &raw const X,
-                    (first as usize) * (DIM as usize) * F32_BYTES,
-                );
-                ops::gpu_bind_buffer(pc, 2, y, (first as usize) * (VOCAB as usize) * F32_BYTES);
-                ops::gpu_copy_bytes(pc, 3, (&raw const n).cast::<c_void>(), size_of::<u32>());
-                ops::gpu_run_kernel(pc, [(VOCAB as u32) / MV_ROWS_PER_TG, 1, 1], [256, 1, 1]);
-                first += KERNEL_ROWS;
-            }
-        });
+        linear(
+            c,
+            LinearArgs {
+                w: &raw const head,
+                m,
+                input: &raw const X,
+                in_off: 0,
+                lda: DIM as u32,
+                out: y,
+                out_off: 0,
+                ldy: VOCAB as u32,
+                round: 0,
+            },
+        );
     }
 }
 
@@ -2807,11 +2774,9 @@ unsafe fn experts_go(
 ) {
     // SAFETY: Single engine thread encodes onto active command buffer `c`.
     unsafe {
-        let g = gk_ptr(l);
-        let gg = (*g).up != 0;
         let r_u = r as usize;
         read_scales(c, l);
-        ops::gpu_select_kernel(c, if gg { (*g).up } else { K_moe_up });
+        ops::gpu_select_kernel(c, K_moe_up);
         ops::gpu_bind_buffer(c, 0, &raw const ETAB, eo);
         ops::gpu_bind_buffer(c, 1, &raw const XQ, r_u * (DIM as usize) * F32_BYTES);
         ops::gpu_bind_buffer(
@@ -2823,7 +2788,7 @@ unsafe fn experts_go(
         ops::gpu_run_kernel(c, [(INTER as u32) / 32, TOPK as u32, 1], [256, 1, 1]);
 
         let n = TOPK as u32;
-        ops::gpu_select_kernel(c, if gg { (*g).down } else { K_moe_down });
+        ops::gpu_select_kernel(c, K_moe_down);
         ops::gpu_bind_buffer(c, 0, &raw const ETAB, eo);
         ops::gpu_bind_buffer(
             c,
@@ -2848,8 +2813,8 @@ unsafe fn experts_go(
             &raw const PARTS,
             r_u * (DIM as usize) * PARTS_ROW_SLOTS * F32_BYTES,
         );
-        let down_div = if gg { 8 } else { 4 };
-        let down_threads = 32 * (TOPK as u32) * if gg { 2 } else { 1 };
+        let down_div = 4;
+        let down_threads = 32 * (TOPK as u32);
         ops::gpu_run_kernel(c, [(DIM as u32) / down_div, 1, 1], [down_threads, 1, 1]);
     }
 }
@@ -2899,14 +2864,15 @@ unsafe fn fill_entries(
                     p: [
                         (*b).address + u64::from(at[0]),
                         scale_address(l, idx[k], (*b).address + u64::from(at[1])),
-                        (*b).address + u64::from(at[2]),
                     ],
+                    reserved: 0,
                     weight: wts[k],
                     pad: 0.0,
                 }
             } else {
                 ExpertRef {
-                    p: [0, 0, 0],
+                    p: [0, 0],
+                    reserved: 0,
                     weight: 0.0,
                     pad: 0.0,
                 }
@@ -3061,7 +3027,6 @@ unsafe fn build_expert_groups(c: *mut GpuCommandBuffer, args: ExpertGroupArgs<'_
             let p = [
                 (*b).address + u64::from(at[0]),
                 scale_address(args.l, e, (*b).address + u64::from(at[1])),
-                (*b).address + u64::from(at[2]),
             ];
             while i < np && (pair_key[i] >> PAIR_KEY_EXPERT_SHIFT) as c_int == e {
                 let mut g = ExpertGroup {
@@ -3097,10 +3062,9 @@ unsafe fn grouped_up(c: *mut GpuCommandBuffer, l: c_int, eo: usize, ng: c_int, t
     }
     // SAFETY: Single engine thread encodes onto active command buffer `c`.
     unsafe {
-        let gg = l < LAYERS && (*gk_ptr(l)).up_g != 0;
         let grid_y = ng as u32;
         read_scales(c, l);
-        ops::gpu_select_kernel(c, if gg { (*gk_ptr(l)).up_g } else { K_moe_up_g });
+        ops::gpu_select_kernel(c, K_moe_up_g);
         ops::gpu_bind_buffer(c, 0, &raw const ETAB, eo);
         ops::gpu_bind_buffer(c, 1, &raw const XQ, 0);
         ops::gpu_bind_buffer(c, 2, &raw const MH, 0);
@@ -3116,17 +3080,9 @@ unsafe fn grouped_down(c: *mut GpuCommandBuffer, l: c_int, eo: usize, ng: c_int,
     }
     // SAFETY: The first projection and every outstanding transfer precede this dispatch.
     unsafe {
-        let gg = l < LAYERS && (*gk_ptr(l)).up_g != 0;
         let grid_y = ng as u32;
         read_scales(c, l);
-        ops::gpu_select_kernel(
-            c,
-            if gg {
-                (*gk_ptr(l)).down_g
-            } else {
-                K_moe_down_g
-            },
-        );
+        ops::gpu_select_kernel(c, K_moe_down_g);
         ops::gpu_bind_buffer(c, 0, &raw const ETAB, eo);
         ops::gpu_bind_buffer(c, 1, &raw const MH, 0);
         ops::gpu_bind_buffer(c, 2, &raw const PARTS, 0);
@@ -3189,8 +3145,8 @@ unsafe fn refresh_layer_addrs(l: c_int, generation: u64) {
                 p: [
                     (*b).address + u64::from(at[0]),
                     scale_address(l, e, (*b).address + u64::from(at[1])),
-                    (*b).address + u64::from(at[2]),
                 ],
+                reserved: 0,
                 pad: 0,
             };
         }
@@ -3679,7 +3635,7 @@ pub(super) unsafe fn routed_rows(
         }
         let split = args.may_split && nready > 0 && nready < nn;
         // Compact each native wave so late arrivals run only the missing experts.
-        let grouped = m > 1 || (split && (*gk_ptr(l)).up == 0);
+        let grouped = m > 1 || split;
         if split {
             *c = ops::gpu_begin(gpu);
             let eo = (l as usize) * ETAB_STRIDE;
@@ -3926,9 +3882,7 @@ unsafe fn routed_batch(
         let split = other_passes == 0 && nready > 0 && nready < nn;
         let tiles = TILES.ptr.cast::<MoeTile>();
         let mut nt1 = 0usize;
-        let g = gk_ptr(l);
-        let gg = (*g).up != 0;
-        let per = if gg { MOE_TILE_GGUF } else { MOE_TILE_MXFP4 };
+        let per = super::types::MOE_TILE_ROWS as c_int;
         let np = (m as u32) * (TOPK as u32);
         if split {
             *c = ops::gpu_begin(gpu);
@@ -3955,8 +3909,8 @@ unsafe fn routed_batch(
                         p: [
                             (*slot).address + u64::from(at[0]),
                             scale_address(l, e, (*slot).address + u64::from(at[1])),
-                            (*slot).address + u64::from(at[2]),
                         ],
+                        reserved: 0,
                         start: (start[eu] + off) as u32,
                         count: (count[eu] - off).min(per) as u32,
                     };
@@ -3964,14 +3918,14 @@ unsafe fn routed_batch(
                     off += per;
                 }
             }
-            ops::gpu_select_kernel(c, if gg { K_gg_gather } else { K_gather_mxfp4 });
+            ops::gpu_select_kernel(c, K_gather_mxfp4);
             ops::gpu_bind_buffer(c, 0, &raw const XQ, 0);
             ops::gpu_bind_buffer(c, 1, &raw const PTOK, 0);
             ops::gpu_bind_buffer(c, 2, gathered, 0);
             ops::gpu_run_kernel(c, [(DIM as u32) / 4 / VEC_ELEMS_PER_TG, np, 1], [256, 1, 1]);
 
             read_scales(c, l);
-            ops::gpu_select_kernel(c, if gg { (*g).up_m } else { K_moe_up_m_q });
+            ops::gpu_select_kernel(c, K_moe_up_m_q);
             ops::gpu_bind_buffer(c, 0, &raw const TILES, 0);
             ops::gpu_bind_buffer(c, 1, gathered, 0);
             ops::gpu_bind_buffer(c, 2, &raw const PW, 0);
@@ -3979,7 +3933,7 @@ unsafe fn routed_batch(
             ops::gpu_copy_bytes(c, 4, (&raw const np).cast::<c_void>(), size_of::<u32>());
             ops::gpu_run_kernel(c, [nt1 as u32, (INTER as u32) / 64, 1], [128, 1, 1]);
 
-            ops::gpu_select_kernel(c, if gg { (*g).down_m } else { K_moe_down_m });
+            ops::gpu_select_kernel(c, K_moe_down_m);
             ops::gpu_bind_buffer(c, 0, &raw const TILES, 0);
             ops::gpu_bind_buffer(c, 1, &raw const MHH, 0);
             ops::gpu_bind_buffer(c, 2, &raw const YK, 0);
@@ -4017,8 +3971,8 @@ unsafe fn routed_batch(
                     p: [
                         (*slot).address + u64::from(at[0]),
                         scale_address(l, e, (*slot).address + u64::from(at[1])),
-                        (*slot).address + u64::from(at[2]),
                     ],
+                    reserved: 0,
                     start: (start[eu] + off) as u32,
                     count: (count[eu] - off).min(per) as u32,
                 };
@@ -4027,7 +3981,7 @@ unsafe fn routed_batch(
             }
         }
         if !split {
-            ops::gpu_select_kernel(c, if gg { K_gg_gather } else { K_gather_mxfp4 });
+            ops::gpu_select_kernel(c, K_gather_mxfp4);
             ops::gpu_bind_buffer(c, 0, &raw const XQ, 0);
             ops::gpu_bind_buffer(c, 1, &raw const PTOK, 0);
             ops::gpu_bind_buffer(c, 2, gathered, 0);
@@ -4035,7 +3989,7 @@ unsafe fn routed_batch(
         }
         if nt2 > 0 {
             read_scales(c, l);
-            ops::gpu_select_kernel(c, if gg { (*g).up_m } else { K_moe_up_m_q });
+            ops::gpu_select_kernel(c, K_moe_up_m_q);
             ops::gpu_bind_buffer(c, 0, &raw const TILES, tiles_off);
             ops::gpu_bind_buffer(c, 1, gathered, 0);
             ops::gpu_bind_buffer(c, 2, &raw const PW, 0);
@@ -4043,7 +3997,7 @@ unsafe fn routed_batch(
             ops::gpu_copy_bytes(c, 4, (&raw const np).cast::<c_void>(), size_of::<u32>());
             ops::gpu_run_kernel(c, [nt2 as u32, (INTER as u32) / 64, 1], [128, 1, 1]);
 
-            ops::gpu_select_kernel(c, if gg { (*g).down_m } else { K_moe_down_m });
+            ops::gpu_select_kernel(c, K_moe_down_m);
             ops::gpu_bind_buffer(c, 0, &raw const TILES, tiles_off);
             ops::gpu_bind_buffer(c, 1, &raw const MHH, 0);
             ops::gpu_bind_buffer(c, 2, &raw const YK, 0);
@@ -4472,8 +4426,6 @@ unsafe fn encode_fast_layer(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) {
             experts_go(c, l, 0, eo, mf_off(b), hs_off(b), 0);
         } else {
             let ind_off = (l as usize) * INDIRECT_WORDS_PER_LAYER * size_of::<u32>();
-            let g = gk_ptr(l);
-            let gg = (*g).up_g != 0;
             let rp = ResolveParams {
                 m: b.m as u32,
                 topk,
@@ -4498,14 +4450,14 @@ unsafe fn encode_fast_layer(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) {
             ops::gpu_run_kernel(c, [1, 1, 1], [32, 1, 1]);
 
             read_scales(c, l);
-            ops::gpu_select_kernel(c, if gg { (*g).up_g } else { K_moe_up_g });
+            ops::gpu_select_kernel(c, K_moe_up_g);
             ops::gpu_bind_buffer(c, 0, &raw const ETAB, eo);
             ops::gpu_bind_buffer(c, 1, &raw const XQ, 0);
             ops::gpu_bind_buffer(c, 2, &raw const MH, 0);
             ops::gpu_copy_bytes(c, 3, (&raw const topk).cast::<c_void>(), size_of::<u32>());
             ops::gpu_run_kernel_indirect(c, &raw const INDIRECT, ind_off, [256, 1, 1]);
 
-            ops::gpu_select_kernel(c, if gg { (*g).down_g } else { K_moe_down_g });
+            ops::gpu_select_kernel(c, K_moe_down_g);
             ops::gpu_bind_buffer(c, 0, &raw const ETAB, eo);
             ops::gpu_bind_buffer(c, 1, &raw const MH, 0);
             ops::gpu_bind_buffer(c, 2, &raw const PARTS, 0);

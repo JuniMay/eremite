@@ -73,7 +73,6 @@ fn start_video_server() -> Option<(Server, PathBuf)> {
             "video_dir": video_dir
         }),
         &model_dir,
-        None,
         model_opts,
     );
     Some((Server::start(&program, &config, &key, port), video_dir))

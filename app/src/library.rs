@@ -35,14 +35,7 @@ const DEFAULT_MODELS_FOLDER: &str = ".eremite/models";
 pub const MODELS_ARGUMENT: &str = "--models";
 /// The keys of a model's entry in the models file that name a part's
 /// folder or file.
-pub const PATH_KEYS: [&str; 6] = [
-    "model",
-    "experts",
-    "text_encoder",
-    "dit",
-    "vae",
-    "audio_vae",
-];
+pub const PATH_KEYS: [&str; 5] = ["model", "text_encoder", "dit", "vae", "audio_vae"];
 /// The end of the name of a checkpoint's index, which names its shards.
 const INDEX_SUFFIX: &str = ".safetensors.index.json";
 /// The width of the room at a part's right: its download's button, or what
@@ -135,8 +128,7 @@ pub struct CatalogModel {
     pub name: String,
     /// The ids of the parts that must lie on disk to serve it.
     pub needs: Vec<String>,
-    /// The ids of the parts that it may also use, which its settings choose
-    /// from, such as other quantizations of its experts.
+    /// IDs of optional parts available to this model's settings.
     #[serde(default)]
     pub options: Vec<String>,
     /// Its entry in the models file's list. A path, under one of
@@ -1488,13 +1480,16 @@ mod tests {
             bytes: 1,
         };
         let models = Path::new("/m");
-        let experts = part(Some("maker/set/Q4"), &["maker/set/Q4/a-1.gguf"]);
+        let shards = part(
+            Some("maker/set/weights"),
+            &["maker/set/weights/a-1.safetensors"],
+        );
         let one = part(None, &["maker/one/x/a.json"]);
         let loose = part(None, &["maker/one/x/a.json", "maker/two/b.json"]);
         let makers = part(None, &["first/one/a.json", "second/two/b.json"]);
         assert_eq!(
-            find_part_place(&experts, models),
-            models.join("maker/set/Q4")
+            find_part_place(&shards, models),
+            models.join("maker/set/weights")
         );
         assert_eq!(find_part_place(&one, models), models.join("maker/one"));
         assert_eq!(find_part_place(&loose, models), models.join("maker"));
@@ -1609,16 +1604,22 @@ mod tests {
 
     #[test]
     fn a_pattern_matches_names_and_ends_of_paths() {
-        assert!(match_name("*-00001-of-*.gguf", "set-00001-of-00006.gguf"));
-        assert!(!match_name("*-00001-of-*.gguf", "set-00002-of-00006.gguf"));
+        assert!(match_name(
+            "*-00001-of-*.safetensors",
+            "set-00001-of-00006.safetensors"
+        ));
+        assert!(!match_name(
+            "*-00001-of-*.safetensors",
+            "set-00002-of-00006.safetensors"
+        ));
         assert!(match_name("config.json", "config.json"));
         assert!(!match_name("config.json", "config.jsonl"));
-        let path = Path::new("/disk/models/maker/set/q/set-00001-of-00006.gguf");
+        let path = Path::new("/disk/models/maker/set/q/set-00001-of-00006.safetensors");
         assert_eq!(
-            strip_pattern(path, "maker/set/q/*-00001-of-*.gguf"),
+            strip_pattern(path, "maker/set/q/*-00001-of-*.safetensors"),
             Some(PathBuf::from("/disk/models"))
         );
-        assert_eq!(strip_pattern(path, "maker/other/q/*.gguf"), None);
+        assert_eq!(strip_pattern(path, "maker/other/q/*.safetensors"), None);
         // the models folder comes from an entry that keeps a part under it
         let catalog = read_catalog().unwrap();
         let part = &catalog.families[0].parts[0];

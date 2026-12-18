@@ -19,76 +19,6 @@
             }
           ],
           "bytes": 510000000000
-        },
-        {
-          "id": "experts-ud-iq2-xxs",
-          "name": "Routed experts, UD-IQ2_XXS",
-          "note": "the experts that it serves with",
-          "folder": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS",
-          "files": [
-            "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/*-00001-of-*.gguf"
-          ],
-          "download": [
-            {
-              "repository": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-              "include": [
-                "UD-IQ2_XXS/*"
-              ],
-              "exclude": [
-                "UD-IQ2_XXS/*-00002-of-00002.gguf",
-                "UD-IQ2_XXS/*-00003-of-00003.gguf",
-                "UD-IQ2_XXS/*-00004-of-00004.gguf",
-                "UD-IQ2_XXS/*-00005-of-00005.gguf",
-                "UD-IQ2_XXS/*-00006-of-00006.gguf",
-                "UD-IQ2_XXS/*-00007-of-00007.gguf",
-                "UD-IQ2_XXS/*-00008-of-00008.gguf",
-                "UD-IQ2_XXS/*-00009-of-00009.gguf"
-              ]
-            }
-          ],
-          "fills": [
-            {
-              "key": "experts",
-              "name": "UD-IQ2_XXS",
-              "path": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/*-00001-of-*.gguf"
-            }
-          ],
-          "bytes": 165000000000
-        },
-        {
-          "id": "experts-ud-iq1-m",
-          "name": "Routed experts, UD-IQ1_M",
-          "note": "smaller, for less memory",
-          "folder": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ1_M",
-          "files": [
-            "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ1_M/*-00001-of-*.gguf"
-          ],
-          "download": [
-            {
-              "repository": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-              "include": [
-                "UD-IQ1_M/*"
-              ],
-              "exclude": [
-                "UD-IQ1_M/*-00002-of-00002.gguf",
-                "UD-IQ1_M/*-00003-of-00003.gguf",
-                "UD-IQ1_M/*-00004-of-00004.gguf",
-                "UD-IQ1_M/*-00005-of-00005.gguf",
-                "UD-IQ1_M/*-00006-of-00006.gguf",
-                "UD-IQ1_M/*-00007-of-00007.gguf",
-                "UD-IQ1_M/*-00008-of-00008.gguf",
-                "UD-IQ1_M/*-00009-of-00009.gguf"
-              ]
-            }
-          ],
-          "fills": [
-            {
-              "key": "experts",
-              "name": "UD-IQ1_M",
-              "path": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ1_M/*-00001-of-*.gguf"
-            }
-          ],
-          "bytes": 140000000000
         }
       ],
       "models": [
@@ -96,10 +26,6 @@
           "name": "DeepSeek V4.1 Flash",
           "needs": [
             "checkpoint"
-          ],
-          "options": [
-            "experts-ud-iq2-xxs",
-            "experts-ud-iq1-m"
           ],
           "entry": {
             "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017"

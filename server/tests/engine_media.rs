@@ -1,8 +1,8 @@
 //! An image in a prompt: its file decodes, its span takes the image's place
 //! in the prompt, and the prefill reads the encoded image. The model then
 //! names the image's color. Set EREMITE_CHECKPOINT to a DeepSeek V4.1
-//! checkpoint's directory, and EREMITE_EXPERTS to GGUF experts if wanted;
-//! without EREMITE_CHECKPOINT, the test is skipped.
+//! checkpoint's directory.
+//! Without EREMITE_CHECKPOINT, the test is skipped.
 use eremite_server::engine::{self, ExpandError, Model, Sampler, Stream};
 
 /// A 64 by 64 PNG image of one red color.
@@ -36,12 +36,11 @@ fn the_model_reads_an_image_in_its_prompt() {
                 None,
                 None
             ));
-            let mut options = engine::Options {
+            let options = engine::Options {
                 model: checkpoint,
                 ctx: CTX as i32,
                 ..Default::default()
             };
-            options.deepseek_mut().unwrap().experts = std::env::var("EREMITE_EXPERTS").ok();
             let model = Model::open(&options).expect("the checkpoint opens");
             model.load().expect("the model loads");
             let error = model.open_media(&[b"not an image".to_vec()]).err();

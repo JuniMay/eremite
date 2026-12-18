@@ -120,10 +120,7 @@ components by [DeepSeek](https://huggingface.co/deepseek-ai),
 [Qwen](https://huggingface.co/Qwen), [Liquid AI](https://www.liquid.ai)
 (including its reranking prompt), [MiniMax](https://huggingface.co/MiniMaxAI),
 [Comfy-Org](https://huggingface.co/Comfy-Org),
-[NVIDIA](https://huggingface.co/nvidia) and [Unsloth](https://huggingface.co/unsloth).
+and [NVIDIA](https://huggingface.co/nvidia).
 
 Eremite uses [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe)
-for chat formatting, [SearXNG](https://github.com/searxng/searxng) for
-search, and the GGUF format and quantization codebooks from
-[llama.cpp](https://github.com/ggml-org/llama.cpp)
-([MIT notice](core/kernels/gguf_grids.metal)).
+for chat formatting and [SearXNG](https://github.com/searxng/searxng) for search.

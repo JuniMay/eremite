@@ -74,7 +74,7 @@ use crate::platform::threads::{
 use crate::video::video_set_track_load_timeout;
 
 /// Public C-ABI version expected in [`EremiteProcess::abi`] and [`EremiteConfig::abi`].
-pub const EREMITE_ABI: c_int = 19;
+pub const EREMITE_ABI: c_int = 20;
 
 /// Image generation stage when no image call is running.
 pub const EREMITE_IMAGE_STAGE_NONE: c_int = 0;
@@ -117,8 +117,8 @@ pub const EREMITE_VIDEO_ERROR_BYTES: usize = VIDEO_ERROR_BYTES;
 
 /// Maximum number of registered model instances in one process (one per family).
 const MAX_MODELS: usize = 8;
-/// Two decoding settings, an optional cache format and up to four family settings.
-const IDENTITY_SETTINGS_MOST: usize = 2 + 1 + 4;
+/// Decoding settings, optional cache format, family settings and the native marker.
+const IDENTITY_SETTINGS_MOST: usize = 2 + 1 + 4 + 1;
 /// Length in bytes of a saved state's SHA-256 identity digest.
 const STATE_IDENTITY_BYTES: usize = 32;
 /// Maximum sequence rows accepted by one stream decode call.
@@ -231,8 +231,6 @@ impl Default for EremiteProcess {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct EremiteDeepSeekConfig {
-    /// Optional GGUF file or shard path overriding checkpoint experts, or null.
-    pub experts: *const c_char,
     /// Approximate substitution score gap tolerance (`0` disables).
     pub substitute: c_float,
     /// Draft proposals per pass requested from the model's draft head.
@@ -248,7 +246,6 @@ pub struct EremiteDeepSeekConfig {
 impl Default for EremiteDeepSeekConfig {
     fn default() -> Self {
         Self {
-            experts: ptr::null(),
             substitute: 0.0,
             draft: 0,
             ced: 0,
@@ -1323,14 +1320,14 @@ const _: () = {
     assert!(offset_of!(EremiteProcess, occupy_free_memory) == 104);
     assert!(offset_of!(EremiteProcess, on_log) == 112);
     assert!(offset_of!(EremiteProcess, on_stop) == 128);
-    assert!(size_of::<EremiteDeepSeekConfig>() == 32);
+    assert!(size_of::<EremiteDeepSeekConfig>() == 20);
     assert!(size_of::<EremiteMinimaxH3Config>() == 24);
     assert!(size_of::<EremiteMinimaxH3VideoConfig>() == 72);
-    assert!(size_of::<EremiteConfig>() == 176);
+    assert!(size_of::<EremiteConfig>() == 160);
     assert!(offset_of!(EremiteConfig, deepseek) == 40);
-    assert!(offset_of!(EremiteConfig, fp8_kv) == 72);
-    assert!(offset_of!(EremiteConfig, minimax_h3) == 80);
-    assert!(offset_of!(EremiteConfig, minimax_h3_video) == 104);
+    assert!(offset_of!(EremiteConfig, fp8_kv) == 60);
+    assert!(offset_of!(EremiteConfig, minimax_h3) == 64);
+    assert!(offset_of!(EremiteConfig, minimax_h3_video) == 88);
     assert!(size_of::<EremiteMemoryInfo>() == 24);
     assert!(size_of::<EremiteImageInput>() == size_of::<ImageInput>());
     assert!(size_of::<EremiteImageRequest>() == size_of::<ImageRequest>());
@@ -1749,8 +1746,7 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
         let hv = cfg.minimax_h3_video;
         let deepseek_ptr: *const ModelOps = &raw const deepseek_ops;
 
-        let has_deepseek = !d.experts.is_null()
-            || d.ced != 0
+        let has_deepseek = d.ced != 0
             || d.substitute != 0.0
             || d.no_prefill_prune != 0
             || d.unpacked_state_rows != 0;
@@ -1828,7 +1824,6 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
         } else {
             options.family.deepseek = DeepSeekOptions {
                 substitute: d.substitute,
-                experts: d.experts,
                 ced: d.ced,
                 prefill_prune: c_int::from(d.ced == 0 && d.no_prefill_prune == 0),
                 packed_state_rows: c_int::from(d.unpacked_state_rows == 0),
@@ -1852,7 +1847,7 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
                 || has_minimax_h3_video)
         {
             Some(
-                "a decision model takes no drafts, lookup, experts, \
+                "a decision model takes no drafts, lookup, \
                  ced, substitute, packed state rows, fp8_kv or media checkpoint paths",
             )
         } else if is_image
@@ -1863,7 +1858,7 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
                 || has_minimax_h3_video)
         {
             Some(
-                "an image model takes no drafts, lookup, experts, \
+                "an image model takes no drafts, lookup, \
                  ced, substitute, packed state rows, fp8_kv or video checkpoint paths",
             )
         } else if is_image
@@ -1882,7 +1877,7 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
                 || has_minimax_h3)
         {
             Some(
-                "a video model takes no drafts, lookup, experts, \
+                "a video model takes no drafts, lookup, \
                  ced, substitute, packed state rows, fp8_kv or image checkpoint paths",
             )
         } else if is_video
@@ -1916,7 +1911,7 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
         } else if has_fp8_kv && !ops_ref.supports_fp8_kv {
             Some("this model does not support fp8_kv")
         } else if ops != deepseek_ptr && !is_decide && !is_image && !is_video && has_deepseek {
-            Some("experts, ced, substitute and packed state rows apply to DeepSeek models only")
+            Some("ced, substitute and packed state rows apply to DeepSeek models only")
         } else if options.draft < 0 || options.draft > ops_ref.max_drafts {
             Some("draft exceeds this model's proposal limit")
         } else if !(0..=c_int::from(MAX_DRAFT_CEILING)).contains(&options.lookup) {
@@ -1970,8 +1965,6 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
             (*x).opt.family.minimax_h3_video.audio_vae =
                 copy_cstr(options.family.minimax_h3_video.audio_vae);
             (*x).opt.family.minimax_h3_video.lora = copy_cstr(options.family.minimax_h3_video.lora);
-        } else if ops == deepseek_ptr {
-            (*x).opt.family.deepseek.experts = copy_cstr(options.family.deepseek.experts);
         }
         (*x).tk = open_model_tokenizer(cfg.model, ops_ref.media_token);
         (*x).dir = copy_cstr(cfg.model);
@@ -2786,8 +2779,6 @@ pub unsafe extern "C" fn eremite_state_identity(m: *mut EremiteModel, out: *mut 
                 state_version: (*ops).state_version,
                 dir: (*m).dir,
                 state_tag: (*m).state_tag,
-                takes_experts: 0,
-                experts: ptr::null(),
                 settings: ptr::null(),
                 settings_count: 0,
             };
@@ -2807,8 +2798,12 @@ pub unsafe extern "C" fn eremite_state_identity(m: *mut EremiteModel, out: *mut 
                 count += 1;
                 settings[count] = i64::from(substitute);
                 count += 1;
-                input.takes_experts = 1;
-                input.experts = d.experts;
+                // Untagged native checkpoints include a trailing zero in the
+                // saved-state identity. Keep existing sessions reusable.
+                if input.state_tag.is_null() {
+                    settings[count] = 0;
+                    count += 1;
+                }
             }
             input.settings = settings.as_ptr();
             input.settings_count = count as c_int;
@@ -7516,6 +7511,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Native DeepSeek sessions retain their settings order. The cache format
+    /// contributes only for families that support the FP8 setting.
+    #[test]
+    fn saved_state_identity_uses_the_registered_cache_format() {
+        use crate::model::qwen4::qwen4_ops;
+        // SAFETY: Only identity fields are read. No checkpoint or weights
+        // are needed for the empty directory name and static operations tables.
+        unsafe {
+            let mut model: EremiteModel = core::mem::zeroed();
+            model.dir = c"".as_ptr().cast_mut();
+            model.opt.draft = 3;
+            model.opt.lookup = 7;
+            for (ops, fp8, settings) in [
+                (&deepseek_ops, 0, &[3_i64, 7, 0, 0, 0, 0, 0][..]),
+                (&qwen4_ops, 0, &[3, 7, 0][..]),
+                (&qwen4_ops, 1, &[3, 7, 1][..]),
+            ] {
+                model.ops = ops;
+                model.opt.fp8_kv = fp8;
+                model.identified = 0;
+                let mut actual = [0; STATE_IDENTITY_BYTES];
+                eremite_state_identity(&raw mut model, actual.as_mut_ptr());
+                let input = StateIdentity {
+                    family: ops.family,
+                    state_version: ops.state_version,
+                    dir: model.dir,
+                    state_tag: ptr::null(),
+                    settings: settings.as_ptr(),
+                    settings_count: settings.len() as c_int,
+                };
+                let mut expected = [0; STATE_IDENTITY_BYTES];
+                state_identity_write(&raw const input, expected.as_mut_ptr());
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
     /// The preview shares the request's draft limit and leaves other policies intact.
     #[test]
     fn draft_preview_obeys_request_and_model_settings() {
@@ -7552,9 +7584,6 @@ mod tests {
         model.opt.family.deepseek.substitute = 0.1;
         assert_eq!(width(&plain, 5, choice), 1);
         model.opt.family.deepseek.substitute = 0.0;
-        model.opt.family.deepseek.experts = c"experts.gguf".as_ptr();
-        assert_eq!(width(&plain, 5, choice), 1);
-        model.opt.family.deepseek.experts = ptr::null();
         model.ops = &raw const OTHER;
         choice.record_pass(5, 5, 0.1);
         assert_eq!(width(&plain, 5, choice), 4);

@@ -376,8 +376,6 @@ impl MinimaxH3Options {
 /// DeepSeek's own settings.
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct DeepSeekOptions {
-    /// A GGUF file or shard whose routed experts replace the checkpoint's.
-    pub experts: Option<String>,
     /// The decoder replay tokens of an approximate prefill, or 0 for none.
     pub ced: i32,
 }
@@ -773,7 +771,6 @@ impl Model {
         let minimax_h3 = o.minimax_h3().cloned().unwrap_or_default();
         let model = c_string(&o.model);
         let state_tag = o.state_tag.as_deref().map(c_string);
-        let experts = deepseek.experts.as_deref().map(c_string);
         let text_encoder = minimax_h3.text_encoder.as_deref().map(c_string);
         let dit = minimax_h3.dit.as_deref().map(c_string);
         let vae = minimax_h3.vae.as_deref().map(c_string);
@@ -789,7 +786,6 @@ impl Model {
             memory_gb: o.memory_gb,
             state_tag: state_tag.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             deepseek: RawDeepSeekConfig {
-                experts: experts.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                 // The engine's approximate substitution stays off: it is for
                 // the engine's tests only.
                 substitute: 0.0,

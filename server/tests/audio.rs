@@ -152,7 +152,6 @@ fn start_audio_server(model_dir: &str, model_opts: Value) -> Server {
         port,
         json!({"reserve": 4, "state_disk": 0, "http_timeout": 300}),
         model_dir,
-        None,
         model_opts,
     );
     Server::start(&program, &config, &key, port)

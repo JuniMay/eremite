@@ -1,8 +1,8 @@
 //! The session routes: GET /v1/models/{id}/sessions/{session} answers with a
 //! session's text, split into messages with their tags, and DELETE asks to
 //! delete the session's state. The test asks a server of the checkpoint over
-//! HTTP, and is skipped without EREMITE_CHECKPOINT. EREMITE_EXPERTS optionally
-//! selects GGUF experts, and EREMITE_SERVER picks the server binary (default
+//! HTTP, and is skipped without EREMITE_CHECKPOINT.
+//! EREMITE_SERVER picks the server binary (default
 //! build/eremite-server):
 //!
 //!     EREMITE_CHECKPOINT=DIR cargo test --release \
@@ -23,7 +23,7 @@ const MAX_TOKENS: u64 = 8;
 #[test]
 fn a_sessions_text_holds_its_messages_and_its_state_can_go() {
     let Ok(checkpoint) = std::env::var("EREMITE_CHECKPOINT") else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _model = one_model();
@@ -34,12 +34,10 @@ fn a_sessions_text_holds_its_messages_and_its_state_can_go() {
         .port();
     let key = format!("sessions-test-{}-{port}-key", std::process::id());
     // No saved states: the test writes nothing to the SSD.
-    let experts = std::env::var("EREMITE_EXPERTS").ok();
     let config = build_config(
         port,
         json!({"memory": 56, "state_disk": 0}),
         &checkpoint,
-        experts.as_deref(),
         json!({}),
     );
     let server = Server::start(&program, &config, &key, port);

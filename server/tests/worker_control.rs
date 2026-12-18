@@ -3,8 +3,8 @@
 //! of either changes nothing, and another operation cannot yield while one owns
 //! the yield. No yield starts while the server stops. The first test runs the
 //! worker without a model. The second asks a server of the checkpoint over
-//! HTTP, and is skipped without EREMITE_CHECKPOINT. EREMITE_EXPERTS optionally
-//! selects GGUF experts, and EREMITE_SERVER picks the server binary (default
+//! HTTP, and is skipped without EREMITE_CHECKPOINT.
+//! EREMITE_SERVER picks the server binary (default
 //! build/eremite-server):
 //!
 //!     EREMITE_CHECKPOINT=DIR cargo test --release \
@@ -123,7 +123,7 @@ fn a_yield_takes_effect_and_a_resume_restores_the_limits() {
 #[test]
 fn the_control_routes_answer_over_http() {
     let Ok(checkpoint) = std::env::var("EREMITE_CHECKPOINT") else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let program = common::server_binary();
@@ -133,12 +133,10 @@ fn the_control_routes_answer_over_http() {
         .port();
     let key = format!("control-test-{}-{port}-key", std::process::id());
     // No saved states: the test writes nothing to the SSD.
-    let experts = std::env::var("EREMITE_EXPERTS").ok();
     let config = build_config(
         port,
         json!({"memory": 56, "state_disk": 0}),
         &checkpoint,
-        experts.as_deref(),
         json!({}),
     );
     let server = Server::start(&program, &config, &key, port);

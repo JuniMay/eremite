@@ -233,20 +233,23 @@ mod tests {
             std::env::temp_dir().join(format!("eremite-entry-test-{}", std::process::id()));
         let set = folder.join("maker/set");
         std::fs::create_dir_all(&set).unwrap();
-        std::fs::write(set.join("set-00001-of-00002.gguf"), "").unwrap();
+        std::fs::write(set.join("set-00001-of-00002.safetensors"), "").unwrap();
         let template = serde_json::json!({
             "model": "maker/model",
-            "experts": "maker/set/*-00001-of-*.gguf",
+            "dit": "maker/set/*-00001-of-*.safetensors",
             "variant": "fl2va/a"
         });
         let entry = resolve_entry(&folder, template.as_object().unwrap());
-        let missing = serde_json::json!({"model": "m", "experts": "none/*.gguf"});
+        let missing = serde_json::json!({"model": "m", "dit": "none/*.safetensors"});
         let none = resolve_entry(&folder, missing.as_object().unwrap());
         std::fs::remove_dir_all(&folder).unwrap();
         let entry = entry.unwrap();
         let path = |rest: &str| folder.join(rest).to_string_lossy().into_owned();
         assert_eq!(entry["model"], path("maker/model"));
-        assert_eq!(entry["experts"], path("maker/set/set-00001-of-00002.gguf"));
+        assert_eq!(
+            entry["dit"],
+            path("maker/set/set-00001-of-00002.safetensors")
+        );
         // a key that names no path keeps its value
         assert_eq!(entry["variant"], "fl2va/a");
         assert!(none.is_err());
@@ -260,38 +263,38 @@ mod tests {
         let catalog: Catalog = serde_json::from_str(
             r#"{"families": [{"name": "F", "use": "", "parts": [
                 {"id": "base", "name": "Base", "files": ["f/base"], "bytes": 1},
-                {"id": "q4", "name": "Q4", "files": ["f/q4/*-1.bin"], "bytes": 1,
-                 "fills": [{"key": "experts", "name": "Q4", "path": "f/q4/*-1.bin"}]},
-                {"id": "q2", "name": "Q2", "files": ["f/q2/*-1.bin"], "bytes": 1,
-                 "fills": [{"key": "experts", "name": "Q2", "path": "f/q2/*-1.bin"}]},
+                {"id": "first", "name": "First", "files": ["f/first/*-1.bin"], "bytes": 1,
+                 "fills": [{"key": "dit", "name": "First", "path": "f/first/*-1.bin"}]},
+                {"id": "second", "name": "Second", "files": ["f/second/*-1.bin"], "bytes": 1,
+                 "fills": [{"key": "dit", "name": "Second", "path": "f/second/*-1.bin"}]},
                 {"id": "image", "name": "Image", "files": ["f/image-vae"], "bytes": 1,
                  "fills": [{"key": "vae", "name": "Image VAE", "path": "f/image-vae"}]},
                 {"id": "video", "name": "Video", "files": ["f/video-vae"], "bytes": 1,
                  "fills": [{"key": "vae", "name": "Video VAE", "path": "f/video-vae"}]}
             ], "models": [
-                {"name": "chat", "needs": ["base"], "options": ["q4", "q2"],
+                {"name": "generator", "needs": ["base"], "options": ["first", "second"],
                  "entry": {"model": "f"}},
                 {"name": "image", "needs": ["image"], "entry": {"model": "f"}}
             ]}]}"#,
         )
         .unwrap();
         let folder = std::env::temp_dir().join(format!("eremite-fill-test-{}", std::process::id()));
-        let q4 = folder.join("f/q4/set-1.bin");
+        let first = folder.join("f/first/set-1.bin");
         let image_vae = folder.join("f/image-vae");
-        for file in [&q4, &image_vae, &folder.join("f/video-vae")] {
+        for file in [&first, &image_vae, &folder.join("f/video-vae")] {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, "").unwrap();
         }
-        let experts = list_fill_choices(&catalog, &folder, ("chat", "experts"));
+        let networks = list_fill_choices(&catalog, &folder, ("generator", "dit"));
         let vaes = list_fill_choices(&catalog, &folder, ("image", "vae"));
-        let none = list_fill_choices(&catalog, &folder, ("chat", "vae"));
+        let none = list_fill_choices(&catalog, &folder, ("generator", "vae"));
         std::fs::remove_dir_all(&folder).unwrap();
         let choice = |name: &str, path: &Path| FillChoice {
             name: name.into(),
             path: path.to_path_buf(),
         };
-        // Q2 is not on disk; the video's VAE is not the image model's
-        assert_eq!(experts, [choice("Q4", &q4)]);
+        // Only the first network is on disk. The video VAE belongs to another model.
+        assert_eq!(networks, [choice("First", &first)]);
         assert_eq!(vaes, [choice("Image VAE", &image_vae)]);
         assert_eq!(none, []);
     }

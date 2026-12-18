@@ -77,15 +77,6 @@ const CONFIG_FILE: &[u8] = b"config.json";
 /// Suffix matched for safetensors checkpoint files during identity hashing.
 const SAFETENSORS_SUFFIX: &[u8] = b".safetensors";
 
-/// Suffix matched for GGUF checkpoint files during identity hashing.
-const GGUF_SUFFIX: &[u8] = b".gguf";
-
-/// Exact byte length of a split GGUF suffix (`-00001-of-00005.gguf`).
-const GGUF_SPLIT_SUFFIX_LEN: usize = 20;
-
-/// Exclusive upper bound on five-digit split GGUF shard counts.
-const GGUF_SPLIT_MAX_TOTAL: i32 = 100_000;
-
 /// Domain-separation prefix hashed at the start of every state identity (includes trailing NUL).
 const IDENTITY_MAGIC: &[u8] = b"eremite saved state\0";
 
@@ -186,12 +177,8 @@ pub struct StateIdentity {
     pub state_version: c_int,
     /// Checkpoint directory path string.
     pub dir: *const c_char,
-    /// Optional tag replacing weights and GGUF experts in the digest, or null.
+    /// Optional tag replacing weights in the digest, or null.
     pub state_tag: *const c_char,
-    /// Non-zero when the model family accepts GGUF experts.
-    pub takes_experts: c_int,
-    /// Optional path to GGUF experts replacing the checkpoint's experts, or null.
-    pub experts: *const c_char,
     /// Pointer to `settings_count` settings affecting state layout, in fixed order.
     pub settings: *const i64,
     /// Number of entries in `settings`.
@@ -211,15 +198,13 @@ const _: () = {
     assert!(size_of::<SnapshotPart>() == 16);
     assert!(offset_of!(SnapshotPart, data) == 0);
     assert!(offset_of!(SnapshotPart, bytes) == 8);
-    assert!(size_of::<StateIdentity>() == 64);
+    assert!(size_of::<StateIdentity>() == 48);
     assert!(offset_of!(StateIdentity, family) == 0);
     assert!(offset_of!(StateIdentity, state_version) == 8);
     assert!(offset_of!(StateIdentity, dir) == 16);
     assert!(offset_of!(StateIdentity, state_tag) == 24);
-    assert!(offset_of!(StateIdentity, takes_experts) == 32);
-    assert!(offset_of!(StateIdentity, experts) == 40);
-    assert!(offset_of!(StateIdentity, settings) == 48);
-    assert!(offset_of!(StateIdentity, settings_count) == 56);
+    assert!(offset_of!(StateIdentity, settings) == 32);
+    assert!(offset_of!(StateIdentity, settings_count) == 40);
     assert!(size_of::<CcSha256Ctx>() == 104);
 };
 
@@ -1311,11 +1296,10 @@ unsafe fn identity_number(h: *mut CcSha256Ctx, value: i64) {
     }
 }
 
-/// Returns whether `name` is `config.json`, a `.safetensors` file, or a `.gguf` file.
+/// Identifies the model configuration and safetensors weight files.
 fn is_weights_file(name: &[u8]) -> bool {
     name == CONFIG_FILE
         || (name.len() > SAFETENSORS_SUFFIX.len() && name.ends_with(SAFETENSORS_SUFFIX))
-        || (name.len() > GGUF_SUFFIX.len() && name.ends_with(GGUF_SUFFIX))
 }
 
 /// Hashes `name` (with trailing NUL), file size (`u64::MAX` when unreadable), and first/last 64 KiB.
@@ -1447,40 +1431,7 @@ fn collect_weight_files(root: &[u8], rel: &[u8], out: &mut Vec<Vec<u8>>, depth: 
     }
 }
 
-/// Parses a five-digit ASCII decimal shard number.
-fn parse_five_digits(bytes: &[u8]) -> Option<i32> {
-    if bytes.len() != 5 {
-        return None;
-    }
-    let mut value = 0i32;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        value = value * 10 + i32::from(b - b'0');
-    }
-    Some(value)
-}
-
-/// Returns the total shard count when `base` ends with `-DDDDD-of-DDDDD.gguf`, or `None` otherwise.
-fn parse_split_gguf_total(base: &[u8]) -> Option<i32> {
-    if base.len() <= GGUF_SPLIT_SUFFIX_LEN {
-        return None;
-    }
-    let tail = &base[base.len() - GGUF_SPLIT_SUFFIX_LEN..];
-    if tail[0] != b'-' || &tail[6..10] != b"-of-" || &tail[15..20] != GGUF_SUFFIX {
-        return None;
-    }
-    let _index = parse_five_digits(&tail[1..6])?;
-    let total = parse_five_digits(&tail[10..15])?;
-    if total > 0 && total < GGUF_SPLIT_MAX_TOTAL {
-        Some(total)
-    } else {
-        None
-    }
-}
-
-/// Hashes all non-dot `config.json`, `.safetensors`, and `.gguf` files under `dir` into `h`.
+/// Hashes configuration and weight files in deterministic path order.
 ///
 /// # Safety
 /// `h` must point to an initialized `CcSha256Ctx` and `dir` must be a valid NUL-terminated string.
@@ -1521,46 +1472,7 @@ pub unsafe extern "C" fn identity_add_config(h: *mut CcSha256Ctx, dir: *const c_
     }
 }
 
-/// Hashes a single GGUF file or every sibling shard of a split set named by `path` into `h`.
-///
-/// # Safety
-/// `h` must point to an initialized `CcSha256Ctx` and `path` must be a valid NUL-terminated string.
-pub unsafe extern "C" fn identity_add_gguf_set(h: *mut CcSha256Ctx, path: *const c_char) {
-    // SAFETY: Caller passes a valid NUL-terminated path.
-    let c_path = unsafe { CStr::from_ptr(path) };
-    let bytes = c_path.to_bytes();
-    let dir_len = match bytes.iter().rposition(|&b| b == b'/') {
-        Some(pos) => pos + 1,
-        None => 0,
-    };
-    let dir_prefix = &bytes[..dir_len];
-    let base = &bytes[dir_len..];
-    if let Some(total) = parse_split_gguf_total(base) {
-        let stem = &base[..base.len() - GGUF_SPLIT_SUFFIX_LEN];
-        for i in 1..=total {
-            let suffix = format!("-{i:05}-of-{total:05}.gguf");
-            let mut sibling_base = Vec::with_capacity(stem.len() + suffix.len());
-            sibling_base.extend_from_slice(stem);
-            sibling_base.extend_from_slice(suffix.as_bytes());
-            let mut sibling_full = Vec::with_capacity(dir_prefix.len() + sibling_base.len() + 1);
-            sibling_full.extend_from_slice(dir_prefix);
-            sibling_full.extend_from_slice(&sibling_base);
-            if let Ok(c_sibling) = CString::new(sibling_full) {
-                // SAFETY: `h` is initialized and `c_sibling` is NUL-terminated.
-                unsafe {
-                    identity_file(h, &c_sibling, &sibling_base);
-                }
-            }
-        }
-    } else {
-        // SAFETY: `h` is initialized and `c_path` is NUL-terminated.
-        unsafe {
-            identity_file(h, c_path, base);
-        }
-    }
-}
-
-/// Computes the 32-byte SHA-256 saved-state identity for `input` and writes it to `out`.
+/// Computes the checkpoint and settings digest for a saved state.
 ///
 /// # Safety
 /// `input` must point to a valid `StateIdentity` whose non-null string pointers are NUL-terminated
@@ -1586,12 +1498,6 @@ pub unsafe extern "C" fn state_identity_write(input: *const StateIdentity, out: 
         }
         for i in 0..desc.settings_count as usize {
             identity_number(&raw mut ctx, *desc.settings.add(i));
-        }
-        if desc.takes_experts != 0 && desc.state_tag.is_null() {
-            identity_number(&raw mut ctx, i64::from(!desc.experts.is_null()));
-            if !desc.experts.is_null() {
-                identity_add_gguf_set(&raw mut ctx, desc.experts);
-            }
         }
         let _ = CC_SHA256_Final(out, &raw mut ctx);
     }
@@ -2178,41 +2084,18 @@ mod tests {
         out
     }
 
-    /// Computes the split-GGUF-set identity digest for `first` under `base`.
-    fn gguf_set_digest(base: &Path, first: &str) -> [u8; 32] {
-        let p = CString::new(base.join(first).to_str().unwrap()).unwrap();
-        let mut h = CcSha256Ctx::default();
-        let mut out = [0u8; 32];
-        // SAFETY: Valid context, path, and 32-byte digest buffer.
-        unsafe {
-            CC_SHA256_Init(&raw mut h);
-            identity_add_gguf_set(&raw mut h, p.as_ptr());
-            CC_SHA256_Final(out.as_mut_ptr(), &raw mut h);
-        }
-        out
-    }
-
     /// Computes a full DeepSeek-style state identity digest for `folder` under `base`.
-    fn model_digest(
-        base: &Path,
-        folder: &str,
-        tag: Option<&str>,
-        experts: Option<&str>,
-        lookup: i64,
-    ) -> [u8; 32] {
+    fn model_digest(base: &Path, folder: &str, tag: Option<&str>, lookup: i64) -> [u8; 32] {
         let dir_c = CString::new(base.join(folder).to_str().unwrap()).unwrap();
         let tag_c = tag.map(|t| CString::new(t).unwrap());
-        let exp_c = experts.map(|e| CString::new(base.join(e).to_str().unwrap()).unwrap());
-        let settings = [0i64, lookup];
+        let settings = [0i64, lookup, 0];
         let input = StateIdentity {
             family: c"DeepSeek".as_ptr(),
             state_version: 1,
             dir: dir_c.as_ptr(),
             state_tag: tag_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-            takes_experts: 1,
-            experts: exp_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             settings: settings.as_ptr(),
-            settings_count: settings.len() as c_int,
+            settings_count: if tag.is_some() { 2 } else { 3 },
         };
         let mut out = [0u8; 32];
         // SAFETY: All pointers in `input` live through this call and `out` is 32 writable bytes.
@@ -2255,19 +2138,8 @@ mod tests {
         write_repeating(&dir.path, "model/config.json", br#"{"a": 2}"#, 8);
         assert_ne!(base, folder_digest(&dir.path, "model"));
 
-        write_repeating(&dir.path, "x-00001-of-00002.gguf", b"first", 5000);
-        write_repeating(&dir.path, "x-00002-of-00002.gguf", b"second", 5000);
-        let set_base = gguf_set_digest(&dir.path, "x-00001-of-00002.gguf");
-        write_repeating(&dir.path, "x-00002-of-00002.gguf", b"SECOND", 5000);
-        assert_ne!(
-            set_base,
-            gguf_set_digest(&dir.path, "x-00001-of-00002.gguf")
-        );
-
-        let experts = "x-00001-of-00002.gguf";
-        let composed = model_digest(&dir.path, "model", None, Some(experts), 7);
+        let composed = model_digest(&dir.path, "model", None, 7);
         let dir_c = CString::new(dir.path.join("model").to_str().unwrap()).unwrap();
-        let exp_c = CString::new(dir.path.join(experts).to_str().unwrap()).unwrap();
         let mut laid_out = [0u8; 32];
         // SAFETY: Valid SHA-256 context, paths, and output buffer.
         unsafe {
@@ -2279,40 +2151,26 @@ mod tests {
             identity_add_folder(&raw mut h, dir_c.as_ptr());
             identity_number(&raw mut h, 0);
             identity_number(&raw mut h, 7);
-            identity_number(&raw mut h, 1);
-            identity_add_gguf_set(&raw mut h, exp_c.as_ptr());
+            identity_number(&raw mut h, 0);
             CC_SHA256_Final(laid_out.as_mut_ptr(), &raw mut h);
         }
         assert_eq!(composed, laid_out);
 
-        let tagged = model_digest(&dir.path, "model", Some("tag"), Some(experts), 7);
+        let tagged = model_digest(&dir.path, "model", Some("tag"), 7);
         assert_ne!(tagged, composed);
-        assert_eq!(
-            tagged,
-            model_digest(&dir.path, "model", Some("tag"), None, 7)
-        );
         write_repeating(&dir.path, "model/a.safetensors", b"weights-Z", 300_000);
-        assert_eq!(
-            tagged,
-            model_digest(&dir.path, "model", Some("tag"), None, 7)
-        );
+        assert_eq!(tagged, model_digest(&dir.path, "model", Some("tag"), 7));
 
-        let untagged = model_digest(&dir.path, "model", None, None, 7);
+        let untagged = model_digest(&dir.path, "model", None, 7);
         write_repeating(&dir.path, "model/a.safetensors", b"weights-a", 300_000);
-        assert_ne!(untagged, model_digest(&dir.path, "model", None, None, 7));
+        assert_ne!(untagged, model_digest(&dir.path, "model", None, 7));
         assert_ne!(
             tagged,
-            model_digest(&dir.path, "model", Some("another tag"), None, 7)
+            model_digest(&dir.path, "model", Some("another tag"), 7)
         );
-        assert_ne!(
-            tagged,
-            model_digest(&dir.path, "model", Some("tag"), None, 8)
-        );
+        assert_ne!(tagged, model_digest(&dir.path, "model", Some("tag"), 8));
         write_repeating(&dir.path, "model/config.json", br#"{"a": 3}"#, 8);
-        assert_ne!(
-            tagged,
-            model_digest(&dir.path, "model", Some("tag"), None, 7)
-        );
+        assert_ne!(tagged, model_digest(&dir.path, "model", Some("tag"), 7));
     }
 
     #[test]
