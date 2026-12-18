@@ -146,12 +146,11 @@ pub fn list_memory_tiles(status: &ModelStatus) -> Vec<MemoryTile> {
     let in_use = memory
         .total
         .saturating_sub(memory.free.saturating_add(memory.file));
-    let others = in_use.saturating_sub(memory.footprint.max(tracked));
+    let model_and_guard = tracked.saturating_add(memory.occupied);
+    let others = in_use.saturating_sub(memory.footprint.max(model_and_guard));
     let reserve = memory.free.min((status.reserve_gib * GIB) as u64);
     let kept_file_cache = memory.file_kept.min(memory.file);
-    let other_server = memory
-        .footprint
-        .saturating_sub(tracked.saturating_add(memory.occupied));
+    let other_server = memory.footprint.saturating_sub(model_and_guard);
     let mut rest = vec![
         (TileKind::OtherServer, other_server),
         (TileKind::OtherPrograms, others),
@@ -179,6 +178,24 @@ mod tests {
     /// The bytes of `gib` GiB.
     fn bytes(gib: f64) -> u64 {
         (gib * GIB) as u64
+    }
+
+    /// The process footprint may trail the model and guard counters.
+    #[test]
+    fn metrics_guard_is_not_counted_as_other_programs() {
+        let mut status = ModelStatus::default();
+        status.model_memory.push(crate::view::status::ModelMemory {
+            weights: bytes(40.0),
+            ..Default::default()
+        });
+        let memory = &mut status.engine_counters.memory;
+        memory.total = bytes(128.0);
+        memory.free = bytes(20.0);
+        memory.file = bytes(10.0);
+        memory.footprint = bytes(42.0);
+        memory.occupied = bytes(4.0);
+        let tiles = list_memory_tiles(&status);
+        assert_eq!(tiles.iter().map(|t| t.bytes).sum::<u64>(), bytes(128.0));
     }
 
     #[test]
