@@ -12,7 +12,9 @@ use super::draw::{
 };
 use super::frame::{Choices, Screen};
 use super::log::{LogLine, draw_log};
-use super::samples::{CHART_COLUMNS, Sample, find_gpu_busy_since_start, find_ssd_read_since_start};
+use super::samples::{
+    CHART_COLUMNS, Rates, Sample, find_gpu_busy_since_start, find_ssd_read_since_start,
+};
 use super::status::{Activity, ModelStatus, Request};
 use super::theme::{Rgb, Theme};
 
@@ -55,6 +57,8 @@ struct Figure {
     name: &'static str,
     /// The figure in a sample, if the sample has it.
     of: fn(&Sample) -> Option<f64>,
+    /// The rate over all measured work in the window.
+    window: fn(Rates) -> Option<f64>,
     /// The figure since the start.
     since_start: Option<f64>,
     /// Shows a value with its unit.
@@ -257,6 +261,7 @@ fn build_system_lines(screen: &Screen, width: usize) -> Vec<Line<'static>> {
         Figure {
             name: "GPU busy",
             of: |sample| sample.gpu_busy,
+            window: |rates| rates.target_gpu_fraction,
             since_start: find_gpu_busy_since_start(screen.statuses),
             show: |share| format_percent(share, 1.0),
             tone: theme.accent,
@@ -265,6 +270,7 @@ fn build_system_lines(screen: &Screen, width: usize) -> Vec<Line<'static>> {
         Figure {
             name: "SSD read",
             of: |sample| sample.ssd_read,
+            window: |rates| rates.expert_gb_per_second,
             since_start: find_ssd_read_since_start(screen.statuses),
             show: |rate| format!("{rate:.1} GB/s"),
             tone: theme.sources[4],
@@ -278,14 +284,16 @@ fn build_system_lines(screen: &Screen, width: usize) -> Vec<Line<'static>> {
     // not taken yet stay blank.
     let newest = samples.samples.len().saturating_sub(CHART_COLUMNS);
     let blank = CHART_COLUMNS.saturating_sub(samples.samples.len());
+    let now = samples.rates(windows.now, None);
+    let recent = samples.rates(windows.recent, None);
     for figure in &figures {
         let mut line = vec![
             plain(" "),
             strong(format!("{:<NAME_COLUMNS$}", figure.name)),
         ];
         for value in [
-            samples.find_mean(windows.now, figure.of),
-            samples.find_mean(windows.recent, figure.of),
+            (figure.window)(now),
+            (figure.window)(recent),
             figure.since_start,
         ] {
             line.push(match value {

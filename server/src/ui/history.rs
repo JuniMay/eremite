@@ -14,11 +14,10 @@ use super::draw::{
 };
 use super::frame::Screen;
 use super::samples::{
-    CHART_COLUMNS, ModelSample, Sample, find_acceptance_share, find_chart_top,
-    find_decoding_since_start, find_draft_counts_since_start, find_kept_per_pass,
-    find_lookup_counts_since_start, find_prefill_since_start, list_requests,
+    CHART_COLUMNS, Measurements, ModelSample, Rates, Sample, find_acceptance_share, find_chart_top,
+    find_kept_per_pass, list_requests,
 };
-use super::status::{Activity, ModelStatus};
+use super::status::{Activity, Speculation};
 use super::theme::Rgb;
 
 /// The columns of a figure's name in the table.
@@ -42,8 +41,8 @@ struct Speed {
     name: &'static str,
     /// A model's speed in a sample, if it has one.
     of: fn(&ModelSample) -> Option<f64>,
-    /// The speed since the start of the models given.
-    since_start: fn(&[&ModelStatus]) -> Option<f64>,
+    /// The corresponding rate for any of the table columns.
+    rate: fn(&Rates) -> Option<f64>,
     /// Shows a speed with its unit.
     show: fn(f64) -> String,
 }
@@ -53,13 +52,13 @@ const SPEEDS: [Speed; 2] = [
     Speed {
         name: "decoding",
         of: |model| model.decoding,
-        since_start: find_decoding_since_start,
+        rate: |rates| rates.decode_tokens_per_second,
         show: |speed| format!("{speed:.1} tok/s"),
     },
     Speed {
         name: "prefill",
         of: |model| model.prefill,
-        since_start: find_prefill_since_start,
+        rate: |rates| rates.prefill_tokens_per_second,
         show: |speed| format!("{} tok/s", format_count(speed)),
     },
 ];
@@ -108,55 +107,79 @@ fn build_table_lines(screen: &Screen) -> Vec<Line<'static>> {
         Some(value) => plain(format!("{:<FIGURE_COLUMNS$}", show(value))),
         None => label(theme, format!("{:<FIGURE_COLUMNS$}", "—")),
     };
-    let all: Vec<&ModelStatus> = screen.statuses.iter().collect();
-    for speed in &SPEEDS {
-        let total = |sample: &Sample| sample.sum_models(speed.of);
-        let mut line = vec![plain(" "), strong(format!("{:<NAME_COLUMNS$}", speed.name))];
-        line.push(figure(samples.find_mean(windows.now, total), speed.show));
-        line.push(figure(samples.find_mean(windows.recent, total), speed.show));
-        line.push(figure((speed.since_start)(&all), speed.show));
-        lines.push(Line::from(line));
-        if !several {
-            continue;
-        }
-        for (i, model) in screen.models.iter().enumerate() {
-            let of_model = |sample: &Sample| sample.models.get(i).and_then(speed.of);
-            // The model's name fits the name's columns, after its square.
-            let name_columns = NAME_COLUMNS - 4;
-            let mut line = vec![
-                plain("   "),
-                colored(theme, theme.model_color(i), "■ "),
-                plain(format!("{:<name_columns$}", model.name)),
-            ];
-            line.push(figure(samples.find_mean(windows.now, of_model), speed.show));
-            line.push(figure(
-                samples.find_mean(windows.recent, of_model),
-                speed.show,
-            ));
-            let since = screen
+    // The first row covers the server. Each extra row covers one model.
+    let summarize = |model: Option<usize>| {
+        let window = |seconds| {
+            let work = samples.measurements(seconds, model);
+            let mut rates = work.rates();
+            // Before a prompt ends, report its chunks that completed all layers.
+            rates.prefill_tokens_per_second = rates.prefill_tokens_per_second.or_else(|| {
+                samples.find_mean(seconds, |sample| match model {
+                    Some(i) => sample.models.get(i)?.prefill,
+                    None => sample.sum_models(|m| m.prefill),
+                })
+            });
+            (rates, work.speculation)
+        };
+        let since = match model {
+            Some(i) => screen
                 .statuses
                 .get(i)
-                .and_then(|status| (speed.since_start)(&[status]));
-            line.push(figure(since, speed.show));
+                .map(Measurements::of)
+                .unwrap_or_default(),
+            None => Measurements::for_models(screen.statuses),
+        };
+        (
+            model,
+            [
+                window(windows.now),
+                window(windows.recent),
+                (since.rates(), since.speculation),
+            ],
+        )
+    };
+    let mut rows = vec![summarize(None)];
+    if several {
+        rows.extend((0..screen.models.len()).map(|i| summarize(Some(i))));
+    }
+    let row_label = |name: &str, model: Option<usize>| match model {
+        None => vec![plain(" "), strong(format!("{name:<NAME_COLUMNS$}"))],
+        Some(i) => {
+            let name_columns = NAME_COLUMNS - 4;
+            vec![
+                plain("   "),
+                colored(theme, theme.model_color(i), "■ "),
+                plain(format!("{:<name_columns$}", screen.models[i].name)),
+            ]
+        }
+    };
+    for speed in &SPEEDS {
+        for (model, columns) in &rows {
+            let mut line = row_label(speed.name, *model);
+            line.extend(
+                columns
+                    .iter()
+                    .map(|(rates, _)| figure((speed.rate)(rates), speed.show)),
+            );
             lines.push(Line::from(line));
         }
     }
-    for (name, active, sample_counts, model_counts, since_start) in [
+    for (name, active, counts) in [
         (
             "draft accepted",
-            all.iter()
-                .any(|status| status.drafts > 0 || status.speculation.draft_offered > 0),
-            Sample::draft_counts as fn(&Sample) -> (u64, u64, u64),
-            ModelSample::draft_counts as fn(&ModelSample) -> (u64, u64, u64),
-            find_draft_counts_since_start as fn(&[&ModelStatus]) -> (u64, u64, u64),
+            screen
+                .statuses
+                .iter()
+                .any(|s| s.drafts > 0 || s.speculation.draft_offered > 0),
+            Speculation::draft_counts as fn(Speculation) -> (u64, u64, u64),
         ),
         (
             "lookup accepted",
-            all.iter()
-                .any(|status| status.lookup_depth > 0 || status.speculation.lookup_offered > 0),
-            Sample::lookup_counts as fn(&Sample) -> (u64, u64, u64),
-            ModelSample::lookup_counts as fn(&ModelSample) -> (u64, u64, u64),
-            find_lookup_counts_since_start as fn(&[&ModelStatus]) -> (u64, u64, u64),
+            screen
+                .statuses
+                .iter()
+                .any(|s| s.lookup_depth > 0 || s.speculation.lookup_offered > 0),
+            Speculation::lookup_counts as fn(Speculation) -> (u64, u64, u64),
         ),
     ] {
         if !active {
@@ -172,31 +195,10 @@ fn build_table_lines(screen: &Screen) -> Vec<Line<'static>> {
             };
             plain(format!("{text:<FIGURE_COLUMNS$}"))
         };
-        lines.push(Line::from(vec![
-            plain(" "),
-            strong(format!("{name:<NAME_COLUMNS$}")),
-            format_counts(samples.sum_counts(windows.now, sample_counts)),
-            format_counts(samples.sum_counts(windows.recent, sample_counts)),
-            format_counts(since_start(&all)),
-        ]));
-        if !several {
-            continue;
-        }
-        for (i, model) in screen.models.iter().enumerate() {
-            let of_model = |sample: &Sample| sample.models.get(i).map_or((0, 0, 0), model_counts);
-            let name_columns = NAME_COLUMNS - 4;
-            let since = screen
-                .statuses
-                .get(i)
-                .map_or((0, 0, 0), |status| since_start(&[status]));
-            lines.push(Line::from(vec![
-                plain("   "),
-                colored(theme, theme.model_color(i), "■ "),
-                plain(format!("{:<name_columns$}", model.name)),
-                format_counts(samples.sum_counts(windows.now, of_model)),
-                format_counts(samples.sum_counts(windows.recent, of_model)),
-                format_counts(since),
-            ]));
+        for (model, columns) in &rows {
+            let mut line = row_label(name, *model);
+            line.extend(columns.iter().map(|(_, s)| format_counts(counts(*s))));
+            lines.push(Line::from(line));
         }
     }
     let totals = screen.statuses.iter().map(|status| &status.totals);
@@ -433,6 +435,7 @@ mod tests {
     use super::*;
     use crate::ui::frame::{Kind, ModelInfo};
     use crate::ui::samples::Samples;
+    use crate::ui::status::ModelStatus;
     use crate::ui::testing::{WINDOWS, draw_on_terminal, find_in_row, read_row, read_screen};
     use crate::ui::theme::DARK;
 
