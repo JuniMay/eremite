@@ -1,6 +1,6 @@
 //! Core library for eremite.
 //!
-//! By default only [`bytes`], [`traits`], and [`view`] compile (depending only
+//! By default only [`bytes`], [`limits`], [`traits`], and [`view`] compile (depending only
 //! on `serde`) so the desktop app links no GPU or media libraries. Enable the
 //! `engine` feature for the inference engine runtime and model backends.
 
@@ -18,6 +18,8 @@ pub mod gpu;
 /// Embedded Metal 4.1 shader library concatenated in deterministic order.
 #[cfg(feature = "engine")]
 pub mod kernels;
+/// Configuration limits shared across entry points.
+pub mod limits;
 /// Memory accounting, admission control, eviction, and owned host allocations.
 #[cfg(feature = "engine")]
 pub mod memory;

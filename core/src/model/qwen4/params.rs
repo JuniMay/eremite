@@ -173,7 +173,7 @@ pub const Q4_MAX_BATCH_ROWS: usize = 8;
 /// Maximum speculative draft proposals per pass declared on `ModelFamily`.
 pub const Q4_MAX_DRAFTS: usize = 8;
 /// Maximum verification rows per pass (`1` target + up to `15` lookup drafts).
-pub const Q4_MAX_VERIFY: usize = 16;
+pub const Q4_MAX_VERIFY: usize = crate::limits::MAX_VERIFY_ROWS;
 /// Default prompt prefill chunk length in tokens.
 pub const Q4_PREFILL_CHUNK: usize = 512;
 /// Maximum split-K attention partitions used during decode and verification.

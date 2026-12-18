@@ -51,14 +51,18 @@
 
 use core::num::NonZeroUsize;
 
+/// Bytes per mebibyte for fractional memory reports.
+pub const MIB: f64 = (1_u64 << 20) as f64;
+/// Bytes per gibibyte for fractional budgets and memory reports.
+pub const GIB: f64 = (1_u64 << 30) as f64;
+
 /// Direct-I/O sector size on Apple silicon (16 KiB).
 pub const IO_SECTOR_BYTES: u64 = 16 * 1024;
 
 /// Number of flanking sectors added around an unaligned direct-I/O read span.
 const IO_REGION_PADDING_SECTORS: u64 = 2;
 
-/// Maximum draft-head or verify-batch proposals allowed by the engine protocol.
-pub const MAX_DRAFT_CEILING: u8 = 15;
+pub use crate::limits::MAX_DRAFT_CEILING;
 
 /// Logical unpadded byte length of a tensor, buffer payload, or transfer.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Hash)]

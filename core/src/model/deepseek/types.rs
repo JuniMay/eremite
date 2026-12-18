@@ -81,7 +81,7 @@ pub(super) const DRAFT_IDS: usize = BLOCK as usize + 1;
 /// Noise token ID feeding drafted positions after the first.
 pub const NOISE: c_int = 128_799;
 /// Maximum speculative draft tokens accepted by the target verify pass.
-pub const VERIFY_DRAFTS: c_int = 15;
+pub const VERIFY_DRAFTS: c_int = crate::limits::MAX_DRAFT_CEILING as c_int;
 /// Default rewind margin in tokens retained beyond each layer's window ring.
 pub const REWIND: c_int = 8;
 /// Maximum distinct sequences decoded together in one `deepseek_decode_rows` call.
@@ -119,8 +119,6 @@ pub const ATT_ROWS: c_int = WINDOW + IDX_TOPK;
 pub const FEW: c_int = VERIFY_DRAFTS + 1;
 /// Number of 64-row attention score chunks per decoded row.
 pub const ATT_CHUNKS: c_int = ATT_ROWS / 64;
-/// Bytes per gibibyte for progress logs.
-pub const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 /// Maximum columns per row in the shared BF16 matrix staging buffer `XB`.
 pub const XB_K: c_int = 8192;
 /// Query rows processed per tile in `attend_m`.
@@ -176,13 +174,13 @@ pub const ROW_ETAB_BYTES: usize = 256;
 /// Bytes reserved in `ETAB` per layer or draft stage.
 pub const ETAB_STRIDE: usize = (FEW as usize) * (TOPK as usize) * size_of::<ExpertGroup>();
 /// Maximum user images accepted when formatting a CLI chat turn.
-pub const CHAT_MAX_IMAGES: c_int = 16;
+pub const CHAT_MAX_IMAGES: c_int = crate::limits::MAX_MEDIA_INPUTS as c_int;
 /// Cooperative pass stack size in bytes (64 MiB).
 pub const PASS_STACK_BYTES: usize = 64 << 20;
 /// Target memory budget in bytes for the indexer score staging buffer `SC` (256 MiB).
 pub const SCORE_BUF_TARGET_BYTES: usize = 256 << 20;
-/// Maximum accepted `--ced` approximate replay token window.
-pub const CED_MAX_TOKENS: c_int = 1 << 20;
+/// Bounded replay must cover at least one full sliding attention window.
+pub const CED_TOKENS: core::ops::RangeInclusive<c_int> = WINDOW..=crate::limits::MAX_CONTEXT_TOKENS;
 /// Linear modulus sentinel disabling wrap-around for staged window rows.
 pub const LINEAR_MOD: u32 = 1u32 << 30;
 /// Number of `u32` words storing indirect up and down grid extents per layer (`2 * 3`).

@@ -11,6 +11,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::base::monotonic_seconds;
+use crate::bytes::GIB;
 use crate::bytes::{
     DraftCount, LayerCount, MaxDrafts, ModelBytes, PassRows, RouteRowMut, RoutedGeometry,
     StateBytes, TokenId, TokenPos, VocabSize,
@@ -55,7 +56,7 @@ use super::state::{
     validate_mxfp4_ffn_norms, vision_weights, work_rows, work_slot,
 };
 use super::types::{
-    BATCH_ROWS, BLOCK, CACHE_LAYERS, GIB, LAYERS, Snapshot, State, VERIFY_DRAFTS, VOCAB,
+    BATCH_ROWS, BLOCK, CACHE_LAYERS, LAYERS, Snapshot, State, VERIFY_DRAFTS, VOCAB,
 };
 
 /// Maximum native DSpark speculative draft tokens (`BLOCK = 5`).

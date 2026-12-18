@@ -39,7 +39,7 @@ use super::{
 };
 
 /// Compile-time draft ceiling matching [`INK2_MTP_MAX_DRAFTS`].
-const INKLING2_MAX_DRAFTS_U8: u8 = 7;
+const INKLING2_MAX_DRAFTS_U8: u8 = INK2_MTP_MAX_DRAFTS as u8;
 
 const _: () = assert!(INK2_MTP_MAX_DRAFTS == INKLING2_MAX_DRAFTS_U8 as c_int);
 

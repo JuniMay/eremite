@@ -180,7 +180,7 @@ pub const INK2_MTP_GLOBAL_SLICE_V: c_int = 2 * INK2_GLOBAL_COUNT + 1;
 /// Maximum distinct sequence states decoded together in one batched pass.
 pub const INK2_MAX_BATCH_ROWS: c_int = 8;
 /// Maximum contiguous candidate tokens verified in one speculative pass.
-pub const INK2_MAX_VERIFY: c_int = 16;
+pub const INK2_MAX_VERIFY: c_int = crate::limits::MAX_VERIFY_ROWS as c_int;
 /// Extra ring slots retained so states can rewind without overwriting history.
 pub const INK2_REWIND_MARGIN: c_int = 16;
 /// Sliding-window KV ring capacity in rows.
@@ -349,7 +349,7 @@ const EARLY_COMMIT_VISIT: c_int = 3;
 /// Number of AttnRes queries on global attention layers (`Q`, `K`, `V`).
 const ATTNRES_GLOBAL_QUERIES: c_int = 3;
 /// Maximum image blocks emitted by `ink2_render_chat_turn`.
-const MAX_CHAT_IMAGES: c_int = 16;
+const MAX_CHAT_IMAGES: c_int = crate::limits::MAX_MEDIA_INPUTS as c_int;
 /// Upper clamp for thinking effort percentage in `ink2_render_chat_turn`.
 const MAX_THINK_PERCENT: c_int = 99;
 /// Base-10 step collapsing trailing zeros in `"%.2g"` thinking effort output.

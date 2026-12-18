@@ -19,8 +19,8 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds};
 use crate::bytes::{
-    AlignedIoBytes, FileCacheBytes, FreeBytes, GuardPoolBytes, KeptFileCacheBytes, LayerCount,
-    LogicalBytes, ModelBytes, PassRows, UsableBytes,
+    AlignedIoBytes, FileCacheBytes, FreeBytes, GIB, GuardPoolBytes, KeptFileCacheBytes, LayerCount,
+    LogicalBytes, MIB, ModelBytes, PassRows, UsableBytes,
 };
 use crate::gpu::{
     Buf, Gpu, gpu_alloc, gpu_commit_residency, gpu_free, gpu_recommended_working_set,
@@ -50,11 +50,11 @@ pub const EXPERT_STORE_EXPERTS_MAX: usize = 512;
 /// Maximum file spans per expert accepted by a store layout.
 pub const EXPERT_STORE_PARTS: usize = 8;
 /// Default GiB kept available to other programs on the machine.
-pub const EXPERT_STORE_RESERVE_GIB_DEFAULT: c_int = 10;
+pub const EXPERT_STORE_RESERVE_GIB_DEFAULT: c_int = crate::limits::DEFAULT_RESERVE_GIB as c_int;
 /// Minimum configurable GiB kept available to other programs.
-pub const EXPERT_STORE_RESERVE_GIB_MIN: c_int = 2;
+pub const EXPERT_STORE_RESERVE_GIB_MIN: c_int = crate::limits::MIN_RESERVE_GIB as c_int;
 /// Maximum configurable GiB kept available to other programs.
-pub const EXPERT_STORE_RESERVE_GIB_MAX: c_int = 1024;
+pub const EXPERT_STORE_RESERVE_GIB_MAX: c_int = crate::limits::MAX_MEMORY_GIB as c_int;
 /// Number of per-pass variables exported for cooperative pass switching.
 pub const EXPERT_STORE_PASS_VARIABLES: usize = 3;
 
@@ -77,10 +77,6 @@ pub const EXPERT_STORE_DEFAULT_SETTINGS: MemorySettings = MemorySettings {
     gpu_memory_limit_margin_gib: 0.0,
 };
 
-/// Bytes per gibibyte for limit conversion and log formatting.
-const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-/// Bytes per mebibyte for log formatting.
-const MIB: f64 = 1_048_576.0;
 /// Maximum byte length of a single sector-aligned direct-I/O read piece (2 MiB).
 const IO_PIECE: u64 = 2 << 20;
 /// Sentinel timestamp far in the past before any compression event.
