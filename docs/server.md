@@ -160,7 +160,11 @@ alias for `"off"` on `POST /v1/responses`), with `enable_thinking` and
 return HTTP 400. Default sampling uses temperature 1.0, `top_p` 0.95, `top_k`
 20, `min_p` 0.0, and `presence_penalty` 0.0 when thinking is on, and
 temperature 0.7, `top_p` 0.80, `top_k` 20, `min_p` 0.0, and `presence_penalty`
-1.5 when thinking is off. Images (`image_url` / `input_image`) and videos
+1.5 when thinking is off. Attention uses each row's own context length
+to choose the reduction order. A longer neighboring row in a verification
+pass or in another request cannot change that choice.
+
+Images (`image_url` / `input_image`) and videos
 (`video_url` / `input_video`) are accepted as base64 `data:` URLs. Tool calls
 use Qwen4's XML-style `<tool_call><function=...><parameter=...>` tags, and
 stray `</tool_call>` tokens outside an open tool call are ignored.

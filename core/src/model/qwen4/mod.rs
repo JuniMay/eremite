@@ -3027,12 +3027,120 @@ unsafe fn gather_ple_codes(
     }
 }
 
-/// Chooses the split-K attention partition count for effective KV length `kv_len`.
+/// Uses the same KV partition count for a token alone and inside a multi-row pass.
 #[inline]
-fn choose_attn_parts(kv_len: usize, _m: usize) -> u32 {
-    kv_len
+fn attention_parts(position: c_int) -> u32 {
+    let tokens = position as usize + 1;
+    // Sparse attention sees at most its selected groups and an incomplete tail.
+    let sparse_limit = Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP + Q4_IDX_GROUP - 1;
+    tokens
+        .min(sparse_limit)
         .div_ceil(ATTN_MIN_TOKENS_PER_PART)
         .clamp(1, Q4_MAX_ATTN_PARTS) as u32
+}
+
+/// Groups adjacent rows only when they need the same split-K reduction.
+fn attention_runs(positions: &[c_int]) -> impl Iterator<Item = (usize, usize, u32)> {
+    positions
+        .chunk_by(|&a, &b| attention_parts(a) == attention_parts(b))
+        .scan(0, |first, rows| {
+            let start = *first;
+            *first += rows.len();
+            Some((start, rows.len(), attention_parts(rows[0])))
+        })
+}
+
+/// Encodes target or draft attention with per-position reduction order.
+///
+/// # Safety
+/// The pass owns the encoder, current GPU work buffers and page tables for these rows.
+/// Each sequence has one table. A verification pass shares a single sequence.
+unsafe fn dispatch_decode_attention(
+    enc: &mut ConcurrentCommandEncoder<MetalConcurrentBackend>,
+    positions: &[c_int],
+    page_tables: &[u64],
+    is_batch: bool,
+    use_sparse: bool,
+) {
+    debug_assert_eq!(
+        page_tables.len(),
+        if is_batch { positions.len() } else { 1 }
+    );
+    debug_assert!(positions.len() <= Q4_MAX_VERIFY);
+    // SAFETY: Each run binds only its own initialized rows. The encoder orders both stages.
+    unsafe {
+        for (first, rows, nparts) in attention_runs(positions) {
+            let param = Q4AttendDecodeParam {
+                rows: rows as u32,
+                nparts,
+                is_batch: u32::from(is_batch),
+                has_sel: u32::from(use_sparse),
+            };
+            let tables = if is_batch {
+                &page_tables[first..first + rows]
+            } else {
+                page_tables
+            };
+            let bf_offset = first * Q4_ATTN_Q_DIM * size_of::<u16>();
+            let c = enc.cmd_ptr();
+            gpu_select_kernel(
+                c,
+                if FP8_KV {
+                    KERNELS.qsa_attend_part_fp8
+                } else {
+                    KERNELS.qsa_attend_part
+                },
+            );
+            gpu_bind_buffer(c, 0, &raw const WORK.q_bf, bf_offset);
+            gpu_bind_buffer(c, 1, &raw const WORK.positions, first * size_of::<c_int>());
+            gpu_copy_bytes(
+                c,
+                2,
+                tables.as_ptr().cast::<c_void>(),
+                core::mem::size_of_val(tables),
+            );
+            gpu_bind_buffer(
+                c,
+                3,
+                &raw const WORK.idx_sel,
+                first * Q4_IDX_BUDGET_GROUPS * size_of::<i32>(),
+            );
+            gpu_bind_buffer(c, 4, &raw const WORK.attn_part_o, 0);
+            gpu_bind_buffer(c, 5, &raw const WORK.attn_part_ml, 0);
+            bind_val(c, 6, &param);
+            gpu_run_kernel(
+                c,
+                nparts * Q4_ATTN_KVH as u32,
+                rows as u32,
+                1,
+                Q4_ATTN_HD as u32,
+                1,
+                1,
+            );
+
+            let c = enc.cmd_ptr();
+            gpu_select_kernel(c, KERNELS.qsa_attend_combine);
+            gpu_bind_buffer(c, 0, &raw const WORK.attn_part_o, 0);
+            gpu_bind_buffer(c, 1, &raw const WORK.attn_part_ml, 0);
+            gpu_bind_buffer(c, 2, &raw const WORK.g_bf, bf_offset);
+            gpu_bind_buffer(
+                c,
+                3,
+                &raw const WORK.z_or_attn,
+                first * Q4_ATTN_Q_DIM * size_of::<f32>(),
+            );
+            bind_val(c, 4, &param);
+            gpu_run_kernel(
+                c,
+                Q4_ATTN_QH as u32,
+                rows as u32,
+                1,
+                Q4_ATTN_HD as u32,
+                1,
+                1,
+            );
+        }
+    }
 }
 
 /// Returns the borrowed media items registered for the active cooperative pass's prefill.
@@ -3662,57 +3770,13 @@ unsafe fn run_forward(
                 }
 
                 if is_batch || m <= Q4_MAX_VERIFY {
-                    let eff_kv = if use_sparse {
-                        Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP + 3
-                    } else {
-                        max_pos + 1
-                    };
-                    let nparts = choose_attn_parts(eff_kv, m);
-                    let adp = Q4AttendDecodeParam {
-                        rows: m as u32,
-                        nparts,
-                        is_batch: u32::from(is_batch),
-                        has_sel: u32::from(use_sparse),
-                    };
-                    let c = e.cmd_ptr();
-                    gpu_select_kernel(
-                        c,
-                        if FP8_KV {
-                            KERNELS.qsa_attend_part_fp8
-                        } else {
-                            KERNELS.qsa_attend_part
-                        },
+                    dispatch_decode_attention(
+                        e,
+                        positions,
+                        &ptr_scratch[..n_seq],
+                        is_batch,
+                        use_sparse,
                     );
-                    gpu_bind_buffer(c, 0, &raw const WORK.q_bf, 0);
-                    gpu_bind_buffer(c, 1, &raw const WORK.positions, 0);
-                    gpu_copy_bytes(
-                        c,
-                        2,
-                        ptr_scratch.as_ptr().cast::<c_void>(),
-                        n_seq * size_of::<u64>(),
-                    );
-                    gpu_bind_buffer(c, 3, &raw const WORK.idx_sel, 0);
-                    gpu_bind_buffer(c, 4, &raw const WORK.attn_part_o, 0);
-                    gpu_bind_buffer(c, 5, &raw const WORK.attn_part_ml, 0);
-                    bind_val(c, 6, &adp);
-                    gpu_run_kernel(
-                        c,
-                        nparts * (Q4_ATTN_KVH as u32),
-                        m as u32,
-                        1,
-                        Q4_ATTN_HD as u32,
-                        1,
-                        1,
-                    );
-
-                    let c = e.cmd_ptr();
-                    gpu_select_kernel(c, KERNELS.qsa_attend_combine);
-                    gpu_bind_buffer(c, 0, &raw const WORK.attn_part_o, 0);
-                    gpu_bind_buffer(c, 1, &raw const WORK.attn_part_ml, 0);
-                    gpu_bind_buffer(c, 2, &raw const WORK.g_bf, 0);
-                    gpu_bind_buffer(c, 3, &raw const WORK.z_or_attn, 0);
-                    bind_val(c, 4, &adp);
-                    gpu_run_kernel(c, Q4_ATTN_QH as u32, m as u32, 1, Q4_ATTN_HD as u32, 1, 1);
                 } else {
                     let apf = Q4AttendPrefillParam {
                         rows: m as u32,
@@ -5864,52 +5928,7 @@ pub(super) unsafe extern "C" fn q4_propose_drafts(
                 gpu_run_kernel(c, 1, 1, 1, ELEM_THREADS, 1, 1);
             }
 
-            let eff_kv = if use_sparse {
-                Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP + 3
-            } else {
-                (kv_pos.max(0) as usize) + 1
-            };
-            let nparts = choose_attn_parts(eff_kv, 1);
-            let adp = Q4AttendDecodeParam {
-                rows: 1,
-                nparts,
-                is_batch: 0,
-                has_sel: u32::from(use_sparse),
-            };
-            let c = enc.cmd_ptr();
-            gpu_select_kernel(
-                c,
-                if FP8_KV {
-                    KERNELS.qsa_attend_part_fp8
-                } else {
-                    KERNELS.qsa_attend_part
-                },
-            );
-            gpu_bind_buffer(c, 0, &raw const WORK.q_bf, 0);
-            gpu_bind_buffer(c, 1, &raw const WORK.positions, 0);
-            bind_val(c, 2, &pt_addr);
-            gpu_bind_buffer(c, 3, &raw const WORK.idx_sel, 0);
-            gpu_bind_buffer(c, 4, &raw const WORK.attn_part_o, 0);
-            gpu_bind_buffer(c, 5, &raw const WORK.attn_part_ml, 0);
-            bind_val(c, 6, &adp);
-            gpu_run_kernel(
-                c,
-                nparts * (Q4_ATTN_KVH as u32),
-                1,
-                1,
-                Q4_ATTN_HD as u32,
-                1,
-                1,
-            );
-
-            let c = enc.cmd_ptr();
-            gpu_select_kernel(c, KERNELS.qsa_attend_combine);
-            gpu_bind_buffer(c, 0, &raw const WORK.attn_part_o, 0);
-            gpu_bind_buffer(c, 1, &raw const WORK.attn_part_ml, 0);
-            gpu_bind_buffer(c, 2, &raw const WORK.g_bf, 0);
-            gpu_bind_buffer(c, 3, &raw const WORK.z_or_attn, 0);
-            bind_val(c, 4, &adp);
-            gpu_run_kernel(c, Q4_ATTN_QH as u32, 1, 1, Q4_ATTN_HD as u32, 1, 1);
+            dispatch_decode_attention(&mut enc, &[kv_pos], &[pt_addr], false, use_sparse);
 
             dispatch_linear(
                 enc.cmd_ptr(),
@@ -6395,17 +6414,35 @@ mod tests {
         }
     }
 
-    /// Verifies that split-K attention partition counts stay identical across decode and verify row counts.
+    /// Verification widths and different request lengths must preserve the single-row reduction.
     #[test]
     fn choose_attn_parts_matches_across_decode_and_verify_rows() {
-        let sparse_kv = Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP + 3;
-        let expected = choose_attn_parts(sparse_kv, 1);
-        for rows in 2..=Q4_MAX_VERIFY {
-            assert_eq!(
-                choose_attn_parts(sparse_kv, rows),
-                expected,
-                "partition count changed for rows={rows}"
-            );
+        let split = ATTN_MIN_TOKENS_PER_PART as c_int;
+        let sparse = (Q4_IDX_BUDGET_GROUPS * Q4_IDX_GROUP) as c_int;
+        let mixed = [split - 1, split, split + 1, 0, sparse, sparse + 4];
+        assert_eq!(
+            attention_runs(&mixed).collect::<Vec<_>>(),
+            vec![
+                (0, 1, 1),
+                (1, 2, 2),
+                (3, 1, 1),
+                (4, 2, Q4_MAX_ATTN_PARTS as u32),
+            ]
+        );
+        for boundary in 1..=Q4_MAX_ATTN_PARTS {
+            for width in 1..=Q4_MAX_VERIFY {
+                let pos = boundary as c_int * split - 1;
+                let rows: Vec<_> = (pos..pos + width as c_int).collect();
+                let mut end = 0;
+                for (start, len, count) in attention_runs(&rows) {
+                    assert_eq!(start, end);
+                    end += len;
+                    for &p in &rows[start..end] {
+                        assert_eq!(count, attention_parts(p));
+                    }
+                }
+                assert_eq!(end, rows.len());
+            }
         }
     }
 
