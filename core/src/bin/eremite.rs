@@ -5,13 +5,17 @@ use core::ffi::{CStr, c_char, c_double, c_int, c_void};
 use core::ptr;
 use std::ffi::CString;
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
+
+use clap::Parser;
+
+#[path = "eremite/args.rs"]
+mod args;
+use args::{Arguments, DEFAULT_TOP_P};
 
 use eremite_core::base::{die_msg, monotonic_seconds, read_file, shutdown_requested};
-use eremite_core::bytes::MAX_DRAFT_CEILING;
+use eremite_core::bytes::{GIB, MIB};
 use eremite_core::engine::draft_choice::{DRAFT_CHOICE_MAX, DraftChoice};
 use eremite_core::engine::expert_store::{
-    EXPERT_STORE_RESERVE_GIB_DEFAULT, EXPERT_STORE_RESERVE_GIB_MAX, EXPERT_STORE_RESERVE_GIB_MIN,
     ExpertStoreCounts, MemorySettings, expert_store_set_memory,
 };
 use eremite_core::engine::lookup::{ContextDraft, ContextLookup};
@@ -25,14 +29,11 @@ use eremite_core::engine::tokenizer::{
 };
 use eremite_core::gpu::{Gpu, gpu_new, gpu_return_freed_memory, gpu_set_signal_timeout, gpu_times};
 use eremite_core::kernels::kernel_library_source;
+use eremite_core::limits::{MAX_MEDIA_INPUTS, MAX_VERIFY_ROWS};
 use eremite_core::memory::{memory_new, memory_read_system, memory_set_eviction_callback};
 use eremite_core::model::abi::{
-    DeepSeekOptions, Inkling2Options, Model, ModelCounters, ModelOps, ModelSnapshot, ModelState,
-    Options, Qwen4Options,
+    Model, ModelCounters, ModelOps, ModelSnapshot, ModelState, Options,
 };
-use eremite_core::model::deepseek::deepseek_ops;
-use eremite_core::model::inkling2::inkling2_ops;
-use eremite_core::model::qwen4::qwen4_ops;
 use eremite_core::model::{model_find_family, model_open, prefill_window};
 use eremite_core::platform::system_memory::{
     system_memory_compressed, system_memory_footprint, system_memory_gpu_driver,
@@ -40,26 +41,6 @@ use eremite_core::platform::system_memory::{
 };
 use eremite_core::platform::threads::{ThreadsPriority, threads_set_priority};
 
-/// Default number of tokens generated when `-n` is omitted.
-const DEFAULT_GENERATE_TOKENS: c_int = 128;
-/// Default context capacity in tokens when `--ctx` is omitted.
-const DEFAULT_CONTEXT_TOKENS: c_int = 16_384;
-/// Context capacity used when running `--bench`.
-const BENCH_CONTEXT_TOKENS: c_int = 2_048;
-/// Maximum accepted context window length in tokens.
-const MAX_CONTEXT_TOKENS: c_int = 1 << 20;
-/// Maximum configurable model memory ceiling in GiB for `--memory`.
-const MAX_MEMORY_GIB: f64 = 1024.0;
-/// Maximum accepted thinking effort percentage for `--think`.
-const MAX_THINK_EFFORT: libc::c_long = 100;
-/// Maximum prompt media inputs accepted on one command line.
-const MAX_MEDIA_INPUTS: usize = 16;
-/// Maximum speculative verification draft proposals.
-const VERIFY_DRAFTS: usize = MAX_DRAFT_CEILING as usize;
-/// DeepSeek sliding attention window size in tokens (minimum `--ced` replay).
-const DEEPSEEK_WINDOW: c_int = 128;
-/// Byte width of one FP32 logit value.
-const F32_BYTES: usize = 4;
 /// Fixed extra padding in bytes reserved when rendering a chat prompt buffer.
 const CHAT_BUFFER_PAD: usize = 512;
 /// Extra bytes reserved per media placeholder when rendering a chat prompt buffer.
@@ -72,96 +53,16 @@ const MIN_CHECK_BATCH_TOKENS: c_int = 5;
 const CHECK_BATCH_LEN_DELTA: c_int = 3;
 /// Maximum snippet length in bytes shown in `--tokens` parse errors.
 const TOKEN_ERR_SNIPPET_BYTES: usize = 20;
-/// Exit code used for invalid command-line syntax or missing required flags.
-const EXIT_USAGE: i32 = 2;
-/// Bytes per gibibyte (`1024^3`) for memory report output.
-const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-/// Bytes per mebibyte (`1024^2`) for memory report output.
-const MIB: f64 = 1024.0 * 1024.0;
 /// Bytes per decimal gigabyte (`10^9`) for SSD read report output.
 const GB_DECIMAL: f64 = 1e9;
 /// Decibel scale multiplier (`10 * log10(signal / noise)`) for `--check-prefill`.
 const DB_SCALE: f64 = 10.0;
-/// Full-distribution nucleus sampling cutoff (`1.0`).
-const DEFAULT_TOP_P: f64 = 1.0;
-
-/// Full CLI usage text written to `stderr` before exiting with code `2`.
-const USAGE_TEXT: &str = "\
-usage: eremite -m MODEL [-p PROMPT | -f FILE | --tokens IDS] [options]
-  -m MODEL      a supported model checkpoint directory
-  -n N          tokens to generate (default 128)
-  -t T, --temperature T  sampling temperature, 0 = greedy (default 0)
-  --top-p P     nucleus probability in [0, 1] (default 1, full distribution)
-  --seed N      nonnegative integer sampling seed
-  --raw         use the prompt as is, without the chat template
-  --rendered    use a server-rendered chat prompt; preserve literal image-marker text
-  --think N     thinking effort 1-100; 0 disables it (default off)
-  --image FILE  an image (any format macOS reads) before the prompt's text, up to 16; with --raw
-                each takes a <\u{ff5c}deepseek_image\u{ff5c}> of the prompt instead (models with a vision encoder)
-  --features-fd FD  write encoded BF16 feature rows to FD and exit
-  --ctx N       context capacity in tokens, at most 1048576 (default 16384)
-  --no-prefill-prune  disable dependency-pruned prefills for benchmarking (pruning is on by
-                default whenever CED and substitution are off)
-  --unpacked-state-rows  store state compressed rows and index keys unpacked in BF16 for
-                benchmarking (lossless FP4 + scales packing is on by default, ~28% of BF16)
-  --fp8-kv      Inkling-2-Mini and Qwen4-35B-A3B: approximate state storing KV caches in FP8
-                E4M3 with per-head scales instead of BF16, about half the KV bytes (default off)
-  --ced off|N   approximate prefill: replay N decoder tokens, 128-1048576 (default off);
-                keeps the verification rewind margin; decoding uses all layers
-  --memory GB   upper limit of model memory, state memory included (default: none; the free
-                memory decides)
-  --reserve GB  memory kept available to other programs, 2-1024 (default 10)
-  --gpu-timeout S  seconds a wait for the GPU may last before the program ends (default 60)
-  --freed-memory-delay S  seconds that freed memory takes to show in the system's memory counts
-                (default 1.5)
-  --available-memory-reading-interval S  seconds between two readings of the system's available
-                memory (default 1)
-  --available-memory-reading-max-age S  seconds after which a reading is taken again, even right
-                after memory was freed (default 5)
-  --keep-recently-used-weights S  seconds that used weights count as recently used: a growing
-                expert cache does not evict them (default 30)
-  --free-pages-only-after-swapout S  seconds after macOS swaps memory out during which an expert
-                cache grows only into free memory (default 300)
-  --expert-cache-growth-margin GB  room that must stay free above the reserve for an expert cache
-                to grow (default 4)
-  --gpu-memory-limit-margin GB  headroom for new and recently removed GPU mappings
-                (default: one eighth of the recommended working set)
-  --tokens IDS  comma-separated token ids, or @FILE (commas, spaces or newlines between them); run
-                without generation
-  --dump-fd FD  write every layer's streams and the logits to FD
-  --routes-fd FD  write every decoded token's selected experts, predictions and router logits to FD
-                (per layer, int32: 6 selected, the top 16 predicted for each of the next two layers,
-                the top 16 of this layer predicted from the residual before attention; 384 float32)
-  --tokenize    print the prompt's token ids and exit
-  --bench       time the kernels on the model's matrices
-  --check-prefill  compare the prompt's batched prefill with token-by-token decoding
-  --check-batch  compare a token decoded alone with the same token decoded beside another sequence
-                (and, with --draft, in a verify pass): the logits must be equal
-  --draft N     at most N draft-head proposals per pass (0 to the model's limit); each pass
-                runs the count that has given the most tokens per second
-  --lookup off|N  verify up to N (1-15) context-copy drafts; --draft supplies fallback (default off)
-  --substitute D  for tests only (the server does not offer it); approximate: when decoding, replace
-                selected experts that are not in memory by the resident experts with the highest selection
-                keys at most D below theirs, the lowest-ranked first, never the two with the highest scores
-  --experts GGUF  read the routed experts from a GGUF file, or a set of shards given by one
-                (llama.cpp's layout, e.g. unsloth's UD-IQ2_XXS); approximate: smaller codes
-  --perplexity  decode the text token by token; print the perplexity of each next token
-  --prefill N   with --perplexity: prefill the text's first N tokens in one pass, then score the rest
-  --logits-fd FD  with --perplexity: write the logits (the vocabulary's float32) each token is
-                scored on to FD
-";
 
 unsafe extern "C" {
     /// macOS C standard error stream pointer (`stderr`).
     static mut __stderrp: *mut libc::FILE;
     /// Fills `buf[..nbytes]` with cryptographically secure random bytes on macOS.
     fn arc4random_buf(buf: *mut c_void, nbytes: usize);
-}
-
-/// Prints command-line usage to `stderr` and exits with code `2`.
-fn usage() -> ! {
-    let _ = io::stderr().write_all(USAGE_TEXT.as_bytes());
-    std::process::exit(EXIT_USAGE);
 }
 
 /// Converts raw argument bytes into a `CString`, stopping at any embedded NUL.
@@ -178,53 +79,6 @@ fn read_cstring_file(path: &CStr) -> CString {
         let owned = CStr::from_ptr(raw).to_owned();
         libc::free(raw.cast::<c_void>());
         owned
-    }
-}
-
-/// Parses a base-10 integer following C `atoi` semantics.
-fn parse_c_int(value: &CStr) -> c_int {
-    // SAFETY: `value` is a valid NUL-terminated C string.
-    unsafe { libc::strtol(value.as_ptr(), ptr::null_mut(), 10) as c_int }
-}
-
-/// Parses a finite non-negative floating-point option in `[0, upper]`, or exits via `die`.
-fn parse_number_option(name: &str, value: &CStr, upper: f64) -> f64 {
-    let mut end: *mut c_char = ptr::null_mut();
-    // SAFETY: `value` is NUL-terminated; `__error` points to thread-local `errno`.
-    let (n, err, empty, trailing) = unsafe {
-        let err_ptr = libc::__error();
-        *err_ptr = 0;
-        let parsed = libc::strtod(value.as_ptr(), &raw mut end);
-        let errno_val = *err_ptr;
-        (
-            parsed,
-            errno_val,
-            end == value.as_ptr().cast_mut(),
-            *end != 0,
-        )
-    };
-    if empty || trailing || err != 0 || !n.is_finite() || n < 0.0 || n > upper {
-        if upper.is_finite() {
-            die_msg(&format!("{name} must be finite and in [0, {upper}]"));
-        }
-        die_msg(&format!("{name} must be finite and in [0, infinity)"));
-    }
-    n
-}
-
-/// Parses a base-10 `c_long` strictly with `strtol`, returning `None` on syntax or range error.
-fn parse_strict_long(value: &CStr) -> Option<libc::c_long> {
-    let mut end: *mut c_char = ptr::null_mut();
-    // SAFETY: `value` is NUL-terminated; `__error` points to thread-local `errno`.
-    unsafe {
-        let err_ptr = libc::__error();
-        *err_ptr = 0;
-        let parsed = libc::strtol(value.as_ptr(), &raw mut end, 10);
-        if end == value.as_ptr().cast_mut() || *end != 0 || *err_ptr != 0 {
-            None
-        } else {
-            Some(parsed)
-        }
     }
 }
 
@@ -319,9 +173,24 @@ unsafe fn emit_model_report(ops: *const ModelOps, stage: c_int, tokens: c_int) {
     }
 }
 
-/// Returns whether `byte` separates token IDs in `--tokens`.
-const fn is_token_sep(byte: u8) -> bool {
-    matches!(byte, b',' | b' ' | b'\t' | b'\r' | b'\n')
+/// Fills the token buffer from a comma- or whitespace-separated list.
+fn parse_tokens(input: &[u8], tokens: &mut [c_int]) -> Result<c_int, String> {
+    let fields = input
+        .split(|b| *b == b',' || b.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let mut count = 0;
+    for (target, field) in tokens.iter_mut().zip(fields) {
+        *target = std::str::from_utf8(field)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                let snippet =
+                    String::from_utf8_lossy(&field[..field.len().min(TOKEN_ERR_SNIPPET_BYTES)]);
+                format!("--tokens: not a token id at \"{snippet}\"")
+            })?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// Writes all feature bytes without taking ownership of the caller's descriptor.
@@ -336,329 +205,22 @@ fn write_features(fd: c_int, bytes: &[u8]) -> io::Result<()> {
     unsafe { std::fs::File::from_raw_fd(copy) }.write_all(bytes)
 }
 
-/// Parses command-line arguments in `raw_args` and executes the requested CLI action.
-fn run_cli(raw_args: &[CString]) -> i32 {
+/// Executes validated command-line options against a local model.
+fn run_cli(args: Arguments) -> i32 {
     threads_set_priority(ThreadsPriority::Interactive);
-
-    let mut dir: Option<CString> = None;
-    let mut prompt: Option<CString> = None;
-    let mut ids: Option<CString> = None;
-    let mut ntokens: c_int = DEFAULT_GENERATE_TOKENS;
-    let mut raw: c_int = 0;
-    let mut think: c_int = 0;
-    let mut tokenize = false;
-    let mut bench = false;
-    let mut check = false;
-    let mut check_batch = false;
-    let mut perplexity = false;
-    let mut prefill: c_int = 1;
-    let mut logits_fd: c_int = -1;
-    let mut temp: f64 = 0.0;
-    let mut top_p: f64 = DEFAULT_TOP_P;
-    let mut seed: u64 = 0;
-    let mut seed_set = false;
-    let mut gpu_timeout_seconds: f64 = 0.0;
-    let mut memory_settings = MemorySettings {
-        reserve_gib: f64::from(EXPERT_STORE_RESERVE_GIB_DEFAULT),
-        ..MemorySettings::default()
-    };
-    let mut ctx: c_int = DEFAULT_CONTEXT_TOKENS;
-    let mut dump_fd: c_int = -1;
-    let mut routes_fd: c_int = -1;
-    let mut draft: c_int = 0;
-    let mut lookup_count: c_int = 0;
-    let mut ds_ced: c_int = 0;
-    let mut ds_substitute: f32 = 0.0;
-    let mut ds_experts: Option<CString> = None;
-    let mut ds_unpacked = false;
-    let mut ds_no_prune = false;
-    let mut ds_flags = false;
-    let mut fp8_kv: c_int = 0;
-    let mut vision_fd: c_int = -1;
-    let mut media_paths: Vec<CString> = Vec::new();
-
-    let mut arg_idx = 1usize;
-    while arg_idx < raw_args.len() {
-        let a = raw_args[arg_idx].as_bytes();
-        match a {
-            b"--raw" => {
-                raw = 1;
-                arg_idx += 1;
-                continue;
-            }
-            b"--rendered" => {
-                raw = 2;
-                arg_idx += 1;
-                continue;
-            }
-            b"--tokenize" => {
-                tokenize = true;
-                if raw == 0 {
-                    raw = 1;
-                }
-                arg_idx += 1;
-                continue;
-            }
-            b"--bench" => {
-                bench = true;
-                arg_idx += 1;
-                continue;
-            }
-            b"--check-prefill" => {
-                check = true;
-                arg_idx += 1;
-                continue;
-            }
-            b"--check-batch" => {
-                check_batch = true;
-                arg_idx += 1;
-                continue;
-            }
-            b"--perplexity" => {
-                perplexity = true;
-                if raw == 0 {
-                    raw = 1;
-                }
-                arg_idx += 1;
-                continue;
-            }
-            b"--prefill-prune" => {
-                ds_no_prune = false;
-                ds_flags = true;
-                arg_idx += 1;
-                continue;
-            }
-            b"--no-prefill-prune" => {
-                ds_no_prune = true;
-                ds_flags = true;
-                arg_idx += 1;
-                continue;
-            }
-            b"--packed-state-rows" => {
-                ds_unpacked = false;
-                ds_flags = true;
-                arg_idx += 1;
-                continue;
-            }
-            b"--unpacked-state-rows" => {
-                ds_unpacked = true;
-                ds_flags = true;
-                arg_idx += 1;
-                continue;
-            }
-            b"--fp8-kv" => {
-                fp8_kv = 1;
-                arg_idx += 1;
-                continue;
-            }
-            _ => {}
-        }
-
-        if arg_idx + 1 >= raw_args.len() {
-            usage();
-        }
-        let v = &raw_args[arg_idx + 1];
-        arg_idx += 2;
-
-        match a {
-            b"-m" => dir = Some(v.clone()),
-            b"-p" => prompt = Some(v.clone()),
-            b"-f" => prompt = Some(read_cstring_file(v)),
-            b"-n" => ntokens = parse_c_int(v),
-            b"-t" | b"--temperature" => temp = parse_number_option("temperature", v, f64::INFINITY),
-            b"--top-p" => top_p = parse_number_option("top-p", v, DEFAULT_TOP_P),
-            b"--seed" => {
-                let bytes = v.as_bytes();
-                let parsed = if bytes.first().is_some_and(u8::is_ascii_digit) {
-                    core::str::from_utf8(bytes)
-                        .ok()
-                        .and_then(|s| s.parse::<u64>().ok())
-                } else {
-                    None
-                };
-                match parsed {
-                    Some(n) => {
-                        seed = n;
-                        seed_set = true;
-                    }
-                    None => die_msg("--seed needs a nonnegative integer"),
-                }
-            }
-            b"--think" => match parse_strict_long(v) {
-                Some(n) if (0..=MAX_THINK_EFFORT).contains(&n) => think = n as c_int,
-                _ => die_msg("--think takes 0 (off) or 1 to 100"),
-            },
-            b"--ced" => {
-                if v.as_bytes() == b"off" {
-                    ds_ced = 0;
-                } else {
-                    match parse_strict_long(v) {
-                        Some(n)
-                            if (libc::c_long::from(DEEPSEEK_WINDOW)
-                                ..=libc::c_long::from(MAX_CONTEXT_TOKENS))
-                                .contains(&n) =>
-                        {
-                            ds_ced = n as c_int;
-                        }
-                        _ => die_msg("--ced takes off or 128 to 1048576 replay tokens"),
-                    }
-                }
-            }
-            b"--ctx" => ctx = parse_c_int(v),
-            b"--memory" => {
-                memory_settings.model_gib = parse_number_option("memory", v, MAX_MEMORY_GIB)
-            }
-            b"--gpu-timeout" => {
-                gpu_timeout_seconds = parse_number_option("gpu-timeout", v, f64::INFINITY);
-            }
-            b"--freed-memory-delay" => {
-                memory_settings.times.freed_memory_delay =
-                    parse_number_option("freed-memory-delay", v, f64::INFINITY);
-            }
-            b"--available-memory-reading-interval" => {
-                memory_settings.times.available_memory_reading_interval =
-                    parse_number_option("available-memory-reading-interval", v, f64::INFINITY);
-            }
-            b"--available-memory-reading-max-age" => {
-                memory_settings.times.available_memory_reading_max_age =
-                    parse_number_option("available-memory-reading-max-age", v, f64::INFINITY);
-            }
-            b"--keep-recently-used-weights" => {
-                memory_settings.times.keep_recently_used_weights =
-                    parse_number_option("keep-recently-used-weights", v, f64::INFINITY);
-            }
-            b"--free-pages-only-after-swapout" => {
-                memory_settings.free_pages_only_after_swapout =
-                    parse_number_option("free-pages-only-after-swapout", v, f64::INFINITY);
-            }
-            b"--expert-cache-growth-margin" => {
-                memory_settings.expert_cache_growth_margin_gib =
-                    parse_number_option("expert-cache-growth-margin", v, f64::INFINITY);
-            }
-            b"--gpu-memory-limit-margin" => {
-                memory_settings.gpu_memory_limit_margin_gib =
-                    parse_number_option("gpu-memory-limit-margin", v, f64::INFINITY);
-            }
-            b"--reserve" => {
-                let mut end: *mut c_char = ptr::null_mut();
-                // SAFETY: `v` is NUL-terminated.
-                let (gib, empty, trailing) = unsafe {
-                    let g = libc::strtod(v.as_ptr(), &raw mut end);
-                    (g, end == v.as_ptr().cast_mut(), *end != 0)
-                };
-                let min_r = f64::from(EXPERT_STORE_RESERVE_GIB_MIN);
-                let max_r = f64::from(EXPERT_STORE_RESERVE_GIB_MAX);
-                if empty || trailing || !(min_r..=max_r).contains(&gib) {
-                    die_msg(&format!(
-                        "--reserve takes {EXPERT_STORE_RESERVE_GIB_MIN} to \
-                         {EXPERT_STORE_RESERVE_GIB_MAX} GiB"
-                    ));
-                }
-                memory_settings.reserve_gib = gib;
-            }
-            b"--tokens" => ids = Some(v.clone()),
-            b"--dump-fd" => dump_fd = parse_c_int(v),
-            b"--routes-fd" => routes_fd = parse_c_int(v),
-            b"--draft" => draft = parse_c_int(v),
-            b"--lookup" => {
-                if v.as_bytes() == b"off" {
-                    lookup_count = 0;
-                } else {
-                    match parse_strict_long(v) {
-                        Some(val) if (0..=(VERIFY_DRAFTS as libc::c_long)).contains(&val) => {
-                            lookup_count = val as c_int;
-                        }
-                        _ => die_msg(&format!(
-                            "--lookup takes off or 1 to {VERIFY_DRAFTS} drafts"
-                        )),
-                    }
-                }
-            }
-            b"--substitute" => {
-                // SAFETY: `v` is NUL-terminated (`strtod(v, NULL)` matches `atof(v)`).
-                ds_substitute = unsafe { libc::strtod(v.as_ptr(), ptr::null_mut()) as f32 };
-            }
-            b"--experts" => ds_experts = Some(v.clone()),
-            b"--prefill" => prefill = parse_c_int(v),
-            b"--logits-fd" => logits_fd = parse_c_int(v),
-            b"--image" => {
-                if media_paths.len() == MAX_MEDIA_INPUTS {
-                    die_msg("at most 16 media inputs");
-                }
-                media_paths.push(v.clone());
-            }
-            b"--features-fd" => vision_fd = parse_c_int(v),
-            _ => usage(),
-        }
-    }
-
-    if vision_fd >= 0 && prompt.is_none() {
-        prompt = Some(CString::default());
-    }
-    let Some(dir) = dir else {
-        usage();
-    };
-    if prompt.is_none() && ids.is_none() && !bench {
-        usage();
-    }
-    let nmedia = media_paths.len();
-    if nmedia > 0 && (ids.is_some() || bench || check || check_batch || perplexity || dump_fd >= 0)
-    {
-        die_msg("media inputs need generation or --features-fd");
-    }
-    if !(1..=MAX_CONTEXT_TOKENS).contains(&ctx) {
-        die_msg(&format!(
-            "--ctx takes 1 to {MAX_CONTEXT_TOKENS} tokens (the model's longest context)"
-        ));
-    }
-    if !(0..=(VERIFY_DRAFTS as c_int)).contains(&draft) {
-        die_msg(&format!("--draft takes 0 to {VERIFY_DRAFTS} drafts"));
-    }
-    if ds_ced != 0 && (dump_fd >= 0 || check) {
-        die_msg("--dump-fd and --check-prefill require --ced off; they inspect every prompt row");
-    }
-
+    args.validate().unwrap_or_else(|e| die_msg(&e));
+    let dir = &args.model;
     let dir_display = dir.to_string_lossy();
+    let media_paths = &args.image;
+    let nmedia = media_paths.len();
+    let memory_settings = args.memory.settings();
+    let gpu_timeout_seconds = args.memory.gpu_timeout;
 
-    // SAFETY: Single-threaded CLI executes model lifecycle and C-ABI family callbacks in order.
+    // SAFETY: The CLI owns the checkpoint and option strings for the whole run.
+    // It executes model lifecycle and family callbacks on one engine thread.
     unsafe {
-        let mut options = Options {
-            ctx,
-            dump_fd,
-            routes_fd,
-            draft,
-            lookup: lookup_count,
-            quiet: 0,
-            family: core::mem::zeroed(),
-        };
         let ops = model_find_family(dir.as_ptr());
         let ops_ref = &*ops;
-        let inkling2_ptr: *const ModelOps = &raw const inkling2_ops;
-        let qwen4_ptr: *const ModelOps = &raw const qwen4_ops;
-        let deepseek_ptr: *const ModelOps = &raw const deepseek_ops;
-
-        if fp8_kv != 0 && ops != inkling2_ptr && ops != qwen4_ptr {
-            die_msg("--fp8-kv applies to Inkling-2-Mini and Qwen4-35B-A3B models only");
-        }
-        if ops == inkling2_ptr {
-            if ds_experts.is_some() || ds_ced != 0 || ds_substitute != 0.0 || ds_flags {
-                die_msg("DeepSeek options do not apply to Inkling-2-Mini");
-            }
-            options.family.inkling2 = Inkling2Options { fp8_kv };
-        } else if ops == qwen4_ptr {
-            if ds_experts.is_some() || ds_ced != 0 || ds_substitute != 0.0 || ds_flags {
-                die_msg("DeepSeek options do not apply to Qwen4-35B-A3B");
-            }
-            options.family.qwen4 = Qwen4Options { fp8_kv };
-        } else if ops == deepseek_ptr {
-            options.family.deepseek = DeepSeekOptions {
-                substitute: ds_substitute,
-                experts: ds_experts.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-                ced: ds_ced,
-                prefill_prune: c_int::from(ds_ced == 0 && !ds_no_prune),
-                packed_state_rows: c_int::from(!ds_unpacked),
-            };
-        }
 
         if ops_ref.decide.is_some() {
             die_msg(&format!(
@@ -675,20 +237,14 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                 "{dir_display}: a video model generates no text; eremite-server serves its videos"
             ));
         }
-        if options.draft > ops_ref.max_drafts {
-            die_msg(&format!(
-                "this model accepts at most {} proposals",
-                ops_ref.max_drafts
-            ));
-        }
+        let options = args.options(ops_ref).unwrap_or_else(|e| die_msg(&e));
         if nmedia > 0 && ops_ref.encode_media.is_none() {
             die_msg("this model does not encode images");
         }
-        if bench {
+        if args.bench {
             let Some(run_bench) = ops_ref.run_bench else {
                 die_msg("--bench: this model has no kernel timings");
             };
-            options.ctx = BENCH_CONTEXT_TOKENS;
             let model = open_model(
                 dir.as_ptr(),
                 &raw const options,
@@ -707,43 +263,25 @@ fn run_cli(raw_args: &[CString]) -> i32 {
 
         let tk = tokenizer_open(dir.as_ptr(), ops_ref.media_token);
         let mut tokens = vec![0 as c_int; options.ctx as usize];
-        let mut n: c_int = 0;
-
-        if let Some(ref id_spec) = ids {
-            let list_owned = if id_spec.as_bytes().first() == Some(&b'@') {
-                let path = bytes_to_cstring(&id_spec.as_bytes()[1..]);
-                read_cstring_file(&path)
-            } else {
-                id_spec.clone()
-            };
-            let bytes = list_owned.as_bytes();
-            let base = list_owned.as_ptr();
-            let mut offset = 0usize;
-            while offset < bytes.len() && is_token_sep(bytes[offset]) {
-                offset += 1;
-            }
-            while offset < bytes.len() && n < options.ctx {
-                let mut end: *mut c_char = ptr::null_mut();
-                let start_ptr = base.add(offset);
-                let tok = libc::strtol(start_ptr, &raw mut end, 10) as c_int;
-                if end == start_ptr.cast_mut() {
-                    let snippet_len = (bytes.len() - offset).min(TOKEN_ERR_SNIPPET_BYTES);
-                    let snippet = String::from_utf8_lossy(&bytes[offset..offset + snippet_len]);
-                    die_msg(&format!("--tokens: not a token id at \"{snippet}\""));
-                }
-                tokens[n as usize] = tok;
-                n += 1;
-                offset = end.cast_const().offset_from(base) as usize;
-                while offset < bytes.len() && is_token_sep(bytes[offset]) {
-                    offset += 1;
-                }
-            }
+        let mut n = if let Some(spec) = &args.tokens {
+            let file = spec
+                .as_bytes()
+                .strip_prefix(b"@")
+                .map(|path| read_cstring_file(&bytes_to_cstring(path)));
+            let input = file.as_ref().unwrap_or(spec);
+            parse_tokens(input.as_bytes(), &mut tokens).unwrap_or_else(|e| die_msg(&e))
         } else {
-            let prompt_c = prompt.as_ref().expect("validated prompt presence");
-            let prompt_bytes = prompt_c.as_bytes();
+            let prompt_file = args.file.as_deref().map(read_cstring_file);
+            let prompt_c = args
+                .prompt
+                .as_deref()
+                .or(prompt_file.as_deref())
+                .unwrap_or_default();
+            let raw = !args.rendered && (args.raw || args.tokenize || args.perplexity);
+            let prompt_bytes = prompt_c.to_bytes();
             let buf_len = prompt_bytes.len() + CHAT_BUFFER_PAD + CHAT_BUFFER_PER_MEDIA * nmedia;
             let mut text_buf = vec![0u8; buf_len];
-            if raw != 0 {
+            if raw || args.rendered {
                 text_buf[..prompt_bytes.len()].copy_from_slice(prompt_bytes);
                 text_buf[prompt_bytes.len()] = 0;
             } else if let Some(render_fn) = ops_ref.render_chat_turn {
@@ -752,7 +290,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                     buf_len,
                     prompt_c.as_ptr(),
                     nmedia as c_int,
-                    think,
+                    args.think,
                 );
             } else {
                 die_msg(
@@ -760,12 +298,12 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                 );
             }
             let text_ptr = text_buf.as_ptr().cast::<c_char>();
-            n = if raw == 1 {
+            if raw {
                 tokenizer_encode_with_added(tk, text_ptr, tokens.as_mut_ptr(), options.ctx)
             } else {
                 tokenizer_encode_prompt(tk, text_ptr, tokens.as_mut_ptr(), options.ctx)
-            };
-        }
+            }
+        };
 
         let mut ims: [Media; MAX_MEDIA_INPUTS] = std::array::from_fn(|_| Media::default());
 
@@ -822,7 +360,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             n = m;
         }
 
-        if tokenize {
+        if args.tokenize {
             let mut out = io::stdout().lock();
             let count = n as usize;
             for (i, &tok) in tokens[..count].iter().enumerate() {
@@ -874,7 +412,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                 ims[i].vw,
                 media_span_length(&raw const ims[i]),
             );
-            if vision_fd >= 0 {
+            if let Some(vision_fd) = args.features_fd {
                 let data = ims[i]
                     .encoded_features()
                     .unwrap_or_else(|| die_msg("encoder returned no feature rows"));
@@ -882,7 +420,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                     .unwrap_or_else(|e| die_msg(&format!("vision: write failed: {e}")));
             }
         }
-        if vision_fd >= 0 {
+        if args.features_fd.is_some() {
             return 0;
         }
         if let Some(set_media) = ops_ref.set_prefill_media {
@@ -896,7 +434,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             .decode_rows
             .unwrap_or_else(|| die_msg("model family missing decode_rows callback"));
 
-        if check {
+        if args.check_prefill {
             let mut all = vec![0.0_f32; (n as usize) * vocab_u];
             let _ = prefilled(prefill_fn(
                 st,
@@ -1002,7 +540,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             return 0;
         }
 
-        if check_batch {
+        if args.check_batch {
             if n < MIN_CHECK_BATCH_TOKENS {
                 die_msg("--check-batch needs a prompt of at least 5 tokens");
             }
@@ -1065,7 +603,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                     return 0;
                 }
                 snap_restore(st, at[0]);
-                let mut rows = [0 as c_int; VERIFY_DRAFTS + 1];
+                let mut rows = [0 as c_int; MAX_VERIFY_ROWS];
                 rows[0] = next[0];
                 let mut greedy = Sampler {
                     temperature: 0.0,
@@ -1094,7 +632,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             return 0;
         }
 
-        if ids.is_some() && !perplexity {
+        if args.tokens.is_some() && !args.perplexity {
             for i in 0..n {
                 if shutdown_requested() != 0 {
                     break;
@@ -1109,7 +647,8 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             return 0;
         }
 
-        if perplexity {
+        if args.perplexity {
+            let prefill = args.prefill;
             if prefill < 1 || prefill >= n {
                 die_msg(&format!("--prefill takes 1 to {} tokens", n - 1));
             }
@@ -1148,8 +687,8 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                     );
                     steps += 1;
                 }
-                if logits_fd >= 0
-                    && libc::write(logits_fd, lg.cast::<c_void>(), vocab_u * F32_BYTES) < 0
+                if let Some(logits_fd) = args.logits_fd
+                    && libc::write(logits_fd, lg.cast::<c_void>(), vocab_u * size_of::<f32>()) < 0
                 {
                     die_msg("logits: write failed");
                 }
@@ -1193,13 +732,13 @@ fn run_cli(raw_args: &[CString]) -> i32 {
         }
 
         let mut sampler = Sampler {
-            temperature: temp,
-            top_p,
+            temperature: args.temperature,
+            top_p: args.top_p,
             seed: [0; 3],
             top_k: 0,
             ..Sampler::default()
         };
-        if seed_set {
+        if let Some(seed) = args.seed {
             sampler_set_seed(&raw mut sampler, seed);
         } else {
             arc4random_buf(
@@ -1261,18 +800,18 @@ fn run_cli(raw_args: &[CString]) -> i32 {
         let mut expert_store_slot_maximum = cache_start;
 
         let mut stdout = io::stdout().lock();
-        while generated < ntokens
+        while generated < args.generate
             && pos < options.ctx
             && is_stop(cur_tok) == 0
             && shutdown_requested() == 0
         {
-            let mut rows = [0 as c_int; VERIFY_DRAFTS + 1];
+            let mut rows = [0 as c_int; MAX_VERIFY_ROWS];
             rows[0] = cur_tok;
             let mut a: c_int = 0;
             let pass_start = monotonic_seconds();
             let mut drafted = false;
             let mut proposal_probabilities: *const c_double = ptr::null();
-            let room = (ntokens - generated - 1)
+            let room = (args.generate - generated - 1)
                 .min(options.ctx - pos - 1)
                 .min(verify_rows - 1);
             let proposal = if let Some(table) = &mut lookup {
@@ -1506,17 +1045,35 @@ fn format_decode_reads_per_token(
     )
 }
 
-/// Entry point collecting raw OS argument bytes so `--rendered` `0xFF` markers stay intact.
+/// Parses OS arguments so rendered prompts can contain non-UTF-8 markers.
 fn main() {
-    let args: Vec<CString> = std::env::args_os()
-        .map(|arg| bytes_to_cstring(arg.as_bytes()))
-        .collect();
-    std::process::exit(run_cli(&args));
+    let args = Arguments::try_parse().unwrap_or_else(|error| {
+        // Preserve the CLI's status for invalid option values. Clap handles
+        // syntax errors and explicit help separately.
+        if error.kind() == clap::error::ErrorKind::ValueValidation {
+            let _ = error.print();
+            std::process::exit(1);
+        }
+        error.exit();
+    });
+    std::process::exit(run_cli(args));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eremite_core::model::{deepseek::deepseek_ops, inkling2::inkling2_ops, qwen4::qwen4_ops};
+
+    /// Token lists preserve the context bound and reject malformed numbers.
+    #[test]
+    fn token_lists_are_bounded_and_checked() {
+        let mut out = [0; 4];
+        assert_eq!(parse_tokens(b"1, 2\n3\t4,5", &mut out), Ok(4));
+        assert_eq!(out, [1, 2, 3, 4]);
+        for invalid in ["17x", "2147483648", "3-1"] {
+            assert!(parse_tokens(invalid.as_bytes(), &mut out).is_err());
+        }
+    }
 
     /// The image grid omits prompt delimiters and separators.
     #[test]
@@ -1556,63 +1113,6 @@ mod tests {
         assert_eq!(prefill_window(&deepseek_ops), Some(128));
         assert_eq!(prefill_window(&qwen4_ops), None);
         assert_eq!(prefill_window(&inkling2_ops), Some(1024));
-    }
-
-    /// Runs `run_cli` inside an isolated child test binary with `option` and `value`,
-    /// returning what the child wrote to `stderr`.
-    fn run_option_stderr(option: &str, value: &str) -> (Option<i32>, String) {
-        let exe = std::env::current_exe().expect("current test binary");
-        let output = std::process::Command::new(exe)
-            .args(["--exact", "tests::cli_options_report_valid_ranges"])
-            .env("EREMITE_TEST_CLI_OPTION", option)
-            .env("EREMITE_TEST_CLI_VALUE", value)
-            .output()
-            .expect("spawn child test");
-        (
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
-    }
-
-    #[test]
-    fn cli_options_report_valid_ranges() {
-        if let (Ok(opt), Ok(val)) = (
-            std::env::var("EREMITE_TEST_CLI_OPTION"),
-            std::env::var("EREMITE_TEST_CLI_VALUE"),
-        ) {
-            let args = vec![
-                CString::new("eremite").expect("arg"),
-                CString::new("-m").expect("arg"),
-                CString::new("/nonexistent").expect("arg"),
-                CString::new(opt).expect("arg"),
-                CString::new(val).expect("arg"),
-                CString::new("-p").expect("arg"),
-                CString::new("hi").expect("arg"),
-            ];
-            let _ = run_cli(&args);
-            return;
-        }
-
-        let (code, said) = run_option_stderr("--memory", "2000");
-        assert_eq!(code, Some(1));
-        assert!(
-            said.contains("[0, 1024]"),
-            "--memory should report [0, 1024], got: {said}"
-        );
-
-        let (code, said) = run_option_stderr("--top-p", "2");
-        assert_eq!(code, Some(1));
-        assert!(
-            said.contains("[0, 1]"),
-            "--top-p should report [0, 1], got: {said}"
-        );
-
-        let (code, said) = run_option_stderr("--gpu-timeout", "-1");
-        assert_eq!(code, Some(1));
-        assert!(
-            said.contains("[0, infinity)"),
-            "--gpu-timeout should report [0, infinity), got: {said}"
-        );
     }
 
     #[test]
