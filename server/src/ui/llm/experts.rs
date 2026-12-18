@@ -115,21 +115,20 @@ pub fn draw_experts(buf: &mut Buffer, area: Rect, screen: &Screen, choices: &mut
     let samples = screen.samples;
     let windows = samples.windows;
     let i = choices.model;
-    let hit = |sample: &crate::ui::samples::Sample| sample.models.get(i).and_then(|m| m.hit);
-    let wait =
-        |sample: &crate::ui::samples::Sample| sample.models.get(i).and_then(|m| m.read_wait_ms);
+    let now = samples.rates(windows.now, Some(i));
+    let recent = samples.rates(windows.recent, Some(i));
     let show_hit =
         |value: Option<f64>| value.map_or("—".to_string(), |v| format!("{:.1}%", 100.0 * v));
     let show_wait =
         |value: Option<f64>| value.map_or("—".to_string(), |v| format!("{v:.1} ms/token"));
     let hits = [
-        show_hit(samples.find_mean(windows.now, hit)),
-        show_hit(samples.find_mean(windows.recent, hit)),
+        show_hit(now.expert_hit_fraction),
+        show_hit(recent.expert_hit_fraction),
         show_hit(find_hit_share(counters.decode_expert_sources)),
     ];
     let waits = [
-        show_wait(samples.find_mean(windows.now, wait)),
-        show_wait(samples.find_mean(windows.recent, wait)),
+        show_wait(now.read_wait_ms_per_token),
+        show_wait(recent.read_wait_ms_per_token),
         show_wait(find_read_wait_since_start(status)),
     ];
     let mut figures = Vec::new();
@@ -421,6 +420,44 @@ mod tests {
         draw_on_terminal(width, height, |buf, area| {
             draw_experts(buf, area, &screen, choices);
         })
+    }
+
+    #[test]
+    fn uneven_polls_weight_hits_by_experts_and_wait_by_generated_tokens() {
+        let models = [ModelInfo {
+            name: "model".into(),
+            kind: Kind::Llm,
+        }];
+        let mut samples = Samples::new(WINDOWS);
+        let mut current = status(0);
+        current.timing = Some(Default::default());
+        samples.add_sample(0.0, std::slice::from_ref(&current));
+        // The first token waits 10 ms. The next nine need no reads.
+        current.requests[0].generated_tokens += 1;
+        current.engine_counters.decode_expert_sources[4] += 240;
+        current.model_decode.read_wait_seconds += 0.010;
+        samples.add_sample(0.5, std::slice::from_ref(&current));
+        current.requests[0].generated_tokens += 9;
+        current.engine_counters.decode_expert_sources[0] += 9 * 240;
+        samples.add_sample(1.0, std::slice::from_ref(&current));
+        let screen = Screen {
+            theme: &DARK,
+            address: "localhost",
+            uptime_seconds: 1.0,
+            models: &models,
+            statuses: std::slice::from_ref(&current),
+            samples: &samples,
+            home: "",
+            session_text: None,
+        };
+        let buf = draw_on_terminal(160, 40, |buf, area| {
+            draw_experts(buf, area, &screen, &mut Choices::default())
+        });
+        let row = read_row(&buf, 0);
+        assert!(
+            row.contains("90.0% now") && row.contains("1.0 ms/token now"),
+            "{row}"
+        );
     }
 
     #[test]

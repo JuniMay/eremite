@@ -236,6 +236,11 @@ fn ratio(amount: f64, base: f64) -> Option<f64> {
 }
 
 impl Measurements {
+    /// Combines the work of all models using their shared clocks.
+    pub fn for_models(statuses: &[ModelStatus]) -> Self {
+        combined(statuses.iter())
+    }
+
     /// Reads live and completed work. Older servers only time the target calls.
     pub fn of(status: &ModelStatus) -> Self {
         let target = &status.model_decode;
@@ -552,16 +557,19 @@ impl Samples {
             .take_while(move |s| end - s.at < seconds)
     }
 
-    /// Returns rates from the window's summed counters for a model or the whole server.
-    pub fn rates(&self, seconds: f64, model: Option<usize>) -> Rates {
-        let totals: Measurements = self
-            .recent(seconds)
+    /// Sums a model's or the server's work once per poll in the window.
+    pub fn measurements(&self, seconds: f64, model: Option<usize>) -> Measurements {
+        self.recent(seconds)
             .filter_map(|sample| match model {
                 Some(i) => sample.models.get(i).map(|m| m.interval),
                 None => Some(sample.interval),
             })
-            .sum();
-        totals.rates()
+            .sum()
+    }
+
+    /// Returns rates calculated from the window totals.
+    pub fn rates(&self, seconds: f64, model: Option<usize>) -> Rates {
+        self.measurements(seconds, model).rates()
     }
 
     /// Weights sampled values by actual time between polls.
@@ -708,12 +716,14 @@ pub fn find_steps_since_start(status: &ModelStatus) -> Option<f64> {
 
 /// Fraction of the target call time spent on the main GPU queue.
 pub fn find_gpu_busy_since_start(statuses: &[ModelStatus]) -> Option<f64> {
-    combined(statuses.iter()).rates().target_gpu_fraction
+    Measurements::for_models(statuses)
+        .rates()
+        .target_gpu_fraction
 }
 
 /// Expert payload GB per active second. Older servers only time two phases.
 pub fn find_ssd_read_since_start(statuses: &[ModelStatus]) -> Option<f64> {
-    let mut all = combined(statuses.iter());
+    let mut all = Measurements::for_models(statuses);
     if statuses.iter().all(|s| s.timing.is_none()) {
         all.expert_read_bytes = all.decode_read_bytes
             + statuses
