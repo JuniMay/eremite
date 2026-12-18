@@ -1,116 +1,126 @@
 # Qwen4-35B-A3B performance
 
-Measured December 17, 2026. Each row covers one request. Rates are in
-tokens/s. Plain disables both features. Draft allows up to five proposals
-with lookup off. Draft + lookup also allows up to 15 copied tokens.
-See the [8 GiB failures](#8-gib-limit).
+Measured December 18, 2026 on Qwen4-35B-A3B-FP8 with BF16 key/value
+(KV) storage. Both long prompts retained [snapshots at token 8,192](#snapshot-handling)
+with drafting enabled at 8 GiB.
 
-**Decode mean** covers the full decode, including reasoning. **Sampled
-high** estimates the fastest [recorded interval](deepseek-v4.1-flash.md#method)
-of about 40 seconds for that request. A dash means there were fewer
-than two intervals or the request never reached decode.
+Each row covers one request. Plain disables drafting and lookup.
+Draft allows up to five proposed tokens with lookup off.
+Draft + lookup also allows up to 15 tokens copied from earlier context.
 
-Model memory and expert slots are medians during decode. Peak process
-memory is the highest sample during the request. Draft and lookup show
-**accepted / offered** tokens. [Expert MB/token](../server.md#throughput)
-counts target decode and verification reads. It excludes the n-gram
-table. A full slot count can still include slots awaiting their first read.
+**Decode mean** covers the whole decode, including reasoning. **5 s high**
+is the fastest [sampled interval](deepseek-v4.1-flash.md#five-second-samples) of about five seconds
+within that request. A dash means no full interval was available.
 
-## Implement copy-on-write KV pages in Rust
+The [model memory budget](../server.md#memory) sets an upper limit.
+Actual use depends on the workload and available RAM.
 
-9,805 prompt tokens with no reuse. The request reached the
-4,096-token limit during reasoning and returned no answer text.
+We sampled model commitments and the server process footprint about
+twice a second. The footprint includes server overhead. Medians cover
+decode, including the expert slot count. Peaks cover the entire request.
 
-| Budget (GiB) | Mode | Prefill | Decode mean | Sampled high | Intervals |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| 40 | Plain | 812.67 | 40.91 | 41.2 | 2 |
-| 40 | Draft | 792.27 | 57.98 | — | 1 |
-| 40 | Draft + lookup | 977.22 | 55.34 | — | 1 |
-| 20 | Plain | 385.20 | 36.04 | 37.7 | 2 |
-| 20 | Draft | 351.98 | 43.34 | — | 1 |
-| 20 | Draft + lookup | 368.92 | 43.91 | — | 1 |
-| 8 | Plain | 247.29 | 14.01 | 14.5 | 6 |
-| 8 | Draft | Failed | — | — | — |
-| 8 | Draft + lookup | Failed | — | — | — |
+Draft and lookup counts show **accepted / offered** tokens.
+[Expert reads](../server.md#throughput) cover target decoding and
+verification. They exclude prefill, draft
+preparation and embedding reads.
 
-| Budget (GiB) | Mode | Model (GiB) | Peak process (GiB) | Slots | Draft | Lookup | Expert MB/token |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 40 | Plain | 36.257 | 39.20 | 10,240 | Off | Off | 0.0077 |
-| 40 | Draft | 37.154 | 39.23 | 10,240 | 1,845 / 2,867 | Off | 0.0054 |
-| 40 | Draft + lookup | 37.169 | 39.72 | 10,240 | 1,782 / 2,834 | 92 / 285 | 0.0062 |
-| 20 | Plain | 19.998 | 20.31 | 4,804.5 | Off | Off | 92.8 |
-| 20 | Draft | 19.999 | 20.30 | 4,504 | 1,823 / 2,862 | Off | 124.6 |
-| 20 | Draft + lookup | 19.999 | 20.29 | 4,499 | 1,753 / 2,729 | 85 / 285 | 126.2 |
-| 8 | Plain | 7.999 | 8.31 | 791 | Off | Off | 776.1 |
+| Workload | Prompt (tokens) | Reused (tokens) | Generated (tokens) | Reasoning (tokens) | End |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Rust KV implementation | 9,805 | 0 | 4,096 | 4,096 | Limit |
+| ICQ question | 642 | 0 | 332 | 58 | Natural stop |
+| Python completion | 8,591 | 0 | 4,096 | 4,096 | Limit |
 
-## Explain ICQ’s role in instant messaging
+The worker counts the closing reasoning marker when present. The Rust
+task asks for a copy-on-write KV cache. The Python task asks for 56 missing
+lines in a quantization module. Only the ICQ question produced answer text.
 
-642 prompt tokens with no reuse. The reply stopped naturally at 332
-generated tokens. The worker counted 58 reasoning tokens, including
-the closing marker.
+## 40 GiB model budget
 
-| Budget (GiB) | Mode | Prefill | Decode mean | Sampled high | Intervals |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| 40 | Plain | 1150.07 | 44.10 | — | 0 |
-| 40 | Draft | 1134.68 | 64.58 | — | 0 |
-| 40 | Draft + lookup | 1074.03 | 59.97 | — | 0 |
-| 20 | Plain | 322.86 | 34.23 | — | 0 |
-| 20 | Draft | 305.52 | 38.08 | — | 0 |
-| 20 | Draft + lookup | 307.46 | 37.96 | — | 0 |
-| 8 | Plain | 191.44 | 12.06 | — | 0 |
-| 8 | Draft | Not run | — | — | — |
-| 8 | Draft + lookup | Not run | — | — | — |
+| Workload | Mode | Prefill (tokens/s) | Decode mean (tokens/s) | 5 s high (tokens/s) |
+| --- | --- | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 997.34 | 43.33 | 43.66 |
+|  | Draft | 874.66 | 59.43 | 71.59 |
+|  | Draft + lookup | 910.08 | 59.28 | 71.23 |
+| ICQ question | Plain | 1171.81 | 44.65 | 44.48 |
+|  | Draft | 1172.50 | 63.82 | — |
+|  | Draft + lookup | 1188.95 | 64.79 | — |
+| Python completion | Plain | 1255.69 | 43.16 | 43.64 |
+|  | Draft | 1236.05 | 63.04 | 70.26 |
+|  | Draft + lookup | 1125.68 | 77.06 | 102.39 |
 
-| Budget (GiB) | Mode | Model (GiB) | Peak process (GiB) | Slots | Draft | Lookup | Expert MB/token |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 40 | Plain | 36.378 | 40.35 | 10,240 | Off | Off | 0.0095 |
-| 40 | Draft | 37.281 | 40.11 | 10,240 | 172 / 267 | Off | 0.0095 |
-| 40 | Draft + lookup | 37.296 | 40.52 | 10,240 | 154 / 226 | 6 / 15 | 0.0095 |
-| 20 | Plain | 19.998 | 20.25 | 4,763 | Off | Off | 145.8 |
-| 20 | Draft | 19.998 | 20.26 | 4,461 | 156 / 205 | Off | 209.4 |
-| 20 | Draft + lookup | 19.997 | 20.26 | 4,456 | 150 / 203 | 6 / 15 | 211.7 |
-| 8 | Plain | 7.999 | 8.23 | 751 | Off | Off | 956.2 |
+| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Draft (tokens) | Lookup (tokens) | Expert reads (MB/token) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 36.257 | 36.465 | 38.33 | 10,240 | Off | Off | 0.0124 |
+|  | Draft | 37.154 | 37.335 | 39.36 | 10,240 | 1,820 / 2,794 | Off | 0.0070 |
+|  | Draft + lookup | 37.169 | 37.335 | 40.54 | 10,240 | 1,768 / 2,770 | 87 / 300 | 0.0139 |
+| ICQ question | Plain | 36.378 | 36.607 | 39.60 | 10,240 | Off | Off | 0.0095 |
+|  | Draft | 37.281 | 37.486 | 39.99 | 10,240 | 172 / 271 | Off | 0.0095 |
+|  | Draft + lookup | 37.296 | 37.486 | 40.54 | 10,240 | 162 / 247 | 6 / 15 | 0.0095 |
+| Python completion | Plain | 36.710 | 36.900 | 40.95 | 10,240 | Off | Off | 0.0023 |
+|  | Draft | 37.634 | 37.796 | 40.90 | 10,240 | 1,974 / 2,733 | Off | 0.0023 |
+|  | Draft + lookup | 37.655 | 37.796 | 40.75 | 10,240 | 1,200 / 1,751 | 1,288 / 2,115 | 0.0015 |
 
-## Complete a Python quantization module
+## 20 GiB model budget
 
-8,591 prompt tokens with no reuse. The request reached the
-4,096-token limit during reasoning and returned no answer text.
-At 20 GiB draft alone reduced prefill speed by 10.73% relative to plain.
+| Workload | Mode | Prefill (tokens/s) | Decode mean (tokens/s) | 5 s high (tokens/s) |
+| --- | --- | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 381.91 | 35.48 | 40.49 |
+|  | Draft | 307.08 | 43.22 | 48.31 |
+|  | Draft + lookup | 321.34 | 44.36 | 48.27 |
+| ICQ question | Plain | 321.41 | 32.94 | 34.52 |
+|  | Draft | 310.60 | 38.50 | 42.01 |
+|  | Draft + lookup | 303.66 | 38.26 | 41.92 |
+| Python completion | Plain | 410.46 | 31.51 | 36.97 |
+|  | Draft | 367.77 | 34.86 | 42.95 |
+|  | Draft + lookup | 390.70 | 36.48 | 56.93 |
 
-| Budget (GiB) | Mode | Prefill | Decode mean | Sampled high | Intervals |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| 40 | Plain | 1030.84 | 41.90 | 43.3 | 2 |
-| 40 | Draft | 925.44 | 59.14 | — | 1 |
-| 40 | Draft + lookup | 989.93 | 70.06 | — | 1 |
-| 20 | Plain | 413.04 | 30.41 | 31.7 | 2 |
-| 20 | Draft | 368.73 | 36.38 | — | 1 |
-| 20 | Draft + lookup | 392.68 | 41.69 | — | 1 |
-| 8 | Plain | 235.10 | 11.17 | 12.3 | 8 |
-| 8 | Draft | Not run | — | — | — |
-| 8 | Draft + lookup | Not run | — | — | — |
+| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Draft (tokens) | Lookup (tokens) | Expert reads (MB/token) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 19.998 | 20.000 | 20.31 | 4,805 | Off | Off | 95.5 |
+|  | Draft | 19.999 | 20.000 | 20.31 | 4,506 | 1,931 / 3,391 | Off | 127.6 |
+|  | Draft + lookup | 19.999 | 20.000 | 20.29 | 4,499 | 1,802 / 2,880 | 85 / 285 | 125.8 |
+| ICQ question | Plain | 19.998 | 20.000 | 20.24 | 4,763 | Off | Off | 151.0 |
+|  | Draft | 19.998 | 19.999 | 20.26 | 4,461 | 156 / 207 | Off | 206.6 |
+|  | Draft + lookup | 19.997 | 19.999 | 20.27 | 4,456 | 158 / 221 | 6 / 15 | 212.2 |
+| Python completion | Plain | 19.998 | 20.000 | 20.24 | 4,652 | Off | Off | 181.6 |
+|  | Draft | 19.998 | 20.000 | 20.26 | 4,343 | 2,006 / 2,889 | Off | 224.2 |
+|  | Draft + lookup | 19.998 | 20.000 | 20.27 | 4,336 | 1,233 / 2,139 | 1,289 / 2,084 | 227.2 |
 
-| Budget (GiB) | Mode | Model (GiB) | Peak process (GiB) | Slots | Draft | Lookup | Expert MB/token |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 40 | Plain | 36.710 | 41.45 | 10,240 | Off | Off | 0.0023 |
-| 40 | Draft | 37.634 | 40.93 | 10,240 | 1,969 / 2,738 | Off | 0.0015 |
-| 40 | Draft + lookup | 37.655 | 40.74 | 10,240 | 1,210 / 1,758 | 1,278 / 2,115 | 0.0015 |
-| 20 | Plain | 19.998 | 20.24 | 4,652 | Off | Off | 184.8 |
-| 20 | Draft | 19.998 | 20.27 | 4,343 | 1,993 / 2,804 | Off | 216.3 |
-| 20 | Draft + lookup | 19.998 | 20.27 | 4,338 | 1,148 / 1,668 | 1,283 / 2,140 | 203.1 |
-| 8 | Plain | 7.999 | 8.23 | 640 | Off | Off | 982.7 |
+## 8 GiB model budget
 
-## 8 GiB limit
+| Workload | Mode | Prefill (tokens/s) | Decode mean (tokens/s) | 5 s high (tokens/s) |
+| --- | --- | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 221.39 | 13.54 | 16.96 |
+|  | Draft | 241.32 | 12.01 | 16.12 |
+|  | Draft + lookup | 241.24 | 11.89 | 15.12 |
+| ICQ question | Plain | 192.11 | 12.08 | 13.12 |
+|  | Draft | 188.99 | 11.79 | 13.54 |
+|  | Draft + lookup | 140.35 | 11.43 | 13.18 |
+| Python completion | Plain | 234.91 | 11.32 | 13.41 |
+|  | Draft | 240.74 | 10.84 | 13.58 |
+|  | Draft + lookup | 205.78 | 12.05 | 22.74 |
 
-Both speculative servers exited with status 1 on the first prefill,
-before generating a token. The ICQ and Python requests never started
-in either process. Neither failed launch contributes a rate.
+| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Draft (tokens) | Lookup (tokens) | Expert reads (MB/token) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 7.999 | 8.000 | 8.28 | 791 | Off | Off | 782.7 |
+|  | Draft | 7.999 | 8.000 | 8.29 | 491 | 1,603 / 2,390 | Off | 913.8 |
+|  | Draft + lookup | 7.998 | 8.000 | 8.29 | 486 | 1,475 / 2,209 | 85 / 285 | 948.9 |
+| ICQ question | Plain | 7.999 | 8.000 | 8.24 | 751 | Off | Off | 954.9 |
+|  | Draft | 7.999 | 7.999 | 8.26 | 449 | 157 / 212 | Off | 999.0 |
+|  | Draft + lookup | 7.999 | 7.999 | 8.23 | 444 | 156 / 212 | 6 / 15 | 978.3 |
+| Python completion | Plain | 7.999 | 8.000 | 8.23 | 640 | Off | Off | 990.2 |
+|  | Draft | 7.998 | 8.000 | 8.26 | 331 | 1,706 / 2,239 | Off | 1054.5 |
+|  | Draft + lookup | 7.999 | 8.000 | 8.23 | 326 | 1,071 / 1,453 | 1,296 / 2,174 | 956.3 |
 
-With lookup enabled, the last sample showed 8,000 prefilled rows and
-192 in progress. The server could not allocate 64,580,784 bytes of
-state. That exactly matches the [Qwen4 snapshot payload](../../core/src/model/qwen4/state.rs)
-with drafting at the [first periodic snapshot](../../server/src/worker.rs).
-The draft-only run exited during the same prefill. Its exact cause
-is unconfirmed. Neither launch saw new macOS compression or swap-outs.
+### Snapshot handling
+
+With drafting enabled, a periodic [snapshot](../../core/src/model/qwen4/state.rs)
+needs 61.59 MiB. [Qwen4](../../core/src/model/qwen4/mod.rs) releases the
+completed prompt chunk’s expert reservation before taking the snapshot.
+A single pass can reuse one layer’s slots because it releases that layer
+before acquiring the next. Concurrent passes keep the larger reservation.
+The [HTTP regression test](../../server/tests/prefix_fork.rs) checks
+snapshot reuse and prompt chunking within 8 GiB.
 
 ## Setup
 
@@ -135,16 +145,24 @@ total budget. Weights, workspace and session state still use memory, so
 fewer than half the expert slots remain. The **8 GiB** stress test uses
 the same Mac and server with a lower model limit.
 
-At 40 and 8 GiB the order was plain, draft only, then draft with lookup.
-The 20 GiB runs reversed that order. Each mode started with a fresh
-server. The 2 GiB system reserve and memory guard stayed enabled. Disk
-state was off. Periodic in-memory snapshots remained at the 8,192-token
-default.
+Each mode started with a fresh server and ran Rust, ICQ and Python in
+that order. The memory guard stayed on with a 2 GiB system reserve.
+The server saved snapshots every 8,192 tokens with disk state off.
+
+We repeated plain decoding at 8 and 20 GiB after fixing the
+[allocator](../../core/src/memory.rs) to count each new workspace buffer
+before processing deferred GPU releases. The other rows come from the
+earlier sweep.
+
+Separate diagnostics tracked every allocation during those six requests.
+All stayed within budget, including after rounding each Metal buffer up
+to a whole memory page. Python’s peak commitment was 5,984 bytes below
+each limit. The tables round both peaks to the full budget. The timed
+runs had no diagnostic counters.
 
 ## Correctness and limits
 
-For each prompt, completed requests matched across modes and budgets
-on generated token count, finish reason and separate SHA-256 hashes of
-reasoning and answer bytes. The programming tasks had empty answer
-streams, so these results cannot establish code quality. There was
-one observation per completed setting.
+For each prompt, the generated token count, finish reason and separate
+SHA-256 hashes of reasoning and answer bytes matched across modes and
+budgets. The programming tasks had empty answer streams, so these
+results cannot establish code quality.
