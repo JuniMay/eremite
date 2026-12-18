@@ -1173,6 +1173,54 @@ unsafe fn attend_batch(c: *mut GpuCommandBuffer, slot: c_int, m: c_int, sink: *c
     }
 }
 
+/// Scores a query batch only when at least one row must discard keys.
+///
+/// # Safety
+/// The open command buffer belongs to this pass. The query, weight and mask
+/// buffers cover the supplied rows. The layer's compression ratio is positive.
+unsafe fn index_scores(
+    c: *mut GpuCommandBuffer,
+    ix: &IndexParams,
+    first: usize,
+    rows: u32,
+    cand_off: usize,
+    kv_addrs: *const Buf,
+    cs: *const Buf,
+) {
+    // One group scores the blocks represented by one candidate mask word.
+    const KEYS_PER_GROUP: u32 = CAND_BLOCK_TOKENS as u32 * u32::BITS;
+    let visible = (ix.pos + rows) / ix.ratio;
+    if visible <= IDX_TOPK as u32 {
+        return;
+    }
+    let head_offset = first * IDX_HEADS as usize * F32_BYTES;
+    // SAFETY: The offsets refer to matching rows of the two projections.
+    unsafe {
+        ops::gpu_select_kernel(c, K_index_score);
+        ops::gpu_bind_buffer(c, 0, &raw const QI, head_offset * IDX_DIM as usize);
+        ops::gpu_bind_buffer(c, 1, &raw const IW, head_offset);
+        ops::gpu_bind_buffer(c, 2, kv_addrs, 0);
+        ops::gpu_bind_buffer(c, 3, cs, 0);
+        ops::gpu_bind_buffer(c, 4, &raw const SC, 0);
+        ops::gpu_copy_bytes(c, 5, ptr::from_ref(ix).cast(), size_of::<IndexParams>());
+        ops::gpu_bind_buffer(c, 6, &raw const CAND, cand_off);
+        ops::gpu_run_kernel(
+            c,
+            [visible.div_ceil(KEYS_PER_GROUP), rows, 1],
+            [KEYS_PER_GROUP, 1, 1],
+        );
+    }
+}
+
+/// Locates the remapped indices after the unpacked vectors when the whole block fits.
+fn selected_kv_ids_offset(rows: usize, capacity: usize) -> Option<usize> {
+    // Reserve one full set of BF16 vectors per query even if keys turn out to be shared.
+    const VECTORS: usize = IDX_TOPK as usize * HEAD_DIM as usize * BF16_BYTES;
+    // The first word is the count followed by at most IDX_TOPK indices.
+    const IDS: usize = (IDX_TOPK as usize + 1) * size_of::<u32>();
+    (rows > 0 && rows <= capacity / (VECTORS + IDS)).then(|| rows * VECTORS)
+}
+
 /// Runs window KV write, KV compression, index selection, sparse attention, and inverse RoPE
 /// for `m` contiguous rows of one sequence starting at `pos`.
 pub(super) unsafe fn attend_rows(
@@ -1425,7 +1473,6 @@ pub(super) unsafe fn attend_rows(
             let mut t0 = 0;
             while t0 < m {
                 let rows = (m - t0).min(sc_rows) as u32;
-                let seen = ((pos + t0 + rows as c_int) / (*y).ratio) as u32;
                 let ix = IndexParams {
                     pos: p32 + t0 as u32,
                     ratio: (*y).ratio as u32,
@@ -1440,30 +1487,7 @@ pub(super) unsafe fn attend_rows(
                     slice_off: (*src).key_off as u64,
                 };
                 let cand_off = ((srow + t0) as usize) * (cand_words as usize) * F32_BYTES;
-                ops::gpu_select_kernel(c, K_index_score);
-                ops::gpu_bind_buffer(
-                    c,
-                    0,
-                    &raw const QI,
-                    ((r0 + t0) as usize) * (IDX_HEADS as usize) * (IDX_DIM as usize) * F32_BYTES,
-                );
-                ops::gpu_bind_buffer(
-                    c,
-                    1,
-                    &raw const IW,
-                    ((r0 + t0) as usize) * (IDX_HEADS as usize) * F32_BYTES,
-                );
-                ops::gpu_bind_buffer(c, 2, kv_addrs, 0);
-                ops::gpu_bind_buffer(c, 3, cs, 0);
-                ops::gpu_bind_buffer(c, 4, &raw const SC, 0);
-                ops::gpu_copy_bytes(
-                    c,
-                    5,
-                    (&raw const ix).cast::<c_void>(),
-                    size_of::<IndexParams>(),
-                );
-                ops::gpu_bind_buffer(c, 6, &raw const CAND, cand_off);
-                ops::gpu_run_kernel(c, [seen.div_ceil(256), rows, 1], [256, 1, 1]);
+                index_scores(c, &ix, (r0 + t0) as usize, rows, cand_off, kv_addrs, cs);
 
                 let emit_cand = cand && l == CAND_LAYER;
                 ops::parallel_group_if(c, emit_cand, |pc| {
@@ -1515,20 +1539,48 @@ pub(super) unsafe fn attend_rows(
         let comp_buf = if (*y).ratio != 0 { kv_addrs } else { win };
         let has_comp = u32::from(visible > 0);
         if small_rows(m) {
+            // The draft head has finished before backbone decode starts. Its per-pass
+            // buffer can hold the selected BF16 vectors and one remap per query.
+            let local_ids = if packed != 0 && visible > IDX_TOPK && opt.draft != 0 {
+                selected_kv_ids_offset(m as usize, DLOG.size)
+            } else {
+                None
+            };
+            let (comp_buf, sel, sel_off) = if let Some(offset) = local_ids {
+                if (*y).index_source != 0 {
+                    let layout = [comp_off, u64::from(comp_shift)];
+                    ops::gpu_select_kernel(c, super::state::K_gather_selected_kv);
+                    ops::gpu_bind_buffer(c, 0, kv_addrs, 0);
+                    ops::gpu_bind_buffer(c, 1, &raw const SEL, sel_off);
+                    ops::gpu_bind_buffer(c, 2, &raw const DLOG, 0);
+                    ops::gpu_bind_buffer(c, 3, &raw const DLOG, offset);
+                    ops::gpu_copy_bytes(
+                        c,
+                        4,
+                        layout.as_ptr().cast::<c_void>(),
+                        core::mem::size_of_val(&layout),
+                    );
+                    ops::gpu_run_kernel(
+                        c,
+                        [IDX_TOPK as u32, m_u32, 1],
+                        [(HEAD_DIM / 4) as u32, 1, 1],
+                    );
+                }
+                (&raw const DLOG, &raw const DLOG, offset)
+            } else {
+                (comp_buf, &raw const SEL, sel_off)
+            };
+            let target = |pos| Att {
+                win: Win { pos, base, modulus },
+                first: window_lower(l, pos),
+                comp_rows: has_comp,
+                packed: if local_ids.is_some() { 0 } else { packed },
+                slice_off: if local_ids.is_some() { 0 } else { comp_off },
+                page_shift: if local_ids.is_some() { 0 } else { comp_shift },
+                pad: 0,
+            };
             if m == 1 {
-                let ar = Att {
-                    win: Win {
-                        pos: p32,
-                        base,
-                        modulus,
-                    },
-                    first: window_lower(l, p32),
-                    comp_rows: has_comp,
-                    packed,
-                    slice_off: comp_off,
-                    page_shift: comp_shift,
-                    pad: 0,
-                };
+                let ar = target(p32);
                 attend_one(
                     c,
                     AttendOneArgs {
@@ -1536,7 +1588,7 @@ pub(super) unsafe fn attend_rows(
                         q_off: q,
                         ring: win,
                         comp: comp_buf,
-                        sel: &raw const SEL,
+                        sel,
                         sel_off,
                         sink: &raw const (*y).sink,
                         cs,
@@ -1553,26 +1605,14 @@ pub(super) unsafe fn attend_rows(
                     .add((l as usize) * (FEW as usize));
                 for r in 0..m as usize {
                     let pos_r = p32 + r as u32;
-                    let ar = Att {
-                        win: Win {
-                            pos: pos_r,
-                            base,
-                            modulus,
-                        },
-                        first: window_lower(l, pos_r),
-                        comp_rows: has_comp,
-                        packed,
-                        slice_off: comp_off,
-                        page_shift: comp_shift,
-                        pad: 0,
-                    };
+                    let ar = target(pos_r);
                     let qr = q + r * (HEADS as usize) * (HEAD_DIM as usize) * F32_BYTES;
                     let sr = sel_off + r * ((IDX_TOPK + 1) as usize) * F32_BYTES;
                     *tgt.add(r) = AttTarget {
                         q: Q.address + qr as u64,
                         ring: (*win).address,
                         comp: (*comp_buf).address,
-                        sel: SEL.address + sr as u64,
+                        sel: (*sel).address + sr as u64,
                         cs: (*cs).address,
                         o: O.address + qr as u64,
                         at: ar,
@@ -1946,25 +1986,7 @@ unsafe fn attend_multi_states(c: *mut GpuCommandBuffer, l: c_int, m: c_int, srow
                     page_shift: (*src).kv_page_shift,
                     slice_off: (*src).key_off as u64,
                 };
-                ops::gpu_select_kernel(c, K_index_score);
-                ops::gpu_bind_buffer(
-                    c,
-                    0,
-                    &raw const QI,
-                    r * (IDX_HEADS as usize) * (IDX_DIM as usize) * F32_BYTES,
-                );
-                ops::gpu_bind_buffer(c, 1, &raw const IW, r * (IDX_HEADS as usize) * F32_BYTES);
-                ops::gpu_bind_buffer(c, 2, kv_addrs, 0);
-                ops::gpu_bind_buffer(c, 3, cs, 0);
-                ops::gpu_bind_buffer(c, 4, &raw const SC, 0);
-                ops::gpu_copy_bytes(
-                    c,
-                    5,
-                    (&raw const ix).cast::<c_void>(),
-                    size_of::<IndexParams>(),
-                );
-                ops::gpu_bind_buffer(c, 6, &raw const CAND, cand_off);
-                ops::gpu_run_kernel(c, [(visible as u32).div_ceil(256), 1, 1], [256, 1, 1]);
+                index_scores(c, &ix, r, 1, cand_off, kv_addrs, cs);
                 if cand && l == CAND_LAYER {
                     let mut cx = ix;
                     cx.cand = cand_words as u32;
@@ -2182,7 +2204,19 @@ pub(super) unsafe fn attention(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) {
         products(c, &qkv_prods, m, &raw const XQ, 0, DIM as u32, 1);
 
         let n = QRANK as u32;
-        let overlap_i_wproj = (*y).index_source != 0 && (*y).i_wproj.s.obj.is_null();
+        // If all visible keys fit, selection is the identity for every query.
+        // Keep producing index keys for later positions that will need ranking.
+        let score_index = (*y).index_source != 0
+            && (*y).ratio != 0
+            && if nrows == 0 {
+                (b.pos + m) / (*y).ratio > IDX_TOPK
+            } else {
+                let positions = row_pos;
+                positions[..m as usize]
+                    .iter()
+                    .any(|&p| (p + 1) / (*y).ratio > IDX_TOPK)
+            };
+        let overlap_i_wproj = score_index && (*y).i_wproj.s.obj.is_null();
         ops::parallel_group_if(c, overlap_i_wproj, |pc| {
             ops::gpu_select_kernel(pc, K_rmsnorm);
             ops::gpu_bind_buffer(pc, 0, &raw const QA, 0);
@@ -2223,7 +2257,7 @@ pub(super) unsafe fn attention(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) {
                 ldy: (IDX_HEADS * IDX_DIM) as u32,
             },
         ];
-        let qb_count = if (*y).index_source != 0 { 2 } else { 1 };
+        let qb_count = if score_index { 2 } else { 1 };
         products(
             c,
             &qb_prods[..qb_count],
@@ -2233,7 +2267,7 @@ pub(super) unsafe fn attention(c: *mut GpuCommandBuffer, b: &Batch, l: c_int) {
             QRANK as u32,
             1,
         );
-        if (*y).index_source != 0 && !overlap_i_wproj {
+        if score_index && !overlap_i_wproj {
             linear(
                 c,
                 LinearArgs {

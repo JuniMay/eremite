@@ -349,11 +349,27 @@ of the active cache. If available memory falls further while macOS updates
 its counters, the cache covers the additional shortfall. A repeated reading
 alone does not trigger a second release during that interval.
 
-DeepSeek V4.1 Flash packs state rows losslessly (FP4 and scales in about
-28% of BF16's bytes). Forked branches share full 256-token compressed KV
-and index-key pages until a branch writes to them. With `ced` off, prefill
-keeps the attention state needed for continuation and any saved prefix.
+DeepSeek V4.1 Flash quantizes compressed KV rows and index keys to FP4.
+The engine stores those codes and scales in about 28% of the space needed
+for the expanded BF16 rows. Packing and unpacking preserve the quantized
+values exactly. Forked branches share full 256-token compressed KV and
+index-key pages until a branch writes to them.
+
+With `ced` off, prefill keeps the attention state needed for continuation
+and any saved prefix.
 It skips feed-forward work for rows that no later layer or output needs.
+
+The sparse attention index keeps all visible keys when at most 512
+are available. Otherwise the GPU selects the top 512 in parallel,
+breaking ties by position. Each query reads its keys in position order.
+
+With `draft` enabled, decoding can reuse the draft logits buffer after
+the engine has chosen how many proposals to verify. When the selected
+packed keys and their indices fit, the GPU unpacks the keys once per
+index selection. Layers that share the selection reuse the same keys
+and values. A verification row can also reuse keys selected by the
+first row. Each row keeps its own list of visible positions. Wider
+batches read directly from the packed state.
 
 DeepSeek learns from the router's final scores to predict expert reads
 one and two layers ahead. It tracks how far each transfer gets before

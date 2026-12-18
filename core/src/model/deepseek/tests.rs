@@ -1130,6 +1130,97 @@ unsafe fn cand_spy_bytes(_c: *mut GpuCommandBuffer, index: c_int, data: *const c
     }
 }
 
+/// Short attention preserves every position. Sparse layers reuse the first
+/// layer's expansion only when all query rows fit the pass-local buffer.
+#[test]
+fn sparse_attention_workspace() {
+    use super::state::{DLOG, K_gather_selected_kv};
+    use super::types::IDX_TOPK;
+
+    /// Nonzero address that distinguishes the workspace from the original page table.
+    const DRAFT_ADDRESS: u64 = 0x1000;
+
+    let _lock = MODEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hooks = TestHooks {
+        gpu_parallel_begin: Some(noop_parallel),
+        gpu_parallel_end: Some(noop_parallel),
+        gpu_select_kernel: Some(dec_select_kernel),
+        gpu_bind_buffer: Some(dec_bind_buffer),
+        gpu_copy_bytes: Some(dec_copy_bytes),
+        gpu_run_kernel: Some(noop_run_kernel),
+        ..TestHooks::default()
+    };
+    let mut targets = vec![AttTarget::default(); (LAYERS * FEW) as usize];
+    // SAFETY: The lock protects the model globals and the hooks leave all device
+    // addresses opaque. Only the attention descriptors use actual host storage.
+    unsafe {
+        reset_model_globals();
+        let _guard = HookGuard::install(&hooks);
+        ATGT.ptr = targets.as_mut_ptr().cast();
+        opt.ctx = 4096;
+        verifying = 1;
+        opt.family.deepseek.packed_state_rows = 1;
+        sc_rows = FEW;
+        let saved = DLOG;
+        let saved_kernel = K_gather_selected_kv;
+        let saved_hits = DEC.kernel_hits;
+        DLOG = Buf {
+            address: DRAFT_ADDRESS,
+            size: (BLOCK * VOCAB) as usize * size_of::<f32>(),
+            ..EMPTY_BUF
+        };
+        K_index_score = 1;
+        K_index_topk = 2;
+        K_gather_selected_kv = 3;
+        let mut cmd = empty_cmd();
+        // Layer 24 selects from layer 20. Layer 25 uses the same selection.
+        for l in [24, 25] {
+            let layer = layer_ptr(l);
+            (*layer).ratio = 1;
+            (*layer).index_source = c_int::from(l == 24);
+            (*layer).src = 20;
+        }
+        for (rows, visible, draft, expand) in [
+            (2, IDX_TOPK, BLOCK, false),
+            (2, IDX_TOPK + 1, BLOCK, true),
+            (4, IDX_TOPK + 4, BLOCK, true),
+            (5, IDX_TOPK + 5, BLOCK, false),
+            (FEW, IDX_TOPK + FEW, BLOCK, false),
+            (2, IDX_TOPK + 2, 0, false),
+        ] {
+            opt.draft = draft;
+            DEC.kernel_hits = [0; 16];
+            for l in [24, 25] {
+                attend_rows(&raw mut cmd, l, rows, visible - rows, 0, 0);
+                for r in 0..rows {
+                    let dst = targets[(l * FEW + r) as usize];
+                    assert_eq!(dst.at.win.pos, (visible - rows + r) as u32);
+                    assert_eq!(dst.at.packed, u32::from(!expand));
+                    if expand {
+                        let vectors = (rows * IDX_TOPK * HEAD_DIM) as usize * size_of::<u16>();
+                        let offset = vectors + (r * (IDX_TOPK + 1)) as usize * size_of::<u32>();
+                        assert_eq!(dst.comp, DRAFT_ADDRESS);
+                        assert_eq!(dst.sel, DRAFT_ADDRESS + offset as u64);
+                    } else {
+                        assert_ne!(dst.comp, DRAFT_ADDRESS);
+                    }
+                }
+            }
+            let hits = DEC.kernel_hits;
+            assert_eq!(
+                hits[K_index_score as usize],
+                c_int::from(visible > IDX_TOPK)
+            );
+            assert_eq!(hits[K_index_topk as usize], 1);
+            assert_eq!(hits[K_gather_selected_kv as usize], c_int::from(expand));
+        }
+        DLOG = saved;
+        K_gather_selected_kv = saved_kernel;
+        DEC.kernel_hits = saved_hits;
+        reset_model_globals();
+    }
+}
+
 /// Verifies candidate bitmask offsets follow prompt row index across decoder compaction.
 #[test]
 fn attention_candidate() {
