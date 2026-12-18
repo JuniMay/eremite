@@ -264,6 +264,17 @@ pub struct Timing {
     pub active_seconds: f64,
 }
 
+impl Timing {
+    /// Returns the time counted between two readings from the same server.
+    pub fn since(self, before: Self) -> Self {
+        Self {
+            prefill_seconds: (self.prefill_seconds - before.prefill_seconds).max(0.0),
+            decode_seconds: (self.decode_seconds - before.decode_seconds).max(0.0),
+            active_seconds: (self.active_seconds - before.active_seconds).max(0.0),
+        }
+    }
+}
+
 /// The counts of a model's ended requests and prefills.
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -327,6 +338,18 @@ pub struct Speculation {
 }
 
 impl Speculation {
+    /// Counts proposals verified between two status readings.
+    pub fn since(self, before: Self) -> Self {
+        Self {
+            draft_passes: self.draft_passes.saturating_sub(before.draft_passes),
+            draft_offered: self.draft_offered.saturating_sub(before.draft_offered),
+            draft_accepted: self.draft_accepted.saturating_sub(before.draft_accepted),
+            lookup_passes: self.lookup_passes.saturating_sub(before.lookup_passes),
+            lookup_offered: self.lookup_offered.saturating_sub(before.lookup_offered),
+            lookup_accepted: self.lookup_accepted.saturating_sub(before.lookup_accepted),
+        }
+    }
+
     /// Records one completed verify pass that offered `offered` candidate
     /// tokens and kept `accepted` of them.
     pub fn record_verify(&mut self, offered: usize, accepted: usize, is_lookup: bool) {
@@ -365,6 +388,8 @@ pub struct Counters {
     pub prefill_rows: u64,
     /// The bytes of experts that the prompt rows read.
     pub prefill_read_bytes: u64,
+    /// Exact expert payload bytes requested by target decode and verification.
+    pub decode_read_bytes: Option<u64>,
     /// The running prefill's layer, or 0 without one.
     pub prefill_layer: u64,
     /// The running prefill's rows.

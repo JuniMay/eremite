@@ -355,6 +355,20 @@ Drafting requires `model-mtp-fp8.safetensors`. See the
 
 ### Throughput
 
+Each model's `status.throughput` gives rates since startup. A missing
+denominator gives `null`. For one request, take idle readings before
+and after it. Subtract the counters first, then divide. The terminal
+and server share the [rate calculations](../core/src/view/samples.rs).
+
+| Rate | Numerator | Denominator |
+| --- | --- | --- |
+| `prefill_tokens_per_second` | `totals.prefilled_tokens` | `timing.prefill_seconds` |
+| `decode_tokens_per_second` | Generated tokens, including reasoning and a sampled stop token | `timing.decode_seconds` |
+| `target_expert_mb_per_token` | `engine_counters.decode_read_bytes` divided by 1,000,000 | Generated tokens |
+| `read_wait_ms_per_token` | `model_decode.read_wait_seconds` times 1,000 | Generated tokens |
+| `expert_gb_per_second` | `engine_counters.expert_read_bytes` divided by 1,000,000,000 | `timing.active_seconds` |
+| `target_gpu_fraction` | `model_decode.main_queue_gpu_seconds` | `model_decode.seconds` |
+
 **Prefill** counts uncached tokens through all layers. Live prompts
 report completed chunks. A fully reused prompt adds no prefill time.
 **Decode** runs from prefill completion through generation end, including
@@ -368,15 +382,14 @@ counts mixed prefill and decode once. `server_timing` covers text
 requests across all models. Use one copy for the whole server.
 `totals.prefill_seconds` sums individual prompt durations.
 
-- **Acceptance** divides accepted proposals by offered proposals. Use
-  separate `speculation` counters for draft and lookup. DeepSeek and
-  Qwen4 include rejected target rows in `model_decode.computed_rows`.
-- **Expert MB/token** uses decimal expert payload bytes per emitted
-  token. It excludes other disk traffic. GPU and read wait times can
-  overlap. Under `engine_counters`, `decode_expert_sources` counts every
-  selection, even when several rows share a read. The order is resident,
-  prefetched in time, still in flight, substituted and read on demand.
-  A transfer counts toward the phase that started it.
+**Acceptance** divides accepted by offered tokens separately for drafts
+and lookup in `speculation`. **Expert reads** count payload bytes in the
+phase that started the transfer. They exclude other disk traffic.
+`engine_counters.decode_expert_sources` counts selections in order of
+resident, prefetched in time, late, substituted and on demand.
+`expert_ready_fraction` includes the first two. `expert_hit_fraction`
+also includes late prefetches. Several selections can share one read.
+GPU work and read waits can overlap.
 
 ### Control
 
