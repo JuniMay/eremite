@@ -5417,6 +5417,15 @@ pub unsafe extern "C" fn expert_store_mapped_count(st: *mut ExpertStore) -> c_in
     unsafe { (*st).nmapped }
 }
 
+/// Returns the actual bytes of scored slots mapped for the GPU.
+///
+/// # Safety
+/// `st` must point to a live expert store on the engine thread.
+pub(crate) unsafe fn expert_store_mapped_bytes(st: *mut ExpertStore) -> u64 {
+    // SAFETY: The caller holds the store live for the counter read.
+    unsafe { (*st).mapped_bytes }
+}
+
 /// Returns the slot count `st` may currently hold.
 ///
 /// # Safety
@@ -7695,6 +7704,10 @@ mod tests {
             assert!(!expert_store_get_buffer(st, 2, 0, at.as_mut_ptr(), &raw mut fresh).is_null());
             assert_eq!(fresh, 1);
             assert_eq!(expert_store_mapped_count(st), 1);
+            // Only the large slot is mapped. The small slot still contributes to cache size.
+            let mut counters = crate::model::abi::ModelCounters::default();
+            counters.read_expert_store(st);
+            assert_eq!(counters.mapped_bytes, large);
             assert_eq!(MOCK_ENV.lock().unwrap().residency_added, 1);
             expert_store_age_and_resize(st);
             assert_eq!((*st).any_fresh, 0);
