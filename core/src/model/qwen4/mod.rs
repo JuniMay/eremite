@@ -18,6 +18,7 @@ use crate::engine::expert_store::{
     expert_store_set_backbone, expert_store_set_other_passes, expert_store_set_prompt_layer,
     expert_store_set_request_running, expert_store_slot_count, expert_store_unprotect_read_aheads,
     expert_store_wait_for_reads, expert_store_write_pass_variables, top_unselected,
+    use_sequential_layers,
 };
 use crate::engine::media::Media;
 use crate::engine::pass::{Pass, PassVariable, PassWait, pass_new, pass_set_variables, pass_wait};
@@ -1781,6 +1782,8 @@ pub(super) unsafe fn init_model_metadata(
             context: ptr::null_mut(),
         };
         let store_raw = expert_store_new(gpu, &raw const layout);
+        // Streaming releases each layer before holding the next one.
+        use_sequential_layers(store_raw);
         expert_store_set_backbone(store_raw, weight_group_slot(wg));
         let unstarted = ExpertStoreHandle::from_unstarted_raw(store_raw)
             .unwrap_or_else(|| die_msg("qwen4: freshly created expert store was already started"));
@@ -4957,6 +4960,20 @@ pub(super) unsafe extern "C" fn q4_prefill(
                 // Dropping `pass_guard` unconditionally runs `age_and_resize()` on `ExpertStore`.
                 drop(pass_guard);
                 if ok {
+                    let checkpoint = stream_prefill_needs_checkpoint(wait, chunk_end as c_int);
+                    // Return to a one-token reservation before state can grow.
+                    // Live buffers still count against the model budget.
+                    if is_last || is_cap || checkpoint {
+                        let live = static_mut(&raw mut LIVE_ENGINE_MODEL).as_mut();
+                        if live.is_none_or(|engine| {
+                            engine
+                                .reserve_moe_minimum(&mut admission, PassRows::ONE)
+                                .is_err()
+                        }) {
+                            PREFILL_ROWS_NOW = 0;
+                            return ptr::null();
+                        }
+                    }
                     if !all_logits_out.is_null() {
                         ptr::copy_nonoverlapping(
                             WORK.logits.ptr.cast::<f32>(),
@@ -4984,17 +5001,20 @@ pub(super) unsafe extern "C" fn q4_prefill(
                             );
                         }
                     }
-                    if is_cap && !snap_out.is_null() {
-                        if let Some(ref coords) = full_mrope {
-                            let upto = chunk_end - (from as usize);
-                            if let Some(max_r) = coords[..upto]
-                                .iter()
-                                .map(|v| v[0].max(v[1]).max(v[2]))
-                                .max()
-                            {
-                                (*s).mrope_delta = max_r + 1 - (chunk_end as i32);
-                            }
+                    let capture = is_cap && !snap_out.is_null();
+                    if (capture || checkpoint)
+                        && let Some(coords) = &full_mrope
+                    {
+                        let upto = chunk_end - from as usize;
+                        if let Some(max_r) = coords[..upto]
+                            .iter()
+                            .map(|v| v[0].max(v[1]).max(v[2]))
+                            .max()
+                        {
+                            (*s).mrope_delta = max_r + 1 - chunk_end as i32;
                         }
+                    }
+                    if capture {
                         let snap_logits = if is_last {
                             let lg_off = if mode == LOGITS_ALL {
                                 (step - 1) * Q4_VOCAB
@@ -5013,18 +5033,6 @@ pub(super) unsafe extern "C" fn q4_prefill(
                     chunks_run += 1;
                     PREFILL_ROWS += step as u64;
                     PREFILL_ROWS_NOW = 0;
-                    if stream_prefill_needs_checkpoint(wait, chunk_end as c_int)
-                        && let Some(ref coords) = full_mrope
-                    {
-                        let upto = chunk_end - (from as usize);
-                        if let Some(max_r) = coords[..upto]
-                            .iter()
-                            .map(|v| v[0].max(v[1]).max(v[2]))
-                            .max()
-                        {
-                            (*s).mrope_delta = max_r + 1 - (chunk_end as i32);
-                        }
-                    }
                     stream_prefill_chunk_done(wait, chunk_end as c_int);
                     ran = true;
                     break;
