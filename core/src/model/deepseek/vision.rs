@@ -14,7 +14,7 @@ use crate::engine::weights::{
     weight_group_slot,
 };
 use crate::gpu::{Buf, GpuCommandBuffer, gpu_times};
-use crate::memory::{MemoryAdmission, memory_admit, memory_host_alloc_required, memory_pin};
+use crate::memory::{MemoryAdmission, memory_admit, memory_pin};
 use crate::platform::threads::ThreadsPriority;
 
 use super::image::image_rope;
@@ -353,7 +353,8 @@ pub unsafe extern "C" fn deepseek_encode_image(im: *mut Media) -> c_int {
             tu * (DIM as usize) * F32_BYTES,
             tu * (DIM as usize) * F32_BYTES,
         ];
-        let mut temporary = (tu * (DIM as usize) * BF16_BYTES) as u64;
+        let feature_bytes = tu * (DIM as usize) * BF16_BYTES;
+        let mut temporary = feature_bytes as u64;
         for sz in sizes {
             temporary += ops::gpu_round_up_to_pages(sz) as u64;
         }
@@ -374,9 +375,7 @@ pub unsafe extern "C" fn deepseek_encode_image(im: *mut Media) -> c_int {
         memory_pin(weights, 1);
         work_capacity(MB);
         let _ = weight_group_load(vision_weights);
-        (*im).rows =
-            memory_host_alloc_required(work_slot, tu * (DIM as usize) * BF16_BYTES).cast::<u16>();
-        (*im).memory = work_slot;
+        Media::allocate_features(im, work_slot, feature_bytes);
 
         let mut px = resident_alloc(sizes[0]);
         let mut cs = resident_alloc(sizes[1]);

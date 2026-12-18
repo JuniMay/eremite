@@ -235,15 +235,16 @@ pub unsafe extern "C" fn image_open(
     let vw_u = vw as usize;
     // SAFETY: `rgb` has `bh * bw * 3` bytes and `patch` has `num_patches * vit_k` elements.
     unsafe {
-        (*im).th = th;
-        (*im).tw = tw;
-        (*im).vh = vh;
-        (*im).vw = vw;
-        (*im).rows = ptr::null_mut();
-        (*im).start = 0;
-        (*im).ntokens = tokens_of(th, tw);
-        (*im).hash = hash;
-        (*im).patch = patch;
+        *im = Media {
+            th,
+            tw,
+            vh,
+            vw,
+            patch,
+            hash,
+            ntokens: tokens_of(th, tw),
+            ..Media::default()
+        };
         for y in 0..bh_u {
             let py = y / patch_side;
             let ry = y % patch_side;

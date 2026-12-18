@@ -7,7 +7,7 @@
 use core::ffi::{c_int, c_void};
 use core::ptr;
 
-use crate::memory::{MemorySlot, memory_host_free};
+use crate::memory::{MemorySlot, memory_host_alloc_required, memory_host_free};
 
 /// First right shift in the splitmix64 mixing finalizer.
 const MIX_SHIFT_A: u32 = 30;
@@ -49,6 +49,8 @@ pub struct Media {
     pub rows: *mut u16,
     /// Memory slot counting the allocation behind `rows`.
     pub memory: *mut MemorySlot,
+    /// Valid bytes for feature export. Prompt markers need no encoded rows.
+    pub feature_bytes: usize,
 }
 
 impl Default for Media {
@@ -66,6 +68,7 @@ impl Default for Media {
             start: 0,
             rows: ptr::null_mut(),
             memory: ptr::null_mut(),
+            feature_bytes: 0,
         }
     }
 }
@@ -88,6 +91,39 @@ pub fn write_span_keys(hash: u64, keys: &mut [c_int]) {
 }
 
 impl Media {
+    /// Allocates BF16 output and records its exact size for export.
+    ///
+    /// # Safety
+    /// The caller owns an initialized item without feature storage. The memory
+    /// slot must remain live until the item is freed.
+    pub(crate) unsafe fn allocate_features(
+        item: *mut Self,
+        slot: *mut MemorySlot,
+        bytes: usize,
+    ) -> *mut u16 {
+        // SAFETY: Do not borrow the item across memory admission callbacks.
+        unsafe {
+            let rows = memory_host_alloc_required(slot, bytes).cast::<u16>();
+            (*item).rows = rows;
+            (*item).feature_bytes = bytes;
+            (*item).memory = slot;
+            rows
+        }
+    }
+
+    /// Returns the encoder's BF16 output bytes, excluding prompt markers.
+    ///
+    /// # Safety
+    /// A non-null `rows` must contain `feature_bytes` initialized bytes that
+    /// remain live and unchanged for the duration of the borrow.
+    pub unsafe fn encoded_features(&self) -> Option<&[u8]> {
+        if self.rows.is_null() || self.feature_bytes == 0 {
+            return None;
+        }
+        // SAFETY: The encoder supplies the length of its live allocation.
+        Some(unsafe { core::slice::from_raw_parts(self.rows.cast(), self.feature_bytes) })
+    }
+
     /// Returns the number of prompt positions occupied by this item's span.
     pub const fn span_length(&self) -> c_int {
         self.ntokens
@@ -221,6 +257,36 @@ mod tests {
     const BETWEEN: c_int = 6;
     /// Ordinary prompt token following the second placeholder.
     const AFTER: c_int = 7;
+
+    /// Export exactly the allocated rows, even with extra prompt markers.
+    #[test]
+    fn feature_export_follows_allocation_and_free() {
+        let mut image = Media {
+            ntokens: 10,
+            th: 2,
+            tw: 3,
+            ..Media::default()
+        };
+        let memory = memory_new();
+        // SAFETY: The shared slot outlives the image. The test writes the
+        // entire allocation and drops the slice before releasing it.
+        unsafe {
+            assert!(image.encoded_features().is_none());
+            let data = [7u16; 6];
+            let bytes = size_of_val(&data);
+            let rows = Media::allocate_features(&raw mut image, memory_shared(memory), bytes);
+            ptr::copy_nonoverlapping(data.as_ptr(), rows, data.len());
+            assert_eq!(
+                image.encoded_features().unwrap(),
+                data.map(u16::to_ne_bytes).as_flattened()
+            );
+            assert_eq!(memory_usage(memory).allocated, bytes as u64);
+            media_free(&raw mut image);
+            assert!(image.encoded_features().is_none());
+            assert_eq!(memory_usage(memory).allocated, 0);
+            memory_free(memory);
+        }
+    }
 
     #[test]
     fn span_keys_prompt_expansion_and_free() {
