@@ -355,13 +355,19 @@ Drafting requires `model-mtp-fp8.safetensors`. See the
 
 ### Throughput
 
-- **Prefill** divides uncached prompt tokens by wall time for the complete
-  prompt pass through the model. It includes expert reads, GPU waits and
-  required draft-state preparation. Count reused tokens separately.
-- **Decode** divides emitted tokens, including reasoning, by wall time
-  from prefill completion to generation end. For concurrent requests,
-  divide total emitted tokens by the common elapsed interval and report
-  individual latencies separately.
+**Prefill** counts uncached tokens through all layers. Live prompts
+report completed chunks. A fully reused prompt adds no prefill time.
+**Decode** runs from prefill completion through generation end, including
+drafting and sampling. Add `requests[].generated_tokens` to
+`totals.generated_tokens` for live progress. Each decoding request also
+reports its own `decode_seconds`. Target calls can verify rejected rows,
+so `model_decode.computed_rows` can differ from generated tokens.
+
+`timing` counts overlapping requests once per phase. `active_seconds`
+counts mixed prefill and decode once. `server_timing` covers text
+requests across all models. Use one copy for the whole server.
+`totals.prefill_seconds` sums individual prompt durations.
+
 - **Acceptance** divides accepted proposals by offered proposals. Use
   separate `speculation` counters for draft and lookup. DeepSeek and
   Qwen4 include rejected target rows in `model_decode.computed_rows`.
