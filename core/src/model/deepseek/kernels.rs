@@ -3376,7 +3376,18 @@ unsafe fn read_residual_ahead(layer: c_int, keep: &[c_int], first: &[c_int], inf
 }
 
 /// Submits next-layer read-aheads for prompt or approximate-verify batches.
-unsafe fn read_ahead_rows(m: c_int, l: c_int, pr: *const c_int, ahead: c_int, inflight: c_int) {
+///
+/// # Safety
+/// The engine must own the active pass. For a partial forecast, `pr` must
+/// point to `m` rows at stride `PREDICT` with valid ranked expert IDs.
+/// A full-layer read ignores `pr`.
+pub(super) unsafe fn read_ahead_rows(
+    m: c_int,
+    l: c_int,
+    pr: *const c_int,
+    ahead: c_int,
+    inflight: c_int,
+) {
     if l + 1 >= LAYERS {
         return;
     }
@@ -3386,13 +3397,20 @@ unsafe fn read_ahead_rows(m: c_int, l: c_int, pr: *const c_int, ahead: c_int, in
     if ahead > PREDICT {
         want.fill(true);
     } else {
-        // SAFETY: `pr` holds `m * PREDICT` valid expert IDs.
+        // SAFETY: Each prediction row starts with the requested number of IDs.
         unsafe {
+            let confirm = prompt_pass != 0 && ds_opt().substitute <= 0.0;
+            let mut seen = [false; EXPERTS as usize];
             for r in 0..m as usize {
-                // A prompt row can select at most TOPK experts.
-                for k in 0..ahead.min(TOPK) as usize {
-                    let e = *pr.add(r * (PREDICT as usize) + k) as usize;
-                    want[e] = true;
+                let row = core::slice::from_raw_parts(
+                    pr.add(r * PREDICT as usize),
+                    ahead.clamp(0, TOPK) as usize,
+                );
+                // A leading prediction is enough. Lower ranks need a second vote.
+                for (rank, &id) in row.iter().enumerate() {
+                    let e = id as usize;
+                    want[e] |= !confirm || rank == 0 || seen[e];
+                    seen[e] = true;
                 }
             }
         }

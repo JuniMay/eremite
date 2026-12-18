@@ -356,8 +356,10 @@ values exactly. Forked branches share full 256-token compressed KV and
 index-key pages until a branch writes to them.
 
 With `ced` off, prefill keeps the attention state needed for continuation
-and any saved prefix.
-It skips feed-forward work for rows that no later layer or output needs.
+and any saved prefix. The last decoder layer keeps one window plus the
+rows needed for rewind. Earlier layers also keep the inputs needed by
+later windows. The engine skips feed-forward work for rows that no later
+layer or output needs.
 
 The sparse attention index keeps all visible keys when at most 512
 are available. Otherwise the GPU selects the top 512 in parallel,
@@ -378,6 +380,11 @@ sets of expert IDs to decide which weights to retain. Only the accepted
 part of a verification block enters this history. A change of sequence
 or unexpected position clears it. The model still selects its experts
 with the original router.
+
+During prefill with substitution off, the engine can prefetch the top
+prediction from a single row. It needs a second vote for lower-ranked
+predictions. This rule applies to partial forecasts. Full-layer reads
+and reads requested by the router still load every required expert.
 
 When a new DeepSeek text prompt shares a prefix with another request
 already waiting, the worker can copy the rolling state at their fork

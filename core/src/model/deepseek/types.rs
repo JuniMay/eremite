@@ -103,8 +103,8 @@ pub const EXPERT_S: u32 = 3 * 368_640;
 
 /// Maximum rows executed in one prompt matrix batch.
 pub const MB: c_int = 8192;
-/// Block granularity for dependency-pruned decoder prefill regions.
-pub const PRUNE_ROWS: c_int = 256;
+/// Token rows in a BF16 prompt matrix tile, used to align pruned regions.
+pub const PRUNE_ROWS: c_int = 64;
 /// Next-layer row threshold above which all experts are read ahead.
 pub const BULK_ROWS: c_int = 4096;
 /// Maximum rows handled by one multi-row vector-matrix kernel dispatch.
