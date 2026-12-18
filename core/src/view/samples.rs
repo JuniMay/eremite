@@ -110,6 +110,8 @@ impl ModelSample {
 /// One sample of every model.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sample {
+    /// Time since the previous poll in seconds.
+    pub seconds: f64,
     /// When the sample was taken: seconds since the view started.
     pub at: f64,
     /// Each model's figures, in the configured order.
@@ -548,6 +550,7 @@ impl Samples {
         self.samples.push_back(Sample {
             at,
             models,
+            seconds: seconds.max(0.0),
             gpu_busy,
             ssd_read,
         });
@@ -596,17 +599,22 @@ impl Samples {
         (last_at > first_at).then(|| last.saturating_sub(first) as f64 / (last_at - first_at))
     }
 
-    /// Returns the mean of `figure` over the samples of the latest `seconds`
-    /// that have it, or None when none has it.
-    pub fn find_mean(&self, seconds: f64, figure: impl Fn(&Sample) -> Option<f64>) -> Option<f64> {
-        let known: Vec<f64> = self
-            .samples
+    /// Polls ending inside the window. A slow poll still represents one complete interval.
+    fn recent(&self, seconds: f64) -> impl Iterator<Item = &Sample> {
+        let end = self.samples.back().map_or(0.0, |s| s.at);
+        self.samples
             .iter()
             .rev()
-            .take(self.windows.count_samples(seconds))
-            .filter_map(figure)
-            .collect();
-        (!known.is_empty()).then(|| known.iter().sum::<f64>() / known.len() as f64)
+            .take_while(move |s| end - s.at < seconds)
+    }
+
+    /// Weights sampled values by actual time between polls.
+    pub fn find_mean(&self, seconds: f64, figure: impl Fn(&Sample) -> Option<f64>) -> Option<f64> {
+        let (sum, time) = self
+            .recent(seconds)
+            .filter_map(|s| figure(s).map(|v| (v, s.seconds)))
+            .fold((0.0, 0.0), |(sum, time), (v, dt)| (sum + v * dt, time + dt));
+        ratio(sum, time)
     }
 
     /// Sums `(passes, offered, accepted)` triples returned by `counts` across
@@ -616,13 +624,7 @@ impl Samples {
         seconds: f64,
         counts: impl Fn(&Sample) -> (u64, u64, u64),
     ) -> (u64, u64, u64) {
-        sum_triples(
-            self.samples
-                .iter()
-                .rev()
-                .take(self.windows.count_samples(seconds))
-                .map(counts),
-        )
+        sum_triples(self.recent(seconds).map(counts))
     }
 
     /// Returns the token-weighted acceptance share over the latest `seconds`
@@ -1072,6 +1074,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(find_read_wait_since_start(&status), Some(1.0));
+    }
+
+    /// Ten tokens in a quarter second and fifteen in the next three quarters.
+    #[test]
+    fn metrics_windows_follow_elapsed_time_when_polling_slips() {
+        let mut samples = Samples::new(WINDOWS);
+        for (at, tokens) in [(0.0, 0), (0.25, 10), (1.0, 25)] {
+            samples.add_sample(at, &[status(Vec::new(), tokens, 0)]);
+        }
+        assert_eq!(samples.find_mean(5.0, |s| s.models[0].decoding), Some(25.0));
+        assert_eq!(samples.find_mean(0.5, |s| s.models[0].decoding), Some(20.0));
+        samples.add_sample(10.0, &[status(Vec::new(), 25, 0)]);
+        assert_eq!(samples.find_mean(5.0, |s| s.models[0].decoding), None);
     }
 
     #[test]
