@@ -33,7 +33,7 @@ use eremite_core::model::abi::{
 use eremite_core::model::deepseek::deepseek_ops;
 use eremite_core::model::inkling2::inkling2_ops;
 use eremite_core::model::qwen4::qwen4_ops;
-use eremite_core::model::{model_find_family, model_open};
+use eremite_core::model::{model_find_family, model_open, prefill_window};
 use eremite_core::platform::system_memory::{
     system_memory_compressed, system_memory_footprint, system_memory_gpu_driver,
     system_memory_read_counters,
@@ -953,6 +953,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                 return 0;
             }
             let s3 = new_state(ops);
+            let window = prefill_window(ops_ref);
             let mut agree = [0 as c_int; 2];
             let mut count = [0 as c_int; 2];
             let mut snr = [0.0_f64; 2];
@@ -975,7 +976,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                     err += d * d;
                     ref_sum += bv * bv;
                 }
-                let part = usize::from(i >= DEEPSEEK_WINDOW);
+                let part = usize::from(window.is_some_and(|w| i >= w));
                 count[part] += 1;
                 if sample_greedy(ai, vocab) == sample_greedy(b, vocab) {
                     agree[part] += 1;
@@ -984,9 +985,13 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             }
             for part in 0..2 {
                 if count[part] != 0 {
-                    let cmp = if part != 0 { ">=" } else { "<" };
+                    let label = match window {
+                        Some(w) if part == 0 => format!("positions < {w}"),
+                        Some(w) => format!("positions >= {w}"),
+                        None => "all positions".to_owned(),
+                    };
                     println!(
-                        "positions {cmp} {DEEPSEEK_WINDOW}: argmax equal at {} of {}, \
+                        "{label}: argmax equal at {} of {}, \
                          mean logit SNR {:.1} dB",
                         agree[part],
                         count[part],
@@ -1543,6 +1548,14 @@ mod tests {
         };
         // SAFETY: The image borrows the initialized feature array above.
         assert_eq!(unsafe { image.encoded_features() }.unwrap().len(), 24_576);
+    }
+
+    /// Diagnostics only split families that use a sliding attention window.
+    #[test]
+    fn prefill_diagnostics_use_the_model_window() {
+        assert_eq!(prefill_window(&deepseek_ops), Some(128));
+        assert_eq!(prefill_window(&qwen4_ops), None);
+        assert_eq!(prefill_window(&inkling2_ops), Some(1024));
     }
 
     /// Runs `run_cli` inside an isolated child test binary with `option` and `value`,

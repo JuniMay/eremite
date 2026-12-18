@@ -213,6 +213,9 @@ impl EngineIsLoadedEntry {
 
 /// Singleton engine-thread host binding a [`ModelFamily`] to its live [`EngineModel`] slot.
 pub trait LiveEngineFamily: ModelFamily + 'static {
+    /// Sliding attention window in tokens, if the family has one.
+    const ATTENTION_WINDOW: Option<c_int> = None;
+
     /// Builds family open options from the runtime GPU, workspace slot, and options struct.
     fn open_options(gpu: *mut Gpu, work: *mut MemorySlot, options: &Options) -> Self::Options;
 
@@ -392,6 +395,8 @@ pub const fn engine_is_loaded_moe<M: LiveEngineFamily + MoeModel>() -> EngineIsL
 
 /// Model family registration tying a [`ModelFamily`] implementation to its [`ModelOps`] table.
 struct RegisteredFamily {
+    /// First position beyond the initial sliding attention window.
+    attention_window: Option<c_int>,
     /// Human-readable family name declared by [`ModelFamily::FAMILY`].
     family: &'static str,
     /// Accepted checkpoint `model_type` or `_class_name` values declared by [`ModelFamily::MODEL_TYPES`].
@@ -464,6 +469,7 @@ const fn register_family<M: LiveEngineFamily>(ops: &'static ModelOps) -> Registe
         "non-MoE family ModelOps must not set read_routes"
     );
     RegisteredFamily {
+        attention_window: M::ATTENTION_WINDOW,
         family: M::FAMILY,
         model_types: M::MODEL_TYPES,
         routed_geometry: None,
@@ -502,6 +508,7 @@ const fn register_moe_family<M: LiveEngineFamily + MoeModel>(
         "MoE family ModelOps must provide read_routes"
     );
     RegisteredFamily {
+        attention_window: M::ATTENTION_WINDOW,
         family: M::FAMILY,
         model_types: M::MODEL_TYPES,
         routed_geometry: Some(M::ROUTED_GEOMETRY),
@@ -564,6 +571,14 @@ const _: () = {
         fi += 1;
     }
 };
+
+/// Returns the family window used to group prefill comparisons, if any.
+pub fn prefill_window(ops: &ModelOps) -> Option<c_int> {
+    REGISTERED_FAMILIES
+        .iter()
+        .find(|entry| ptr::eq(entry.ops, ops))
+        .and_then(|entry| entry.attention_window)
+}
 
 /// Resolves the [`ModelOps`] table matching `dir/config.json` (`model_type`) or
 /// `dir/model_index.json` (`_class_name`), terminating if unsupported.
