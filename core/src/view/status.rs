@@ -338,6 +338,20 @@ pub struct Speculation {
 }
 
 impl Speculation {
+    /// Completed passes, offered tokens and accepted tokens from the draft head.
+    pub fn draft_counts(self) -> (u64, u64, u64) {
+        (self.draft_passes, self.draft_offered, self.draft_accepted)
+    }
+
+    /// Completed passes, offered tokens and accepted tokens from context lookup.
+    pub fn lookup_counts(self) -> (u64, u64, u64) {
+        (
+            self.lookup_passes,
+            self.lookup_offered,
+            self.lookup_accepted,
+        )
+    }
+
     /// Counts proposals verified between two status readings.
     pub fn since(self, before: Self) -> Self {
         Self {
