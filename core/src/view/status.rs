@@ -247,7 +247,7 @@ pub struct MemoryBudget {
 }
 
 /// The counts of a model's ended requests and prefills.
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Totals {
     /// The requests that ended.
