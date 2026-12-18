@@ -33,7 +33,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::http::StatusCode;
-use eremite_core::view::status::Speculation;
+use eremite_core::view::status::{Speculation, Totals};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -519,41 +519,8 @@ struct ModelStatus {
     phase: &'static str,
     /// When the model started its phase.
     phase_since: Option<Instant>,
-    /// The number of the model's requests that decode.
-    decoding_count: usize,
-    /// The id of the request shown in the status. It is the first request that
-    /// prefills, or else the first request.
-    shown_request_id: u64,
-    /// The number of prompt tokens of the shown request.
-    shown_prompt_tokens: usize,
-    /// The number of the shown request's prompt tokens that came from the state
-    /// cache.
-    shown_reused_tokens: usize,
-    /// The number of tokens that the shown request generated.
-    shown_generated_tokens: usize,
-    /// The number of requests that ended.
-    total_requests: u64,
-    /// The number of prompt tokens of the ended requests.
-    total_prompt_tokens: u64,
-    /// The number of tokens that the ended requests generated.
-    total_generated_tokens: u64,
-    /// The number of prompt tokens of the ended requests that came from the
-    /// state cache.
-    total_reused_tokens: u64,
-    /// The prompt tokens that the ended prefills computed.
-    total_prefilled_tokens: u64,
-    /// The seconds that the ended prefills took.
-    total_prefill_seconds: f64,
-    /// The number of images that the ended requests generated.
-    total_generated_images: u64,
-    /// The seconds that the ended requests spent denoising, decoding and
-    /// encoding images.
-    total_image_seconds: f64,
-    /// The number of videos that the ended requests generated.
-    total_generated_videos: u64,
-    /// The seconds that the ended requests spent denoising, VAE decoding and
-    /// muxing videos.
-    total_video_seconds: f64,
+    /// Counts of ended requests and completed prompt passes.
+    totals: Totals,
     /// Live cumulative speculative verification counters since the start.
     speculation: Speculation,
     /// The number of requests that started with each kind of plan, by the
@@ -1070,7 +1037,11 @@ pub fn video_progress(model_index: usize, request_id: u64) -> Option<(VideoStage
     let shared = clone_shared();
     let shared_model = shared.models.get(model_index)?;
     let status = lock(&shared_model.status);
-    if status.shown_request_id != request_id {
+    if !status
+        .requests
+        .iter()
+        .any(|r| r.id == request_id && r.status != "waiting")
+    {
         return None;
     }
     let stage = VideoStage::from_raw(status.stats.video_stage);
@@ -1516,9 +1487,9 @@ pub fn build_model_status_json(model_index: usize) -> Value {
             .collect();
         (queued.len(), queue.control.phase, queued)
     };
-    let stats = lock(&shared_model.status).stats;
     let allocations = build_model_memory_json(&shared);
     let status = lock(&shared_model.status);
+    let stats = status.stats;
     let now = Instant::now();
     // The status rounds idle times to whole seconds. It rounds other seconds
     // and memory GiB to tenths, and state and disk GiB to thousandths. Why
@@ -1562,6 +1533,11 @@ pub fn build_model_status_json(model_index: usize) -> Value {
         .map_or(0.0, |since| (now - since).as_secs_f64());
     let total_state_bytes = shared.state_committed_bytes.load(Ordering::Relaxed);
     let requests: Vec<RequestStatus> = status.requests.iter().cloned().chain(queued).collect();
+    let shown = status
+        .requests
+        .iter()
+        .find(|r| r.status == "prefill")
+        .or_else(|| status.requests.iter().find(|r| r.status != "waiting"));
     let last_prefill = &status.last_prefill;
     let options = &shared_model.settings.options;
     json!({
@@ -1569,11 +1545,11 @@ pub fn build_model_status_json(model_index: usize) -> Value {
         "load_error": status.load_error,
         "phase": phase,
         "phase_seconds": round(phase_seconds, 1),
-        "decoding": status.decoding_count,
-        "request": status.shown_request_id,
-        "prompt_tokens": status.shown_prompt_tokens,
-        "reused_tokens": status.shown_reused_tokens,
-        "generated_tokens": status.shown_generated_tokens,
+        "decoding": status.requests.iter().filter(|r| r.status == "decoding").count(),
+        "request": shown.map_or(0,|r| r.id),
+        "prompt_tokens": shown.map_or(0,|r| r.prompt_tokens),
+        "reused_tokens": shown.map_or(0,|r| r.reused_tokens),
+        "generated_tokens": shown.map_or(0,|r| r.generated_tokens),
         "waiting": waiting,
         "requests": build_requests_json(&requests),
         "sessions": sessions,
@@ -1596,18 +1572,7 @@ pub fn build_model_status_json(model_index: usize) -> Value {
             "states": stats.own_state_bytes,
             "required": stats.required_bytes,
         },
-        "totals": {
-            "requests": status.total_requests,
-            "prompt_tokens": status.total_prompt_tokens,
-            "generated_tokens": status.total_generated_tokens,
-            "reused_tokens": status.total_reused_tokens,
-            "prefilled_tokens": status.total_prefilled_tokens,
-            "prefill_seconds": status.total_prefill_seconds,
-            "generated_images": status.total_generated_images,
-            "image_seconds": status.total_image_seconds,
-            "generated_videos": status.total_generated_videos,
-            "video_seconds": status.total_video_seconds,
-        },
+        "totals": status.totals,
         "plans": status.plan_counts,
         "ced_depth": options.deepseek().map_or(0, |deepseek| deepseek.ced),
         "lookup_depth": options.lookup,
@@ -3418,12 +3383,12 @@ impl Worker {
             status.loaded = worker_model.model.is_loaded();
             status.drafts_per_pass = worker_model.model.drafts_per_pass();
             for generation in &worker_model.generations {
-                if generation.prefill.is_some()
-                    && let Some(request) = status
-                        .requests
-                        .iter_mut()
-                        .find(|r| r.id == generation.job.id)
+                if let Some(request) = status
+                    .requests
+                    .iter_mut()
+                    .find(|r| r.id == generation.job.id)
                 {
+                    request.generated_tokens = generation.generated;
                     let (tokens, seconds) = worker_model.live_prefill_progress(generation);
                     request.prefilled_tokens = tokens;
                     request.prefill_seconds = seconds;
@@ -3438,8 +3403,6 @@ impl Worker {
                     }
                     status.phase = live_phase;
                 }
-                status.shown_prompt_tokens = live_prompt;
-                status.shown_generated_tokens = 0;
                 if let Some(request) = status.requests.iter_mut().find(|r| r.id == image.job.id) {
                     request.status = live_phase;
                     request.prompt_tokens = live_prompt;
@@ -3455,8 +3418,6 @@ impl Worker {
                     }
                     status.phase = live_phase;
                 }
-                status.shown_prompt_tokens = live_prompt;
-                status.shown_generated_tokens = 0;
                 if let Some(request) = status.requests.iter_mut().find(|r| r.id == video.job.id) {
                     request.status = live_phase;
                     request.prompt_tokens = live_prompt;
@@ -4585,47 +4546,8 @@ impl WorkerModel {
             status.phase_since = Some(Instant::now());
         }
         status.phase = phase;
-        status.decoding_count = self
-            .generations
-            .iter()
-            .filter(|generation| generation.is_decoding())
-            .count();
-        let first = self
-            .generations
-            .iter()
-            .find(|generation| !generation.is_decoding())
-            .or(self.generations.first());
         let image_stats = self.image.as_ref().map(|_| self.model.read_stats());
         let video_stats = self.video.as_ref().map(|_| self.model.read_stats());
-        (
-            status.shown_request_id,
-            status.shown_prompt_tokens,
-            status.shown_reused_tokens,
-            status.shown_generated_tokens,
-        ) = match (first, &self.decision, &self.image, &self.video) {
-            (Some(generation), _, _, _) => (
-                generation.job.id,
-                generation.prompt_tokens,
-                generation.reused_tokens,
-                generation.generated,
-            ),
-            (None, Some(decision), _, _) => {
-                (decision.job.id, decision.job.request.count_tokens(), 0, 0)
-            }
-            (None, None, Some(image), _) => (
-                image.job.id,
-                Self::live_image_prompt_tokens(image, image_stats.as_ref().unwrap()),
-                0,
-                0,
-            ),
-            (None, None, None, Some(video)) => (
-                video.job.id,
-                Self::live_video_prompt_tokens(video, video_stats.as_ref().unwrap()),
-                0,
-                0,
-            ),
-            (None, None, None, None) => (0, 0, 0, 0),
-        };
         status.requests = self
             .generations
             .iter()
@@ -5630,8 +5552,8 @@ impl WorkerModel {
             let mut status = lock(&shared.models[self.model_index].status);
             status.last_prefill = info;
             if reused_tokens < prompt_tokens {
-                status.total_prefilled_tokens += (prompt_tokens - reused_tokens) as u64;
-                status.total_prefill_seconds += prefill_seconds;
+                status.totals.prefilled_tokens += (prompt_tokens - reused_tokens) as u64;
+                status.totals.prefill_seconds += prefill_seconds;
             }
         }
         drop(prefill.media);
@@ -5836,10 +5758,11 @@ impl WorkerModel {
             ));
         }
         let mut status = lock(&shared.models[self.model_index].status);
-        status.total_requests += 1;
-        status.total_prompt_tokens += generation.prompt_tokens as u64;
-        status.total_generated_tokens += generation.generated as u64;
-        status.total_reused_tokens += generation.reused_tokens as u64;
+        status.requests.retain(|r| r.id != generation.job.id);
+        status.totals.requests += 1;
+        status.totals.prompt_tokens += generation.prompt_tokens as u64;
+        status.totals.generated_tokens += generation.generated as u64;
+        status.totals.reused_tokens += generation.reused_tokens as u64;
         drop(status);
         states.publish_states(shared);
     }
@@ -6523,10 +6446,10 @@ impl WorkerModel {
             decision.job.id
         ));
         let mut status = lock(&shared.models[self.model_index].status);
-        status.total_requests += 1;
-        status.total_prompt_tokens += tokens as u64;
-        status.total_prefilled_tokens += ran_tokens as u64;
-        status.total_prefill_seconds += seconds;
+        status.totals.requests += 1;
+        status.totals.prompt_tokens += tokens as u64;
+        status.totals.prefilled_tokens += ran_tokens as u64;
+        status.totals.prefill_seconds += seconds;
         drop(status);
         decision.job.send_last_event(event);
     }
@@ -6839,12 +6762,12 @@ impl WorkerModel {
             task.job.id, task.width, task.height
         ));
         let mut status = lock(&shared.models[self.model_index].status);
-        status.total_requests += 1;
-        status.total_prompt_tokens += task.prompt_tokens as u64;
-        status.total_prefilled_tokens += task.prefilled_tokens;
-        status.total_prefill_seconds += task.prefill_seconds;
-        status.total_generated_images += done as u64;
-        status.total_image_seconds += task.image_seconds;
+        status.totals.requests += 1;
+        status.totals.prompt_tokens += task.prompt_tokens as u64;
+        status.totals.prefilled_tokens += task.prefilled_tokens;
+        status.totals.prefill_seconds += task.prefill_seconds;
+        status.totals.generated_images += done as u64;
+        status.totals.image_seconds += task.image_seconds;
         drop(status);
         task.job.send_last_event(event);
     }
@@ -7110,12 +7033,12 @@ impl WorkerModel {
             };
         self.log_line(&format!("req {}: {summary} in {seconds:.2} s", task.job.id));
         let mut status = lock(&shared.models[self.model_index].status);
-        status.total_requests += 1;
-        status.total_prompt_tokens += prompt_tokens as u64;
-        status.total_prefilled_tokens += prompt_tokens as u64;
-        status.total_prefill_seconds += prefill_s;
-        status.total_generated_videos += done;
-        status.total_video_seconds += video_s;
+        status.totals.requests += 1;
+        status.totals.prompt_tokens += prompt_tokens as u64;
+        status.totals.prefilled_tokens += prompt_tokens as u64;
+        status.totals.prefill_seconds += prefill_s;
+        status.totals.generated_videos += done;
+        status.totals.video_seconds += video_s;
         drop(status);
         task.job.send_last_event(event);
     }
