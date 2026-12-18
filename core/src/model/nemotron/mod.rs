@@ -5088,7 +5088,8 @@ unsafe extern "C" fn nemo_encode_media(im: *mut Media) -> c_int {
             return 0;
         }
         let count = (ntokens as usize) * NEMO_DIM;
-        let rows = memory_host_alloc(WORK_SLOT, count * size_of::<u16>()).cast::<u16>();
+        let feature_bytes = count * size_of::<u16>();
+        let rows = memory_host_alloc(WORK_SLOT, feature_bytes).cast::<u16>();
         if rows.is_null() {
             libc::free(asr_bf16.cast::<c_void>());
             libc::free(emb.cast::<c_void>());
@@ -5106,6 +5107,7 @@ unsafe extern "C" fn nemo_encode_media(im: *mut Media) -> c_int {
         (*im).pcm_samples = 0;
         (*im).rows = rows;
         (*im).memory = WORK_SLOT;
+        (*im).feature_bytes = feature_bytes;
         1
     }
 }

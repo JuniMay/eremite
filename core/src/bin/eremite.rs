@@ -58,10 +58,6 @@ const MAX_MEDIA_INPUTS: usize = 16;
 const VERIFY_DRAFTS: usize = MAX_DRAFT_CEILING as usize;
 /// DeepSeek sliding attention window size in tokens (minimum `--ced` replay).
 const DEEPSEEK_WINDOW: c_int = 128;
-/// DeepSeek hidden dimension in elements for `--features-fd` BF16 feature rows.
-const DEEPSEEK_DIM: usize = 5_120;
-/// Byte width of one BF16 feature element.
-const BF16_BYTES: usize = 2;
 /// Byte width of one FP32 logit value.
 const F32_BYTES: usize = 4;
 /// Fixed extra padding in bytes reserved when rendering a chat prompt buffer.
@@ -326,6 +322,18 @@ unsafe fn emit_model_report(ops: *const ModelOps, stage: c_int, tokens: c_int) {
 /// Returns whether `byte` separates token IDs in `--tokens`.
 const fn is_token_sep(byte: u8) -> bool {
     matches!(byte, b',' | b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// Writes all feature bytes without taking ownership of the caller's descriptor.
+fn write_features(fd: c_int, bytes: &[u8]) -> io::Result<()> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: dup validates the supplied descriptor and returns a new, owned one.
+    let copy = unsafe { libc::dup(fd) };
+    if copy < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The duplicate is live and has no other owner.
+    unsafe { std::fs::File::from_raw_fd(copy) }.write_all(bytes)
 }
 
 /// Parses command-line arguments in `raw_args` and executes the requested CLI action.
@@ -759,22 +767,7 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             };
         }
 
-        let mut ims = [const {
-            Media {
-                ntokens: 0,
-                vh: 0,
-                vw: 0,
-                th: 0,
-                tw: 0,
-                patch: ptr::null_mut(),
-                pcm: ptr::null_mut(),
-                pcm_samples: 0,
-                hash: 0,
-                start: 0,
-                rows: ptr::null_mut(),
-                memory: ptr::null_mut(),
-            }
-        }; MAX_MEDIA_INPUTS];
+        let mut ims: [Media; MAX_MEDIA_INPUTS] = std::array::from_fn(|_| Media::default());
 
         if nmedia > 0 {
             let mut total = n;
@@ -867,7 +860,12 @@ fn run_cli(raw_args: &[CString]) -> i32 {
             let encode_fn = ops_ref
                 .encode_media
                 .unwrap_or_else(|| die_msg("model family missing encode_media callback"));
-            let _ = encode_fn(&raw mut ims[i]);
+            if encode_fn(&raw mut ims[i]) == 0 {
+                if shutdown_requested() != 0 {
+                    return 0;
+                }
+                die_msg("media encoding failed");
+            }
             let elapsed = monotonic_seconds() - t;
             eprintln!(
                 "image {}: {} x {} patches, {} tokens, encoded in {elapsed:.2} s",
@@ -877,10 +875,11 @@ fn run_cli(raw_args: &[CString]) -> i32 {
                 media_span_length(&raw const ims[i]),
             );
             if vision_fd >= 0 {
-                let bytes = (ims[i].ntokens as usize) * DEEPSEEK_DIM * BF16_BYTES;
-                if libc::write(vision_fd, ims[i].rows.cast::<c_void>(), bytes) < 0 {
-                    die_msg("vision: write failed");
-                }
+                let data = ims[i]
+                    .encoded_features()
+                    .unwrap_or_else(|| die_msg("encoder returned no feature rows"));
+                write_features(vision_fd, data)
+                    .unwrap_or_else(|e| die_msg(&format!("vision: write failed: {e}")));
             }
         }
         if vision_fd >= 0 {
@@ -1513,6 +1512,38 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The image grid omits prompt delimiters and separators.
+    #[test]
+    fn feature_export_uses_only_the_deepseek_grid() {
+        let mut features = vec![0u16; 6 * eremite_core::model::deepseek::DIM as usize];
+        let image = Media {
+            th: 2,
+            tw: 3,
+            ntokens: 10,
+            rows: features.as_mut_ptr(),
+            feature_bytes: size_of_val(features.as_slice()),
+            ..Media::default()
+        };
+        // SAFETY: The image borrows the initialized feature array above.
+        assert_eq!(unsafe { image.encoded_features() }.unwrap().len(), 61_440);
+    }
+
+    /// A Qwen4 feature row has the encoder's width.
+    #[test]
+    fn feature_export_uses_the_qwen4_width() {
+        let mut features = vec![0u16; 6 * eremite_core::model::qwen4::params::Q4_HIDDEN];
+        let image = Media {
+            th: 2,
+            tw: 3,
+            ntokens: 6,
+            rows: features.as_mut_ptr(),
+            feature_bytes: size_of_val(features.as_slice()),
+            ..Media::default()
+        };
+        // SAFETY: The image borrows the initialized feature array above.
+        assert_eq!(unsafe { image.encoded_features() }.unwrap().len(), 24_576);
+    }
 
     /// Runs `run_cli` inside an isolated child test binary with `option` and `value`,
     /// returning what the child wrote to `stderr`.

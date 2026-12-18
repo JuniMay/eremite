@@ -22,7 +22,7 @@ use crate::gpu::{
     gpu_copy_bytes, gpu_find_kernel, gpu_free, gpu_run_kernel, gpu_select_kernel, gpu_sync,
     gpu_try_alloc_required,
 };
-use crate::memory::{MemorySlot, memory_host_alloc_required, memory_pin};
+use crate::memory::{MemorySlot, memory_pin};
 use crate::platform::image::{image_decode_alpha, image_decode_rgb};
 
 use super::{INK2_DIM, empty_buf, to_weight_tensor};
@@ -1463,10 +1463,8 @@ pub unsafe extern "C" fn inkling2_encode_media(im: *mut Media) -> c_int {
         gpu_sync(gpu);
 
         let out_bytes = nt_u * (INK2_DIM as usize) * size_of::<u16>();
-        let rows_ptr = memory_host_alloc_required(work_slot, out_bytes).cast::<u16>();
+        let rows_ptr = Media::allocate_features(im, work_slot, out_bytes);
         ptr::copy_nonoverlapping(out_bf16.ptr, rows_ptr.cast::<u8>(), out_bytes);
-        (*im).rows = rows_ptr;
-        (*im).memory = work_slot;
 
         for buf in all {
             gpu_free(buf);

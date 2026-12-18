@@ -23,7 +23,7 @@ use crate::gpu::{
     gpu_copy_bytes, gpu_find_kernel, gpu_free, gpu_run_kernel, gpu_select_kernel,
     gpu_try_alloc_required, gpu_wait_until_finished,
 };
-use crate::memory::{MemorySlot, memory_host_alloc_required, memory_pin};
+use crate::memory::{MemorySlot, memory_pin};
 use crate::platform::image::image_decode_rgb;
 use crate::video::{VIDEO_ENCODE_DEFAULT_TIMEOUT_S, decode_mp4};
 
@@ -1775,19 +1775,13 @@ pub unsafe extern "C" fn qwen4_encode_media(im: *mut Media) -> c_int {
         } else {
             let elems = n_merged * Q4_HIDDEN;
             let out_bytes = elems * size_of::<u16>();
-            let rows_ptr = memory_host_alloc_required(work_slot, out_bytes).cast::<u16>();
-            if rows_ptr.is_null() {
-                0
-            } else {
-                let src = core::slice::from_raw_parts(out_f32.ptr.cast::<f32>(), elems);
-                let dst = core::slice::from_raw_parts_mut(rows_ptr, elems);
-                for (d, &s) in dst.iter_mut().zip(src) {
-                    *d = f32_to_bf16(s);
-                }
-                (*im).rows = rows_ptr;
-                (*im).memory = work_slot;
-                1
+            let rows_ptr = Media::allocate_features(im, work_slot, out_bytes);
+            let src = core::slice::from_raw_parts(out_f32.ptr.cast::<f32>(), elems);
+            let dst = core::slice::from_raw_parts_mut(rows_ptr, elems);
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = f32_to_bf16(s);
             }
+            1
         };
 
         for b in &mut bufs {
