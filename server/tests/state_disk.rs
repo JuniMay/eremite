@@ -7,11 +7,10 @@
 //! budget, the most recently used kept. A second server on the same folder
 //! runs without them.
 //!
-//! Set EREMITE_CHECKPOINT to the DeepSeek checkpoint directory and
-//! EREMITE_EXPERTS optionally to GGUF experts. The tests run one model process
-//! at a time, in temporary folders they remove:
+//! Set EREMITE_CHECKPOINT to the DeepSeek checkpoint directory.
+//! The tests run one model process at a time and remove their temporary folders.
 //!
-//!     EREMITE_CHECKPOINT=DIR EREMITE_EXPERTS=GGUF cargo test --release \
+//!     EREMITE_CHECKPOINT=DIR cargo test --release \
 //!       --manifest-path server/Cargo.toml --test state_disk -- --nocapture
 //!
 //! EREMITE_SERVER picks the server binary (default build/eremite-server).
@@ -24,12 +23,10 @@ use serde_json::{Value, json};
 mod common;
 use common::{Server, add_keys, build_config, http, one_model, root};
 
-/// What the tests run: the checkpoint, its experts and the server's program.
+/// What the tests run: the checkpoint and the server's program.
 struct Setup {
     /// The checkpoint's directory.
     checkpoint: String,
-    /// The GGUF experts, if any.
-    experts: Option<String>,
     /// The server's program.
     server: PathBuf,
 }
@@ -40,7 +37,6 @@ fn setup() -> Option<Setup> {
     let checkpoint = std::env::var("EREMITE_CHECKPOINT").ok()?;
     Some(Setup {
         checkpoint,
-        experts: std::env::var("EREMITE_EXPERTS").ok(),
         server: common::server_binary(),
     })
 }
@@ -106,13 +102,7 @@ fn start_server_with(setup: &Setup, dir: Option<&Folder>, server: Value, model: 
     add_keys(&mut settings, server);
     let mut model_settings = json!({"ctx": 32768});
     add_keys(&mut model_settings, model);
-    let config = build_config(
-        port,
-        settings,
-        &setup.checkpoint,
-        setup.experts.as_deref(),
-        model_settings,
-    );
+    let config = build_config(port, settings, &setup.checkpoint, model_settings);
     Server::start(&setup.server, &config, &key, port)
 }
 
@@ -188,7 +178,7 @@ fn disk(status: &Value) -> (i64, i64, i64) {
 #[test]
 fn an_evicted_state_continues_from_the_ssd_as_from_memory() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -275,7 +265,7 @@ fn an_evicted_state_continues_from_the_ssd_as_from_memory() {
 #[test]
 fn an_unloaded_state_continues_from_the_ssd_as_from_memory() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -361,7 +351,7 @@ fn an_unloaded_state_continues_from_the_ssd_as_from_memory() {
 #[test]
 fn a_state_saved_at_quit_answers_its_prompt_again_after_a_restart() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -417,7 +407,7 @@ fn a_state_saved_at_quit_answers_its_prompt_again_after_a_restart() {
 #[test]
 fn a_saved_state_damaged_after_the_start_is_refused_when_read() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -457,7 +447,7 @@ fn a_saved_state_damaged_after_the_start_is_refused_when_read() {
 #[test]
 fn saved_states_stay_within_their_budget_most_recent_first() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -558,7 +548,7 @@ fn saved_states_stay_within_their_budget_most_recent_first() {
 #[test]
 fn a_second_server_on_the_same_folder_runs_without_saved_states() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();

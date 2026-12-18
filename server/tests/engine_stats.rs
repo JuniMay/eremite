@@ -2,8 +2,8 @@
 //! a decoded row's experts can be read, the memory limit can be set, idle
 //! memory can be given back, and a wake makes run_streams return before its
 //! call finishes. Set EREMITE_CHECKPOINT to a DeepSeek V4.1 checkpoint's
-//! directory, and EREMITE_EXPERTS to GGUF experts if wanted; without
-//! EREMITE_CHECKPOINT, the test is skipped.
+//! directory.
+//! Without EREMITE_CHECKPOINT, the test is skipped.
 use eremite_server::engine::{self, Model, Sampler, Stream};
 
 /// The tokens decoded after the prompt.
@@ -26,12 +26,11 @@ fn counters_and_memory_follow_the_model() {
                 None,
                 None
             ));
-            let mut options = engine::Options {
+            let options = engine::Options {
                 model: checkpoint,
                 ctx: 4096,
                 ..Default::default()
             };
-            options.deepseek_mut().unwrap().experts = std::env::var("EREMITE_EXPERTS").ok();
             let model = Model::open(&options).expect("the checkpoint opens");
             model.load().expect("the model loads");
             engine::refresh_stats();

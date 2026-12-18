@@ -4,12 +4,12 @@
 //! tool. POST /v1/alpha/search runs the commands of Codex's web tool. The
 //! server loads no weights, since no chat request runs.
 //!
-//! Set EREMITE_CHECKPOINT to the DeepSeek checkpoint directory and
-//! EREMITE_EXPERTS optionally to GGUF experts. EREMITE_SERVER picks the server
+//! Set EREMITE_CHECKPOINT to the DeepSeek checkpoint directory.
+//! EREMITE_SERVER picks the server
 //! binary (default build/eremite-server). The tests run one model process at
 //! a time (they share a lock):
 //!
-//!     EREMITE_CHECKPOINT=DIR EREMITE_EXPERTS=GGUF cargo test --release \
+//!     EREMITE_CHECKPOINT=DIR cargo test --release \
 //!       --manifest-path server/Cargo.toml --test codex -- --nocapture
 
 use std::net::TcpListener;
@@ -30,12 +30,10 @@ fn start_server(checkpoint: &str) -> Server {
         .expect("a free port")
         .port();
     let key = format!("codex-test-{}-{port}-key", std::process::id());
-    let experts = std::env::var("EREMITE_EXPERTS").ok();
     let config = build_config(
         port,
         json!({"memory": 56, "state_disk": 0}),
         checkpoint,
-        experts.as_deref(),
         json!({"ctx": CTX}),
     );
     Server::start(&program, &config, &key, port)
@@ -51,7 +49,7 @@ fn ask(server: &Server, method: &str, path: &str, body: Option<&Value>) -> (u16,
 #[test]
 fn the_catalog_lists_the_served_model_with_its_context() {
     let Ok(checkpoint) = std::env::var("EREMITE_CHECKPOINT") else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -84,7 +82,7 @@ fn the_catalog_lists_the_served_model_with_its_context() {
 #[test]
 fn the_web_tool_answers_each_call_with_its_output() {
     let Ok(checkpoint) = std::env::var("EREMITE_CHECKPOINT") else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();

@@ -5,9 +5,8 @@
 //! request, and the worker queues no request after it. An image's span takes
 //! its place in the prompt, and the model reads the image. The log shows each
 //! request's note when it is queued, and its counts at its end. Set
-//! EREMITE_CHECKPOINT to a DeepSeek V4.1 checkpoint's directory, and
-//! EREMITE_EXPERTS to GGUF experts if wanted. Without EREMITE_CHECKPOINT, the
-//! test is skipped.
+//! EREMITE_CHECKPOINT to a DeepSeek V4.1 checkpoint's directory.
+//! Without EREMITE_CHECKPOINT, the test is skipped.
 use std::ffi::{CStr, c_char};
 use std::sync::Mutex;
 
@@ -130,12 +129,11 @@ fn requests_run_to_their_end_and_report_their_events() {
         eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
-    let mut options = engine::Options {
+    let options = engine::Options {
         model: checkpoint,
         ctx: CTX as i32,
         ..Default::default()
     };
-    options.deepseek_mut().unwrap().experts = std::env::var("EREMITE_EXPERTS").ok();
     let settings = worker::ModelSettings {
         id: "deepseek".into(),
         options,

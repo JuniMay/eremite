@@ -143,19 +143,9 @@ pub struct Server {
 /// Returns the configuration of a test server with one model, in one object:
 /// the settings file's keys, with the models file's list under `models`. It
 /// holds port `port` and the server-wide settings `server`, then the
-/// checkpoint `checkpoint`, with the GGUF `experts` if given, and the model's
-/// own settings `model`. `server` and `model` are JSON objects of keys.
-pub fn build_config(
-    port: u16,
-    server: Value,
-    checkpoint: &str,
-    experts: Option<&str>,
-    model: Value,
-) -> Value {
+/// checkpoint directory and the model's own settings.
+pub fn build_config(port: u16, server: Value, checkpoint: &str, model: Value) -> Value {
     let mut entry = serde_json::json!({ "model": checkpoint });
-    if let Some(experts) = experts {
-        entry["experts"] = experts.into();
-    }
     add_keys(&mut entry, model);
     let mut config = serde_json::json!({ "port": port });
     add_keys(&mut config, server);

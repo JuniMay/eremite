@@ -2,11 +2,11 @@
 //! reply as one Responses object: its output items hold the reply's text, and
 //! its usage counts the input tokens.
 //!
-//! Set EREMITE_CHECKPOINT to the DeepSeek checkpoint directory and
-//! EREMITE_EXPERTS optionally to GGUF experts. EREMITE_SERVER picks the server
+//! Set EREMITE_CHECKPOINT to the DeepSeek checkpoint directory.
+//! EREMITE_SERVER picks the server
 //! binary (default build/eremite-server):
 //!
-//!     EREMITE_CHECKPOINT=DIR EREMITE_EXPERTS=GGUF cargo test --release \
+//!     EREMITE_CHECKPOINT=DIR cargo test --release \
 //!       --manifest-path server/Cargo.toml --test responses -- --nocapture
 
 use std::net::TcpListener;
@@ -24,12 +24,10 @@ fn start_server(checkpoint: &str) -> Server {
         .expect("a free port")
         .port();
     let key = format!("responses-test-{}-{port}-key", std::process::id());
-    let experts = std::env::var("EREMITE_EXPERTS").ok();
     let config = build_config(
         port,
         json!({"memory": 56, "state_disk": 0}),
         checkpoint,
-        experts.as_deref(),
         json!({"ctx": 32768}),
     );
     Server::start(&program, &config, &key, port)
@@ -38,7 +36,7 @@ fn start_server(checkpoint: &str) -> Server {
 #[test]
 fn a_responses_request_gets_its_reply_as_a_response() {
     let Ok(checkpoint) = std::env::var("EREMITE_CHECKPOINT") else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT (and EREMITE_EXPERTS)");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let server = start_server(&checkpoint);

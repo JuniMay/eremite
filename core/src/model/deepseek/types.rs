@@ -1,14 +1,11 @@
 //! Constants, ABI-compatible structures, and Metal parameter layouts for DeepSeek V4.1 Flash.
 
-use core::ffi::{CStr, c_char, c_int};
+use core::ffi::{c_char, c_int};
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::AtomicI32;
 
 use crate::engine::expert_store::{FileSpan, PassVariable as StorePassVariable};
-use crate::engine::gguf::{
-    GG_IQ1_M, GG_IQ1_S, GG_IQ2_S, GG_IQ2_XS, GG_IQ2_XXS, GG_IQ3_XXS, GG_Q2_K,
-};
 use crate::engine::kv_pages::{KvPageBackend, KvPageLayout, KvPageTable};
 use crate::engine::pass::{Pass, PassVariable, ThreadsGroup};
 use crate::engine::safetensors::Tensor as SafetensorsTensor;
@@ -96,6 +93,10 @@ pub const NORM_EPS: f32 = 1e-20;
 /// Hyper-connection normalization epsilon constant.
 pub const HC_EPS: f32 = 1e-6;
 
+/// A native expert has one span of codes and one span of scales.
+pub const EXPERT_SPANS: usize = 2;
+/// Grouped MXFP4 kernels read a full tile even when the final tile is partial.
+pub const MOE_TILE_ROWS: usize = 32;
 /// Stored MXFP4 weight-code byte length of one expert (`w1`, `w2`, `w3` concatenated).
 pub const EXPERT_W: u32 = 3 * 5_898_240;
 /// Stored MXFP4 scale byte length of one expert (`w1`, `w2`, `w3` concatenated).
@@ -195,10 +196,6 @@ pub const ROUTER_NORM_EPS: f32 = 1e-20;
 pub const MXFP4_STAGE_LIMIT: f32 = 511.75;
 /// Rounding margin applied to `max(|ffn_norm|) * sqrt(DIM)` when validating MXFP4 staging.
 pub const MXFP4_STAGE_MARGIN: f32 = 1.125;
-/// Elements per quantized block in GGUF expert tensors.
-pub const GGUF_BLOCK_ELEMS: u64 = 256;
-/// Byte width of one 256-element `Q6_K` output-head block.
-pub const GGUF_Q6_K_BLOCK_BYTES: u64 = 210;
 /// Number of elements processed per threadgroup in vector-matrix products (`m <= 4` or BF16).
 pub const MV_ROWS_PER_TG: u32 = 32;
 /// Number of elements processed per threadgroup in wide FP8 vector-matrix products (`m > 4`).
@@ -213,142 +210,14 @@ pub const LAYER_RATIOS: [u8; LAYERS as usize] = [
     1, 1, 1, 1, 1, 1, 1, 1,
 ];
 
-/// Descriptor for one supported GGUF expert quantization type and its six Metal kernels.
-#[derive(Clone, Copy)]
-pub struct GgCodeSpec {
-    /// ggml tensor type discriminant.
-    pub ggml_type: c_int,
-    /// Bytes per 256-value quantized block.
-    pub bytes: u32,
-    /// Kernel names `[up, down, up_g, down_g, up_m, down_m]`.
-    pub kernels: [&'static CStr; 6],
-}
-
-/// All GGUF quantization formats supported for `--experts` backbone overrides.
-pub const GG_CODE_SPECS: [GgCodeSpec; 7] = [
-    GgCodeSpec {
-        ggml_type: GG_Q2_K,
-        bytes: 84,
-        kernels: [
-            c"gg_up_q2_k",
-            c"gg_down_q2_k",
-            c"gg_up_g_q2_k",
-            c"gg_down_g_q2_k",
-            c"gg_up_m_q2_k",
-            c"gg_down_m_q2_k",
-        ],
-    },
-    GgCodeSpec {
-        ggml_type: GG_IQ2_XXS,
-        bytes: 66,
-        kernels: [
-            c"gg_up_iq2_xxs",
-            c"gg_down_iq2_xxs",
-            c"gg_up_g_iq2_xxs",
-            c"gg_down_g_iq2_xxs",
-            c"gg_up_m_iq2_xxs",
-            c"gg_down_m_iq2_xxs",
-        ],
-    },
-    GgCodeSpec {
-        ggml_type: GG_IQ2_XS,
-        bytes: 74,
-        kernels: [
-            c"gg_up_iq2_xs",
-            c"gg_down_iq2_xs",
-            c"gg_up_g_iq2_xs",
-            c"gg_down_g_iq2_xs",
-            c"gg_up_m_iq2_xs",
-            c"gg_down_m_iq2_xs",
-        ],
-    },
-    GgCodeSpec {
-        ggml_type: GG_IQ2_S,
-        bytes: 82,
-        kernels: [
-            c"gg_up_iq2_s",
-            c"gg_down_iq2_s",
-            c"gg_up_g_iq2_s",
-            c"gg_down_g_iq2_s",
-            c"gg_up_m_iq2_s",
-            c"gg_down_m_iq2_s",
-        ],
-    },
-    GgCodeSpec {
-        ggml_type: GG_IQ3_XXS,
-        bytes: 98,
-        kernels: [
-            c"gg_up_iq3_xxs",
-            c"gg_down_iq3_xxs",
-            c"gg_up_g_iq3_xxs",
-            c"gg_down_g_iq3_xxs",
-            c"gg_up_m_iq3_xxs",
-            c"gg_down_m_iq3_xxs",
-        ],
-    },
-    GgCodeSpec {
-        ggml_type: GG_IQ1_S,
-        bytes: 50,
-        kernels: [
-            c"gg_up_iq1_s",
-            c"gg_down_iq1_s",
-            c"gg_up_g_iq1_s",
-            c"gg_down_g_iq1_s",
-            c"gg_up_m_iq1_s",
-            c"gg_down_m_iq1_s",
-        ],
-    },
-    GgCodeSpec {
-        ggml_type: GG_IQ1_M,
-        bytes: 56,
-        kernels: [
-            c"gg_up_iq1_m",
-            c"gg_down_iq1_m",
-            c"gg_up_g_iq1_m",
-            c"gg_down_g_iq1_m",
-            c"gg_up_m_iq1_m",
-            c"gg_down_m_iq1_m",
-        ],
-    },
-];
-
-/// Compiled GGUF expert kernel IDs for one backbone layer (`up == 0` selects native MXFP4).
-#[derive(Clone, Copy)]
-pub struct GgKernels {
-    /// Single-row gate/up kernel ID.
-    pub up: c_int,
-    /// Single-row down kernel ID.
-    pub down: c_int,
-    /// Grouped small-batch gate/up kernel ID.
-    pub up_g: c_int,
-    /// Grouped small-batch down kernel ID.
-    pub down_g: c_int,
-    /// Tiled prefill gate/up kernel ID.
-    pub up_m: c_int,
-    /// Tiled prefill down kernel ID.
-    pub down_m: c_int,
-}
-
-impl GgKernels {
-    /// Returns zeroed kernel indices selecting native MXFP4.
-    pub const fn zeroed() -> Self {
-        Self {
-            up: 0,
-            down: 0,
-            up_g: 0,
-            down_g: 0,
-            up_m: 0,
-            down_m: 0,
-        }
-    }
-}
-
 /// Routed expert entry read by single-row Metal MoE kernels.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExpertRef {
-    /// GPU virtual addresses of the expert's three matrices, or `0` when skipped.
-    pub p: [u64; 3],
+    /// GPU addresses of codes and scales, or zero when skipped.
+    pub p: [u64; 2],
+    /// Padding keeps the Metal descriptor stride and field offsets stable.
+    pub reserved: u64,
     /// Scalar routing weight for this expert.
     pub weight: f32,
     /// Alignment padding to 32 bytes.
@@ -706,8 +575,10 @@ pub struct Att {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExpertGroup {
-    /// GPU virtual addresses of the expert's three matrices.
-    pub p: [u64; 3],
+    /// GPU addresses of MXFP4 codes and scales.
+    pub p: [u64; 2],
+    /// Padding keeps the Metal descriptor stride and field offsets stable.
+    pub reserved: u64,
     /// Active pairs in this tile (`1..=4`).
     pub count: u32,
     /// Alignment padding.
@@ -724,8 +595,10 @@ pub struct ExpertGroup {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LayerExpertAddr {
-    /// GPU virtual addresses of the expert's three matrices.
-    pub p: [u64; 3],
+    /// GPU addresses of MXFP4 codes and scales.
+    pub p: [u64; 2],
+    /// Padding keeps the Metal descriptor stride and field offsets stable.
+    pub reserved: u64,
     /// Alignment padding to 32 bytes.
     pub pad: u64,
 }
@@ -968,11 +841,13 @@ pub struct RouteParams {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoeTile {
-    /// GPU virtual addresses of the expert's three matrices.
-    pub p: [u64; 3],
+    /// GPU addresses of MXFP4 codes and scales.
+    pub p: [u64; 2],
+    /// Padding keeps the Metal descriptor stride and field offsets stable.
+    pub reserved: u64,
     /// Starting index in the sorted pairs and their input, hidden and output rows.
     pub start: u32,
-    /// Pair count covered by this tile (`<= 32` for MXFP4, `<= 64` for GGUF).
+    /// Number of live pairs in this tile.
     pub count: u32,
 }
 
@@ -1207,7 +1082,6 @@ pub const fn empty_options() -> Options {
         family: FamilyOptions {
             deepseek: DeepSeekOptions {
                 substitute: 0.0,
-                experts: ptr::null(),
                 ced: 0,
                 prefill_prune: 0,
                 packed_state_rows: 0,

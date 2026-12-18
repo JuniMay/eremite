@@ -27,8 +27,8 @@ use super::state::{
     AO, CAND, HS, K_cand_topk, K_index_topk, K_vit_add, K_vit_attn, K_vit_bias, K_vit_heads,
     K_vit_norm, K_vit_rope, K_vit_swiglu, K_vit_unfold, MA, MF, O, OA, Q, QRQ, RT, SC, SEL, SHH, X,
     XQ, active, checkpoint, core_weights, cs_comp, ds_opt, event, expert_span, expert_spans,
-    experts_store, get_tensor, gpu, head_q6, held_release, image_markers, imgs, keep_clock,
-    layer_ptr, load_lin, load_vec, logits, model_commit, model_sync, model_wait_signal, nimgs, opt,
+    experts_store, get_tensor, gpu, held_release, image_markers, imgs, keep_clock, layer_ptr,
+    load_lin, load_vec, logits, model_commit, model_sync, model_wait_signal, nimgs, opt,
     resident_alloc, ring_rows, state_prepare_write, vision_weights, vit, weight_group,
     work_buffer_ptrs, work_bytes, work_capacity, work_slot,
 };
@@ -87,8 +87,6 @@ const BENCH_CAND_SCORES: usize = 40_000;
 const BENCH_TOPK_KEEP: usize = 512;
 /// Position queried in the synthetic single-row attention benchmark.
 const BENCH_ATTEND_POS: u32 = 1000;
-/// Number of bytes per `Q6_K` GGUF block (`210` bytes per `256` weights).
-const Q6_K_BYTES_PER_ELEM: f64 = 210.0 / 256.0;
 /// Idle gap length in milliseconds for GPU clock-keeper benchmark modes.
 const BENCH_IDLE_GAP_MS: c_int = 3;
 /// Spin duration in seconds passed to `keep_clock` during the kept-busy mode.
@@ -1048,17 +1046,11 @@ pub unsafe extern "C" fn deepseek_run_bench() {
         }
 
         let head_t = timed(BENCH_VERIFY_ROWS, |c, _r| head_out(c, 1, &raw const logits));
-        let q6 = !head_q6.obj.is_null();
-        let head_name = if q6 {
-            "head  129280x5120 q6_k"
-        } else {
-            "head  129280x5120 bf16"
-        };
-        let head_bpe = if q6 { Q6_K_BYTES_PER_ELEM } else { 2.0 };
+        let head_name = format!("head  {VOCAB}x{DIM} bf16");
         eprintln!(
             "{head_name:<24} {:8.1} us {:7.1} GB/s",
             head_t * 1e6,
-            f64::from(VOCAB) * f64::from(DIM) * head_bpe / head_t / 1e9
+            f64::from(VOCAB) * f64::from(DIM) * BF16_BYTES as f64 / head_t / 1e9
         );
 
         let idx: [c_int; TOPK as usize] = [0, 1, 2, 3, 4, 5];
@@ -1094,7 +1086,8 @@ pub unsafe extern "C" fn deepseek_run_bench() {
             );
         });
         let mut ebytes = 0.0f64;
-        let spans_ptr = (&raw const expert_span).cast::<[[FileSpan; 3]; EXPERTS as usize]>();
+        let spans_ptr = (&raw const expert_span)
+            .cast::<[[FileSpan; super::types::EXPERT_SPANS]; EXPERTS as usize]>();
         let counts_ptr = (&raw const expert_spans).cast::<c_int>();
         for l in 0..BENCH_EXPERT_LAYERS as usize {
             let count = *counts_ptr.add(l) as usize;

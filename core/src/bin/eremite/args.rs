@@ -233,9 +233,6 @@ struct DeepSeekArgs {
         )
     )]
     ced: i32,
-    /// Read routed experts from a GGUF file or one shard of a set.
-    #[arg(long, value_name = "GGUF", value_parser = bytes())]
-    experts: Option<CString>,
     /// Test approximate substitution of nonresident experts within a score gap.
     ///
     /// Try the lowest-ranked missing experts first. Keep the two highest scores.
@@ -370,24 +367,21 @@ impl Arguments {
         Ok(())
     }
 
-    /// Builds family-specific options. The arguments own the expert path for the entire run.
+    /// Builds the runtime settings for the selected model.
     pub fn options(&self, ops: &ModelOps) -> Result<Options, String> {
         let ds = &self.deepseek;
         let fp8_kv = i32::from(self.fp8_kv);
         if self.fp8_kv && !ops.supports_fp8_kv {
             return Err("this model does not support --fp8-kv".into());
         }
-        let uses_deepseek = ds.experts.is_some()
-            || ds.ced != 0
+        let uses_deepseek = ds.ced != 0
             || ds.substitute != 0.0
             || ds.prefill_prune
             || ds.no_prefill_prune
             || ds.packed_state_rows
             || ds.unpacked_state_rows;
         if uses_deepseek && !ptr::eq(ops, &deepseek::deepseek_ops) {
-            return Err(
-                "experts, ced, substitution, pruning and state row packing require DeepSeek".into(),
-            );
+            return Err("ced, substitution, pruning and state row packing require DeepSeek".into());
         }
         if self.draft > ops.max_drafts {
             return Err(format!(
@@ -399,7 +393,6 @@ impl Arguments {
             FamilyOptions {
                 deepseek: DeepSeekOptions {
                     substitute: ds.substitute as f32,
-                    experts: ds.experts.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                     ced: ds.ced,
                     prefill_prune: i32::from(ds.ced == 0 && !ds.no_prefill_prune),
                     packed_state_rows: i32::from(!ds.unpacked_state_rows),

@@ -150,7 +150,6 @@ stores attention data for earlier tokens so the model can reuse it.
 | --- | --- | --- |
 | `draft` | 0 | Maximum tokens the model’s draft head can propose in one step. Zero disables it. |
 | `lookup` | [Family default](#model-specific-defaults) | Maximum tokens proposed by copying earlier context, 1–15 or `"off"`. |
-| `experts` | Native | DeepSeek only. GGUF routed experts or the first shard. Still requires the checkpoint. |
 | `ced` | `"off"` | DeepSeek only. Approximate prefill with 128–1,048,576 replay tokens plus rewind margin. |
 | `fp8_kv` | `false` | Approximate KV storage using about half the BF16 space. Currently supported by Qwen4. |
 | `max_cached_states` | 256 | Maximum states retained in RAM for this model. |
@@ -428,7 +427,7 @@ and restores the original scale bytes before use. Flash-1214 needs about
 additional active pass. The workspace counts against the budget.
 If packing cannot fit, the engine reads scales with the weights.
 The [scale format](../core/src/model/deepseek/scales.rs) leaves the
-checkpoint unchanged. GGUF experts use their own formats.
+checkpoint unchanged.
 
 ## Sessions
 

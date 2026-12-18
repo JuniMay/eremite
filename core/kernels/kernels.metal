@@ -817,13 +817,12 @@ kernel void expand_expert_scales(device const uint *bank [[buffer(0)]],
 
 // ---- routed experts: MXFP4 codes and scales in cache slots ----
 
-// p: an MXFP4 expert's codes (w1, w2, w3 back to back) and scales; or the
-// GGUF rows of w1, w3 and w2 (see gguf.metal).
-struct Expert { device const uchar *p[3]; float weight; float pad; };
+// p holds addresses of MXFP4 codes and scales. Keep the descriptor strides aligned.
+struct Expert { device const uchar *p[2]; ulong reserved; float weight; float pad; };
 
 // One tile of up to 4 (row, slot) pairs sharing a routed expert.
 struct ExpertGroup {
-  device const uchar *p[3];
+  device const uchar *p[2]; ulong reserved;
   uint count;
   uint pad;
   ushort row[4];
@@ -833,7 +832,8 @@ struct ExpertGroup {
 
 // Cached resident GPU addresses for one routed expert of a layer.
 struct LayerExpertAddr {
-  ulong p[3];
+  ulong p[2];
+  ulong reserved;
   ulong pad;
 };
 
@@ -1245,7 +1245,7 @@ kernel void resolve_experts_row(device const int *rt [[buffer(0)]],
     LayerExpertAddr a = addrs[idx[k]];
     out[k].p[0] = (device const uchar *)a.p[0];
     out[k].p[1] = (device const uchar *)a.p[1];
-    out[k].p[2] = (device const uchar *)a.p[2];
+    out[k].reserved = 0;
     out[k].weight = wts[k];
     out[k].pad = 0;
   }
@@ -1307,7 +1307,7 @@ kernel void resolve_expert_groups(device const int *rt [[buffer(0)]],
     ExpertGroup g = {};
     g.p[0] = (device const uchar *)a.p[0];
     g.p[1] = (device const uchar *)a.p[1];
-    g.p[2] = (device const uchar *)a.p[2];
+    g.reserved = 0;
     while (i < np && (pair_key[i] >> 12) == e && c < 4u) {
       uint key = pair_key[i];
       g.row[c] = ushort((key >> 4) & 0xFFu);
@@ -1332,9 +1332,8 @@ kernel void resolve_expert_groups(device const int *rt [[buffer(0)]],
   indirect[5] = 1u;
 }
 
-// A decoded row's routed experts from their parts (moe_down and gg_down with
-// pm: row i's part of expert e at parts[8 i + e]), summed and expanded into
-// the four streams exactly as those kernels do it.
+// Sum the routed experts and expand the result into four streams.
+// moe_down writes row i's part of expert e at parts[8 i + e].
 kernel void moe_parts(device const float *parts [[buffer(0)]], device const float *shared_out [[buffer(1)]],
                       device const float *mix [[buffer(2)]], device const bfloat *res [[buffer(3)]],
                       device bfloat *out [[buffer(4)]], constant uint &n [[buffer(5)]],
@@ -2780,7 +2779,7 @@ kernel void mm_bf16(device const bfloat *w [[buffer(0)]], device const float *x 
 // Routed experts over many tokens. The (token, expert) pairs are grouped by
 // expert; a tile is up to 32 consecutive pairs of one expert. Pair q
 // belongs to token row ptok[q] with routing weight pw[q].
-struct MoeTile { device const uchar *p[3]; uint start, count; };  // p as in Expert
+struct MoeTile { device const uchar *p[2]; ulong reserved; uint start, count; };  // p as in Expert
 
 // An expert's MXFP4 matrix, n rows of k (E2M1 codes, two per byte, low
 // nibble first; one UE8M0 scale per 32), as the matrix units read it from

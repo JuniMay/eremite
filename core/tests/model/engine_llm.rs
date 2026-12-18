@@ -284,7 +284,6 @@ fn model_engram() {
 /// Ports `tests/model/load_room.c`.
 ///
 /// Required env var: `EREMITE_CHECKPOINT`.
-/// Optional env var: `EREMITE_EXPERTS` (GGUF routed experts path).
 #[test]
 #[ignore = "requires local checkpoint"]
 fn model_load_room() {
@@ -294,18 +293,15 @@ fn model_load_room() {
     if run_isolated_if_parent("engine_llm::model_load_room") {
         return;
     }
-    let experts = opt_env("EREMITE_EXPERTS");
     let _guard = one_model();
     run_on_engine_stack(move || {
         let mut checks = Checker::new();
         let c_dir = to_cstring(&checkpoint);
-        let c_experts = experts.as_deref().map(to_cstring);
         let mut options = zeroed_options();
         options.ctx = 4096;
         options.dump_fd = -1;
         options.routes_fd = -1;
         options.quiet = 1;
-        options.family.deepseek.experts = c_experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
 
         let account = Box::into_raw(Box::new(MemoryAccount::default()));
         let work = Box::into_raw(Box::new(MemorySlot::default()));
@@ -412,7 +408,6 @@ unsafe fn decode_pressure_step<const N: usize>(
 /// Ports `tests/model/decode_pressure.c`.
 ///
 /// Required env var: `EREMITE_CHECKPOINT`.
-/// Optional env var: `EREMITE_EXPERTS` (GGUF routed experts path).
 #[test]
 #[ignore = "requires local checkpoint"]
 fn model_decode_pressure() {
@@ -427,18 +422,15 @@ fn model_decode_pressure() {
     if run_isolated_if_parent("engine_llm::model_decode_pressure") {
         return;
     }
-    let experts = opt_env("EREMITE_EXPERTS");
     let _guard = one_model();
     run_on_engine_stack(move || {
         let mut checks = Checker::new();
         let c_dir = to_cstring(&checkpoint);
-        let c_experts = experts.as_deref().map(to_cstring);
         let mut options = zeroed_options();
         options.ctx = 4096;
         options.dump_fd = -1;
         options.routes_fd = -1;
         options.quiet = 1;
-        options.family.deepseek.experts = c_experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
 
         // SAFETY: Runs batched decoding steps on a loaded checkpoint via `ModelOps`.
         unsafe {
@@ -729,7 +721,6 @@ fn model_memory() {
 ///
 /// Required env var: `EREMITE_CHECKPOINT`.
 /// Optional env vars:
-/// - `EREMITE_EXPERTS`: GGUF routed experts path.
 /// - `EREMITE_VERIFY_LONG`: set to `1` for the 16,521-token long context (`ctx = 32768`).
 /// - `EREMITE_VERIFY_DRAFT`: set to `1` to check 2-stage MTP draft parity too.
 #[test]
@@ -741,14 +732,12 @@ fn model_verification_model() {
     if run_isolated_if_parent("engine_llm::model_verification_model") {
         return;
     }
-    let experts = opt_env("EREMITE_EXPERTS");
     let longer = env_flag("EREMITE_VERIFY_LONG");
     let with_draft = env_flag("EREMITE_VERIFY_DRAFT");
     let _guard = one_model();
 
     run_on_engine_stack(move || {
         let c_dir = to_cstring(&checkpoint);
-        let c_experts = experts.as_deref().map(to_cstring);
         let mut model_memory_gib = 20.0;
         let model_reserve_gib = 4.0;
         let mut options = zeroed_options();
@@ -761,7 +750,6 @@ fn model_verification_model() {
             options.draft = 2;
             model_memory_gib += 6.0;
         }
-        options.family.deepseek.experts = c_experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
 
         let vocab = VOCAB as usize;
         let verify_drafts = VERIFY_DRAFTS as usize;
@@ -867,7 +855,6 @@ fn model_verification_model() {
 /// Ports `tests/model/prompt_pressure.c`.
 ///
 /// Required env var: `EREMITE_CHECKPOINT`.
-/// Optional env var: `EREMITE_EXPERTS` (GGUF routed experts path).
 #[test]
 #[ignore = "requires local checkpoint"]
 fn model_prompt_pressure() {
@@ -888,18 +875,15 @@ fn model_prompt_pressure() {
     if run_isolated_if_parent("engine_llm::model_prompt_pressure") {
         return;
     }
-    let experts = opt_env("EREMITE_EXPERTS");
     let _guard = one_model();
     run_on_engine_stack(move || {
         let mut checks = Checker::new();
         let c_dir = to_cstring(&checkpoint);
-        let c_experts = experts.as_deref().map(to_cstring);
         let mut options = zeroed_options();
         options.ctx = 4096;
         options.dump_fd = -1;
         options.routes_fd = -1;
         options.quiet = 1;
-        options.family.deepseek.experts = c_experts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
 
         // SAFETY: Runs `model_open`, prefills states, adjusts reserve/reclaim, and checks refusal.
         unsafe {
@@ -2053,7 +2037,6 @@ fn model_engine_decide() {
 /// Ports `tests/model/engine_run.c`.
 ///
 /// Required env var: `EREMITE_CHECKPOINT`.
-/// Optional env var: `EREMITE_EXPERTS` (GGUF routed experts path).
 #[test]
 #[ignore = "requires local checkpoint"]
 fn model_engine_run() {
@@ -2077,12 +2060,10 @@ fn model_engine_run() {
     if run_isolated_if_parent("engine_llm::model_engine_run") {
         return;
     }
-    let experts = opt_env("EREMITE_EXPERTS");
     let _guard = one_model();
     run_on_engine_stack(move || {
         let mut checks = Checker::new();
         let c_dir = to_cstring(&checkpoint);
-        let c_experts = experts.as_deref().map(to_cstring);
 
         // SAFETY: Runs all `eremite_*` direct and stream calls on this dedicated engine thread.
         unsafe {
@@ -2099,7 +2080,6 @@ fn model_engine_run() {
                 model: c_dir.as_ptr(),
                 ctx: CONTEXT as c_int,
                 deepseek: EremiteDeepSeekConfig {
-                    experts: c_experts.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                     ..EremiteDeepSeekConfig::default()
                 },
                 ..EremiteConfig::default()
@@ -2653,7 +2633,6 @@ unsafe fn read_fresh_stats(model: *const EremiteModel) -> EremiteStats {
 /// - `EREMITE_CHECKPOINT` (DeepSeek checkpoint directory)
 /// - `EREMITE_DECISION_MODEL` (or `EREMITE_LFM3_MODEL`, `EREMITE_D1_CHECKPOINT`)
 ///
-/// Optional env var: `EREMITE_EXPERTS` (GGUF routed experts path).
 #[test]
 #[ignore = "requires local checkpoint"]
 fn model_decision_turns() {
@@ -2681,14 +2660,12 @@ fn model_decision_turns() {
     if run_isolated_if_parent("engine_llm::model_decision_turns") {
         return;
     }
-    let experts = opt_env("EREMITE_EXPERTS");
     let _guard = one_model();
 
     run_on_engine_stack(move || {
         let mut checks = Checker::new();
         let c_ds = to_cstring(&deepseek_dir);
         let c_d1 = to_cstring(&d1_dir);
-        let c_experts = experts.as_deref().map(to_cstring);
 
         // SAFETY: Runs DeepSeek and `d1-2B` cooperatively on this single engine thread.
         unsafe {
@@ -2705,7 +2682,6 @@ fn model_decision_turns() {
                 model: c_ds.as_ptr(),
                 ctx: CONTEXT,
                 deepseek: EremiteDeepSeekConfig {
-                    experts: c_experts.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                     ..EremiteDeepSeekConfig::default()
                 },
                 ..EremiteConfig::default()
@@ -2892,7 +2868,6 @@ fn model_decision_turns() {
 /// - `EREMITE_MINIMAX_H3_AUDIO_VAE`
 ///
 /// Optional env vars:
-/// - `EREMITE_EXPERTS`: optional GGUF routed experts path.
 /// - `EREMITE_VIDEO_TURNS_WIDTH` (default `768`)
 /// - `EREMITE_VIDEO_TURNS_HEIGHT` (default `448`)
 /// - `EREMITE_VIDEO_TURNS_FRAMES` (default `22`)
@@ -2940,7 +2915,6 @@ fn model_video_llm_turns() {
     let Some(avae) = require_env("EREMITE_MINIMAX_H3_AUDIO_VAE") else {
         return;
     };
-    let experts = opt_env("EREMITE_EXPERTS");
     let video_w = opt_env_i32("EREMITE_VIDEO_TURNS_WIDTH", 768);
     let video_h = opt_env_i32("EREMITE_VIDEO_TURNS_HEIGHT", 448);
     let video_frames = opt_env_i32("EREMITE_VIDEO_TURNS_FRAMES", 22);
@@ -2958,7 +2932,6 @@ fn model_video_llm_turns() {
         let c_dit = to_cstring(&dit);
         let c_vvae = to_cstring(&vvae);
         let c_avae = to_cstring(&avae);
-        let c_experts = experts.as_deref().map(to_cstring);
 
         // SAFETY: Runs solo and concurrent LLM + video streams on this dedicated engine thread.
         unsafe {
@@ -2975,7 +2948,6 @@ fn model_video_llm_turns() {
                 model: c_llm.as_ptr(),
                 ctx: CONTEXT,
                 deepseek: EremiteDeepSeekConfig {
-                    experts: c_experts.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                     ..EremiteDeepSeekConfig::default()
                 },
                 ..EremiteConfig::default()
@@ -3529,7 +3501,6 @@ unsafe fn count_matching_decoded_rows(
 ///
 /// Required env var: `EREMITE_CHECKPOINT`.
 /// Optional env vars:
-/// - `EREMITE_EXPERTS`: GGUF routed experts path.
 /// - `EREMITE_STATE_MEMORY_GIB`: model memory cap in GiB (default `32.0`).
 /// - `EREMITE_STATE_DRAFT`: draft proposals per pass (default `0`).
 /// - `EREMITE_STATE_LOOKUP`: context lookup drafts per pass (default `0`).
@@ -3537,7 +3508,7 @@ unsafe fn count_matching_decoded_rows(
 /// - `EREMITE_STATE_LONG`: set to `1` to repeat the prompt sentence 48 times.
 /// - `EREMITE_STATE_UNLOAD`: set to `1` to verify writing states while weights are unloaded.
 /// - `EREMITE_STATE_PACKED_ROWS`: set to `1` for packed DeepSeek state rows.
-/// - `EREMITE_STATE_FP8_KV`: set to `1` for Qwen4 FP8 KV cache (mutually exclusive with packed/experts).
+/// - `EREMITE_STATE_FP8_KV`: set to `1` for Qwen4 FP8 KV cache (mutually exclusive with packed state).
 #[test]
 #[ignore = "requires local checkpoint"]
 fn model_state_file() {
@@ -3551,7 +3522,6 @@ fn model_state_file() {
     let Some(checkpoint) = require_env("EREMITE_CHECKPOINT") else {
         return;
     };
-    let experts = opt_env("EREMITE_EXPERTS");
     let memory_gib = opt_env_f64("EREMITE_STATE_MEMORY_GIB", 32.0);
     let draft = opt_env_i32("EREMITE_STATE_DRAFT", 0);
     let lookup = opt_env_i32("EREMITE_STATE_LOOKUP", 0);
@@ -3561,8 +3531,8 @@ fn model_state_file() {
     let packed = i32::from(env_flag("EREMITE_STATE_PACKED_ROWS"));
     let fp8_kv = env_flag("EREMITE_STATE_FP8_KV");
     assert!(
-        !(fp8_kv && (packed != 0 || experts.is_some())),
-        "EREMITE_STATE_FP8_KV cannot be combined with EREMITE_STATE_PACKED_ROWS or EREMITE_EXPERTS"
+        !(fp8_kv && packed != 0),
+        "EREMITE_STATE_FP8_KV cannot be combined with EREMITE_STATE_PACKED_ROWS"
     );
 
     if run_isolated_if_parent("engine_llm::model_state_file") {
@@ -3572,7 +3542,6 @@ fn model_state_file() {
     run_on_engine_stack(move || {
         let temp_dir = TempDirGuard::new("eremite-state-file-model");
         let c_dir = to_cstring(&checkpoint);
-        let c_experts = experts.as_deref().map(to_cstring);
 
         let mut options = zeroed_options();
         options.ctx = 8192;
@@ -3584,9 +3553,6 @@ fn model_state_file() {
         if fp8_kv {
             options.fp8_kv = 1;
         } else {
-            if let Some(ref exp) = c_experts {
-                options.family.deepseek.experts = exp.as_ptr();
-            }
             options.family.deepseek.packed_state_rows = packed;
         }
 

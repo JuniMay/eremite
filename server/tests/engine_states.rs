@@ -2,8 +2,8 @@
 //! rolling rows continues as the original does. A copy of fewer positions
 //! continues the same after a prefill that replays, and after a prefill from a
 //! snapshot that the first prefill captured. Set EREMITE_CHECKPOINT to a
-//! DeepSeek V4.1 checkpoint's directory, and EREMITE_EXPERTS to GGUF experts
-//! if wanted; without EREMITE_CHECKPOINT, the test is skipped.
+//! DeepSeek V4.1 checkpoint's directory.
+//! Without EREMITE_CHECKPOINT, the test is skipped.
 use eremite_server::engine::{self, Logits, Model, Sampler, StateHandle, Stream};
 
 /// The tokens that each state decodes after the prompt.
@@ -64,12 +64,11 @@ fn a_state_s_rows_carry_over_to_other_states() {
                 None,
                 None
             ));
-            let mut options = engine::Options {
+            let options = engine::Options {
                 model: checkpoint,
                 ctx: 4096,
                 ..Default::default()
             };
-            options.deepseek_mut().unwrap().experts = std::env::var("EREMITE_EXPERTS").ok();
             let model = Model::open(&options).expect("the checkpoint opens");
             model.load().expect("the model loads");
             let tokenizer = model.tokenizer();

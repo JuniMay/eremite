@@ -1,8 +1,8 @@
 //! A loaded model continues a prompt: the prompt is prefilled in a state,
 //! then each decoding call gives one token, for one state alone and for two
 //! states in one call. Set EREMITE_CHECKPOINT to a DeepSeek V4.1 checkpoint's
-//! directory, and EREMITE_EXPERTS to GGUF experts if wanted; without
-//! EREMITE_CHECKPOINT, the test is skipped.
+//! directory.
+//! Without EREMITE_CHECKPOINT, the test is skipped.
 use eremite_server::engine::{self, Model, Sampler, StateHandle, Stream};
 
 /// The tokens that each test decodes after the prompt.
@@ -63,12 +63,11 @@ fn a_loaded_model_continues_a_prompt() {
                 None,
                 None
             ));
-            let mut options = engine::Options {
+            let options = engine::Options {
                 model: checkpoint.clone(),
                 ctx: 4096,
                 ..Default::default()
             };
-            options.deepseek_mut().unwrap().experts = std::env::var("EREMITE_EXPERTS").ok();
             let model = Model::open(&options).expect("the checkpoint opens");
             assert!(!model.is_loaded());
             model.load().expect("the model loads");

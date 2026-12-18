@@ -43,7 +43,6 @@ fn start_image_server() -> Option<Server> {
         port,
         json!({"reserve": 4, "state_disk": 0, "http_timeout": 300}),
         &model_dir,
-        None,
         json!({
             "text_encoder": text_encoder,
             "dit": dit,

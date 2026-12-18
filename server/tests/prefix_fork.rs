@@ -19,11 +19,9 @@
 //!
 //! The 8 GiB Qwen4 snapshot test uses EREMITE_QWEN4_MODEL and runs with
 //! both draft and lookup enabled. For DeepSeek, set EREMITE_CHECKPOINT
-//! to the checkpoint directory. EREMITE_EXPERTS
-//! optionally selects GGUF experts; otherwise the tests use native MXFP4. The
-//! tests run one model process at a time (they share a lock):
+//! to the native checkpoint directory. The tests run one model process at a time.
 //!
-//!     EREMITE_CHECKPOINT=DIR EREMITE_EXPERTS=GGUF cargo test --release \
+//!     EREMITE_CHECKPOINT=DIR cargo test --release \
 //!       --manifest-path server/Cargo.toml --test prefix_fork -- --nocapture
 //!
 //! EREMITE_SERVER picks the server binary (default build/eremite-server) and
@@ -46,9 +44,7 @@ use eremite_server::chat::deepseek;
 
 /// The requests that decode while another request arrives.
 const DECODING_REQUESTS: usize = 4;
-/// The tokens that each decoding request asks for. 500 tokens take about 45 s
-/// with IQ2 experts and 100 s with MXFP4 experts. The arriving request's answer
-/// takes less than 20 s.
+/// Tokens per request, enough to overlap the arriving request.
 const DECODING_TOKENS: u32 = 500;
 
 /// The positions of a layer's ring: the window's 128 and the rewind margin of
@@ -73,13 +69,10 @@ fn bounded_rows(k: usize) -> usize {
     k.min(RING_POSITIONS)
 }
 
-/// What the tests run: the checkpoint, its experts, and the server's and the
-/// CLI's programs.
+/// Checkpoint directory and executables used by the fork tests.
 struct Setup {
     /// The checkpoint's directory.
     checkpoint: String,
-    /// The GGUF experts, if any.
-    experts: Option<String>,
     /// The server's program.
     server: PathBuf,
     /// The CLI's program, for its tokenizer.
@@ -90,10 +83,8 @@ struct Setup {
 /// EREMITE_CHECKPOINT.
 fn setup() -> Option<Setup> {
     let checkpoint = std::env::var("EREMITE_CHECKPOINT").ok()?;
-    let experts = std::env::var("EREMITE_EXPERTS").ok();
     Some(Setup {
         checkpoint,
-        experts,
         server: common::server_binary(),
         cli: common::cli_binary(),
     })
@@ -165,13 +156,7 @@ fn start_server_with(setup: &Setup, server: Value, model: Value) -> Server {
     add_keys(&mut settings, server);
     let mut model_settings = json!({"ctx": 32768});
     add_keys(&mut model_settings, model);
-    let config = build_config(
-        port,
-        settings,
-        &setup.checkpoint,
-        setup.experts.as_deref(),
-        model_settings,
-    );
+    let config = build_config(port, settings, &setup.checkpoint, model_settings);
     Server::start(&setup.server, &config, &key, port)
 }
 
@@ -301,7 +286,6 @@ fn qwen4_draft_snapshot_fits_after_prefill() {
     let _guard = one_model();
     let setup = Setup {
         checkpoint: std::env::var("EREMITE_QWEN4_MODEL").expect("Qwen4 checkpoint"),
-        experts: None,
         server: common::server_binary(),
         cli: common::cli_binary(),
     };
@@ -468,7 +452,7 @@ fn run_forks(
 #[test]
 fn forks_reuse_the_shared_prefix_and_give_the_cold_tokens() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT and EREMITE_EXPERTS");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -511,7 +495,7 @@ fn forks_reuse_the_shared_prefix_and_give_the_cold_tokens() {
 #[test]
 fn ced_forks_reuse_the_shared_prefix_less_a_ring() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT and EREMITE_EXPERTS");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -534,7 +518,7 @@ fn ced_forks_reuse_the_shared_prefix_less_a_ring() {
 #[test]
 fn a_thinking_turn_s_next_turn_resumes_one_position_before_its_prompt_end() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT and EREMITE_EXPERTS");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -701,7 +685,7 @@ fn image_url() -> String {
 #[test]
 fn image_forks_give_the_cold_tokens() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT and EREMITE_EXPERTS");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -745,7 +729,7 @@ fn image_forks_give_the_cold_tokens() {
 #[test]
 fn a_prompt_with_an_image_that_does_not_fit_is_refused_with_its_token_count() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT and EREMITE_EXPERTS");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -850,7 +834,7 @@ fn short_prompt() -> Value {
 #[test]
 fn a_saved_prompt_again_fits_a_full_state_cache() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT and EREMITE_EXPERTS");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -895,7 +879,7 @@ fn a_saved_prompt_again_fits_a_full_state_cache() {
 #[test]
 fn a_prompt_runs_in_place_of_the_state_whose_reuse_does_not_fit() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT and EREMITE_EXPERTS");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -978,7 +962,7 @@ fn sized_prompt(setup: &Setup, low: usize, high: usize) -> (Value, usize) {
 #[test]
 fn a_request_is_answered_while_four_others_decode() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT and EREMITE_EXPERTS");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -1021,7 +1005,7 @@ fn a_request_is_answered_while_four_others_decode() {
 #[test]
 fn the_status_follows_a_running_prefill() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT and EREMITE_EXPERTS");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -1071,7 +1055,7 @@ fn the_status_follows_a_running_prefill() {
 #[test]
 fn a_growing_generation_frees_room_before_it_grows() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT and EREMITE_EXPERTS");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -1176,7 +1160,7 @@ fn a_growing_generation_frees_room_before_it_grows() {
 #[test]
 fn quitting_stops_a_long_prefill() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT and EREMITE_EXPERTS");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
@@ -1222,7 +1206,7 @@ fn quitting_stops_a_long_prefill() {
 #[test]
 fn an_idle_model_unloads_and_its_next_request_loads_it_again() {
     let Some(setup) = setup() else {
-        eprintln!("skipped: set EREMITE_CHECKPOINT and EREMITE_EXPERTS");
+        eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
     let _one = one_model();
