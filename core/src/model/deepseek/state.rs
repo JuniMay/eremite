@@ -406,7 +406,8 @@ pub(super) static mut DMF: Buf = EMPTY_BUF;
 pub(super) static mut BLK: Buf = EMPTY_BUF;
 /// DSpark draft block constant self-attention selection table.
 pub(super) static mut DSEL: Buf = EMPTY_BUF;
-/// DSpark draft vocabulary logits `[BLOCK][VOCAB]`.
+/// DSpark logits `[BLOCK][VOCAB]`. After prefix selection, the target can reuse this
+/// pass-local buffer for the current sparse attention keys and row IDs.
 pub(super) static mut DLOG: Buf = EMPTY_BUF;
 /// Per-pass base and draft IDs, followed by one confidence logit per draft.
 pub(super) static mut DTOK: Buf = EMPTY_BUF;
@@ -569,6 +570,9 @@ pub(super) static mut K_compress: c_int = 0;
 /// Pipeline ID for `index_key`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut K_index_key: c_int = 0;
+/// Pipeline ID for the selected attention keys and values.
+#[allow(non_upper_case_globals)]
+pub(super) static mut K_gather_selected_kv: c_int = 0;
 /// Pipeline ID for `index_score`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut K_index_score: c_int = 0;
@@ -2135,6 +2139,7 @@ pub(super) unsafe fn prepare_weights(dir: *const c_char, options: *const Options
         K_kv_window_batch = gpu_find_kernel(gpu, c"kv_window_batch".as_ptr());
         K_compress = gpu_find_kernel(gpu, c"compress".as_ptr());
         K_index_key = gpu_find_kernel(gpu, c"index_key".as_ptr());
+        K_gather_selected_kv = gpu_find_kernel(gpu, c"gather_selected_kv".as_ptr());
         K_index_score = gpu_find_kernel(gpu, c"index_score".as_ptr());
         K_index_topk = gpu_find_kernel(gpu, c"index_topk".as_ptr());
         K_attn_out = gpu_find_kernel(gpu, c"attn_out".as_ptr());

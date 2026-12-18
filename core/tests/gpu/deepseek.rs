@@ -1051,8 +1051,70 @@ kernel void index_key_reference(device const float *k [[buffer(0)]],
             }
         }
 
+        // A shared key and a private key on each of several pages. Each result
+        // uses its own selection order, including the shorter middle list.
+        let picks: [&[u32]; 3] = [&[0, 15, 16, 48, 63], &[15, 32, 63], &[0, 17, 31, 48, 62]];
+        let stride = 513;
+        let row_words = DS_HEAD_DIM as usize;
+        let ids_bytes = picks.len() * stride * size_of::<u32>();
+        let expanded_bytes = picks.len() * (stride - 1) * row_words * size_of::<u16>();
+        let lists = gpu_alloc(gpu, slot, ids_bytes);
+        let local = gpu_alloc(gpu, slot, expanded_bytes + ids_bytes);
+        for (j, ids) in picks.iter().enumerate() {
+            let list = lists.ptr.cast::<u32>().add(j * stride);
+            *list = ids.len() as u32;
+            ptr::copy_nonoverlapping(ids.as_ptr(), list.add(1), ids.len());
+        }
+        let layout = [page_comp_off as u64, u64::from(PAGE_SHIFT)];
+        let mut cmd = gpu_begin(gpu);
+        gpu_select_kernel(
+            &raw mut cmd,
+            gpu_find_kernel(gpu, c"gather_selected_kv".as_ptr()),
+        );
+        gpu_bind_buffer(&raw mut cmd, 0, &raw const page_addrs, 0);
+        gpu_bind_buffer(&raw mut cmd, 1, &raw const lists, 0);
+        gpu_bind_buffer(&raw mut cmd, 2, &raw const local, 0);
+        gpu_bind_buffer(&raw mut cmd, 3, &raw const local, expanded_bytes);
+        gpu_copy_bytes(
+            &raw mut cmd,
+            4,
+            layout.as_ptr().cast(),
+            size_of::<[u64; 2]>(),
+        );
+        gpu_run_kernel(
+            &raw mut cmd,
+            picks[0].len() as u32,
+            picks.len() as u32,
+            1,
+            DS_HEAD_DIM / 4,
+            1,
+            1,
+        );
+        gpu_commit(&raw mut cmd);
+        gpu_sync(gpu);
+        let remap =
+            core::slice::from_raw_parts(local.ptr.add(expanded_bytes).cast::<u32>(), ids_bytes / 4);
+        let vectors = &local.as_slice::<u16>()[..expanded_bytes / 2];
+        let reference = bf16.as_slice::<u16>();
+        for (j, ids) in picks.iter().enumerate() {
+            assert_eq!(remap[j * stride] as usize, ids.len());
+            for (i, &id) in ids.iter().enumerate() {
+                let placed = remap[j * stride + 1 + i] as usize;
+                if let Ok(common) = picks[0].binary_search(&id) {
+                    assert_eq!(placed, common);
+                }
+                let offset = id as usize * row_words;
+                let start = placed * row_words;
+                assert_eq!(
+                    &vectors[start..start + row_words],
+                    &reference[offset..offset + row_words]
+                );
+            }
+        }
         free_all(&mut pages);
         free_all(&mut [
+            local,
+            lists,
             page_addrs,
             kv,
             score,
@@ -1517,6 +1579,132 @@ kernel void index_score_reference(
         free_all(&mut [
             page_addrs, bufs.q, bufs.w, bufs.cs, bufs.cand, keys, packed, score0, score1,
         ]);
+        gpu_commit_residency(gpu);
+        memory_free(memory);
+    }
+}
+
+/// Verifies stable selection against a position-ordered CPU reference, including ties and masks.
+#[test]
+#[ignore = "requires Metal GPU"]
+fn gpu_index_selection() {
+    /// The last test crosses the threshold for candidate pruning.
+    const MAX: usize = 32_768;
+    /// Each mask word covers 32 blocks of eight positions.
+    const WORDS: usize = MAX / 256;
+    /// Maximum number of selected positions per query.
+    const PICKS: usize = 512;
+    /// Number of retained candidate blocks, including the newest block.
+    const BLOCKS: usize = 2048;
+    // SAFETY: Each submission finishes before any bound buffer is read, changed or freed.
+    unsafe {
+        let memory = memory_new();
+        let slot = memory_shared(memory);
+        let gpu = compile_library(None);
+        let select = gpu_find_kernel(gpu, c"index_topk".as_ptr());
+        let prune = gpu_find_kernel(gpu, c"cand_topk".as_ptr());
+        let scores = gpu_alloc(gpu, slot, MAX * size_of::<f32>());
+        let mask = gpu_alloc(gpu, slot, WORDS * size_of::<u32>());
+        let ids = gpu_alloc(gpu, slot, (PICKS + 1) * size_of::<u32>());
+        // Discrete signed scores exercise ties across SIMD group boundaries.
+        let mut rng = Lcg::new(0x4728a3);
+        // A query at the first position of a ratio-two layer has no compressed keys.
+        for (pos, ratio) in [
+            (0, 2),
+            (0, 1),
+            (PICKS - 2, 1),
+            (PICKS - 1, 1),
+            (PICKS, 1),
+            (2 * PICKS, 2),
+            (2 * PICKS + 1, 2),
+            (1024, 1),
+            (11_258, 1),
+            (MAX - 4, 1),
+        ] {
+            let n = (pos + 1) / ratio;
+            for tied in [false, true] {
+                let data: Vec<_> = (0..n)
+                    .map(|_| {
+                        if tied {
+                            0.0
+                        } else {
+                            (rng.next_u32() % 113) as f32 - 56.0
+                        }
+                    })
+                    .collect();
+                ptr::copy_nonoverlapping(data.as_ptr(), scores.ptr.cast::<f32>(), n);
+                let prune_blocks = n > BLOCKS * 8;
+                let ix = IndexParams {
+                    pos: pos as u32,
+                    ratio: ratio as u32,
+                    stride: MAX as u32,
+                    cand: if prune_blocks { WORDS as u32 } else { 0 },
+                    packed: 0,
+                    page_shift: 0,
+                    slice_off: 0,
+                };
+                let mut cmd = gpu_begin(gpu);
+                if prune_blocks {
+                    gpu_select_kernel(&raw mut cmd, prune);
+                    gpu_bind_buffer(&raw mut cmd, 0, &raw const scores, 0);
+                    gpu_bind_buffer(&raw mut cmd, 1, &raw const mask, 0);
+                    gpu_copy_bytes(
+                        &raw mut cmd,
+                        2,
+                        (&raw const ix).cast(),
+                        size_of::<IndexParams>(),
+                    );
+                    gpu_run_kernel(&raw mut cmd, 1, 1, 1, 1024, 1, 1);
+                }
+                gpu_select_kernel(&raw mut cmd, select);
+                gpu_bind_buffer(&raw mut cmd, 0, &raw const scores, 0);
+                gpu_bind_buffer(&raw mut cmd, 1, &raw const ids, 0);
+                gpu_copy_bytes(
+                    &raw mut cmd,
+                    2,
+                    (&raw const ix).cast(),
+                    size_of::<IndexParams>(),
+                );
+                gpu_bind_buffer(&raw mut cmd, 3, &raw const mask, 0);
+                gpu_run_kernel(&raw mut cmd, 1, 1, 1, 1024, 1, 1);
+                gpu_commit(&raw mut cmd);
+                gpu_sync(gpu);
+                let mut expected: Vec<_> = (0..n).collect();
+                // Block selection keeps ties. Position selection uses the earliest tied indices.
+                if prune_blocks {
+                    let mut maxima: Vec<_> = data
+                        .chunks(8)
+                        .map(|chunk| chunk.iter().copied().fold(f32::NEG_INFINITY, f32::max))
+                        .collect();
+                    *maxima.last_mut().unwrap() = f32::INFINITY;
+                    let mut ranked = maxima.clone();
+                    ranked.sort_by(|a, b| b.total_cmp(a));
+                    let cutoff = ranked[BLOCKS - 1];
+                    let mut words = [0u32; WORDS];
+                    for (i, &max) in maxima.iter().enumerate() {
+                        if max >= cutoff {
+                            words[i / 32] |= 1 << (i % 32);
+                        }
+                    }
+                    assert_eq!(&mask.as_slice::<u32>()[..WORDS], &words);
+                    expected.retain(|i| maxima[i / 8] >= cutoff);
+                }
+                expected.sort_by(|&i, &j| data[j].total_cmp(&data[i]));
+                expected.truncate(PICKS);
+                expected.sort_unstable();
+                let got = ids.as_slice::<u32>();
+                assert_eq!(got[0] as usize, expected.len());
+                assert!(
+                    got[1..1 + expected.len()]
+                        .iter()
+                        .copied()
+                        .map(|id| id as usize)
+                        .eq(expected),
+                    "positions={n}, tied={tied}"
+                );
+            }
+        }
+        free_all(&mut [scores, mask, ids]);
         gpu_commit_residency(gpu);
         memory_free(memory);
     }

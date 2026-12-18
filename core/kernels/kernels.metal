@@ -1740,13 +1740,12 @@ inline uint order_key(float f) {
   return (u & 0x80000000u) ? ~u : u | 0x80000000u;
 }
 
-// The order key of the k-th largest of n keys, 8 bits at a time; `want`
-// ends as the number of keys equal to it among the k largest.
+// Select the k-th largest order key one byte at a time. The first SIMD
+// group carries the rank within the matching byte range in registers.
 template <typename Keys>
-inline uint kth_key(Keys keys, uint n, uint k, uint t, threadgroup atomic_uint *hist, threadgroup uint &prefix,
-                    threadgroup uint &want) {
+inline uint kth_key(Keys keys, uint n, uint k, uint t, threadgroup atomic_uint *hist, threadgroup uint &prefix) {
   uint thr = 0, mask = 0;
-  if (t == 0) want = k;
+  uint left = k;
   for (int shift = 24; shift >= 0; shift -= 8) {
     if (t < 256) atomic_store_explicit(&hist[t], 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1755,15 +1754,21 @@ inline uint kth_key(Keys keys, uint n, uint k, uint t, threadgroup atomic_uint *
       if ((key & mask) == thr) atomic_fetch_add_explicit(&hist[(key >> shift) & 255], 1, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t == 0) {
-      uint acc = 0, b = 255;
-      for (;; b--) {
-        uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
-        if (acc + c >= want || b == 0) break;
-        acc += c;
+    // The first SIMD group scans one stripe of the histogram at a time.
+    if (t < 32) {
+      for (uint stripe = 0; stripe < 256; stripe += 32) {
+        uint b = 255 - stripe - t;
+        uint count = atomic_load_explicit(&hist[b], memory_order_relaxed);
+        uint sum = simd_sum(count);
+        if (sum >= left) {
+          uint prior = simd_prefix_exclusive_sum(count);
+          bool chosen = prior < left && left <= prior + count;
+          if (chosen) prefix = b;
+          left -= simd_sum(chosen ? prior : 0u);
+          break;
+        }
+        left -= sum;
       }
-      want -= acc;
-      prefix = b;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     thr |= prefix << shift;
@@ -1786,38 +1791,47 @@ struct ScoreKeys {
 // sel holds rows of 513: the count, then the indices.
 kernel void index_topk(device const float *score [[buffer(0)]], device int *sel [[buffer(1)]],
                        constant Index &ix [[buffer(2)]], device const uint *cand [[buffer(3)]],
-                       uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+                       uint row [[threadgroup_position_in_grid]], uint group [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  // The 1024 threads form 32 SIMD groups. Number their work in scan order.
+  uint t = group * 32 + lane;
   threadgroup atomic_uint hist[256];
-  threadgroup uint prefix, want, pa[1024], pe[1024];
+  threadgroup uint prefix;
+  threadgroup uint2 totals[32], offsets[32];
   ScoreKeys keys = {score + row * ix.stride, ix.cand ? cand + row * ix.cand : nullptr};
   sel += row * 513 + 1;
   uint n = (ix.pos + row + 1) / ix.ratio, k = min(n, 512u);
-  uint thr = n > 512 ? kth_key(keys, n, 512, t, hist, prefix, want) : 0;  // keys >= thr are selected
-  // Keys above thr are all taken; of the keys equal to thr, the first `want`.
+  if (n <= 512) {
+    if (t == 0) sel[-1] = int(n);
+    if (t < n) sel[t] = int(t);
+    return;
+  }
+  uint thr = kth_key(keys, n, k, t, hist, prefix);
+  // Select every key above the threshold, then the earliest ties that fit.
   uint per = (n + 1023) / 1024, begin = t * per, end = min(begin + per, n), above = 0, equal = 0;
   for (uint i = begin; i < end; i++) {
     uint key = keys(i);
-    above += key > thr || n <= 512;
-    equal += key == thr && n > 512;
+    above += key > thr;
+    equal += key == thr;
   }
-  // exclusive prefix sums over threads, in thread (= position) order
-  pa[t] = above;
-  pe[t] = equal;
+  // Keep ties in position order. First scan within each SIMD group,
+  // then scan the 32 totals to obtain each group's starting offset.
+  uint ra = simd_prefix_exclusive_sum(above), re = simd_prefix_exclusive_sum(equal);
+  if (lane == 31) totals[group] = uint2(ra + above, re + equal);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint o = 1; o < 1024; o <<= 1) {
-    uint a = t >= o ? pa[t - o] : 0, e = t >= o ? pe[t - o] : 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    pa[t] += a;
-    pe[t] += e;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (group == 0) {
+    uint2 v = totals[lane];
+    offsets[lane] = uint2(simd_prefix_exclusive_sum(v.x), simd_prefix_exclusive_sum(v.y));
   }
-  uint total_above = pa[1023], ties = n > 512 ? k - total_above : 0;
-  uint ra = pa[t] - above, re = pe[t] - equal;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint ties = k - offsets[31].x - totals[31].x;
+  ra += offsets[group].x;
+  re += offsets[group].y;
   // output order by position: interleave above/equal keys as they occur
   uint out = ra + min(re, ties);
   for (uint i = begin; i < end; i++) {
     uint key = keys(i);
-    bool take = n <= 512 || key > thr || (key == thr && re++ < ties);
+    bool take = key > thr || (key == thr && re++ < ties);
     if (take) sel[out++] = int(i);
   }
   if (t == 0) sel[-1] = int(k);
@@ -1841,12 +1855,13 @@ struct BlockKeys {
 
 kernel void cand_topk(device const float *score [[buffer(0)]], device uint *cand [[buffer(1)]],
                       constant Index &ix [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
-                      uint t [[thread_index_in_threadgroup]]) {
+                      uint group [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  uint t = group * 32 + lane;
   threadgroup atomic_uint hist[256];
-  threadgroup uint prefix, want;
+  threadgroup uint prefix;
   uint n = (ix.pos + row + 1) / ix.ratio, nb = (n + 7) / 8;
   BlockKeys keys = {score + row * ix.stride, n, nb - 1};
-  uint thr = nb > 2048 ? kth_key(keys, nb, 2048, t, hist, prefix, want) : 0;
+  uint thr = nb > 2048 ? kth_key(keys, nb, 2048, t, hist, prefix) : 0;
   cand += row * ix.cand;
   for (uint w = t; w < ix.cand; w += 1024) {
     uint bits = 0;
@@ -2040,6 +2055,39 @@ kernel void attend_combine(device const float *part [[buffer(0)]], device const 
   for (uint k = 0; k < nc; k++) acc += v[k];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   o[h * 512 + col] = bf(acc.x / den), o[h * 512 + col + 1] = bf(acc.y / den);
+}
+
+// Expand selected packed keys once per index source. Each thread writes
+// four of the 512 BF16 values. The same vectors serve as keys and values.
+// Selection lists are ordered by position. Rows after the first reuse its
+// expansion for matching keys and retain their own causal selection order.
+kernel void gather_selected_kv(device const uchar *pages [[buffer(0)]],
+                              device const uint *selection [[buffer(1)]],
+                              device bfloat4 *dst [[buffer(2)]], device uint *local_ids [[buffer(3)]],
+                              constant ulong2 &layout [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                              uint t [[thread_index_in_threadgroup]]) {
+  constexpr uint top = 512, stride = top + 1, vectors = 512 / 4;
+  uint row = group.y, i = group.x, start = row * stride;
+  uint n = selection[start];
+  if (!i && !t) local_ids[start] = n;
+  if (i >= n) return;
+  uint id = selection[start + 1 + i];
+  if (row) {
+    uint first = 0, end = selection[0];
+    while (first < end) {
+      uint mid = (first + end) >> 1;
+      if (selection[1 + mid] < id) first = mid + 1;
+      else end = mid;
+    }
+    if (first < selection[0] && selection[1 + first] == id) {
+      if (!t) local_ids[start + 1 + i] = first;
+      return;
+    }
+  }
+  uint index = row * top + i;
+  if (!t) local_ids[start + 1 + i] = index;
+  device const uchar *src = comp_row_ptr(pages, id, 1u, layout.x, uint(layout.y));
+  dst[index * vectors + t] = bfloat4(comp_row_values(src, t, 1u));
 }
 
 // Per-row buffers and window metadata for batched decoding/verification attention.

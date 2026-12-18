@@ -1700,6 +1700,75 @@ fn model_deepseek_draft_preview() {
     }
 }
 
+/// Checks packed attention at the 512-key boundary and after rejecting a draft.
+/// The wide reference reads from the original KV pages. Smaller blocks can
+/// reuse the draft-logit buffer until the next proposal.
+#[test]
+#[ignore = "requires local checkpoint"]
+fn model_deepseek_packed_verification() {
+    let Some(checkpoint) = env_nonempty("EREMITE_CHECKPOINT") else {
+        eprintln!("skip: set EREMITE_CHECKPOINT to run model_deepseek_packed_verification");
+        return;
+    };
+    let _lock = CHECKPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
+    let mut options = deepseek_options(DRAFT_ROWS_CTX, BLOCK, 0, 0, ptr::null());
+    options.family.deepseek.packed_state_rows = 1;
+    // At 2:1 compression the first two target rows see 512 and 513 keys.
+    let pos = 2 * super::types::IDX_TOPK;
+    let tokens: Vec<c_int> = (0..pos).collect();
+    let mut block = [0; BLOCK as usize + 1];
+    let mut reference = Vec::new();
+    let mut draft_reference = Vec::new();
+    // SAFETY: The test owns the loaded model. Each result is copied or
+    // compared before the next call can overwrite its buffer.
+    unsafe {
+        assert!(load_deepseek(
+            dir.as_ptr(),
+            &raw const options,
+            checkpoint_memory_gib(DRAFT_ROWS_MEMORY_GIB),
+            DEFAULT_RESERVE_GIB
+        ));
+        let prompt = deepseek_forward(tokens.as_ptr(), pos, 0);
+        assert!(!prompt.is_null());
+        block[0] = sample_greedy(prompt, VOCAB);
+        deepseek_propose_drafts(block[0], pos, block[1..].as_mut_ptr(), BLOCK);
+        deepseek_save_rewind_point();
+
+        for width in [block.len(), 1, 2, 4] {
+            deepseek_restore_rewind_point();
+            let verified = deepseek_verify(block.as_ptr(), width as c_int, pos);
+            assert!(!verified.is_null(), "verification refused {width} rows");
+            let target =
+                core::slice::from_raw_parts(verified.cast::<u32>(), width * VOCAB as usize);
+            if reference.is_empty() {
+                reference.extend_from_slice(target);
+            } else {
+                assert!(
+                    target == &reference[..target.len()],
+                    "target logits changed at width {width}"
+                );
+            }
+            let next = sample_greedy(verified, VOCAB);
+            deepseek_accept(block.as_ptr(), 1, pos);
+            let mut drafts = [0; BLOCK as usize];
+            deepseek_propose_drafts(next, pos + 1, drafts.as_mut_ptr(), BLOCK);
+            let output = super::state::DLOG;
+            let scores = &output.as_slice::<u32>()[..(BLOCK * VOCAB) as usize];
+            if draft_reference.is_empty() {
+                draft_reference.extend_from_slice(scores);
+            } else {
+                assert!(
+                    scores == &draft_reference[..],
+                    "next draft logits changed at width {width}"
+                );
+            }
+        }
+    }
+}
+
 // =========================================================================
 // 4. model_deepseek_passes (ported from tests/model/passes.c)
 // =========================================================================
@@ -4599,5 +4668,175 @@ fn model_deepseek_scale_reload() {
         assert_ne!(model_load(model, &raw const options), 0);
         let after = run();
         assert!(before == after, "reloading changed the logits");
+    }
+}
+
+/// Checks verification and rejection against the same serial continuation.
+mod boundary {
+    use super::super::{
+        state::pending_rows,
+        types::{KV_SOURCES, LAYER_RATIOS},
+    };
+    use super::*;
+
+    /// Compares only live bytes. Rewind slots may still hold rejected rows.
+    ///
+    /// # Safety
+    /// The active model must own the layout used by both snapshots.
+    unsafe fn assert_live_cache(a: &Tensors, b: &Tensors, end: usize) {
+        // SAFETY: The checkpoint test owns the model and both snapshots.
+        let (ring, comp, key, pending) = unsafe {
+            (
+                ring_rows() as usize,
+                comp_row_bytes() as usize,
+                key_row_bytes() as usize,
+                pending_rows() as usize,
+            )
+        };
+        assert_eq!(a.history, b.history);
+        let row = HEAD_DIM as usize * BF16_BYTES;
+        let window = WINDOW as usize;
+        // Draft rings wrap at the window length even when the backbone reserves extra rows.
+        for (left, right, capacity) in [(&a.ring, &b.ring, ring), (&a.dring, &b.dring, window)] {
+            assert_eq!(left.len(), right.len());
+            for (layer, (x, y)) in left.iter().zip(right).enumerate() {
+                for pos in end.saturating_sub(window)..end {
+                    let start = pos % capacity * row;
+                    assert!(
+                        x[start..start + row] == y[start..start + row],
+                        "window changed at layer {layer}, position {pos}"
+                    );
+                }
+            }
+        }
+        for layer in KV_SOURCES.map(|l| l as usize) {
+            let ratio = LAYER_RATIOS[layer] as usize;
+            let rows = end / ratio;
+            assert!(
+                a.comp[layer][..rows * comp] == b.comp[layer][..rows * comp],
+                "compressed rows changed at layer {layer}"
+            );
+            assert!(
+                a.keys[layer][..rows * key] == b.keys[layer][..rows * key],
+                "index keys changed at layer {layer}"
+            );
+            // An unpaired token remains live in both FP32 compressor rings.
+            if !end.is_multiple_of(ratio) {
+                let bytes = HEAD_DIM as usize * F32_BYTES;
+                for half in [0, pending] {
+                    let start = (half + (end - 1) % pending) * bytes;
+                    let values = start..start + bytes;
+                    assert!(
+                        a.cstate[layer][values.clone()] == b.cstate[layer][values],
+                        "pending compressor row changed at layer {layer}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Compares every width with serial sampling, then rejects the final proposal.
+    ///
+    /// The prefix ends just before a page boundary and the first 2:1 sparse
+    /// selection. The sweep also covers the four-row and eight-row kernel cuts.
+    #[test]
+    #[ignore = "requires the native Flash-1214 checkpoint and Metal"]
+    fn model_deepseek_verification_widths() {
+        use super::super::types::{FEW, IDX_TOPK};
+
+        let Some(path) = env_nonempty("EREMITE_CHECKPOINT") else {
+            eprintln!("skip: set EREMITE_CHECKPOINT for the verification width sweep");
+            return;
+        };
+        let _lock = CHECKPOINT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = to_c_string(&path, "EREMITE_CHECKPOINT");
+        let mut options =
+            deepseek_options(DRAFT_ROWS_CTX, BLOCK, PRUNE_WIDE_LOOKUP, 0, ptr::null());
+        options.family.deepseek.packed_state_rows = 1;
+        let mut pos = 2 * IDX_TOPK - 1;
+        let prompt: Vec<_> = (0..pos).collect();
+        let mut sampler = Sampler {
+            temperature: 1.0,
+            top_p: 1.0,
+            ..Sampler::default()
+        };
+        sampler.set_seed(CED_SEED);
+        // SAFETY: The lock guards the active model. Each forward completes
+        // before the next call can overwrite its logits or cache rows.
+        unsafe {
+            assert!(load_deepseek(
+                dir.as_ptr(),
+                &raw const options,
+                checkpoint_memory_gib(DRAFT_ROWS_MEMORY_GIB),
+                DEFAULT_RESERVE_GIB
+            ));
+            let initial = deepseek_forward(prompt.as_ptr(), pos, 0);
+            assert!(!initial.is_null());
+            let mut next = sample_token(initial, VOCAB, &raw mut sampler);
+            for width in 1..=FEW {
+                deepseek_save_rewind_point();
+                let mut replay = sampler;
+                let mut tokens = Vec::with_capacity(width as usize);
+                let mut expected = Vec::with_capacity(width as usize * VOCAB as usize);
+                let mut last = ptr::null();
+                for offset in 0..width {
+                    tokens.push(next);
+                    last = deepseek_forward(&next, 1, pos + offset);
+                    assert!(!last.is_null());
+                    let row = core::slice::from_raw_parts(last, VOCAB as usize);
+                    assert!(all_finite(row));
+                    expected.extend_from_slice(row);
+                    next = sample_token(last, VOCAB, &raw mut sampler);
+                }
+                let serial = take_tensors(last);
+                deepseek_restore_rewind_point();
+                let verified = deepseek_verify(tokens.as_ptr(), width, pos);
+                assert!(!verified.is_null());
+                let actual = core::slice::from_raw_parts(verified, expected.len());
+                let expected_rows = expected.as_chunks::<{ VOCAB as usize }>().0;
+                let actual_rows = actual.as_chunks::<{ VOCAB as usize }>().0;
+                for (offset, (a, b)) in expected_rows.iter().zip(actual_rows).enumerate() {
+                    assert!(
+                        f32_as_bytes(a) == f32_as_bytes(b),
+                        "verification changed logits at width {width}, row {offset}"
+                    );
+                    let drawn = sample_token(b.as_ptr(), VOCAB, &raw mut replay);
+                    assert_eq!(drawn, tokens.get(offset + 1).copied().unwrap_or(next));
+                }
+                assert_eq!(sampler, replay);
+                deepseek_accept(tokens.as_ptr(), width, pos);
+                let end = pos + width;
+                let committed = take_tensors(verified.add(expected.len() - VOCAB as usize));
+                assert_live_cache(&serial, &committed, end as usize);
+
+                if width > 1 {
+                    // A different last proposal must leave every earlier prediction intact.
+                    let keep = width - 1;
+                    let correct = tokens[keep as usize];
+                    tokens[keep as usize] = (correct + 1) % VOCAB;
+                    deepseek_restore_rewind_point();
+                    let revised = deepseek_verify(tokens.as_ptr(), width, pos);
+                    assert!(!revised.is_null());
+                    let first = keep as usize * VOCAB as usize;
+                    let prefix = core::slice::from_raw_parts(revised, first);
+                    assert!(
+                        f32_as_bytes(prefix) == f32_as_bytes(&expected[..first]),
+                        "future proposal affected width {width}"
+                    );
+                    deepseek_accept(tokens.as_ptr(), keep, pos);
+                    let corrected = deepseek_forward(&correct, 1, end - 1);
+                    assert!(!corrected.is_null());
+                    let restored = take_tensors(corrected);
+                    assert!(
+                        f32_as_bytes(&restored.logits) == f32_as_bytes(&serial.logits),
+                        "correction changed logits at width {width}"
+                    );
+                    assert_live_cache(&serial, &restored, end as usize);
+                }
+                pos = end;
+            }
+        }
     }
 }
