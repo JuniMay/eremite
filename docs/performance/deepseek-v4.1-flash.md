@@ -1,304 +1,214 @@
 # DeepSeek V4.1 Flash performance
 
-## Flash-1214 on Apple M5 Max
+Measured December 17, 2026. Each row describes one request. Rates are in
+tokens/s. Plain disables both features. Draft allows up to five proposals
+with lookup off. Draft + lookup also allows up to 15 copied tokens.
 
-The release CLI used the native MXFP4 experts from
-`deepseek-ai/DeepSeek-V4.1-Flash-1214` on a 128 GiB M5 Max under
-macOS 27.2.1. Each run started a new process with an empty expert
-cache and generated 512 tokens. The measurements below are from
-2026-12-14.
+**Decode mean** covers the entire decode, including reasoning.
+**Sampled high** estimates the fastest recorded interval of about
+40 seconds within that request. A dash means fewer than two intervals
+were available. Brief peaks can go unobserved. See the [method](#method).
 
-### One request with a fixed expert memory budget
+Model memory and expert slots are medians during decode. Peak process
+memory is the highest sample during the request. Draft and lookup show
+**accepted / offered** tokens for that request. [Expert MB/token](../server.md#throughput)
+counts target decode and verification reads, excluding prefill and
+draft preparation. These counts measure requested expert payloads.
 
-Two runs of the C review held expert memory at 58.0 GiB throughout
-decoding. Both returned the same 512-token output. The draft-enabled
-run reserved 384 slots for DSpark and used 2,916 for backbone experts.
-Context lookup made no proposals. Verification evaluated 602 backbone
-rows for 512 emitted tokens. Each mode ran once.
+## Implement copy-on-write KV pages in Rust
 
-| Mode | Scored slots | Pinned slots | Decode tokens/s | Prefill tokens/s | Expert MB/token | Read wait ms/token |
-|---|---:|---:|---:|---:|---:|---:|
-| `--draft 0 --lookup off` | 3,300 | 0 | 14.26 | 594.46 | 586.46 | 39.59 |
-| `--draft 5 --lookup 15` | 2,916 | 384 | 12.58 | 591.78 | 748.67 | 49.69 |
+9,670 prompt tokens with no reuse. The request reached the
+4,096-token limit during reasoning and returned no answer text.
 
-The plain run read 236.68 GB of experts in prefill and 300.27 GB
-during decode. The draft-enabled run read 236.81 and 383.32 GB.
-Neither run reported compression or swap-outs. These timings include
-the online predictor. They do not measure a change in the cache policy.
+| Budget (GiB) | Mode | Prefill | Decode mean | Sampled high | Intervals |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 100 | Plain | 392.41 | 19.91 | 21.3 | 4 |
+| 100 | Draft | 382.37 | 20.03 | 20.7 | 4 |
+| 100 | Draft + lookup | 385.71 | 20.68 | 21.3 | 4 |
+| 80 | Plain | 320.09 | 17.19 | 17.7 | 5 |
+| 80 | Draft | 359.73 | 17.84 | 18.6 | 5 |
+| 80 | Draft + lookup | 367.81 | 18.26 | 19.1 | 4 |
 
-### Plain decoding at 3,300 expert slots
+| Budget (GiB) | Mode | Model (GiB) | Peak process (GiB) | Slots | Draft | Lookup | Expert MB/token |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | Plain | 99.997 | 101.68 | 5,360 | Off | Off | 214.6 |
+| 100 | Draft | 99.991 | 100.86 | 5,103 | 1,741 / 2,253 | Off | 252.0 |
+| 100 | Draft + lookup | 99.991 | 100.88 | 5,100 | 1,728 / 2,213 | 2 / 4 | 251.2 |
+| 80 | Plain | 79.987 | 81.76 | 4,148 | Off | Off | 339.1 |
+| 80 | Draft | 79.997 | 80.85 | 3,891 | 1,620 / 2,019 | Off | 392.6 |
+| 80 | Draft + lookup | 79.998 | 80.86 | 3,889 | 1,573 / 1,937 | 2 / 4 | 390.8 |
 
-Both builds used `--draft 0 --lookup off`. Each emitted token took one
-backbone row. The control used repeated prompt demand, cache turnover
-and online prefetch estimates. The updated policy also used route
-history, transfer progress and a correction for each expert. Both
-builds in this comparison used a temporary ceiling of 3,300 slots (58.0 GiB) and stayed
-at this capacity throughout decoding. Normal memory guards remained
-active. The production cache adapts to available memory.
+## Explain ICQ’s role in instant messaging
 
-| Prompt | Policy | Expert MB/token | Decode tokens/s | Prefill tokens/s | Prefill GB | Read wait ms/token | GPU ms/token |
-|---|---|---:|---:|---:|---:|---:|---:|
-| C review | Control | 599.51 | 13.63 | 504.98 | 247.77 | 39.57 | 35.08 |
-| C review | Updated | 587.23 | 13.84 | 500.24 | 236.91 | 39.10 | 34.80 |
-| Rust LRU | Control | 619.90 | 13.11 | 7.59 | 76.50 | 42.50 | 32.64 |
-| Rust LRU | Updated | 609.51 | 13.72 | 8.20 | 72.93 | 40.14 | 33.96 |
+642 prompt tokens including 28 reused. The reply stopped naturally at
+322 generated tokens, including 242 reasoning tokens reported by the API.
+At 80 GiB draft alone reduced decode speed by 2.56% relative to plain.
 
-Each row represents one run. The updated C review ran immediately
-before its control after a file cache purge. The short control ran
-earlier at the same capacity. On the C review, decode reads fell
-from 306.95 to 300.66 GB and throughput rose by 1.5%. Both builds
-had 12.3 late useful forecasts per token. Ready forecasts fell from
-about 1.6 to 1.4. Prefill slowed by 0.9% (22.30 to 22.51 seconds).
-Both prefills recorded 14.98 seconds of GPU time. Read wait rose
-from 6.34 to 7.89 seconds. These samples do not establish a
-repeatable speedup or prefill parity.
+| Budget (GiB) | Mode | Prefill | Decode mean | Sampled high | Intervals |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 100 | Plain | 72.82 | 14.86 | — | 0 |
+| 100 | Draft | 70.33 | 16.09 | — | 0 |
+| 100 | Draft + lookup | 70.91 | 16.57 | — | 0 |
+| 80 | Plain | 62.68 | 12.25 | — | 0 |
+| 80 | Draft | 62.02 | 11.94 | — | 0 |
+| 80 | Draft + lookup | 62.11 | 13.85 | — | 0 |
 
-### Measurement method
+| Budget (GiB) | Mode | Model (GiB) | Peak process (GiB) | Slots | Draft | Lookup | Expert MB/token |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | Plain | 99.989 | 101.68 | 5,359 | Off | Off | 525.3 |
+| 100 | Draft | 100.000 | 100.86 | 5,075 | 201 / 285 | Off | 619.0 |
+| 100 | Draft + lookup | 99.984 | 100.88 | 5,072 | 193 / 270 | 7 / 16 | 625.3 |
+| 80 | Plain | 79.995 | 81.76 | 4,148 | Off | Off | 698.3 |
+| 80 | Draft | 79.989 | 80.85 | 3,863 | 199 / 274 | Off | 814.0 |
+| 80 | Draft + lookup | 79.990 | 80.86 | 3,861 | 191 / 261 | 7 / 16 | 825.4 |
 
-The common flags were `--memory 100 --reserve 2 --ctx 1048576
---think 75 -t 1 --top-p 1 --seed 42 -n 512 -f /dev/stdin`. The CLI
-applied the chat template. Each instruction ended with a newline.
+## Complete a Python quantization module
 
-| Prompt | Rendered tokens | Instruction | Appended input |
-|---|---:|---|---|
-| C review | 11,259 | `Review this C code for memory management issues and explain your recommendations.` | `git show b55bd41:tests/fixtures/bench_prompt.txt` |
-| Rust LRU | 46 | `Implement a thread-safe LRU cache in Rust with tests. Explain your design.` | None |
-| Rust review | 10,865 | `Review this Rust code for correctness and describe your findings.` | `git show 72ae064:core/src/engine/io.rs` |
+8,611 prompt tokens including 28 reused. The request reached the
+4,096-token limit during reasoning and returned no answer text.
+At 100 GiB draft alone reduced prefill speed by 14.74% relative to plain.
 
-Prefill divides all rendered prompt tokens by wall time through the
-final layer, next-token logits and any draft-state preparation. It
-includes expert reads and GPU waits. Loading and tokenization finish
-before timing. Exact dependency pruning skips rows with no effect on
-the result. Decode divides emitted tokens by elapsed wall time since
-prefill, including sampling and output.
+| Budget (GiB) | Mode | Prefill | Decode mean | Sampled high | Intervals |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 100 | Plain | 448.51 | 17.61 | 18.4 | 4 |
+| 100 | Draft | 382.39 | 20.89 | 21.7 | 4 |
+| 100 | Draft + lookup | 429.54 | 19.65 | 20.2 | 4 |
+| 80 | Plain | 349.19 | 14.98 | 16.3 | 5 |
+| 80 | Draft | 334.03 | 16.76 | 18.2 | 5 |
+| 80 | Draft + lookup | 383.35 | 16.81 | 17.4 | 5 |
 
-Expert MB/token divides the expert store's decode read bytes by
-emitted tokens in decimal units. This includes completed pieces of
-cancelled reads and excludes non-expert traffic. Read wait and GPU
-time can overlap.
+| Budget (GiB) | Mode | Model (GiB) | Peak process (GiB) | Slots | Draft | Lookup | Expert MB/token |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | Plain | 99.993 | 101.02 | 5,358 | Off | Off | 306.0 |
+| 100 | Draft | 99.987 | 100.86 | 5,055 | 2,546 / 3,055 | Off | 365.2 |
+| 100 | Draft + lookup | 99.989 | 100.87 | 5,055 | 1,943 / 2,389 | 581 / 776 | 373.4 |
+| 80 | Plain | 79.998 | 81.02 | 4,147 | Off | Off | 467.9 |
+| 80 | Draft | 79.994 | 80.49 | 3,842 | 2,469 / 2,868 | Off | 557.9 |
+| 80 | Draft + lookup | 79.995 | 80.74 | 3,843 | 1,868 / 2,223 | 581 / 782 | 573.9 |
 
-### Cache pressure and draft verification
+## Setup
 
-The following runs used the route history and transfer estimates
-without the per-expert correction. Each cell shows both runs in time
-order. At 2,048 slots the updated policy ran first and last. Elsewhere
-the control ran first and last. No file cache purge separated the runs
-of each comparison. Only the draft comparison used `--draft 5 --lookup 15`
-on both sides. Its 384 pinned draft slots are separate from scored slots.
+The [16-inch MacBook Pro](https://support.apple.com/en-us/126319)
+(`Mac17,6`, non-touch Liquid Retina XDR) had an M5 Max, 18 CPU cores,
+40 GPU cores and 128 GiB of unified memory. The standalone release
+server ran on loopback under macOS 27.2.1.
 
-| Input | Scored slots | Build | MB/token | Decode tokens/s | Prefill tokens/s |
-|---|---:|---|---:|---:|---:|
-| C review | 2,048 | Control | 975.86, 975.78 | 10.51, 10.52 | 575.48, 509.43 |
-| C review | 2,048 | Route history and transfer progress | 960.90, 961.09 | 10.71, 10.69 | 601.01, 543.60 |
-| C review | 2,544–2,560 | Control | 786.70, 786.64 | 12.05, 12.08 | 574.78, 551.65 |
-| C review | 2,560 | Route history and transfer progress | 773.59, 773.20 | 11.82, 12.10 | 599.72, 484.92 |
-| C with drafts | 1,920 | Control | 1,131.64, 1,127.13 | 9.90, 9.89 | 572.61, 538.92 |
-| C with drafts | 1,920 | Reduced draft work | 1,113.38, 1,091.84 | 9.88, 9.95 | 433.87, 520.79 |
-| Rust review | 2,304 | Control | 830.88, 830.21 | 11.55, 11.69 | 559.68, 469.20 |
-| Rust review | 2,304 | Route history and paired FP8 | 823.89, 823.46 | 11.34, 11.43 | 413.04, 461.32 |
+Use DeepSeek V4.1 Flash-1214 with native MXFP4 experts and
+**reasoning effort 75**. For [Chat Completions](../server.md#first-request), send
+`"reasoning_effort": "high"` as a request field. Eremite’s
+[V4.1 renderer](../../server/src/chat/deepseek.rs) inserts the numeric
+effort once, before the first user message, following
+[DeepSeek’s encoder](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/main/encoding/encoding.py).
+The effort line ends in two newlines. Leave the prompt text unchanged
+and supply no extra system message. Use a 1,048,576-token context.
 
-The last 2,560-slot control briefly dropped to 2,544 slots. On the
-Rust review, both phases slowed despite a 12 GB reduction in prefill
-reads. GPU prefill time varied from 8.16 to 16.14 seconds in the
-controls and from 16.59 to 19.45 seconds with paired FP8. These
-comparisons include the cache changes. They do not isolate the shader.
-The slowest short screening run at 3,300 slots decoded at 9.66 tokens/s.
-It used a different transfer estimate and took 54.77 ms of GPU time
-per token, against 32.64 in the short control.
+## Prompt selection
 
-### Isolated optimizations with adaptive memory
+Use one Rust implementation task and two unmodified prompts from
+[NVIDIA SPEED-Bench v1.1](https://huggingface.co/datasets/nvidia/SPEED-Bench).
+Eremite uses its own timing method for all three tasks. These rates
+are separate from NVIDIA’s benchmark scores.
 
-The baseline was revision `72ae064`. Each individual build added one
-change to that revision. All builds in this comparison used
-`--draft 5 --lookup 15`. Rates are tokens per second. The three values
-in each row are in run order. Final slots count scored experts only.
-Available memory varied, so slot differences affect attribution.
+| Order | Task | Source |
+| ---: | --- | --- |
+| 1 | Implement copy-on-write KV pages in Rust | [Eremite source](#long-rust-tasks) |
+| 2 | Explain ICQ’s role in instant messaging from supplied passages | `qualitative` question `ddc4b91449a847c2bb855a38dc2a1433` |
+| 3 | Fill and explain 56 missing lines in a Python quantization module using repository context | `throughput_8k` question `2024e308d7985e7e9ff0e664ec445824` |
 
-| Build | Prompt tokens | Prefill runs | Median prefill | Decode runs | Median decode | Final slots |
-|---|---:|---|---:|---|---:|---|
-| Baseline | 46 | 6.18 / 6.17 / 6.20 | 6.18 | 14.86 / 14.69 / 14.78 | 14.78 | 3,803 / 3,704 / 3,789 |
-| Expert cache | 46 | 6.89 / 6.87 / 6.84 | 6.87 | 14.52 / 13.77 / 15.34 | 14.52 | 3,683 / 3,601 / 3,932 |
-| DSpark confidence | 46 | 6.14 / 6.15 / 6.18 | 6.15 | 14.61 / 14.55 / 15.15 | 14.61 | 3,678 / 3,686 / 3,894 |
-| Prefill | 46 | 7.05 / 7.04 / 7.01 | 7.04 | 14.04 / 15.13 / 13.11 | 14.04 | 3,697 / 3,849 / 3,312 |
-| Combined | 46 | 7.06 / 7.08 / 7.05 | 7.06 | 13.00 / 13.93 / 13.85 | 13.85 | 3,329 / 3,658 / 3,769 |
-| Baseline | 11,259 | 536.51 / 536.50 / 370.88 | 536.50 | 14.09 / 14.72 / 12.52 | 14.09 | 3,624 / 3,661 / 3,523 |
-| Expert cache | 11,259 | 540.81 / 541.79 / 526.17 | 540.81 | 13.19 / 13.13 / 13.08 | 13.13 | 3,450 / 3,427 / 3,482 |
-| DSpark confidence | 11,259 | 536.57 / 536.23 / 522.14 | 536.23 | 14.92 / 14.78 / 12.50 | 14.78 | 3,762 / 3,753 / 3,179 |
-| Prefill | 11,259 | 558.62 / 556.38 / 559.54 | 558.62 | 14.38 / 14.79 / 13.32 | 14.38 | 3,562 / 3,673 / 3,332 |
-| Combined | 11,259 | 561.36 / 559.09 / 554.77 | 559.09 | 13.55 / 13.53 / 12.16 | 13.53 | 3,557 / 3,500 / 3,129 |
+The 8K label describes an input bucket. Record the actual token count
+after each model applies its chat template. Send each case as a single
+user message without tools. The harness does not execute generated code.
 
-The expert cache used prompt frequency and prediction accuracy by
-layer and rank. DSpark used conditional acceptance and measured
-verification time to choose a prefix. Prefill skipped redundant
-predictions, trimmed feed-forward work and shared attention buffers
-with Engram and routed experts. Both the cache and prefill builds
-limited prompt predictions to the number of experts a row could use.
+### Long Rust tasks
 
-On the C review, the combined build reduced median prefill reads from
-263.85 to 253.01 GB and resizable workspace from 8.11 to 5.56 GB.
-Median decode reads rose from 371.21 to 389.36 GB. The slowest
-combined decode was 12.16 tokens/s. This comparison predates online
-per-expert prediction.
+The comparison used the 35,838-byte copy-on-write task. The lookup
+task is an alternative for future runs. Keep identical prompt bytes
+across budgets, modes and models.
 
-### Read traffic and prefetch timing
+Prepare the prompt in memory from one checkout. Keep the signatures,
+comments, helpers and tests. Replace only the listed bodies with
+`todo!()` on its own indented line. Start with the instruction below,
+then a blank line. Prefix each file with `// ` and its repository-relative
+path on one line. Preserve the final newline and separate files with a
+blank line. Record the exact inputs used for each comparison.
 
-With drafting off, 3,172 correct C review predictions issued just
-before routing all arrived late. Of those, 3,117 had finished no
-pieces by selection. One-layer forecasts completed 25.8% of their
-pieces on average, and two-layer forecasts completed 64.7%. The
-corresponding Rust LRU averages were 24.6% and 64.9%. These
-instrumented runs are excluded from the timing tables.
+**Copy-on-write KV pages** uses [kv_pages.rs](../../core/src/engine/kv_pages.rs).
+Remove the bodies of `kv_page_table_needs_sync`, `kv_page_table_prepare_write`,
+`kv_page_table_reset_writable`, `kv_page_table_fork` and
+`kv_page_table_fork_delta_bytes`.
 
-A replay of 512 plain decode steps on the C review used 3,300 slots.
-With perfect knowledge of the current and next 15 steps the simulation
-read 509.8 MB/token. At a 24-step window it read 481.9 MB/token.
-These figures count 18,800,640 payload bytes per miss and exclude
-alignment, extra predictions and GPU holds. They describe this replay
-only. The runtime uses completed observations.
+> Complete the five missing Rust functions in the KV page table. Share full prefix pages, copy a partial tail, and detach shared pages before writes. Handle reset and allocation failure without leaking pages or losing valid data. Account for the extra memory needed to fork. Return only the five complete functions in source order. Preserve the signatures and existing safety contracts.
 
-### Output checks
+**Speculative lookup and rejection** uses [lookup.rs](../../core/src/engine/lookup.rs)
+followed by [draft_choice.rs](../../core/src/engine/draft_choice.rs).
+Remove the bodies of `ContextLookup::{append, lookup_match, propose, propose_for_pass, record_verification}`
+and `LookupWindow::{limit, record}`.
 
-All 48 runs in the route history and transfer progress comparisons,
-including four diagnostics, matched the output hash for their input.
-All 30 runs in the isolated optimization comparison also matched
-their baseline. The CLI hashes cover the emitted bytes including the
-final newline.
+> Complete the seven missing Rust methods across these two modules. Maintain both suffix indexes, bound the search, and never match across a media marker. Prefer the longest match, then the longest continuation, then the most recent source. Grow the verification window on an uninterrupted match and reset it after rejection. Return the seven complete methods in source order and two regression tests for a rejected continuation and a media boundary. Keep the public API unchanged.
 
-| Input | Output SHA-256 |
-|---|---|
-| C review | `284037b6cd80fe001b2958d5de2b5725112578f0deb3dbbe8268a2524c94466a` |
-| Rust LRU | `3bd1b7a7a2ff2deb86a5a6a7565c88f4cdad268113742e5c2aecffbabb29728c` |
-| Rust review | `3f9c0bd052952923c2bc3cec965f7ff047f6394abdc7b4d49f958d9dbc408413` |
+## Method
 
-The native checkpoint test compared full and dependency-pruned prefill
-on 8,192 tokens with a 1,024-token prefix, using `EREMITE_MEMORY_GIB=48`,
-`EREMITE_PRUNE_WIDE=1` and `EREMITE_PRUNE_RESUME=1`. It found zero differing
-bytes in logits, saved state, the prefix, global attention pages,
-continuation and resumed logits. Draft IDs matched. For widths one
-through four, all 1,292,800 returned FP32 draft logit bit patterns
-matched the same rows in the full five-row block. Verification and
-acceptance reproduced all 1,253,376 ring values across six acceptance
-lengths. These checks compare execution paths within the same build.
+Use one fresh server per model, [budget](../server.md#memory) and mode.
+Send requests one at a time in [prompt order](#prompt-selection).
+Start with Rust and an empty expert cache. The next two requests can
+reuse experts. Record cached prompt tokens separately. There was no
+warmup. The OS file cache was purged once before the first server start.
 
-## Flash-1017 performance on 2026-12-05
+| Mode | `draft` | `lookup` |
+| --- | ---: | --- |
+| Plain | 0 | `"off"` |
+| Draft only | 5 | `"off"` |
+| Draft and lookup | 5 | 15 |
 
-Measured on 2026-12-05 on an Apple M5 Max with 128 GiB of unified memory,
-under macOS 27.2.1.
+Run DeepSeek in table order at 100 GiB and reverse order at 80 GiB.
+For both limits use a 2 GiB reserve with the memory guard enabled
+and disk state off. A budget limits the model, including cached experts,
+workspace and session state. The process also uses memory outside this
+limit. Sample `/v1/status` about twice a second. Report the median model
+commitment and expert slots during decoding and the highest sampled
+process footprint across the request. Flag DeepSeek requests whose
+median falls more than 0.06 GiB below the limit. A smaller model may
+already fit in full.
 
-### Setup
+Send one streaming Chat Completions request at a time with usage
+reporting. Set temperature and top-p to 1, top-k to 0 and seed to 42.
+Leave min-p and presence penalty at 0 and repetition penalty at 1.
+Stop at the model’s natural end or 4,096 generated tokens,
+including reasoning. Report the actual length, reasoning count and
+stop reason. An answer can finish early or reach the cap during reasoning.
 
-- The model: DeepSeek V4.1 Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1017`),
-  measured with Unsloth's UD-IQ1_M GGUF routed experts and with the
-  checkpoint's native MXFP4 routed experts.
-- Settings: `ctx` 16,384, `lookup` 15, `memory` 64 GiB (plus matched 52 GiB
-  decode and multi-request runs), `reserve` 2 GiB for CLI (`4` GiB in
-  multi-request tests), greedy decoding (temperature 0), thinking off,
-  dependency-pruned prefills on (default).
-- About 81 to 84 GiB of RAM was free before each 64 GiB run (after purging the
-  system file cache), so every 64 GiB run reached its full slot ceiling: 6,626
-  UD-IQ1_M slots (5,927 with `draft` 3 stage experts resident) and 3,640 MXFP4
-  slots (3,256 with `draft` 3). Active cache sizes inside the 64 GiB shared
-  model budget reached 6,571 UD-IQ1_M slots (56.7 GiB) during `draft` 0 decode,
-  5,735 UD-IQ1_M slots (56.0 GiB) during `draft` 3 decode, 5,230 UD-IQ1_M slots
-  (49.3 GiB) during prefill, 3,184 MXFP4 slots (56.0 GiB) during `draft` 0
-  decode, 2,761 MXFP4 slots (55.3 GiB) during `draft` 3 decode, and 2,764 MXFP4
-  slots (48.6 GiB) during prefill.
-- Heavy GPU runs were separated by cooldown pauses of 45 to 75 seconds so GPU
-  clocks remained unthrottled.
-- Prefill runs read a 41 KiB C source file (11,216 prompt tokens, `--raw -n 1`,
-  cold expert cache).
-- Decoding runs used `build/eremite` on a 29-token C implementation prompt
-  generating 256 tokens from a cold expert cache, both without drafting
-  (`draft` 0) and with DSpark speculative drafting (`draft` 3).
-- Multi-request runs used the ignored Cargo unit test
-  `model::deepseek::checkpoint_tests::model_deepseek_passes` in `eremite-core`
-  (`--features engine -- --exact --ignored --nocapture --test-threads=1`) with
-  `EREMITE_PASSES_NO_GARBAGE=1` and `EREMITE_PASSES_PHASES=1` on the same
-  41 KiB C source input at 40 GiB (`1024 / 16 / 4`, 4,141 slot ceiling),
-  52 GiB (`64 / 64 / 1` and `128 / 32 / 4`, 5,383 slot ceiling), and 64 GiB
-  (`64 / 64 / 1` and `128 / 32 / 4`, 6,626 slot ceiling).
+Use [Eremite’s timing boundaries](../server.md#throughput). Take the
+change in `totals.prefilled_tokens` and `totals.prefill_seconds` between
+idle samples bracketing each request. Divide uncached tokens by those
+seconds. For decode, divide emitted tokens by elapsed time between the
+worker’s prefill completion and generation end messages, timed to 1 ms.
+Track draft and lookup proposals separately.
 
-### Results
+Use the same request’s cumulative generated-token counter for the
+sampled high. The first progress check was scheduled 15 seconds after
+request start and subsequent checks 40 seconds apart. The retained
+timestamps are rounded to whole seconds. Divide each token increase
+by the elapsed time between consecutive decode samples (40 or 41 seconds).
+Use the largest rate when there are at least two such intervals.
+Omit partial intervals at the start and end. For example, the Rust
+request at 100 GiB with both features went from 1,353 tokens at 96 s
+to 2,203 at 136 s, about 21.3 tokens/s.
 
-#### Single-request CLI (`build/eremite`, 64 GiB cap)
+## Correctness and limits
 
-| Experts | Prefill (11,216 tokens) | Decode (256 tokens, `draft` 0) | Decode (256 tokens, `draft` 3) |
-|---|---|---|---|
-| UD-IQ1_M | 828.5 token/s (13.54 s, GPU 8.95 s, 122.60 GB read) | 25.7 token/s (9.98 s, GPU 6.97 s, 95.5% hits, 55.12 GB read) | 33.5 token/s (7.63 s, GPU 5.11 s, 93.9% hits, 63.62 GB read) |
-| MXFP4 | 526.8 token/s (21.29 s, GPU 8.74 s, 267.78 GB read) | 12.3 token/s (20.78 s, GPU 8.77 s, 90.9% hits, 218.77 GB read) | 12.0 token/s (21.36 s, GPU 7.48 s, 87.1% hits, 249.19 GB read) |
+For each prompt, the generated token count, finish reason and separate
+SHA-256 hashes of streamed reasoning and answer bytes matched across
+modes and budgets. The programming tasks had empty answer streams, so
+these results cannot establish code quality. There was one observation
+per setting.
 
-- At a tighter 52 GiB cap (`5,383` ceiling for `draft` 0, `4,684` for
-  `draft` 3), UD-IQ1_M decoded 256 tokens at 24.6 token/s (10.40 s, GPU
-  6.92 s, 94.6% hits, 5,261 slots, 6,842 evictions) with `draft` 0, and
-  27.1 token/s (9.44 s, GPU 5.79 s, 92.5% hits, 4,406 slots, adaptive drafter
-  selecting 1 draft 99 times) with `draft` 3.
-- On MXFP4 at 64 GiB, decoding is SSD-read-limited (`48.8 ms/token` read wait
-  with `draft` 0; `58.1 ms/token` with `draft` 3). Keeping the 6.8 GiB stage
-  experts resident for `draft` 3 reduces the routed cache from 3,184 to 2,761
-  slots (`90.9%` to `87.1%` hit rate, 14,324 to 17,698 evictions) and raises
-  SSD reads from 218.77 to 249.19 GB, offsetting the GPU savings (`8.77 s` to
-  `7.48 s`).
-- Dependency-pruned prefill computes 29,552 decoder row-layers on the
-  11,216-token prompt (pruning per layer across layers 21 to 39) while keeping
-  every output byte identical to unpruned prefill.
-- Per-token host overhead at 64 GiB was `0.9 ms` prefetch and `0.1 ms` adapt
-  for UD-IQ1_M (`draft` 0 GPU idle `11.3 ms`; `draft` 3 GPU idle `9.3 ms`),
-  and `1.0 ms` / `0.8 ms` prefetch and `0.1 ms` adapt for MXFP4 (`draft` 0 GPU
-  idle `46.4 ms`; `draft` 3 GPU idle `53.6 ms`).
-- With `draft` 3, DSpark chooses the draft count dynamically from measured pass
-  speed: on 64 GiB UD-IQ1_M the run above kept 1.62 drafts per pass across 96
-  speculative passes (`0x4, 1x8, 2x80, 3x8`); on 64 GiB MXFP4 it kept 1.43
-  drafts per pass across 103 speculative passes (`0x6, 1x46, 2x50, 3x7`). Early
-  cold-cache read timing can also steer the selector toward `draft` 1 or 3.
+Use the separate `speculation` counters in `/v1/status`. The worker’s
+summary combines both proposal sources. At 100 GiB with both enabled,
+a check against draft alone flagged all three requests. The separate
+status counts above are intact. The combined log counts for those
+requests were not retained for a second check.
 
-#### Kernel micro-benchmark (`build/eremite --bench --memory 64 --reserve 2`)
-
-- **UD-IQ1_M (`6,626` ceiling, cool GPU):**
-  - Multi-row batch scaling (`2, 4, 8` rows vs 1 row): `wo_a` (grouped FP8)
-    `1.02x, 1.23x, 3.09x`; `wq_b` (FP8) `1.02x, 1.20x, 2.06x`; `gate` (BF16)
-    `1.07x, 1.22x, 1.68x`.
-  - Single-row decode kernels: `wq_a` 14.9 us (441.0 GB/s); `wq_b` 76.2 us
-    (550.7 GB/s); `wkv` 7.1 us (370.0 GB/s); `wo_a` 60.9 us (550.8 GB/s);
-    `wo_b` 76.1 us (551.2 GB/s); `sh1` 24.5 us (482.0 GB/s); `sh2` 23.9 us
-    (493.7 GB/s); `gate` 8.5 us (463.5 GB/s); `head` (`q6_k`, 129,280 x 5,120)
-    1,022.7 us (530.9 GB/s); 6 routed UD-IQ1_M experts 132.8 us (324.7 GB/s);
-    signal round trip 136.1 us.
-  - Prefill GEMM (1,024 rows): `wq_a` 314.7 us (42.6 TFLOPS), `wq_b` 1,929.4 us
-    (44.5 TFLOPS), `wkv` 250.5 us (21.4 TFLOPS), `wo_a` 1,790.3 us
-    (38.4 TFLOPS), `wo_b` 1,880.0 us (45.7 TFLOPS), `sh1` 593.7 us
-    (40.7 TFLOPS), `sh2` 548.9 us (44.0 TFLOPS), `gate` 171.8 us (23.4 TFLOPS).
-  - Clock-idle check (`6 x wq_a`): 97.4 us after 0 ms idle, 176.9 us after 3 ms
-    idle, and 121.7 us after 3 ms kept busy.
-- **MXFP4 (`3,640` ceiling, cool GPU):**
-  - `head` (`bf16`, 129,280 x 5,120) 2,538.9 us (521.4 GB/s); 6 routed MXFP4
-    experts 243.7 us (462.8 GB/s); `wo_b` (1,024 rows) 1,876.3 us
-    (45.8 TFLOPS); signal round trip 135.4 us.
-  - Multi-row batch scaling (`2, 4, 8` rows vs 1 row): `wo_a`
-    `0.99x, 1.21x, 2.94x`; `wq_b` `1.02x, 1.21x, 2.03x`; `gate`
-    `1.08x, 1.21x, 1.70x`.
-
-#### Multi-request passes (`model_deepseek_passes`, UD-IQ1_M)
-
-| Cap | Prompt / decode / rows | Slot ceiling | Sequential (GPU busy) | Interleaved (GPU busy) | Worst slowdown | Evictions |
-|---|---|---|---|---|---|---|
-| 40 GiB | 1,024 / 16 / 4 | 4,141 | 44.77 s (12.92 s) | 46.07 s (13.11 s) | 1.77x (pass 0: 25.13 to 44.46 s) | 70,955 |
-| 52 GiB | 64 / 64 / 1 | 5,383 | 6.69 s (4.13 s) | 6.03 s (4.10 s) | 1.80x (pass 1: 2.88 to 5.20 s) | 5,145 |
-| 64 GiB | 64 / 64 / 1 | 6,626 | 5.83 s (3.93 s) | 4.79 s (3.90 s) | 1.69x (pass 1: 2.42 to 4.09 s) | 3,693 |
-| 52 GiB | 128 / 32 / 4 | 5,383 | 15.44 s (6.59 s) | 15.35 s (6.47 s) | 1.52x (pass 1: 6.33 to 9.60 s) | 25,033 |
-| 64 GiB | 128 / 32 / 4 | 6,626 | 12.83 s (6.41 s) | 11.97 s (6.21 s) | 1.50x (pass 1: 5.15 to 7.71 s) | 17,725 |
-
-- Every interleaved run checked bit-for-bit logit equality against running each
-  pass alone (second pass prompt lengths are two-thirds of the first pass: 683,
-  43, and 86 tokens per row).
-- Single-step batch decoding supports up to 8 sequences per call (`BATCH_ROWS
-  = 8`) with bit-exact equality against single-sequence decoding.
-
-### Limits
-
-- Decoding and multi-request speeds depend strongly on available RAM and the
-  resulting expert cache hit rate. Runs with more free memory retain more
-  routed experts and run faster.
-- Sustained back-to-back runs reduce GPU clock speeds thermally, widening GPU
-  busy times between cool and warm runs.
-- Greedy decoding only. Non-zero temperature changes speculative draft
-  acceptance rates.
+The [packed verification check](../../.agents/skills/eremite-checks/SKILL.md#checkpoints)
+compares serial and verified logits and cache state after acceptance
+or rejection. Recomputing a generated continuation by prefill can
+round differently from retaining its incremental decode state.
