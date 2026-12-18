@@ -5,7 +5,7 @@
 use eremite_core::limits::{
     DEFAULT_RESERVE_GIB, MAX_CONTEXT_TOKENS, MAX_DRAFT_CEILING, MAX_MEMORY_GIB, MIN_RESERVE_GIB,
 };
-use eremite_core::model::{deepseek, inkling2, nemotron, qwen4};
+use eremite_core::model::{deepseek, nemotron};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -25,8 +25,6 @@ const MAX_COUNT: f64 = 65536.0;
 const MAX_SECONDS: f64 = 1e6;
 /// Keys of a model entry that belong only to DeepSeek models.
 const DEEPSEEK_ONLY_KEYS: [&str; 2] = ["experts", "ced"];
-/// Keys of a model entry that belong only to FP8-KV families (Inkling-2-Mini and Qwen4-35B-A3B).
-const FP8_KV_KEYS: [&str; 1] = ["fp8_kv"];
 
 /// One model's settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -102,19 +100,16 @@ const COMMON_MODEL_KEYS: [&str; 5] = ["model", "id", "ctx", "memory", "idle_unlo
 /// every model's entry takes, then its family's own.
 pub fn list_model_keys(family: engine::Architecture) -> Vec<&'static str> {
     use engine::Architecture as Family;
-    let generating_without = |left_out: &[&str]| -> Vec<&'static str> {
-        GENERATING_KEYS
-            .iter()
-            .filter(|key| !left_out.contains(key))
-            .copied()
-            .collect()
-    };
     let own = match family {
-        Family::DeepSeek => generating_without(&FP8_KV_KEYS),
-        Family::Inkling2 | Family::Qwen4 => generating_without(&DEEPSEEK_ONLY_KEYS),
-        Family::NemotronTranscribe => {
-            generating_without(&[DEEPSEEK_ONLY_KEYS.as_slice(), &FP8_KV_KEYS].concat())
-        }
+        Family::DeepSeek | Family::Qwen4 | Family::NemotronTranscribe => GENERATING_KEYS
+            .iter()
+            .copied()
+            .filter(|key| match *key {
+                "fp8_kv" => family.ops().supports_fp8_kv,
+                k if DEEPSEEK_ONLY_KEYS.contains(&k) => family == Family::DeepSeek,
+                _ => true,
+            })
+            .collect(),
         Family::D1 => Vec::new(),
         Family::MinimaxH3Image => IMAGE_KEYS.to_vec(),
         Family::MinimaxH3Video => IMAGE_KEYS
@@ -130,15 +125,7 @@ pub fn list_model_keys(family: engine::Architecture) -> Vec<&'static str> {
 /// Returns the most draft-head proposals per pass supported by `family`, or 0
 /// when the family has no draft head.
 pub fn max_drafts_for_family(family: engine::Architecture) -> usize {
-    match family {
-        engine::Architecture::DeepSeek => deepseek::deepseek_ops.max_drafts as usize,
-        engine::Architecture::Inkling2 => inkling2::inkling2_ops.max_drafts as usize,
-        engine::Architecture::Qwen4 => qwen4::qwen4_ops.max_drafts as usize,
-        engine::Architecture::NemotronTranscribe => nemotron::nemotron_ops.max_drafts as usize,
-        engine::Architecture::D1
-        | engine::Architecture::MinimaxH3Image
-        | engine::Architecture::MinimaxH3Video => 0,
-    }
+    family.ops().max_drafts as usize
 }
 
 impl ModelConfig {
@@ -157,7 +144,7 @@ impl ModelConfig {
             Family::MinimaxH3Image => self.fit_image_model(),
             Family::MinimaxH3Video => self.fit_video_model(),
             Family::NemotronTranscribe => self.fit_nemotron_model(),
-            Family::DeepSeek | Family::Inkling2 | Family::Qwen4 => match self
+            Family::DeepSeek | Family::Qwen4 => match self
                 .keys
                 .iter()
                 .find(|key| MEDIA_MODEL_KEYS.contains(&key.as_str()))
@@ -271,17 +258,15 @@ impl ModelConfig {
         Ok(())
     }
 
-    /// Fits the settings to a Nemotron-3.5-Transcribe audio model. Rejects
-    /// DeepSeek-only, FP8-KV and image/video-only keys, defaults an omitted
-    /// `ctx` to 65,536 tokens, and disables context lookup unless explicitly
-    /// set.
+    /// Validates transcription settings and supplies context and lookup defaults.
     pub fn fit_nemotron_model(&mut self) -> Result<(), String> {
         let model = &self.engine.model;
-        if let Some(key) = self.keys.iter().find(|key| {
-            DEEPSEEK_ONLY_KEYS.contains(&key.as_str())
-                || FP8_KV_KEYS.contains(&key.as_str())
-                || MEDIA_MODEL_KEYS.contains(&key.as_str())
-        }) {
+        let allowed = list_model_keys(engine::Architecture::NemotronTranscribe);
+        if let Some(key) = self
+            .keys
+            .iter()
+            .find(|key| !allowed.contains(&key.as_str()))
+        {
             return Err(format!(
                 "{model}: {key} is not a setting of a Nemotron-3.5-Transcribe model"
             ));
@@ -1415,16 +1400,14 @@ mod tests {
     }
 
     #[test]
-    fn fp8_kv_is_an_inkling2_and_qwen4_switch() {
+    fn fp8_kv_defaults_off_and_requires_a_boolean() {
         let models = parse(&json!({"models": [
-            {"model": "/m/inkling2", "fp8_kv": true},
             {"model": "/m/qwen4", "fp8_kv": true}
         ]}))
         .unwrap()
         .models;
         assert!(models[0].engine.fp8_kv());
-        assert!(models[1].engine.fp8_kv());
-        let mut qwen = models[1].engine.clone();
+        let mut qwen = models[0].engine.clone();
         qwen.configure(engine::Architecture::Qwen4).unwrap();
         assert!(qwen.fp8_kv());
 
@@ -1567,7 +1550,6 @@ mod tests {
         });
         let families = [
             Family::DeepSeek,
-            Family::Inkling2,
             Family::Qwen4,
             Family::D1,
             Family::MinimaxH3Image,
@@ -1840,7 +1822,6 @@ mod tests {
     #[test]
     fn family_max_drafts_matches_model_limits() {
         assert_eq!(max_drafts_for_family(engine::Architecture::DeepSeek), 5);
-        assert_eq!(max_drafts_for_family(engine::Architecture::Inkling2), 7);
         assert_eq!(max_drafts_for_family(engine::Architecture::Qwen4), 8);
         assert_eq!(
             max_drafts_for_family(engine::Architecture::NemotronTranscribe),

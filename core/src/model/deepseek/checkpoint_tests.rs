@@ -325,6 +325,7 @@ fn deepseek_options(
         draft,
         lookup,
         quiet: 1,
+        fp8_kv: 0,
         family: FamilyOptions {
             deepseek: DeepSeekOptions {
                 substitute: 0.0,

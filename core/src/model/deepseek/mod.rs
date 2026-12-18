@@ -670,6 +670,7 @@ pub static deepseek_ops: ModelOps = ModelOps {
     model_types: DS_TYPES.as_ptr().cast::<*const c_char>(),
     media_token: c"<\u{ff5c}deepseek_image\u{ff5c}>".as_ptr(),
     max_drafts: BLOCK,
+    supports_fp8_kv: false,
     load: Some(engine_load_moe::<DeepSeekModel>()),
     dense_weight_slot: Some(ds_weight_slot),
     is_loaded: Some(engine_is_loaded_moe::<DeepSeekModel>()),

@@ -286,39 +286,6 @@
       ]
     },
     {
-      "name": "Inkling-2-Mini",
-      "use": "chat, with images in",
-      "parts": [
-        {
-          "id": "checkpoint",
-          "name": "Checkpoint",
-          "note": "with its MTP draft head",
-          "folder": "thinkingmachines/Inkling-2-Mini",
-          "files": [
-            "thinkingmachines/Inkling-2-Mini/config.json",
-            "thinkingmachines/Inkling-2-Mini/model.safetensors.index.json"
-          ],
-          "download": [
-            {
-              "repository": "thinkingmachines/Inkling-2-Mini"
-            }
-          ],
-          "bytes": 20200000000
-        }
-      ],
-      "models": [
-        {
-          "name": "Inkling-2-Mini",
-          "needs": [
-            "checkpoint"
-          ],
-          "entry": {
-            "model": "thinkingmachines/Inkling-2-Mini"
-          }
-        }
-      ]
-    },
-    {
       "name": "Qwen4-35B-A3B",
       "use": "chat and code, with images and video in",
       "parts": [

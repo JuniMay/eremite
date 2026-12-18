@@ -1062,7 +1062,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eremite_core::model::{deepseek::deepseek_ops, inkling2::inkling2_ops, qwen4::qwen4_ops};
+    use eremite_core::model::{deepseek::deepseek_ops, qwen4::qwen4_ops};
 
     /// Token lists preserve the context bound and reject malformed numbers.
     #[test]
@@ -1112,7 +1112,6 @@ mod tests {
     fn prefill_diagnostics_use_the_model_window() {
         assert_eq!(prefill_window(&deepseek_ops), Some(128));
         assert_eq!(prefill_window(&qwen4_ops), None);
-        assert_eq!(prefill_window(&inkling2_ops), Some(1024));
     }
 
     #[test]

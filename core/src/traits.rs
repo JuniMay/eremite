@@ -1453,8 +1453,7 @@ impl<M: ModelFamily> EngineModel<M> {
 }
 
 impl<M: MoeModel> EngineModel<M> {
-    /// Runs the canonical MoE load sequence matching DeepSeek, Inkling-2-Mini,
-    /// and Nemotron:
+    /// Loads a mixture-of-experts model in the following order.
     ///
     /// 1. Pin backbone weights and mark request running (both unwound on exit/error).
     /// 2. Shrink oversized workspace down to `minimum_pass_rows`.

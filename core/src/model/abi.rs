@@ -41,22 +41,6 @@ pub struct DeepSeekOptions {
     pub packed_state_rows: c_int,
 }
 
-/// Inkling-2-Mini family-specific runtime options.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Inkling2Options {
-    /// Non-zero stores KV caches as FP8 E4M3 with per-head scales instead of BF16.
-    pub fp8_kv: c_int,
-}
-
-/// Qwen4-35B-A3B family-specific runtime options.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Qwen4Options {
-    /// Non-zero stores QSA and MTP KV caches as FP8 E4M3 with per-head scales instead of BF16.
-    pub fp8_kv: c_int,
-}
-
 /// MiniMax-H3-Image checkpoint file paths.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -112,10 +96,6 @@ pub struct MinimaxH3VideoOptions {
 pub union FamilyOptions {
     /// DeepSeek options.
     pub deepseek: DeepSeekOptions,
-    /// Inkling-2-Mini options.
-    pub inkling2: Inkling2Options,
-    /// Qwen4-35B-A3B options.
-    pub qwen4: Qwen4Options,
     /// MiniMax-H3-Image options.
     pub minimax_h3_image: MinimaxH3ImageOptions,
     /// MiniMax-H3-Video options.
@@ -138,6 +118,8 @@ pub struct Options {
     pub lookup: c_int,
     /// Non-zero suppresses progress lines on `stderr`.
     pub quiet: c_int,
+    /// Non-zero requests approximate FP8 key/value cache storage.
+    pub fp8_kv: c_int,
     /// Family-specific options matching the loaded model family.
     pub family: FamilyOptions,
 }
@@ -666,6 +648,8 @@ pub struct ModelOps {
     pub media_token: *const c_char,
     /// Maximum draft proposals per pass (`0` without a draft head).
     pub max_drafts: c_int,
+    /// Whether the family implements the optional FP8 key/value cache.
+    pub supports_fp8_kv: bool,
     /// Loads the model from `dir` onto `gpu` using workspace slot `work` via [`EngineModel`].
     pub load: Option<EngineLoadEntry>,
     /// Returns the dense weights slot.
@@ -924,6 +908,7 @@ impl ModelOps {
             model_types: core::ptr::null(),
             media_token: core::ptr::null(),
             max_drafts: 0,
+            supports_fp8_kv: false,
             load: None,
             dense_weight_slot: None,
             is_loaded: None,
@@ -1081,12 +1066,11 @@ pub unsafe fn regions_copy(dst: &[StateRegion], src: &[StateRegion], positions: 
 
 const _: () = {
     assert!(size_of::<DeepSeekOptions>() == 32);
-    assert!(size_of::<Inkling2Options>() == 4);
-    assert!(size_of::<Qwen4Options>() == 4);
     assert!(size_of::<MinimaxH3ImageOptions>() == 24);
     assert!(size_of::<MinimaxH3VideoOptions>() == 72);
-    assert!(size_of::<Options>() == 96);
-    assert!(offset_of!(Options, family) == 24);
+    assert!(size_of::<Options>() == 104);
+    assert!(offset_of!(Options, fp8_kv) == 24);
+    assert!(offset_of!(Options, family) == 32);
     assert!(size_of::<ModelCounters>() == 656);
     assert!(offset_of!(ModelCounters, decode) == 152);
     assert!(offset_of!(ModelCounters, cache_bytes) == 608);

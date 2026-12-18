@@ -716,6 +716,7 @@ mod tests {
             draft: 0,
             lookup: 0,
             quiet: 1,
+            fp8_kv: 0,
             family,
         }
     }

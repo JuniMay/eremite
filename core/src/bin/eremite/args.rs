@@ -13,10 +13,8 @@ use eremite_core::limits::{
     MAX_CONTEXT_TOKENS, MAX_DRAFT_CEILING, MAX_MEDIA_INPUTS, MAX_MEMORY_GIB, MIN_RESERVE_GIB,
 };
 use eremite_core::memory::MemoryTimes;
-use eremite_core::model::abi::{
-    DeepSeekOptions, FamilyOptions, Inkling2Options, ModelOps, Options, Qwen4Options,
-};
-use eremite_core::model::{deepseek, inkling2::inkling2_ops, qwen4::qwen4_ops};
+use eremite_core::model::abi::{DeepSeekOptions, FamilyOptions, ModelOps, Options};
+use eremite_core::model::deepseek;
 
 /// User-facing thinking effort is a percentage, with zero disabling reasoning.
 const MAX_THINK_EFFORT: i32 = 100;
@@ -156,7 +154,7 @@ pub(super) struct Arguments {
         help = format!("Verify up to {MAX_DRAFT_CEILING} context-copy proposals. Use --draft for fallback")
     )]
     pub lookup: i32,
-    /// Store approximate FP8 key/value rows on Inkling-2-Mini or Qwen4.
+    /// Store approximate FP8 key/value rows on supported models.
     #[arg(long)]
     pub fp8_kv: bool,
 
@@ -376,10 +374,8 @@ impl Arguments {
     pub fn options(&self, ops: &ModelOps) -> Result<Options, String> {
         let ds = &self.deepseek;
         let fp8_kv = i32::from(self.fp8_kv);
-        let inkling = ptr::eq(ops, &inkling2_ops);
-        let qwen = ptr::eq(ops, &qwen4_ops);
-        if self.fp8_kv && !inkling && !qwen {
-            return Err("--fp8-kv applies to Inkling-2-Mini and Qwen4-35B-A3B models only".into());
+        if self.fp8_kv && !ops.supports_fp8_kv {
+            return Err("this model does not support --fp8-kv".into());
         }
         let uses_deepseek = ds.experts.is_some()
             || ds.ced != 0
@@ -399,15 +395,7 @@ impl Arguments {
                 ops.max_drafts
             ));
         }
-        let family = if inkling {
-            FamilyOptions {
-                inkling2: Inkling2Options { fp8_kv },
-            }
-        } else if qwen {
-            FamilyOptions {
-                qwen4: Qwen4Options { fp8_kv },
-            }
-        } else if ptr::eq(ops, &deepseek::deepseek_ops) {
+        let family = if ptr::eq(ops, &deepseek::deepseek_ops) {
             FamilyOptions {
                 deepseek: DeepSeekOptions {
                     substitute: ds.substitute as f32,
@@ -428,6 +416,7 @@ impl Arguments {
             draft: self.draft,
             lookup: self.lookup,
             quiet: 0,
+            fp8_kv,
             family,
         })
     }
@@ -437,6 +426,7 @@ impl Arguments {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use eremite_core::model::qwen4::qwen4_ops;
     use std::ffi::OsStr;
 
     /// Parses a prompt with additional command-line options.
@@ -465,7 +455,6 @@ mod tests {
         assert_eq!((ds.ced, ds.prefill_prune, ds.packed_state_rows), (0, 1, 1));
         let options = parse(&["--draft", "6"]);
         assert!(options.options(&deepseek::deepseek_ops).is_err());
-        assert!(options.options(&inkling2_ops).is_ok());
         assert!(options.options(&qwen4_ops).is_ok());
         assert_eq!(
             parse(&["--bench"]).options(&qwen4_ops).unwrap().ctx,
@@ -527,7 +516,7 @@ mod tests {
             (args.seed, args.lookup, args.temperature),
             (Some(0), 0, 0.5)
         );
-        assert!(args.options(&inkling2_ops).is_err());
+        assert!(args.options(&qwen4_ops).is_err());
         // SAFETY: The options are DeepSeek's in both cases.
         let ds =
             |a: &Arguments| unsafe { a.options(&deepseek::deepseek_ops).unwrap().family.deepseek };
@@ -552,7 +541,13 @@ mod tests {
         );
         let fp8 = parse(&["--fp8-kv"]);
         assert!(fp8.options(&deepseek::deepseek_ops).is_err());
-        assert!(fp8.options(&qwen4_ops).is_ok());
+        assert_eq!(fp8.options(&qwen4_ops).unwrap().fp8_kv, 1);
+        assert_eq!(parse(&[]).options(&qwen4_ops).unwrap().fp8_kv, 0);
+        let other = ModelOps {
+            supports_fp8_kv: true,
+            ..ModelOps::empty()
+        };
+        assert_eq!(fp8.options(&other).unwrap().fp8_kv, 1);
     }
 
     /// Bound numeric settings and reject partial parses before loading any model.

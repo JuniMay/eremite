@@ -88,8 +88,6 @@ use crate::traits::{EngineModel, LoadError, ModelFamily, MoeModel, StoreBudget};
 pub mod abi;
 /// DeepSeek V4.1 Flash sparse-attention MoE family, vision encoder, and Engram tables.
 pub mod deepseek;
-/// Inkling-2-Mini looped MoE model family, MTP draft head, and vision encoder.
-pub mod inkling2;
 /// LFM3 (`d1`) decision model family and image preprocessing.
 pub mod lfm3;
 /// MiniMax-H3 image and video diffusion model family.
@@ -534,7 +532,6 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 /// All registered model families compiled into this engine.
 static REGISTERED_FAMILIES: &[RegisteredFamily] = &[
     register_moe_family::<deepseek::DeepSeekModel>(&deepseek::deepseek_ops),
-    register_moe_family::<inkling2::Inkling2Model>(&inkling2::inkling2_ops),
     register_family::<lfm3::Lfm3Model>(&lfm3::lfm3_ops),
     register_family::<minimax_h3::traits_impl::MinimaxH3ImageModel>(
         &minimax_h3::image_model::minimax_h3_image_ops,

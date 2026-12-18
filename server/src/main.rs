@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use eremite_core::view::session::{SessionText, split_session_text};
-use eremite_server::chat::{Api, Family, deepseek, inkling2, qwen4};
+use eremite_server::chat::{Api, Family, deepseek, qwen4};
 use eremite_server::decision::d1;
 
 /// The fewest characters that the API key has.
@@ -91,8 +91,6 @@ struct Served {
 enum Format {
     /// DeepSeek V4.1's format (chat/deepseek.rs).
     DeepSeek(deepseek::Defaults),
-    /// Inkling-2-Mini's format (chat/inkling2.rs).
-    Inkling2(inkling2::Defaults),
     /// Qwen4-35B-A3B's format (chat/qwen4.rs).
     Qwen4(qwen4::Defaults),
     /// d1's prompt (decision/d1.rs), with the checkpoint's d1 settings. A d1
@@ -141,10 +139,7 @@ struct Shared {
 /// Returns whether `model` generates text: whether it answers the chat
 /// endpoints.
 fn generates_text(model: &Served) -> bool {
-    matches!(
-        model.format,
-        Format::DeepSeek(_) | Format::Inkling2(_) | Format::Qwen4(_)
-    )
+    matches!(model.format, Format::DeepSeek(_) | Format::Qwen4(_))
 }
 
 /// Returns whether `model` is a decision model: whether it answers POST
@@ -416,10 +411,7 @@ fn build_model_object(shared: &Shared, model: &Served) -> Value {
         "id": model.id, "object": "model", "created": shared.started, "owned_by": "eremite",
         "name": model.name, "context_length": model.ctx, "max_model_len": model.ctx,
     });
-    if matches!(
-        model.format,
-        Format::DeepSeek(_) | Format::Inkling2(_) | Format::Qwen4(_)
-    ) {
+    if matches!(model.format, Format::DeepSeek(_) | Format::Qwen4(_)) {
         object["max_output_tokens"] = (model.ctx as i64).min(chat::DEFAULT_MAX_TOKENS).into();
     }
     object
@@ -447,12 +439,6 @@ async fn list_codex_models(State(shared): App) -> Response {
                 display_name: &model.name,
                 context_window: model.ctx,
                 reasoning: codex::CatalogReasoning::DeepSeek(defaults.is_thinking_on),
-            }),
-            Format::Inkling2(defaults) => Some(codex::CatalogModel {
-                model_id: &model.id,
-                display_name: &model.name,
-                context_window: model.ctx,
-                reasoning: codex::CatalogReasoning::Inkling2(defaults.effort),
             }),
             Format::Qwen4(defaults) => Some(codex::CatalogModel {
                 model_id: &model.id,
@@ -501,7 +487,7 @@ async fn answer_search(
 /// Returns what `format`'s model does, as GET /v1/status names it.
 fn find_model_kind(format: &Format) -> status::ModelKind {
     match format {
-        Format::DeepSeek(_) | Format::Inkling2(_) | Format::Qwen4(_) => status::ModelKind::Chat,
+        Format::DeepSeek(_) | Format::Qwen4(_) => status::ModelKind::Chat,
         Format::D1(_) => status::ModelKind::Decision,
         Format::MinimaxH3Image(_) => status::ModelKind::Image,
         Format::MinimaxH3Video(_) => status::ModelKind::Video,
@@ -601,7 +587,6 @@ fn refuse_unknown_model(id: &str) -> Response {
 fn find_role_lookup(format: &Format) -> fn(&str) -> Option<&'static str> {
     match format {
         Format::DeepSeek(_) => deepseek::find_role_of_token,
-        Format::Inkling2(_) => inkling2::find_role_of_token,
         Format::Qwen4(_) => qwen4::find_role_of_token,
         Format::D1(_)
         | Format::MinimaxH3Image(_)
@@ -788,7 +773,7 @@ async fn answer_decisions(
         let model = &handlers.models[index];
         let Format::D1(checkpoint) = &model.format else {
             let reason = match &model.format {
-                Format::DeepSeek(_) | Format::Inkling2(_) | Format::Qwen4(_) => {
+                Format::DeepSeek(_) | Format::Qwen4(_) => {
                     format!("{} generates text: it makes no decisions", model.id)
                 }
                 Format::MinimaxH3Image(_) => {
@@ -926,13 +911,6 @@ async fn answer_generation(
             let (cancel, events) = submit_request(prepared.to_worker_request(index, note)?)?;
             Ok::<_, chat::Error>((Prepared::DeepSeek(Box::new(prepared)), cancel, events))
         }
-        Format::Inkling2(defaults) => {
-            use eremite_server::chat::{ChatFormat, PreparedChatRequest};
-            let prepared = defaults.prepare(&body, handlers.models[index].tokenizer, api)?;
-            let note = chat::format_arrival_note(api, arrival, &from, &prepared);
-            let (cancel, events) = submit_request(prepared.to_worker_request(index, note)?)?;
-            Ok::<_, chat::Error>((Prepared::Inkling2(Box::new(prepared)), cancel, events))
-        }
         Format::Qwen4(defaults) => {
             use eremite_server::chat::{ChatFormat, PreparedChatRequest};
             let prepared = defaults.prepare(&body, handlers.models[index].tokenizer, api)?;
@@ -966,13 +944,6 @@ async fn answer_generation(
                 deepseek::collect_response(*prepared, cancel, events).await
             }
         }
-        Ok(Ok((Prepared::Inkling2(prepared), cancel, events))) => {
-            if prepared.is_streamed {
-                inkling2::stream_response(*prepared, cancel, events, shared.keepalive)
-            } else {
-                inkling2::collect_response(*prepared, cancel, events).await
-            }
-        }
         Ok(Ok((Prepared::Qwen4(prepared), cancel, events))) => {
             if prepared.is_streamed {
                 qwen4::stream_response(*prepared, cancel, events, shared.keepalive)
@@ -993,8 +964,6 @@ async fn answer_generation(
 enum Prepared {
     /// A request in DeepSeek V4.1's format.
     DeepSeek(Box<deepseek::PreparedRequest>),
-    /// A request in Inkling-2-Mini's format.
-    Inkling2(Box<inkling2::PreparedRequest>),
     /// A request in Qwen4-35B-A3B's format.
     Qwen4(Box<qwen4::PreparedRequest>),
 }
@@ -1790,7 +1759,6 @@ fn main() {
             .unwrap_or_else(|error| die(&error));
         let id = model.id.clone().unwrap_or_else(|| match family {
             Family::DeepSeek => deepseek::DEFAULT_MODEL_ID.into(),
-            Family::Inkling2 => inkling2::DEFAULT_MODEL_ID.into(),
             Family::Qwen4 => qwen4::DEFAULT_MODEL_ID.into(),
             Family::D1 => d1::derive_model_names(&model.engine.model).0,
             Family::MinimaxH3Image => image::DEFAULT_MODEL_ID.into(),
@@ -1833,7 +1801,7 @@ fn main() {
                 .unwrap_or_else(|| die(&format!("search_ranking_model: no model is named {id}")));
             match families[index] {
                 Family::D1 => index,
-                Family::DeepSeek | Family::Inkling2 | Family::Qwen4 => die(&format!(
+                Family::DeepSeek | Family::Qwen4 => die(&format!(
                     "search_ranking_model: {id} generates text: it makes no decisions"
                 )),
                 Family::MinimaxH3Image => die(&format!(
@@ -1904,7 +1872,6 @@ fn main() {
         let tokenizer = *tokenizer;
         let format = match family {
             Family::DeepSeek => Format::DeepSeek(deepseek::Defaults::new(id.clone())),
-            Family::Inkling2 => Format::Inkling2(inkling2::Defaults::new(id.clone())),
             Family::Qwen4 => Format::Qwen4(qwen4::Defaults::new(id.clone())),
             Family::D1 => Format::D1(
                 d1::Checkpoint::read(&settings.options.model, tokenizer)
@@ -1924,7 +1891,6 @@ fn main() {
         };
         let name = match family {
             Family::DeepSeek => "DeepSeek V4.1 Flash (eremite)".to_string(),
-            Family::Inkling2 => inkling2::DISPLAY_NAME.to_string(),
             Family::Qwen4 => qwen4::DISPLAY_NAME.to_string(),
             Family::D1 => d1::derive_model_names(&settings.options.model).1,
             Family::MinimaxH3Image => image::DISPLAY_NAME.to_string(),
@@ -1993,10 +1959,9 @@ fn main() {
                 info: ui::frame::ModelInfo {
                     name: model.id.clone(),
                     kind: match family {
-                        Family::DeepSeek
-                        | Family::Inkling2
-                        | Family::Qwen4
-                        | Family::NemotronTranscribe => ui::frame::Kind::Llm,
+                        Family::DeepSeek | Family::Qwen4 | Family::NemotronTranscribe => {
+                            ui::frame::Kind::Llm
+                        }
                         Family::D1 => ui::frame::Kind::Decision,
                         Family::MinimaxH3Image => ui::frame::Kind::Image,
                         Family::MinimaxH3Video => ui::frame::Kind::Video,
@@ -2005,7 +1970,6 @@ fn main() {
                 tokenizer: model.tokenizer,
                 find_role: match family {
                     Family::DeepSeek => deepseek::find_role_of_token,
-                    Family::Inkling2 => inkling2::find_role_of_token,
                     Family::Qwen4 => qwen4::find_role_of_token,
                     // Decision, image, video and audio models keep no
                     // role-delimited chat transcripts for the view.

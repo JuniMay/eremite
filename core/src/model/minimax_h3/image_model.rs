@@ -2234,6 +2234,7 @@ pub static minimax_h3_image_ops: ModelOps = ModelOps {
     model_types: (&raw const MINIMAX_H3_IMAGE_TYPES).cast::<*const c_char>(),
     media_token: ptr::null(),
     max_drafts: 0,
+    supports_fp8_kv: false,
     load: Some(engine_load_dense::<MinimaxH3ImageModel>()),
     dense_weight_slot: Some(minimax_h3_image_weight_slot),
     is_loaded: Some(engine_is_loaded_dense::<MinimaxH3ImageModel>()),

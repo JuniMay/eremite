@@ -152,7 +152,7 @@ stores attention data for earlier tokens so the model can reuse it.
 | `lookup` | [Family default](#model-specific-defaults) | Maximum tokens proposed by copying earlier context, 1–15 or `"off"`. |
 | `experts` | Native | DeepSeek only. GGUF routed experts or the first shard. Still requires the checkpoint. |
 | `ced` | `"off"` | DeepSeek only. Approximate prefill with 128–1,048,576 replay tokens plus rewind margin. |
-| `fp8_kv` | `false` | Inkling and Qwen4 only. Approximate KV storage using about half the BF16 space. |
+| `fp8_kv` | `false` | Approximate KV storage using about half the BF16 space. Currently supported by Qwen4. |
 | `max_cached_states` | 256 | Maximum states retained in RAM for this model. |
 | `snapshot_prefill` | Inherit | Override prompt and branch snapshots. |
 | `snapshot_interval` | Inherit | Override the periodic snapshot interval. |
@@ -182,7 +182,6 @@ safetensors files. The first three keys are required for image and video.
 | Default ID | Context | Maximum draft | Default lookup |
 | --- | ---: | ---: | ---: |
 | `deepseek-v4.1-flash` | Up to 1,048,576 | 5 | 15 |
-| `inkling-2-mini` | Up to 1,048,576 | 7 | 15 |
 | `qwen4-35b-a3b` | Up to 1,048,576 | 8 | 15 |
 | `nemotron-3.5-transcribe` | 65,536 | 8 | Off |
 | d1 folder name, lowercased | Checkpoint limit | — | — |
@@ -226,7 +225,7 @@ draws. The [sampling parser](../server/src/chat/mod.rs) validates overrides.
 
 | Model and mode | Temperature | `top_p` | `top_k` | Presence penalty |
 | --- | ---: | ---: | ---: | ---: |
-| DeepSeek and Inkling | 1 | 1 | 0 (all) | 0 |
+| DeepSeek | 1 | 1 | 0 (all) | 0 |
 | Qwen4, thinking on | 1 | 0.95 | 20 | 0 |
 | Qwen4, thinking off | 0.7 | 0.80 | 20 | 1.5 |
 
@@ -234,9 +233,6 @@ draws. The [sampling parser](../server/src/chat/mod.rs) validates overrides.
   `high` and `xhigh` to 75, and `ultra` and `max` to 100. Chat also
   accepts `thinking` as a boolean or an object with `type` set to
   `enabled` or `disabled`. It overrides whether thinking runs.
-- **Inkling** accepts numbers from 0 to 0.99. The levels `none`,
-  `minimal`, `low`, `medium`, `high` and `xhigh` map to 0, 0.1, 0.2, 0.7,
-  0.9 and 0.99. `max` also gives 0.99.
 - **Qwen4** accepts `off`, `low`, `high` and `xhigh`. Responses also
   accepts `none` for off. Set `enable_thinking` and `preserve_thinking`
   directly or in `chat_template_kwargs`. Conflicting thinking and effort
