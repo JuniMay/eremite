@@ -394,18 +394,24 @@ impl Samples {
     /// Records each decoding request's generated tokens at `at`, over the now
     /// window. It forgets the requests that no longer decode.
     fn track_requests(&mut self, at: f64, statuses: &[ModelStatus]) {
-        let decoding: Vec<(u64, u64)> = statuses
+        let decoding: Vec<_> = statuses
             .iter()
             .flat_map(|status| &status.requests)
             .filter(|request| request.status == Activity::Decoding)
-            .map(|request| (request.id, request.generated_tokens))
             .collect();
         self.tracks
-            .retain(|id, _| decoding.iter().any(|&(other, _)| other == *id));
+            .retain(|id, _| decoding.iter().any(|r| r.id == *id));
         let window = self.windows.now;
-        for (id, generated) in decoding {
-            let track = self.tracks.entry(id).or_default();
-            track.push_back((at, generated));
+        for request in decoding {
+            let track = self.tracks.entry(request.id).or_default();
+            let at = request.decode_seconds.unwrap_or(at);
+            if track.is_empty() && request.decode_seconds.is_some() && at > 0.0 && at <= window {
+                track.push_back((0.0, 0));
+            }
+            if track.back().is_some_and(|&(last, _)| last == at) {
+                track.pop_back();
+            }
+            track.push_back((at, request.generated_tokens));
             // Keep the oldest point inside the window, so that a whole window
             // lies between the ends.
             while track.len() > 2 && at - track[1].0 >= window {
@@ -415,7 +421,7 @@ impl Samples {
     }
 
     /// Returns the tokens per second that request `id` decoded over the now
-    /// window, or None before two samples of it.
+    /// window. A known start supplies the first point for a new reply.
     pub fn find_request_speed(&self, id: u64) -> Option<f64> {
         let track = self.tracks.get(&id)?;
         let (&(first_at, first), &(last_at, last)) = (track.front()?, track.back()?);
@@ -809,6 +815,17 @@ mod tests {
         // 15 GB decoded and 5 GB prefilled, in 20 s and then 40 s
         assert_eq!(find_ssd_read_since_start(&both), Some(20.0 / 60.0));
         assert_eq!(find_gpu_busy_since_start(&[]), None);
+    }
+
+    #[test]
+    fn metrics_request_speed_uses_the_servers_elapsed_time() {
+        let mut samples = Samples::new(WINDOWS);
+        for (poll, elapsed, generated) in [(1.0, 0.5, 10), (1.75, 1.0, 20)] {
+            let mut live = request(5, Activity::Decoding, generated);
+            live.decode_seconds = Some(elapsed);
+            samples.add_sample(poll, &[status(vec![live], 0, 0)]);
+        }
+        assert_eq!(samples.find_request_speed(5), Some(20.0));
     }
 
     #[test]

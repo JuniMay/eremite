@@ -74,6 +74,10 @@ pub struct ModelStatus {
     pub model_memory_budget: MemoryBudget,
     /// The counts of the model's ended requests and prefills.
     pub totals: Totals,
+    /// Elapsed text generation time. Older servers only report target calls.
+    pub timing: Option<Timing>,
+    /// Elapsed text generation time across the server, repeated in each status.
+    pub server_timing: Option<Timing>,
     /// The number of requests that started with each kind of plan, by the
     /// plan's word.
     pub plans: BTreeMap<String, u64>,
@@ -110,6 +114,8 @@ pub struct Request {
     pub prefill_seconds: f64,
     /// The tokens that its reply generated.
     pub generated_tokens: u64,
+    /// Seconds since prefill finished for this decoding request.
+    pub decode_seconds: Option<f64>,
     /// The images requested by an image request; 0 for text and decision
     /// requests.
     pub images_requested: u64,
@@ -244,6 +250,18 @@ pub struct ModelMemory {
 pub struct MemoryBudget {
     /// The bytes that the models may take now.
     pub limit: u64,
+}
+
+/// Cumulative wall time with simultaneous requests counted once per phase.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Timing {
+    /// Elapsed time through the last finished prefill, excluding full reuse.
+    pub prefill_seconds: f64,
+    /// Time with at least one reply decoding, including live requests.
+    pub decode_seconds: f64,
+    /// Time with any prefill or decode in progress, including mixed work only once.
+    pub active_seconds: f64,
 }
 
 /// The counts of a model's ended requests and prefills.

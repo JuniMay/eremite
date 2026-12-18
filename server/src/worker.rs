@@ -33,7 +33,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::http::StatusCode;
-use eremite_core::view::status::{Speculation, Totals};
+use eremite_core::view::status::{Speculation, Timing, Totals};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -504,9 +504,99 @@ impl StateChange {
     }
 }
 
+/// Accumulates the union of intervals, including nested and overlapping requests.
+#[derive(Default)]
+struct ActiveClock {
+    /// Requests currently using this clock.
+    running: usize,
+    /// Start of the part of the interval still open.
+    start: Option<Instant>,
+    /// Time counted through the last finish.
+    elapsed: Duration,
+}
+
+impl ActiveClock {
+    /// Starts the clock only for the first simultaneous request.
+    fn begin(&mut self, now: Instant) {
+        self.start.get_or_insert(now);
+        self.running += 1;
+    }
+
+    /// Closes the measured interval and keeps timing any remaining requests.
+    fn finish(&mut self, now: Instant) {
+        let start = self.start.expect("active clock");
+        self.elapsed += now.duration_since(start);
+        self.running -= 1;
+        self.start = (self.running > 0).then_some(now);
+    }
+
+    /// Includes work in progress without advancing the clock on a status poll.
+    fn seconds(&self, now: Instant) -> f64 {
+        (self.elapsed
+            + self
+                .start
+                .map_or(Duration::ZERO, |start| now.duration_since(start)))
+        .as_secs_f64()
+    }
+}
+
+/// Wall clocks for a single model or all text requests on the server.
+#[derive(Default)]
+struct TextClocks {
+    /// Prompt passes that need uncached tokens.
+    prefill: ActiveClock,
+    /// Replies, starting at the first sample from logits.
+    decode: ActiveClock,
+    /// Time with either kind of work in progress.
+    active: ActiveClock,
+}
+
+impl TextClocks {
+    /// Begins a prompt with at least one uncached token.
+    fn begin_prefill(&mut self, now: Instant) {
+        self.prefill.begin(now);
+        self.active.begin(now);
+    }
+
+    /// Fully reused prompts skip prefill and go straight to sampling.
+    fn begin_decode(&mut self, now: Instant, cached: bool) {
+        if cached {
+            self.active.begin(now);
+        } else {
+            self.prefill.finish(now);
+        }
+        self.decode.begin(now);
+    }
+
+    /// Ends a reply or a prompt that failed or was cancelled before decoding.
+    fn finish(&mut self, now: Instant, decoding: bool) {
+        if decoding {
+            self.decode.finish(now);
+        } else {
+            // An abandoned prompt contributes no completed tokens or prefill time.
+            self.prefill.running -= 1;
+            if self.prefill.running == 0 {
+                self.prefill.start = None;
+            }
+        }
+        self.active.finish(now);
+    }
+
+    /// Pair completed prompts with completed time and live tokens with live time.
+    fn read(&self, now: Instant) -> Timing {
+        Timing {
+            prefill_seconds: self.prefill.elapsed.as_secs_f64(),
+            decode_seconds: self.decode.seconds(now),
+            active_seconds: self.active.seconds(now),
+        }
+    }
+}
+
 /// What a model is doing and has done, for its status.
 #[derive(Default)]
 struct ModelStatus {
+    /// Wall time for this model's text requests.
+    clocks: TextClocks,
     /// Why the model's last load failed. None after a load that worked.
     load_error: Option<String>,
     /// The model's engine counters.
@@ -542,6 +632,37 @@ struct ModelStatus {
     state_limit_bytes: u64,
 }
 
+impl ModelStatus {
+    /// Advances both clocks at the same instant on the worker thread.
+    fn time_work(&mut self, shared: &Shared, change: impl Fn(&mut TextClocks)) {
+        change(&mut self.clocks);
+        change(&mut lock(&shared.clocks));
+    }
+
+    /// Moves the final token count from live requests to totals in one status update.
+    fn finish_text(&mut self, shared: &Shared, generation: &Generation, now: Instant) {
+        self.time_work(shared, |clocks| {
+            clocks.finish(now, generation.decode_started_at.is_some())
+        });
+        self.requests
+            .retain(|request| request.id != generation.job.id);
+        self.totals.requests += 1;
+        self.totals.prompt_tokens += generation.prompt_tokens as u64;
+        self.totals.generated_tokens += generation.generated as u64;
+        self.totals.reused_tokens += generation.reused_tokens as u64;
+    }
+
+    /// Reports completed prompt time for decisions and media without a text clock.
+    fn timing(&self, now: Instant) -> Timing {
+        let mut timing = self.clocks.read(now);
+        if timing.active_seconds == 0.0 {
+            timing.prefill_seconds = self.totals.prefill_seconds;
+            timing.active_seconds = self.totals.prefill_seconds;
+        }
+        timing
+    }
+}
+
 /// A request of a model, for the model's status.
 #[derive(Clone, Debug, PartialEq)]
 struct RequestStatus {
@@ -563,6 +684,8 @@ struct RequestStatus {
     prefill_seconds: f64,
     /// The number of tokens that the reply generated.
     generated_tokens: usize,
+    /// Start of this reply's wall clock, if decoding.
+    decode_started_at: Option<Instant>,
     /// The images requested by an image request; 0 for text and decision
     /// requests.
     images_requested: usize,
@@ -599,6 +722,7 @@ impl RequestStatus {
             prefilled_tokens: 0,
             prefill_seconds: 0.0,
             generated_tokens: 0,
+            decode_started_at: None,
             images_requested: 0,
             generated_images: 0,
             videos_requested: 0,
@@ -624,6 +748,7 @@ impl RequestStatus {
             prefilled_tokens: 0,
             prefill_seconds: 0.0,
             generated_tokens: 0,
+            decode_started_at: None,
             images_requested: job.request.count,
             generated_images,
             videos_requested: 0,
@@ -649,6 +774,7 @@ impl RequestStatus {
             prefilled_tokens: 0,
             prefill_seconds: 0.0,
             generated_tokens: 0,
+            decode_started_at: None,
             images_requested: 0,
             generated_images: 0,
             videos_requested: 1,
@@ -668,6 +794,7 @@ impl RequestStatus {
             prefilled_tokens: 0,
             prefill_seconds: 0.0,
             generated_tokens: 0,
+            decode_started_at: None,
             images_requested: 0,
             generated_images: 0,
             videos_requested: 0,
@@ -738,6 +865,8 @@ struct SessionTokenRequest {
 
 /// What the HTTP handlers and the worker share.
 struct Shared {
+    /// Common text wall time across all models. Take this lock after a model's status.
+    clocks: Mutex<TextClocks>,
     /// The waiting requests and the control.
     queue: Mutex<Queue>,
     /// Wakes the worker when it has work: a new request, a cancellation, a
@@ -1145,6 +1274,7 @@ pub fn start(
             }
             let model_count = models.len();
             let shared = Arc::new(Shared {
+                clocks: Mutex::default(),
                 queue: Mutex::new(Queue {
                     waiting: (0..model_count).map(|_| VecDeque::new()).collect(),
                     decisions: (0..model_count).map(|_| VecDeque::new()).collect(),
@@ -1491,6 +1621,7 @@ pub fn build_model_status_json(model_index: usize) -> Value {
     let status = lock(&shared_model.status);
     let stats = status.stats;
     let now = Instant::now();
+    let server_timing = lock(&shared.clocks).read(now);
     // The status rounds idle times to whole seconds. It rounds other seconds
     // and memory GiB to tenths, and state and disk GiB to thousandths. Why
     // these digits were chosen is unknown.
@@ -1551,7 +1682,7 @@ pub fn build_model_status_json(model_index: usize) -> Value {
         "reused_tokens": shown.map_or(0,|r| r.reused_tokens),
         "generated_tokens": shown.map_or(0,|r| r.generated_tokens),
         "waiting": waiting,
-        "requests": build_requests_json(&requests),
+        "requests": build_requests_json(&requests, now),
         "sessions": sessions,
         "state_cache_gib": round(status.state_committed_bytes as f64 / GIB, 3),
         "state_cache_limit_gib": round(status.state_limit_bytes as f64 / GIB, 3),
@@ -1573,6 +1704,8 @@ pub fn build_model_status_json(model_index: usize) -> Value {
             "required": stats.required_bytes,
         },
         "totals": status.totals,
+        "timing": status.timing(now),
+        "server_timing": server_timing,
         "plans": status.plan_counts,
         "ced_depth": options.deepseek().map_or(0, |deepseek| deepseek.ced),
         "lookup_depth": options.lookup,
@@ -1616,7 +1749,7 @@ pub fn build_model_status_json(model_index: usize) -> Value {
 /// Builds `requests` as JSON: each request's id, what it does, its session,
 /// its prompt tokens, its reused tokens, its generated tokens, and the experts
 /// of its latest tokens.
-fn build_requests_json(requests: &[RequestStatus]) -> Value {
+fn build_requests_json(requests: &[RequestStatus], now: Instant) -> Value {
     requests
         .iter()
         .map(|request| {
@@ -1629,6 +1762,7 @@ fn build_requests_json(requests: &[RequestStatus]) -> Value {
                 "prefilled_tokens": request.prefilled_tokens,
                 "prefill_seconds": request.prefill_seconds,
                 "generated_tokens": request.generated_tokens,
+                "decode_seconds": request.decode_started_at.map(|start| now.duration_since(start).as_secs_f64()),
                 "images_requested": request.images_requested,
                 "generated_images": request.generated_images,
                 "videos_requested": request.videos_requested,
@@ -1879,7 +2013,7 @@ struct Generation {
     /// The most tokens that the reply may generate.
     max_new_tokens: usize,
     /// When the request started decoding.
-    decode_started_at: Instant,
+    decode_started_at: Option<Instant>,
     /// When the worker last logged the request's progress.
     progress_logged_at: Instant,
     /// The expert cache's counters when the request started decoding.
@@ -3511,6 +3645,11 @@ impl Worker {
                 lock(&self.shared.models[worker_model.model_index].status).load_error =
                     Some(error.clone());
                 for generation in std::mem::take(&mut worker_model.generations) {
+                    lock(&self.shared.models[worker_model.model_index].status).finish_text(
+                        &self.shared,
+                        &generation,
+                        Instant::now(),
+                    );
                     let snapshots = self.states.cache.remove_state(generation.state_id);
                     self.states.free_snapshots_and_states(
                         Vec::new(),
@@ -4478,8 +4617,9 @@ impl WorkerModel {
                         generation.job.id,
                         generation.generated,
                         generation.generated as f64
-                            / (generation.progress_logged_at - generation.decode_started_at)
-                                .as_secs_f64()
+                            / (generation.progress_logged_at
+                                - generation.decode_started_at.expect("decoding"))
+                            .as_secs_f64()
                     ),
                 );
             }
@@ -4566,6 +4706,7 @@ impl WorkerModel {
                     prefilled_tokens,
                     prefill_seconds,
                     generated_tokens: generation.generated,
+                    decode_started_at: generation.decode_started_at,
                     images_requested: 0,
                     generated_images: 0,
                     videos_requested: 0,
@@ -5014,6 +5155,10 @@ impl WorkerModel {
             }
         }
         let now = Instant::now();
+        if reused_tokens < prompt_tokens {
+            lock(&shared.models[self.model_index].status)
+                .time_work(shared, |clocks| clocks.begin_prefill(now));
+        }
         let mut generation = Generation {
             job,
             sampler,
@@ -5049,7 +5194,7 @@ impl WorkerModel {
             draft_choice: None,
             timed_pass: None,
             max_new_tokens,
-            decode_started_at: now,
+            decode_started_at: None,
             progress_logged_at: now,
             expert_counts_at_decode_start: CacheCounts::default(),
             in_call: false,
@@ -5356,6 +5501,11 @@ impl WorkerModel {
                 return;
             }
             let generation = self.generations.remove(i);
+            lock(&shared.models[self.model_index].status).finish_text(
+                shared,
+                &generation,
+                Instant::now(),
+            );
             let snapshots = states.cache.remove_state(generation.state_id);
             states.free_snapshots_and_states(Vec::new(), vec![(generation.state_id, snapshots)]);
             states.publish_states(shared);
@@ -5550,6 +5700,19 @@ impl WorkerModel {
         });
         {
             let mut status = lock(&shared.models[self.model_index].status);
+            status.time_work(shared, |clocks| {
+                clocks.begin_decode(now, reused_tokens == prompt_tokens)
+            });
+            if let Some(request) = status
+                .requests
+                .iter_mut()
+                .find(|r| r.id == generation.job.id)
+            {
+                request.status = "decoding";
+                request.prefilled_tokens = 0;
+                request.prefill_seconds = 0.0;
+                request.decode_started_at = Some(now);
+            }
             status.last_prefill = info;
             if reused_tokens < prompt_tokens {
                 status.totals.prefilled_tokens += (prompt_tokens - reused_tokens) as u64;
@@ -5570,7 +5733,7 @@ impl WorkerModel {
         if self.model.drafts_per_pass() > 0 {
             generation.draft_choice = Some(DraftChoice::new());
         }
-        generation.decode_started_at = now;
+        generation.decode_started_at = Some(now);
         generation.progress_logged_at = now;
         generation.turn = self.turns.take(1).start;
         generation.expert_counts_at_decode_start = stats.cache;
@@ -5701,16 +5864,18 @@ impl WorkerModel {
             self.maybe_checkpoint_state(shared, states, generation.state_id);
         }
         let stats = self.model.read_stats();
+        let ended_at = Instant::now();
         {
             let mut status = lock(&shared.models[self.model_index].status);
             status.stats = stats;
             status.loaded = self.model.is_loaded();
             status.drafts_per_pass = self.model.drafts_per_pass();
+            status.finish_text(shared, &generation, ended_at);
         }
-        let (expert_counts, decode_seconds) = (
-            stats.cache,
-            generation.decode_started_at.elapsed().as_secs_f64(),
-        );
+        let expert_counts = stats.cache;
+        let decode_seconds = generation
+            .decode_started_at
+            .map_or(0.0, |start| ended_at.duration_since(start).as_secs_f64());
         let hits = expert_counts.hits - generation.expert_counts_at_decode_start.hits
             + expert_counts.prefetch_hits
             - generation.expert_counts_at_decode_start.prefetch_hits;
@@ -5757,13 +5922,6 @@ impl WorkerModel {
                 generation.speculation.lookup_accepted
             ));
         }
-        let mut status = lock(&shared.models[self.model_index].status);
-        status.requests.retain(|r| r.id != generation.job.id);
-        status.totals.requests += 1;
-        status.totals.prompt_tokens += generation.prompt_tokens as u64;
-        status.totals.generated_tokens += generation.generated as u64;
-        status.totals.reused_tokens += generation.reused_tokens as u64;
-        drop(status);
         states.publish_states(shared);
     }
 
@@ -5773,7 +5931,12 @@ impl WorkerModel {
     /// does at the stop. Their states are not saved. Otherwise the requests end
     /// with an error. The pass may have changed their states in part. So the
     /// states are freed.
-    fn end_failed_pass(&mut self, generation_indices: &[usize], states: &mut States) {
+    fn end_failed_pass(
+        &mut self,
+        shared: &Shared,
+        generation_indices: &[usize],
+        states: &mut States,
+    ) {
         if engine::is_stopping() {
             for &i in generation_indices {
                 // The pass may have changed the state in part. Do not save it.
@@ -5785,6 +5948,11 @@ impl WorkerModel {
         indices.sort_unstable_by(|left, right| right.cmp(left));
         for i in indices {
             let generation = self.generations.remove(i);
+            lock(&shared.models[self.model_index].status).finish_text(
+                shared,
+                &generation,
+                Instant::now(),
+            );
             let snapshots = states.cache.remove_state(generation.state_id);
             states.free_snapshots_and_states(Vec::new(), vec![(generation.state_id, snapshots)]);
             self.log_line(&format!(
@@ -6043,7 +6211,7 @@ impl WorkerModel {
         }
         let Some(logits) = stream.logits() else {
             self.idle_decode_streams.push(stream);
-            self.end_failed_pass(&indices, states);
+            self.end_failed_pass(shared, &indices, states);
             return;
         };
         for (i, started_at) in timed_passes {
@@ -6145,7 +6313,7 @@ impl WorkerModel {
         let timed_pass = self.generations[index].timed_pass.take();
         if stream.logits().is_none() {
             self.idle_decode_streams.push(stream);
-            self.end_failed_pass(&[index], states);
+            self.end_failed_pass(shared, &[index], states);
             return;
         }
         let (next, accepted) = stream.next_token();
@@ -7315,6 +7483,7 @@ mod tests {
             flags: Arc::default(),
             queued_at: Instant::now(),
         };
+        let now = Instant::now();
         let decoding = RequestStatus {
             id: 5,
             status: "decoding",
@@ -7324,6 +7493,7 @@ mod tests {
             prefilled_tokens: 0,
             prefill_seconds: 0.0,
             generated_tokens: 516,
+            decode_started_at: Some(now - Duration::from_secs(4)),
             images_requested: 0,
             generated_images: 0,
             videos_requested: 0,
@@ -7364,26 +7534,26 @@ mod tests {
             RequestStatus::for_image(&image_job, "generating", 19, 2),
         ];
         assert_eq!(
-            build_requests_json(&requests),
+            build_requests_json(&requests, now),
             json!([
                 {"request": 5, "status": "decoding", "session": 5,
                  "prompt_tokens": 23, "reused_tokens": 2,
                  "prefilled_tokens": 0, "prefill_seconds": 0.0,
-                 "generated_tokens": 516,
+                 "generated_tokens": 516, "decode_seconds": 4.0,
                  "images_requested": 0, "generated_images": 0,
                  "videos_requested": 0, "generated_videos": 0,
                  "routes": [{"experts": [17, 300], "sources": [0, 4]}]},
                 {"request": 7, "status": "waiting", "session": null,
                  "prompt_tokens": 3, "reused_tokens": 0,
                  "prefilled_tokens": 0, "prefill_seconds": 0.0,
-                 "generated_tokens": 0,
+                 "generated_tokens": 0, "decode_seconds": null,
                  "images_requested": 0, "generated_images": 0,
                  "videos_requested": 0, "generated_videos": 0,
                  "routes": []},
                 {"request": 8, "status": "generating", "session": null,
                  "prompt_tokens": 19, "reused_tokens": 0,
                  "prefilled_tokens": 0, "prefill_seconds": 0.0,
-                 "generated_tokens": 0,
+                 "generated_tokens": 0, "decode_seconds": null,
                  "images_requested": 4, "generated_images": 2,
                  "videos_requested": 0, "generated_videos": 0,
                  "routes": []},
@@ -7894,6 +8064,7 @@ mod tests {
         states.cache.add_prefilled_tokens(s2, &[4, 5, 6, 7], 64);
 
         let shared = Shared {
+            clocks: Mutex::default(),
             queue: Mutex::new(Queue::default()),
             worker_wakeup: Condvar::new(),
             models: Vec::new(),
@@ -7931,6 +8102,7 @@ mod tests {
     #[test]
     fn session_token_lookup_reports_unavailable_during_long_operation() {
         let shared = Arc::new(Shared {
+            clocks: Mutex::default(),
             queue: Mutex::new(Queue::default()),
             worker_wakeup: Condvar::new(),
             models: Vec::new(),
@@ -8015,6 +8187,43 @@ mod tests {
         record_verification(&mut model, &mut request, 15, 15, true);
         assert_eq!((request.draft_passes, request.draft_accepted), (1, 2));
         assert_eq!(request, model);
+    }
+
+    /// Concurrent phases share elapsed time, including a cached nested reply.
+    #[test]
+    fn text_clocks_count_each_active_interval_once() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut clocks = TextClocks::default();
+        clocks.begin_prefill(at(0));
+        clocks.begin_prefill(at(1));
+        assert_eq!(clocks.read(at(2)).prefill_seconds, 0.0);
+        clocks.begin_decode(at(3), false);
+        clocks.begin_decode(at(4), false);
+        clocks.begin_decode(at(5), true);
+        clocks.finish(at(6), true);
+        assert_eq!(
+            clocks.read(at(7)),
+            Timing {
+                prefill_seconds: 4.0,
+                decode_seconds: 4.0,
+                active_seconds: 7.0
+            }
+        );
+        clocks.finish(at(8), true);
+        clocks.finish(at(9), true);
+        clocks.begin_prefill(at(11));
+        clocks.finish(at(12), false);
+        clocks.begin_decode(at(13), true);
+        clocks.finish(at(14), true);
+        assert_eq!(
+            clocks.read(at(30)),
+            Timing {
+                prefill_seconds: 4.0,
+                decode_seconds: 7.0,
+                active_seconds: 11.0
+            }
+        );
     }
 
     /// Draft-head and context-lookup verify passes accumulate into separate

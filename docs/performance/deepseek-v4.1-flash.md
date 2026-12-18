@@ -176,12 +176,12 @@ Stop at the model’s natural end or 4,096 generated tokens,
 including reasoning. Report the actual length, reasoning count and
 stop reason. An answer can finish early or reach the cap during reasoning.
 
-Use [Eremite’s timing boundaries](../server.md#throughput). Take the
-change in `totals.prefilled_tokens` and `totals.prefill_seconds` between
-idle samples bracketing each request. Divide uncached tokens by those
-seconds. For decode, divide emitted tokens by elapsed time between the
-worker’s prefill completion and generation end messages, timed to 1 ms.
-Track draft and lookup proposals separately.
+These runs used the change in `totals.prefilled_tokens` and
+`totals.prefill_seconds` between idle samples bracketing each request.
+Decode time came from the worker’s prefill completion and generation end
+messages, timed to 1 ms. For new runs use the same
+[timing boundaries](../server.md#throughput) directly from `timing`.
+Keep draft and lookup proposals separate.
 
 ### Five-second samples
 
