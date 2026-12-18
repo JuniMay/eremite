@@ -1359,16 +1359,16 @@ unsafe fn evict_slot(slot: *mut MemorySlot) -> u64 {
     }
 }
 
-/// Runs atomic admission checks and evictions for `wanted` slots at `sizes`.
+/// Reserves the requested sizes and records any new payload before the eviction callback.
 unsafe fn admit(
     memory: *mut Memory,
     wanted: &[*mut MemorySlot],
     sizes: &[u64],
     mode: MemoryAdmission,
+    record_claim: impl FnOnce(),
 ) -> bool {
     // SAFETY: Uses raw `*mut Memory` across all `evict` / `can_evict` / counter callbacks.
     unsafe {
-        let mut evicted = false;
         let mut extra = growth(&*memory, wanted, sizes);
         if mode == MemoryAdmission::Speculative && !(*memory).policy.is_null() {
             refresh_system_reading_mode(memory, extra, true);
@@ -1471,7 +1471,6 @@ unsafe fn admit(
                     die_msg("memory reservation changed during eviction");
                 }
                 freed += evict_slot(best);
-                evicted = true;
                 taken += 1;
             }
             a = (*a).next;
@@ -1494,7 +1493,6 @@ unsafe fn admit(
                 die_msg("memory reservation changed during eviction");
             }
             freed += evict_slot(best);
-            evicted = true;
             taken += 1;
             extra = growth(&*memory, wanted, sizes);
         }
@@ -1515,7 +1513,12 @@ unsafe fn admit(
         for (&w, &sz) in wanted.iter().zip(sizes.iter()) {
             change(w, sz.max((*w).payload));
         }
-        if evicted && let Some(cb) = (*memory).eviction_callback {
+        // The callback can free an older buffer in the same slot. Automatic
+        // slots shrink to their live payload, which must include the new claim.
+        record_claim();
+        if taken != 0
+            && let Some(cb) = (*memory).eviction_callback
+        {
             cb((*memory).eviction_context);
         }
         true
@@ -2260,7 +2263,7 @@ pub unsafe extern "C" fn memory_admit(
                 die_msg(&format!("{label}: admitted with slots of another Memory"));
             }
         }
-        c_int::from(admit(memory, wanted, sizes, mode))
+        c_int::from(admit(memory, wanted, sizes, mode, || {}))
     }
 }
 
@@ -2346,17 +2349,19 @@ pub unsafe extern "C" fn memory_claim(
             (*memory).usage.refusals += 1;
             return 0;
         }
-        if wanted_size > (*slot).bytes && !admit(memory, &[slot], &[wanted_size], mode) {
+        let record_claim = || {
+            let policy = (*memory).policy;
+            if !policy.is_null() && platform_memory_occupied_bytes(policy) > 0 {
+                refresh_system_reading(memory, bytes);
+            }
+            (*slot).payload += bytes;
+            (*memory).usage.allocated += bytes;
+        };
+        if wanted_size <= (*slot).bytes {
+            record_claim();
+        } else if !admit(memory, &[slot], &[wanted_size], mode, record_claim) {
             return 0;
         }
-        if !(*memory).policy.is_null()
-            && platform_memory_occupied_bytes((*memory).policy) > 0
-            && has_system_source(&*memory)
-        {
-            refresh_system_reading(memory, bytes);
-        }
-        (*slot).payload += bytes;
-        (*memory).usage.allocated += bytes;
         release_guard_for_claim(memory);
         1
     }
@@ -4146,6 +4151,48 @@ mod tests {
             assert_eq!(acc.minimum, 32 * MIB);
             assert_eq!(adm.current_minimum(), Some(ModelBytes::new(32 * MIB)));
 
+            memory_free(mem);
+        }
+    }
+
+    /// Finishing an old GPU buffer during eviction must not erase a new
+    /// workspace claim or let another expert use the same bytes.
+    #[test]
+    fn deferred_release_preserves_the_growing_workspace_claim() {
+        /// The old buffer completes when the eviction callback drains GPU work.
+        unsafe extern "C" fn finish_buffer(ctx: *mut c_void) {
+            // SAFETY: The workspace owns the old buffer throughout the claim.
+            unsafe { memory_release(ctx.cast(), MIB) };
+        }
+
+        let _clock = SimClockGuard::install();
+        // SAFETY: All slots and the callback context outlive this memory controller.
+        unsafe {
+            let mem = memory_new();
+            memory_set_limit(mem, 10 * MIB);
+            let mut account = Box::new(MemoryAccount::default());
+            memory_account_init(mem, &raw mut *account, c"model".as_ptr(), 0);
+            let mut work = init_model_slot(&raw mut *account, None, 4 * MIB, 1);
+            work.slot.automatic = 1;
+            let slot = &raw mut work.slot;
+            let mut expert = init_model_slot(&raw mut *account, None, 6 * MIB, 2);
+            memory_set_eviction_callback(mem, Some(finish_buffer), slot.cast());
+
+            // Growing by 4 MiB evicts the 6 MiB expert and frees 1 MiB of old work.
+            assert_eq!(memory_claim(slot, 4 * MIB, MemoryAdmission::Required), 1);
+            assert_eq!(expert.evicted, 1);
+            let used = memory_usage(mem);
+            assert_eq!(used.allocated, 7 * MIB);
+
+            // Only 3 MiB remain for the expert.
+            let more = &raw mut expert.slot;
+            assert_eq!(memory_claim(more, 6 * MIB, MemoryAdmission::Speculative), 0);
+            assert_eq!(used.committed, used.allocated);
+            assert_eq!(memory_claim(more, 3 * MIB, MemoryAdmission::Speculative), 1);
+            let full = memory_usage(mem);
+            assert_eq!(full.committed, full.limit);
+            assert_eq!(full.allocated, full.limit);
+            assert_eq!(full.peak, full.limit);
             memory_free(mem);
         }
     }
