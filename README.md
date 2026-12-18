@@ -8,28 +8,52 @@ in available RAM and gives space back as other apps need it.
 
 ## Performance
 
-**DeepSeek V4.1 Flash-1214** with native MXFP4 experts and **reasoning effort 75**
-on a 16-inch MacBook Pro (M5 Max, 40 GPU cores, 128 GiB of
-unified memory, non-touch Liquid Retina XDR). The [memory budget](docs/server.md#memory)
-caps model weights, cached experts, workspace and session state together.
-The server process can use more.
+We tested **DeepSeek V4.1 Flash-1214** with native MXFP4 experts and
+**reasoning effort 75** on December 18, 2026. The 16-inch MacBook Pro
+had an M5 Max, 40 GPU cores, 128 GiB of unified memory and a non-touch
+Liquid Retina XDR display.
 
-Each cell shows prompt processing (prefill) / **average generation speed**
-(decode) / fastest sampled decode interval, in tokens/s. Intervals last
-about 40 seconds. A dash means too few samples.
+The [memory budget](docs/server.md#memory) caps model weights, cached
+experts, temporary buffers and session state together. Eremite may use
+less when other apps need RAM. On the Rust task, the server process
+including the model peaked at about
+**101–102 GiB** with a 100 GiB budget and **81–82 GiB** with an 80 GiB
+budget, depending on the decoding mode.
 
-Plain generates one token at a time. Draft proposes up to five tokens
-for the model to verify. Lookup can also propose up to 15 tokens copied
-from earlier context.
+Prefill measures prompt processing. **Decode mean** covers all generated
+tokens in one request, including reasoning.
+**5 s high** is the fastest [sampled decode interval](docs/performance/deepseek-v4.1-flash.md#five-second-samples)
+of about five seconds. Plain generates one token at a time. Draft proposes
+up to five tokens for verification. Lookup can also propose up to
+15 tokens copied from earlier context.
 
-| Workload | Budget | Plain | Draft 5 | Draft 5 + lookup 15 |
-| --- | ---: | ---: | ---: | ---: |
-| Rust KV page implementation | 100 GiB | 392.41 / **19.91** / 21.3 | 382.37 / **20.03** / 20.7 | 385.71 / **20.68** / 21.3 |
-| Rust KV page implementation | 80 GiB | 320.09 / **17.19** / 17.7 | 359.73 / **17.84** / 18.6 | 367.81 / **18.26** / 19.1 |
-| ICQ passage question | 100 GiB | 72.82 / **14.86** / — | 70.33 / **16.09** / — | 70.91 / **16.57** / — |
-| ICQ passage question | 80 GiB | 62.68 / **12.25** / — | 62.02 / **11.94** / — | 62.11 / **13.85** / — |
-| Python quantization module | 100 GiB | 448.51 / **17.61** / 18.4 | 382.39 / **20.89** / 21.7 | 429.54 / **19.65** / 20.2 |
-| Python quantization module | 80 GiB | 349.19 / **14.98** / 16.3 | 334.03 / **16.76** / 18.2 | 383.35 / **16.81** / 17.4 |
+**100 GiB model budget**
+
+| Workload | Mode | Prefill (tokens/s) | Decode mean (tokens/s) | 5 s high (tokens/s) |
+| --- | --- | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 390.12 | 20.12 | 22.40 |
+|  | Draft | 390.49 | 21.33 | 25.02 |
+|  | Draft + lookup | 390.56 | 21.45 | 25.21 |
+| ICQ question | Plain | 72.55 | 14.60 | 16.24 |
+|  | Draft | 71.05 | 16.81 | 19.88 |
+|  | Draft + lookup | 71.18 | 16.70 | 19.50 |
+| Python completion | Plain | 435.96 | 17.55 | 20.51 |
+|  | Draft | 434.32 | 21.81 | 30.15 |
+|  | Draft + lookup | 448.39 | 21.07 | 27.71 |
+
+**80 GiB model budget**
+
+| Workload | Mode | Prefill (tokens/s) | Decode mean (tokens/s) | 5 s high (tokens/s) |
+| --- | --- | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 371.20 | 18.22 | 20.49 |
+|  | Draft | 368.38 | 18.64 | 22.46 |
+|  | Draft + lookup | 368.75 | 18.88 | 22.71 |
+| ICQ question | Plain | 54.27 | 13.23 | 14.92 |
+|  | Draft | 62.20 | 14.16 | 17.02 |
+|  | Draft + lookup | 62.28 | 14.11 | 16.26 |
+| Python completion | Plain | 366.22 | 15.66 | 19.10 |
+|  | Draft | 398.66 | 17.98 | 24.93 |
+|  | Draft + lookup | 397.52 | 17.48 | 23.85 |
 
 The Rust task uses Eremite’s key/value (KV) cache code. The other two
 prompts come from [NVIDIA SPEED-Bench](https://huggingface.co/datasets/nvidia/SPEED-Bench).
