@@ -52,8 +52,7 @@ cargo test --release --locked -p eremite-core --features engine \
   --test model qwen4:: -- --ignored --nocapture --test-threads=1
 ```
 
-Other filters include `lfm3::` with `EREMITE_LFM3_MODEL`,
-`engine_llm::model_inkling2` with `EREMITE_INKLING2_MODEL` and
+Other filters include `lfm3::` with `EREMITE_LFM3_MODEL` and
 `nemotron::model_nemotron_audio` with `EREMITE_NEMOTRON_MODEL`.
 [MiniMax](../../../core/tests/model/minimax_h3.rs) tests specify the
 files each component needs. Check the prerequisites of the selected

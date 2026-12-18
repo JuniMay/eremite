@@ -2896,6 +2896,7 @@ pub static minimax_h3_video_ops: ModelOps = ModelOps {
     model_types: (&raw const MINIMAX_H3_VIDEO_TYPES).cast::<*const c_char>(),
     media_token: ptr::null(),
     max_drafts: 0,
+    supports_fp8_kv: false,
     load: Some(engine_load_dense::<MinimaxH3VideoModel>()),
     dense_weight_slot: Some(minimax_h3_video_weight_slot),
     is_loaded: Some(engine_is_loaded_dense::<MinimaxH3VideoModel>()),

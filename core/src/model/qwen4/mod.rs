@@ -1312,7 +1312,7 @@ pub(super) unsafe fn init_model_metadata(
         } else {
             0
         };
-        FP8_KV = opts.family.qwen4.fp8_kv != 0;
+        FP8_KV = opts.fp8_kv != 0;
 
         let account = (*work_slot).account;
         memory_slot_init(
@@ -6267,6 +6267,7 @@ pub static qwen4_ops: ModelOps = ModelOps {
     model_types: Q4_MODEL_TYPES.0.as_ptr(),
     media_token: c"<|image_pad|>".as_ptr(),
     max_drafts: Q4_MAX_DRAFTS as c_int,
+    supports_fp8_kv: true,
     load: Some(engine_load_moe::<Qwen4Model>()),
     dense_weight_slot: Some(q4_dense_weight_slot),
     is_loaded: Some(engine_is_loaded_moe::<Qwen4Model>()),

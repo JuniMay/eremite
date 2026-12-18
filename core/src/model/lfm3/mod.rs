@@ -3522,6 +3522,7 @@ pub static lfm3_ops: ModelOps = ModelOps {
     model_types: (&raw const LFM3_TYPES).cast::<*const c_char>(),
     media_token: c"<|image|>".as_ptr(),
     max_drafts: 0,
+    supports_fp8_kv: false,
     load: Some(engine_load_dense::<Lfm3Model>()),
     dense_weight_slot: Some(lfm3_weight_slot),
     is_loaded: Some(engine_is_loaded_dense::<Lfm3Model>()),

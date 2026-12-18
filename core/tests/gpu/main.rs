@@ -5,9 +5,6 @@
 
 mod core_ops;
 mod deepseek;
-mod inkling2;
-mod inkling2_mtp;
-mod inkling2_vision;
 mod lfm3;
 mod minimax_h3;
 mod minimax_h3_dit;

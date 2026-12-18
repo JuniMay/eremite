@@ -656,6 +656,7 @@ const EMPTY_OPTIONS: Options = Options {
     draft: 0,
     lookup: 0,
     quiet: 0,
+    fp8_kv: 0,
     family: FamilyOptions {
         minimax_h3_video: MinimaxH3VideoOptions {
             text_encoder: ptr::null(),
@@ -6489,6 +6490,7 @@ pub static nemotron_ops: ModelOps = ModelOps {
     model_types: NEMO_MODEL_TYPES.0.as_ptr(),
     media_token: c"<|audio|>".as_ptr(),
     max_drafts: NEMO_MTP_MAX_DRAFTS,
+    supports_fp8_kv: false,
     load: Some(engine_load_moe::<NemotronModel>()),
     dense_weight_slot: Some(nemo_dense_weight_slot),
     is_loaded: Some(engine_is_loaded_moe::<NemotronModel>()),

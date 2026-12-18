@@ -347,9 +347,6 @@ fn infer_default_model_id(
     if lower.contains("deepseek") {
         return "deepseek-v4.1-flash".to_string();
     }
-    if lower.contains("inkling") {
-        return "inkling-2-mini".to_string();
-    }
     if lower.contains("qwen4") {
         return "qwen4-35b-a3b".to_string();
     }
@@ -429,7 +426,6 @@ pub(super) fn resolve_model_default(
             }
             let is_decision = served.is_some_and(|s| s.kind == Kind::Decision)
                 || (!lower.contains("deepseek")
-                    && !lower.contains("inkling")
                     && !lower.contains("qwen4")
                     && lower.contains("d1"));
             if is_decision {
@@ -445,8 +441,6 @@ pub(super) fn resolve_model_default(
 
 /// Maximum draft-head proposals per pass for DeepSeek V4.1 checkpoints.
 const MAX_DEEPSEEK_DRAFTS: usize = 5;
-/// Maximum draft-head proposals per pass for Inkling-2-Mini checkpoints.
-const MAX_INKLING2_DRAFTS: usize = 7;
 /// Maximum draft-head proposals per pass for Nemotron-3.5-Transcribe checkpoints.
 const MAX_NEMOTRON_DRAFTS: usize = 8;
 /// Maximum draft-head proposals per pass for Qwen4-35B-A3B checkpoints.
@@ -462,9 +456,6 @@ pub(super) fn resolve_model_max_drafts(folder: &str, served: Option<&ServedModel
     let lower = folder.to_ascii_lowercase();
     if served.is_some_and(|model| model.kind == Kind::Transcription) || lower.contains("nemotron") {
         return MAX_NEMOTRON_DRAFTS;
-    }
-    if lower.contains("inkling") {
-        return MAX_INKLING2_DRAFTS;
     }
     if lower.contains("qwen4") {
         return MAX_QWEN4_DRAFTS;
@@ -615,10 +606,6 @@ mod tests {
         assert_eq!(
             resolve_model_max_drafts("/m/DeepSeek-V4.1-Flash", None),
             MAX_DEEPSEEK_DRAFTS
-        );
-        assert_eq!(
-            resolve_model_max_drafts("/m/Inkling-2-Mini", None),
-            MAX_INKLING2_DRAFTS
         );
         assert_eq!(
             resolve_model_max_drafts("/m/Qwen4-35B-A3B-FP8", None),

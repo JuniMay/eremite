@@ -8,15 +8,14 @@ use core::ptr;
 use std::process::Command;
 
 use eremite_core::engine::runtime::{
-    EREMITE_ABI, EremiteConfig, EremiteDeepSeekConfig, EremiteInkling2Config, EremiteModel,
-    EremiteProcess, EremiteSnapshot, EremiteStats, eremite_accept, eremite_decode_rows,
-    eremite_drafts_per_pass, eremite_init, eremite_is_loaded, eremite_load, eremite_media_close,
-    eremite_media_encode, eremite_media_expand, eremite_media_open, eremite_model_tokenizer,
-    eremite_open, eremite_prefill, eremite_propose_drafts, eremite_read_stats,
-    eremite_sampler_free, eremite_sampler_new, eremite_snapshot_free, eremite_snapshot_restore,
-    eremite_state_bytes, eremite_state_copy, eremite_state_free, eremite_state_identity,
-    eremite_state_new, eremite_token_bytes, eremite_tokenize, eremite_unload, eremite_verify,
-    eremite_vocab_size,
+    EREMITE_ABI, EremiteConfig, EremiteDeepSeekConfig, EremiteModel, EremiteProcess,
+    EremiteSnapshot, EremiteStats, eremite_accept, eremite_decode_rows, eremite_drafts_per_pass,
+    eremite_init, eremite_is_loaded, eremite_load, eremite_media_close, eremite_media_encode,
+    eremite_media_expand, eremite_media_open, eremite_model_tokenizer, eremite_open,
+    eremite_prefill, eremite_propose_drafts, eremite_read_stats, eremite_sampler_free,
+    eremite_sampler_new, eremite_snapshot_free, eremite_snapshot_restore, eremite_state_bytes,
+    eremite_state_copy, eremite_state_free, eremite_state_identity, eremite_state_new,
+    eremite_token_bytes, eremite_tokenize, eremite_unload, eremite_verify, eremite_vocab_size,
 };
 use eremite_core::engine::tokenizer::{
     MEDIA_MARK_BYTE, TokenizeMode, tokenizer_close, tokenizer_encode_bytes,
@@ -276,9 +275,7 @@ fn checkpoint_suite(name: &'static str, fp8_kv: bool) {
                     draft: MTP_DRAFTS as c_int,
                     ..EremiteDeepSeekConfig::default()
                 },
-                inkling2: EremiteInkling2Config {
-                    fp8_kv: c_int::from(fp8_kv),
-                },
+                fp8_kv: c_int::from(fp8_kv),
                 ..EremiteConfig::default()
             };
             let m = eremite_open(&raw const cfg);

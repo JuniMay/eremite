@@ -160,28 +160,6 @@ fn the_search_ranking_model_must_be_a_served_decision_model() {
     }
     std::fs::remove_dir_all(&checkpoint).unwrap();
 
-    // Inkling-2-Mini also generates text and cannot rank search results.
-    let inkling =
-        std::env::temp_dir().join(format!("eremite-ranking-inkling2-{}", std::process::id()));
-    std::fs::create_dir_all(&inkling).unwrap();
-    std::fs::write(
-        inkling.join("config.json"),
-        json!({"model_type": "inkling2_loop"}).to_string(),
-    )
-    .unwrap();
-    let config = (
-        json!({"port": 0, "host": "127.0.0.1",
-                        "search_ranking_model": "inkling-2-mini"}),
-        json!({"models": [{"model": inkling}]}),
-    );
-    let error = run("ranking-inkling2", &[], Some(config));
-    assert!(
-        error
-            .contains("search_ranking_model: inkling-2-mini generates text: it makes no decisions"),
-        "{error}"
-    );
-    std::fs::remove_dir_all(&inkling).unwrap();
-
     // Qwen4-35B-A3B also generates text and cannot rank search results.
     let qwen4 = std::env::temp_dir().join(format!("eremite-ranking-qwen4-{}", std::process::id()));
     std::fs::create_dir_all(&qwen4).unwrap();

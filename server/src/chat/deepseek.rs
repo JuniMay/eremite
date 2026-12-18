@@ -220,7 +220,7 @@ fn rewrite_chat_request(
     root.insert("model".into(), RECIPE_MODEL_NAME.into());
 
     // deepseek-recipe takes `thinking` only as an object with a type.
-    // A request may also set it to true or false, as for Inkling-2-Mini.
+    // A request may also set it to true or false.
     // deepseek-recipe reads the rest: a thinking object, `reasoning_effort`,
     // and the model's default when the request sets neither.
     if let Some(&Value::Bool(is_thinking_on)) = root.get("thinking") {

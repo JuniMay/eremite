@@ -1354,7 +1354,7 @@ mod tests {
         let status: ServerStatus = serde_json::from_str(
             r#"{"models": [
                 {"id": "deepseek-v4.1-flash", "kind": "chat"},
-                {"id": "inkling-2-mini", "kind": "chat"},
+                {"id": "qwen4-35b-a3b", "kind": "chat"},
                 {"id": "d1-2b", "kind": "decision"},
                 {"id": "minimax-h3-image", "kind": "image"},
                 {"id": "minimax-h3-video", "kind": "video"}]}"#,
@@ -1371,7 +1371,7 @@ mod tests {
             ("Jobs head", "JOBS", label, bold),
             ("all models", "all models", name, bold),
             ("deepseek-v4.1-flash", "deepseek-v4.1-flash", name, plain),
-            ("inkling-2-mini", "inkling-2-mini", name, plain),
+            ("qwen4-35b-a3b", "qwen4-35b-a3b", name, plain),
             ("minimax-h3-image", "minimax-h3-image", name, plain),
             ("minimax-h3-video", "minimax-h3-video", name, plain),
             ("seconds per step", "seconds per step", name, plain),

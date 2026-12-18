@@ -1203,6 +1203,7 @@ pub const fn empty_options() -> Options {
         draft: 0,
         lookup: 0,
         quiet: 0,
+        fp8_kv: 0,
         family: FamilyOptions {
             deepseek: DeepSeekOptions {
                 substitute: 0.0,

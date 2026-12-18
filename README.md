@@ -96,7 +96,6 @@ checkpoint directory.
 | Model | Input | Output |
 | --- | --- | --- |
 | DeepSeek V4.1 Flash | Text, images | Text |
-| Inkling-2-Mini | Text, images | Text |
 | Qwen4-35B-A3B | Text, images, video | Text |
 | Liquid d1 | Text, images | Decisions and scores |
 | MiniMax-H3-Image | Text, images | Images |
@@ -118,7 +117,6 @@ entry uses Flash-1017. To run Flash-1214 or another local checkpoint,
 
 Inspired by antirez's [ds4](https://github.com/antirez/ds4). Models and
 components by [DeepSeek](https://huggingface.co/deepseek-ai),
-[Thinking Machines Lab](https://huggingface.co/thinkingmachines),
 [Qwen](https://huggingface.co/Qwen), [Liquid AI](https://www.liquid.ai)
 (including its reranking prompt), [MiniMax](https://huggingface.co/MiniMaxAI),
 [Comfy-Org](https://huggingface.co/Comfy-Org),

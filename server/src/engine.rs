@@ -15,7 +15,7 @@ use eremite_core::engine::lookup::{ContextDraft, ContextLookup};
 use eremite_core::engine::runtime::{
     EREMITE_ABI as ABI, EremiteConfig as RawConfig, EremiteDeepSeekConfig as RawDeepSeekConfig,
     EremiteImageInput as RawImageInput, EremiteImageRequest as RawImageRequest,
-    EremiteInkling2Config as RawInkling2Config, EremiteMinimaxH3Config as RawMinimaxH3Config,
+    EremiteMinimaxH3Config as RawMinimaxH3Config,
     EremiteMinimaxH3VideoConfig as RawMinimaxH3VideoConfig,
     EremitePartialImageFn as PartialImageFn, EremiteProcess as RawProcess,
     EremiteSnapshot as RawSnapshot, EremiteState as RawState,
@@ -199,9 +199,6 @@ pub fn log(line: &str) {
 pub enum Architecture {
     /// DeepSeek V4.1, model_type deepseek_v41.
     DeepSeek,
-    /// Thinking Machines Inkling-2-Mini, model_type inkling2_loop or
-    /// inkling2_loop_text.
-    Inkling2,
     /// Qwen4-35B-A3B multimodal hybrid MoE model, model_type qwen4_moe.
     Qwen4,
     /// LiquidAI's d1 decision models: model_type lfm3_vl, with d1's question
@@ -220,6 +217,19 @@ pub enum Architecture {
 }
 
 impl Architecture {
+    /// Returns the engine capabilities for this checkpoint family.
+    pub(crate) fn ops(self) -> &'static eremite_core::model::ModelOps {
+        use eremite_core::model::{deepseek, lfm3, minimax_h3, nemotron, qwen4};
+        match self {
+            Self::DeepSeek => &deepseek::deepseek_ops,
+            Self::Qwen4 => &qwen4::qwen4_ops,
+            Self::D1 => &lfm3::lfm3_ops,
+            Self::MinimaxH3Image => &minimax_h3::image_model::minimax_h3_image_ops,
+            Self::MinimaxH3Video => &minimax_h3::video_model::minimax_h3_video_ops,
+            Self::NemotronTranscribe => &nemotron::nemotron_ops,
+        }
+    }
+
     /// Returns the family of the checkpoint in `dir`, or why there is none.
     pub fn of(dir: &str) -> Result<Architecture, String> {
         let root = std::path::Path::new(dir);
@@ -242,7 +252,6 @@ impl Architecture {
             serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         match config.get(key).and_then(serde_json::Value::as_str) {
             Some("deepseek_v41") => Ok(Architecture::DeepSeek),
-            Some("inkling2_loop" | "inkling2_loop_text") => Ok(Architecture::Inkling2),
             Some("qwen4_moe") => Ok(Architecture::Qwen4),
             Some("lfm3_vl") if config["d1_attention"] == "set" => Ok(Architecture::D1),
             Some("MiniMaxH3ImagePipeline" | "minimax_h3_image") => Ok(Architecture::MinimaxH3Image),
@@ -279,7 +288,7 @@ pub struct Options {
     /// The most context-copy proposals that a pass verifies; 0: none.
     pub lookup: i32,
     /// Whether a state stores KV caches in approximate FP8 E4M3 with per-head
-    /// scales instead of BF16 (Inkling-2-Mini and Qwen4-35B-A3B); None: unset (off).
+    /// scales instead of BF16 on supported models. Unset by default.
     pub fp8_kv: Option<bool>,
     /// The family's own settings.
     pub backend: BackendOptions,
@@ -386,10 +395,9 @@ impl Options {
     /// error if they were set for another family, or if required media paths
     /// are missing, or for a decision/image/video model with drafts or lookup.
     pub fn configure(&mut self, architecture: Architecture) -> Result<(), String> {
-        let allows_fp8_kv = matches!(architecture, Architecture::Inkling2 | Architecture::Qwen4);
-        if self.fp8_kv.is_some() && !allows_fp8_kv {
+        if self.fp8_kv.is_some() && !architecture.ops().supports_fp8_kv {
             return Err(format!(
-                "{}: fp8_kv applies to Inkling-2-Mini and Qwen4-35B-A3B models only",
+                "{}: this model does not support fp8_kv",
                 self.model
             ));
         }
@@ -403,19 +411,6 @@ impl Options {
             (BackendOptions::MinimaxH3(_), Architecture::DeepSeek) => {
                 return Err(format!(
                     "{}: MiniMax-H3 checkpoint paths do not apply to DeepSeek",
-                    self.model
-                ));
-            }
-            (BackendOptions::Unspecified, Architecture::Inkling2) => BackendOptions::Unspecified,
-            (BackendOptions::DeepSeek(_), Architecture::Inkling2) => {
-                return Err(format!(
-                    "{}: DeepSeek's settings do not apply to Inkling-2-Mini",
-                    self.model
-                ));
-            }
-            (BackendOptions::MinimaxH3(_), Architecture::Inkling2) => {
-                return Err(format!(
-                    "{}: MiniMax-H3 checkpoint paths do not apply to Inkling-2-Mini",
                     self.model
                 ));
             }
@@ -658,7 +653,7 @@ pub struct Model {
     /// empty for directory-indexed checkpoints.
     weight_files: Vec<String>,
     /// Optional auxiliary safetensors file to validate alongside a
-    /// directory-indexed checkpoint (such as Inkling-2-Mini's mtp.safetensors).
+    /// directory-indexed checkpoint for the Nemotron draft head.
     extra_weight_file: Option<String>,
     /// Whether the weight files passed validation.
     validated: std::cell::Cell<bool>,
@@ -804,9 +799,7 @@ impl Model {
                 no_prefill_prune: 0,
                 unpacked_state_rows: 0,
             },
-            inkling2: RawInkling2Config {
-                fp8_kv: fp8_kv.into(),
-            },
+            fp8_kv: fp8_kv.into(),
             minimax_h3: if is_image {
                 RawMinimaxH3Config {
                     text_encoder: text_encoder.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
@@ -859,7 +852,6 @@ impl Model {
         }
         let extra_weight_file = if o.draft > 0 {
             let file = match architecture {
-                Architecture::Inkling2 => Some("mtp.safetensors"),
                 Architecture::NemotronTranscribe => Some("model-mtp-fp8.safetensors"),
                 _ => None,
             };
@@ -2306,10 +2298,6 @@ mod tests {
         assert!(error.starts_with("cannot read"), "{error}");
         std::fs::write(&config, r#"{"model_type": "deepseek_v41"}"#).unwrap();
         assert_eq!(Architecture::of(dir.path()), Ok(Architecture::DeepSeek));
-        for kind in ["inkling2_loop", "inkling2_loop_text"] {
-            std::fs::write(&config, format!(r#"{{"model_type": "{kind}"}}"#)).unwrap();
-            assert_eq!(Architecture::of(dir.path()), Ok(Architecture::Inkling2));
-        }
         std::fs::write(&config, r#"{"model_type": "qwen4_moe"}"#).unwrap();
         assert_eq!(Architecture::of(dir.path()), Ok(Architecture::Qwen4));
         std::fs::write(&config, r#"{"model_type": "nemo_speechlm"}"#).unwrap();
@@ -2434,44 +2422,6 @@ mod tests {
     }
 
     #[test]
-    fn inkling2_allows_drafts_and_lookup_and_rejects_other_family_settings() {
-        let mut options = Options {
-            draft: 7,
-            lookup: 15,
-            ..Default::default()
-        };
-        options.configure(Architecture::Inkling2).unwrap();
-        assert_eq!(options.backend, BackendOptions::Unspecified);
-        assert!(!options.fp8_kv());
-
-        let mut fp8 = Options::default();
-        fp8.set_fp8_kv(true).unwrap();
-        fp8.configure(Architecture::Inkling2).unwrap();
-        assert!(fp8.fp8_kv());
-        for arch in [
-            Architecture::DeepSeek,
-            Architecture::D1,
-            Architecture::MinimaxH3Image,
-            Architecture::MinimaxH3Video,
-            Architecture::NemotronTranscribe,
-        ] {
-            assert!(fp8.clone().configure(arch).is_err(), "{arch:?}");
-        }
-        assert!(fp8.deepseek_mut().is_err());
-        assert!(fp8.minimax_h3_mut().is_err());
-
-        let mut ds = Options::default();
-        ds.deepseek_mut().unwrap().ced = 512;
-        assert!(ds.set_fp8_kv(true).is_err());
-        assert!(ds.configure(Architecture::Inkling2).is_err());
-
-        let mut h3 = Options::default();
-        h3.minimax_h3_mut().unwrap().dit = Some("/m/dit.safetensors".into());
-        assert!(h3.set_fp8_kv(true).is_err());
-        assert!(h3.configure(Architecture::Inkling2).is_err());
-    }
-
-    #[test]
     fn nemotron_transcribe_rejects_other_family_settings() {
         let mut options = Options {
             ctx: 65_536,
@@ -2505,13 +2455,26 @@ mod tests {
         fp8.set_fp8_kv(true).unwrap();
         fp8.configure(Architecture::Qwen4).unwrap();
         assert!(fp8.fp8_kv());
+        for arch in [
+            Architecture::DeepSeek,
+            Architecture::D1,
+            Architecture::MinimaxH3Image,
+            Architecture::MinimaxH3Video,
+            Architecture::NemotronTranscribe,
+        ] {
+            assert!(fp8.clone().configure(arch).is_err(), "{arch:?}");
+        }
+        assert!(fp8.deepseek_mut().is_err());
+        assert!(fp8.minimax_h3_mut().is_err());
 
         let mut ds = Options::default();
         ds.deepseek_mut().unwrap().ced = 512;
+        assert!(ds.set_fp8_kv(true).is_err());
         assert!(ds.configure(Architecture::Qwen4).is_err());
 
         let mut h3 = Options::default();
         h3.minimax_h3_mut().unwrap().dit = Some("/m/dit.safetensors".into());
+        assert!(h3.set_fp8_kv(true).is_err());
         assert!(h3.configure(Architecture::Qwen4).is_err());
     }
 
