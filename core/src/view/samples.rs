@@ -334,6 +334,34 @@ impl Measurements {
     }
 }
 
+impl std::iter::Sum for Measurements {
+    /// Sums independent work. For simultaneous models the caller supplies their common clock.
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |mut all, m| {
+            all.generated_tokens += m.generated_tokens;
+            all.prefilled_tokens += m.prefilled_tokens;
+            all.target_seconds += m.target_seconds;
+            all.gpu_seconds += m.gpu_seconds;
+            all.read_wait_seconds += m.read_wait_seconds;
+            all.expert_read_bytes += m.expert_read_bytes;
+            all.decode_read_bytes += m.decode_read_bytes;
+            for (count, n) in all.sources.iter_mut().zip(m.sources) {
+                *count += n;
+            }
+            all.timing.prefill_seconds += m.timing.prefill_seconds;
+            all.timing.decode_seconds += m.timing.decode_seconds;
+            all.timing.active_seconds += m.timing.active_seconds;
+            all.speculation.draft_passes += m.speculation.draft_passes;
+            all.speculation.draft_offered += m.speculation.draft_offered;
+            all.speculation.draft_accepted += m.speculation.draft_accepted;
+            all.speculation.lookup_passes += m.speculation.lookup_passes;
+            all.speculation.lookup_offered += m.speculation.lookup_offered;
+            all.speculation.lookup_accepted += m.speculation.lookup_accepted;
+            all
+        })
+    }
+}
+
 /// A model's counters at a sample. The next sample takes the differences.
 #[derive(Clone, Copy, Debug, Default)]
 struct Counters {
@@ -705,32 +733,31 @@ pub fn find_hit_share(sources: [u64; 5]) -> Option<f64> {
     )
 }
 
-/// Returns the tokens per second that the models of `statuses` decoded since
-/// the start: their tokens over their decoding seconds.
-pub fn find_decoding_since_start(statuses: &[&ModelStatus]) -> Option<f64> {
-    let seconds: f64 = statuses
-        .iter()
-        .map(|status| status.model_decode.seconds)
-        .sum();
-    let tokens: u64 = statuses
-        .iter()
-        .map(|status| status.count_generated_tokens())
-        .sum();
-    (seconds > 0.0).then(|| tokens as f64 / seconds)
+/// Combines all models using one server clock when the server exposes it.
+fn combined<'a>(
+    mut statuses: impl ExactSizeIterator<Item = &'a ModelStatus> + Clone,
+) -> Measurements {
+    let mut totals: Measurements = statuses.clone().map(Measurements::of).sum();
+    if statuses.len() > 1
+        && let Some(clock) = statuses.next().and_then(|s| s.server_timing)
+    {
+        totals.timing = clock;
+    }
+    totals
 }
 
-/// Returns the prompt tokens per second that the models of `statuses`
-/// prefilled since the start: the ended prefills' tokens over their seconds.
+/// Returns generated tokens per second of decode wall time, including live replies.
+pub fn find_decoding_since_start(statuses: &[&ModelStatus]) -> Option<f64> {
+    combined(statuses.iter().copied())
+        .rates()
+        .decode_tokens_per_second
+}
+
+/// Returns uncached tokens per second of completed prefill work.
 pub fn find_prefill_since_start(statuses: &[&ModelStatus]) -> Option<f64> {
-    let seconds: f64 = statuses
-        .iter()
-        .map(|status| status.totals.prefill_seconds)
-        .sum();
-    let tokens: u64 = statuses
-        .iter()
-        .map(|status| status.totals.prefilled_tokens)
-        .sum();
-    (seconds > 0.0).then(|| tokens as f64 / seconds)
+    combined(statuses.iter().copied())
+        .rates()
+        .prefill_tokens_per_second
 }
 
 /// Returns the denoising steps per second that the model of `status` ran
@@ -743,43 +770,33 @@ pub fn find_steps_since_start(status: &ModelStatus) -> Option<f64> {
     (steps > 0 && seconds > 0.0).then(|| steps as f64 / seconds)
 }
 
-/// Returns the share of all models' decoding time since the start in which
-/// the GPU was busy.
+/// Fraction of the target call time spent on the main GPU queue.
 pub fn find_gpu_busy_since_start(statuses: &[ModelStatus]) -> Option<f64> {
-    let seconds: f64 = statuses
-        .iter()
-        .map(|status| status.model_decode.seconds)
-        .sum();
-    let busy: f64 = statuses
-        .iter()
-        .map(|status| status.model_decode.main_queue_gpu_seconds)
-        .sum();
-    (seconds > 0.0).then(|| (busy / seconds).clamp(0.0, 1.0))
+    combined(statuses.iter()).rates().target_gpu_fraction
 }
 
-/// Returns the GB per second that all models read from the SSD since the
-/// start, over the seconds in which they decoded or prefilled.
+/// Expert payload GB per active second. Older servers only time two phases.
 pub fn find_ssd_read_since_start(statuses: &[ModelStatus]) -> Option<f64> {
-    let seconds: f64 = statuses
-        .iter()
-        .map(|status| status.model_decode.seconds + status.totals.prefill_seconds)
-        .sum();
-    let gb: f64 = statuses
-        .iter()
-        .map(|status| {
-            status.model_decode.requested_expert_gb
-                + status.engine_counters.prefill_read_bytes as f64 / GB
-        })
-        .sum();
-    (seconds > 0.0).then(|| gb / seconds)
+    let mut all = combined(statuses.iter());
+    if statuses.iter().all(|s| s.timing.is_none()) {
+        all.expert_read_bytes = all.decode_read_bytes
+            + statuses
+                .iter()
+                .map(|s| s.engine_counters.prefill_read_bytes)
+                .sum::<u64>();
+    }
+    all.rates().expert_gb_per_second
 }
 
-/// Returns the milliseconds that each row that the model of `status` decoded
-/// since the start waited for expert reads.
+/// Target read wait per emitted token. Older status records used computed rows.
 pub fn find_read_wait_since_start(status: &ModelStatus) -> Option<f64> {
-    let rows = status.model_decode.computed_rows;
-    (rows > 0)
-        .then(|| status.model_decode.read_wait_seconds / rows as f64 * MILLISECONDS_PER_SECOND)
+    if status.timing.is_none() {
+        return ratio(
+            status.model_decode.read_wait_seconds * MILLISECONDS_PER_SECOND,
+            status.model_decode.computed_rows as f64,
+        );
+    }
+    Measurements::of(status).rates().read_wait_ms_per_token
 }
 
 #[cfg(test)]
@@ -1025,6 +1042,36 @@ mod tests {
         assert_eq!(rates.draft_acceptance, Some(0.25));
         assert_eq!(rates.lookup_acceptance, Some(1.0));
         assert_eq!(start.since(start).rates(), Rates::default());
+    }
+
+    /// Two overlapping replies finish in four seconds, including time outside target calls.
+    #[test]
+    fn metrics_decode_counts_live_tokens_and_elapsed_time_once() {
+        let status: ModelStatus = serde_json::from_str(
+            r#"{
+            "totals":{"generated_tokens":60},
+            "requests":[{"request":2,"status":"decoding","generated_tokens":20}],
+            "timing":{"decode_seconds":4.0,"active_seconds":5.0},
+            "model_decode":{"computed_rows":120,"seconds":3.0,"main_queue_gpu_seconds":1.5}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(find_decoding_since_start(&[&status]), Some(20.0));
+        assert_eq!(find_gpu_busy_since_start(&[status]), Some(0.5));
+    }
+
+    /// A verify pass can run more rows than the number of tokens it emits.
+    #[test]
+    fn metrics_read_wait_uses_emitted_tokens_with_wall_timing() {
+        let status: ModelStatus = serde_json::from_str(
+            r#"{
+            "totals":{"generated_tokens":128},
+            "timing":{"decode_seconds":2.442},
+            "model_decode":{"computed_rows":178,"read_wait_seconds":0.128}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(find_read_wait_since_start(&status), Some(1.0));
     }
 
     #[test]
