@@ -11,7 +11,7 @@ use std::ptr::{self, NonNull};
 
 use deepseek_recipe::stream::StreamTokenizer;
 use eremite_core::engine::draft_choice::DraftChoice as CoreDraftChoice;
-use eremite_core::engine::lookup::ContextLookup;
+use eremite_core::engine::lookup::{ContextDraft, ContextLookup};
 use eremite_core::engine::runtime::{
     EREMITE_ABI as ABI, EremiteConfig as RawConfig, EremiteDeepSeekConfig as RawDeepSeekConfig,
     EremiteImageInput as RawImageInput, EremiteImageRequest as RawImageRequest,
@@ -1476,23 +1476,18 @@ impl StreamTokenizer for Tokenizer {
 
 /// Context-copy proposals: drafts copied from where the context's last tokens
 /// appeared before.
-pub struct Lookup(
-    /// Owned context n-gram lookup table.
-    ContextLookup,
-    /// Verification history for models with streamed experts.
-    Option<eremite_core::engine::draft_choice::LookupWindow>,
-);
+pub struct Lookup(ContextLookup);
 
 impl Lookup {
     /// Returns a lookup for `capacity` tokens, or None if it cannot hold that
     /// many.
     pub fn new(capacity: usize) -> Option<Lookup> {
-        ContextLookup::new(capacity).map(|table| Lookup(table, None))
+        ContextLookup::new(capacity).map(Lookup)
     }
 
     /// Creates a lookup with the model's verification policy for a fresh request.
     pub(crate) fn for_model(capacity: usize, model: &Model) -> Option<Lookup> {
-        ContextLookup::new(capacity).map(|table| Lookup(table, model.raw.lookup_window()))
+        ContextLookup::with_window(capacity, model.raw.lookup_window()).map(Lookup)
     }
 
     /// Appends `tokens` to the context. Returns false when the lookup is full.
@@ -1500,40 +1495,30 @@ impl Lookup {
         self.0.append(tokens)
     }
 
-    /// Writes up to `max` proposals into `drafts`, and returns how many.
+    /// Returns the next position in committed history.
+    pub(crate) fn position(&self) -> usize {
+        self.0.position()
+    }
+
+    /// Writes up to `max` context matches into the caller's buffer.
     pub fn propose(&self, max: usize, drafts: &mut [i32]) -> usize {
-        Self::fill(&self.0, None, max, drafts)
-    }
-
-    /// Proposes only as many tokens as the active stream should verify.
-    pub(crate) fn propose_for_pass(&mut self, max: usize, drafts: &mut [i32]) -> usize {
-        Self::fill(&self.0, self.1.as_mut(), max, drafts)
-    }
-
-    /// Selects the match at the configured length before applying the verification limit.
-    fn fill(
-        table: &ContextLookup,
-        window: Option<&mut eremite_core::engine::draft_choice::LookupWindow>,
-        max: usize,
-        drafts: &mut [i32],
-    ) -> usize {
         let limit = c_int::try_from(max.min(drafts.len())).unwrap_or(c_int::MAX);
-        let mut proposal = table.propose(limit);
-        if let Some(policy) = window {
-            policy.limit(&mut proposal);
-        }
-        let count = proposal.count.max(0) as usize;
-        drafts[..count].copy_from_slice(&proposal.tokens[..count]);
-        count
+        let proposal = self.0.propose(limit);
+        let tokens = proposal.as_slice();
+        drafts[..tokens.len()].copy_from_slice(tokens);
+        tokens.len()
     }
 
-    /// Records how many of the `offered` proposals a verify call kept.
+    /// Chooses the continuation and limits the work of this verification pass.
+    pub(crate) fn propose_for_pass(&mut self, max: usize) -> ContextDraft {
+        self.0
+            .propose_for_pass(c_int::try_from(max).unwrap_or(c_int::MAX))
+    }
+
+    /// Records the accepted prefix for one context match.
     pub fn record_verification(&mut self, offered: usize, accepted: usize) {
-        if let (Ok(offered), Ok(accepted)) = (c_int::try_from(offered), c_int::try_from(accepted))
-            && self.0.record_verification(offered, accepted)
-            && let Some(policy) = self.1.as_mut()
-        {
-            policy.record(offered, accepted);
+        if let (Ok(offered), Ok(accepted)) = (c_int::try_from(offered), c_int::try_from(accepted)) {
+            self.0.record_verification(offered, accepted);
         }
     }
 }
@@ -2625,28 +2610,22 @@ mod tests {
     /// An exact continuation grows the stream's verification width independently of sampling.
     #[test]
     fn lookup_for_pass_doubles_rows_on_a_continuing_copy() {
-        let mut lookup = Lookup::new(80).unwrap();
-        lookup.1 = Some(Default::default());
+        let mut lookup = Lookup(ContextLookup::with_window(80, Some(Default::default())).unwrap());
         let text: Vec<i32> = (1..=48).collect();
         assert!(lookup.append(&text));
         assert!(lookup.append(&text[..12]));
-        let mut drafts = [0; 15];
-        assert_eq!(lookup.propose_for_pass(15, &mut drafts), 1);
-        assert_eq!(drafts[0], 13);
+        assert_eq!(lookup.propose_for_pass(15).as_slice(), &[13]);
         assert!(lookup.append(&[13, 14]));
         lookup.record_verification(1, 1);
-        assert_eq!(lookup.propose_for_pass(15, &mut drafts), 3);
-        assert_eq!(&drafts[..3], &[15, 16, 17]);
+        assert_eq!(lookup.propose_for_pass(15).as_slice(), &[15, 16, 17]);
         lookup.record_verification(3, 3);
         assert!(lookup.append(&text[14..18]));
-        assert_eq!(lookup.propose_for_pass(15, &mut drafts), 7);
-        assert_eq!(&drafts[..7], &text[18..25]);
+        assert_eq!(lookup.propose_for_pass(15).as_slice(), &text[18..25]);
         lookup.record_verification(7, 7);
         assert!(lookup.append(&text[18..26]));
-        assert_eq!(lookup.propose_for_pass(15, &mut drafts), 15);
-        assert_eq!(drafts, text[26..41]);
+        assert_eq!(lookup.propose_for_pass(15).as_slice(), &text[26..41]);
         lookup.record_verification(15, 0);
-        assert_eq!(lookup.propose_for_pass(15, &mut drafts), 1);
+        assert_eq!(lookup.propose_for_pass(15).count, 1);
     }
 
     #[test]

@@ -5,8 +5,8 @@
 //! are never indexed, matched, or drafted.
 
 use core::ffi::c_int;
-use core::ptr;
 
+use super::draft_choice::LookupWindow;
 use crate::bytes::MAX_DRAFT_CEILING;
 
 /// Maximum number of draft tokens returned in one proposal.
@@ -63,6 +63,13 @@ pub struct ContextDraft {
     pub tokens: [i32; CONTEXT_LOOKUP_DRAFTS],
 }
 
+impl ContextDraft {
+    /// Returns only the tokens offered for verification.
+    pub fn as_slice(&self) -> &[i32] {
+        &self.tokens[..self.count as usize]
+    }
+}
+
 impl Default for ContextDraft {
     fn default() -> Self {
         Self {
@@ -79,6 +86,8 @@ impl Default for ContextDraft {
 pub struct ContextLookup {
     /// Maximum number of committed tokens that fit in `history`.
     capacity: usize,
+    /// Optional verification width for consecutive matches on streamed models.
+    window: Option<LookupWindow>,
     /// Current number of committed tokens stored in `history`.
     count: usize,
     /// Bucket count of each hash table (always a power of two).
@@ -124,6 +133,11 @@ fn hash_bucket(buckets: usize, tokens: &[i32], end: usize, width: usize) -> usiz
 impl ContextLookup {
     /// Creates an empty lookup holding up to `capacity` tokens (`1..=1_048_576`).
     pub fn new(capacity: usize) -> Option<Self> {
+        Self::with_window(capacity, None)
+    }
+
+    /// Allocates one request's lookup and its optional verification history.
+    pub fn with_window(capacity: usize, window: Option<LookupWindow>) -> Option<Self> {
         if !(1..=CONTEXT_LOOKUP_MAX_CAPACITY).contains(&capacity) {
             return None;
         }
@@ -138,6 +152,7 @@ impl ContextLookup {
         let heads_short = try_alloc_i32(buckets, EMPTY_LINK)?;
         Some(Self {
             capacity,
+            window,
             count: 0,
             buckets,
             hot: false,
@@ -148,9 +163,17 @@ impl ContextLookup {
         })
     }
 
+    /// Returns the next context position this table can append.
+    pub fn position(&self) -> usize {
+        self.count
+    }
+
     /// Clears the committed token history, hash tables, and verification feedback state.
     pub fn reset(&mut self) {
         self.count = 0;
+        if let Some(window) = &mut self.window {
+            *window = LookupWindow::default();
+        }
         self.hot = false;
         self.misses = 0;
         self.heads[0].fill(EMPTY_LINK);
@@ -253,6 +276,15 @@ impl ContextLookup {
         self.lookup_match(max_drafts, minimum, minimum == SHORT_KEY)
     }
 
+    /// Chooses the best match at the configured depth before limiting verification work.
+    pub fn propose_for_pass(&mut self, max_drafts: c_int) -> ContextDraft {
+        let mut proposal = self.propose(max_drafts);
+        if let Some(window) = &mut self.window {
+            window.limit(&mut proposal);
+        }
+        proposal
+    }
+
     /// Records verification feedback for one pass, returning `false` on invalid counts.
     pub fn record_verification(&mut self, offered: c_int, accepted: c_int) -> bool {
         let max_drafts = CONTEXT_LOOKUP_DRAFTS as c_int;
@@ -262,6 +294,9 @@ impl ContextLookup {
         if offered == 0 {
             return true;
         }
+        if let Some(window) = &mut self.window {
+            window.record(offered, accepted);
+        }
         self.hot = accepted == offered;
         self.misses = if accepted != 0 {
             0
@@ -270,85 +305,6 @@ impl ContextLookup {
         };
         true
     }
-}
-
-/// Allocates a context lookup for up to `capacity` tokens, or returns null on invalid input or OOM.
-pub extern "C" fn context_lookup_new(capacity: c_int) -> *mut ContextLookup {
-    if capacity < 1 {
-        return ptr::null_mut();
-    }
-    match ContextLookup::new(capacity as usize) {
-        Some(lookup) => Box::into_raw(Box::new(lookup)),
-        None => ptr::null_mut(),
-    }
-}
-
-/// Frees a context lookup allocation, ignoring null pointers.
-///
-/// # Safety
-/// `lookup` must be null or a pointer previously allocated by the lookup constructor and not yet
-/// freed.
-pub unsafe extern "C" fn context_lookup_free(lookup: *mut ContextLookup) {
-    if !lookup.is_null() {
-        // SAFETY: Reclaims the allocation produced with `Box::into_raw`.
-        unsafe { drop(Box::from_raw(lookup)) };
-    }
-}
-
-/// Appends `count` tokens to `lookup`, returning `1` on success or `0` on invalid input or full
-/// capacity.
-///
-/// # Safety
-/// `lookup` may be null. When `count > 0`, `tokens` must be null (rejected with `0`) or readable
-/// for `count` contiguous `i32` elements.
-pub unsafe extern "C" fn context_lookup_append(
-    lookup: *mut ContextLookup,
-    tokens: *const i32,
-    count: c_int,
-) -> c_int {
-    if lookup.is_null() || count < 0 || (count > 0 && tokens.is_null()) {
-        return 0;
-    }
-    let slice = if count == 0 {
-        &[]
-    } else {
-        // SAFETY: `count > 0` and `tokens` is non-null and valid for `count` reads.
-        unsafe { core::slice::from_raw_parts(tokens, count as usize) }
-    };
-    // SAFETY: `lookup` is non-null and valid for exclusive access.
-    c_int::from(unsafe { (*lookup).append(slice) })
-}
-
-/// Proposes up to `max_drafts` continuation tokens from `lookup`.
-///
-/// # Safety
-/// `lookup` must be null or point to a live `ContextLookup`.
-pub unsafe extern "C" fn context_lookup_propose(
-    lookup: *const ContextLookup,
-    max_drafts: c_int,
-) -> ContextDraft {
-    if lookup.is_null() {
-        return ContextDraft::default();
-    }
-    // SAFETY: `lookup` is non-null and valid for shared reads.
-    unsafe { (*lookup).propose(max_drafts) }
-}
-
-/// Records how many drafted tokens were offered and accepted, returning `1` if valid or `0`
-/// otherwise.
-///
-/// # Safety
-/// `lookup` must be null or point to a live `ContextLookup`.
-pub unsafe extern "C" fn context_lookup_record_verification(
-    lookup: *mut ContextLookup,
-    offered: c_int,
-    accepted: c_int,
-) -> c_int {
-    if lookup.is_null() {
-        return 0;
-    }
-    // SAFETY: `lookup` is non-null and valid for exclusive access.
-    c_int::from(unsafe { (*lookup).record_verification(offered, accepted) })
 }
 
 #[cfg(test)]
@@ -416,80 +372,89 @@ mod tests {
     #[test]
     fn limits_thresholds_media_places_and_bounds() {
         let mut tokens = [0i32; 512];
-        assert!(context_lookup_new(0).is_null());
-        assert!(context_lookup_new(1_048_577).is_null());
-        let s = context_lookup_new(512);
-        assert!(!s.is_null());
+        assert!(ContextLookup::new(0).is_none());
+        assert!(ContextLookup::new(CONTEXT_LOOKUP_MAX_CAPACITY + 1).is_none());
+        let mut s = ContextLookup::new(tokens.len()).unwrap();
+        assert_eq!(s.propose(15).count, 0);
+        assert!(s.append(&[]));
 
-        // SAFETY: `s` is a valid non-null pointer owned by this test until freed below.
-        unsafe {
-            assert_eq!(context_lookup_propose(s, 15).count, 0);
-            assert_eq!(context_lookup_append(s, ptr::null(), 1), 0);
-            assert_eq!(context_lookup_append(s, tokens.as_ptr(), -1), 0);
-            assert_eq!(context_lookup_append(s, ptr::null(), 0), 1);
-            assert_eq!(context_lookup_propose(ptr::null(), 15).source, -1);
+        let n = build_pair(&mut tokens, 12);
+        assert!(s.append(&tokens[..n]));
+        let p = s.propose(15);
+        assert_eq!(p.count, 15);
+        assert_eq!(p.matched, 12);
+        assert_eq!(p.source, 12);
+        assert_eq!(&p.tokens[..15], &tokens[12..27]);
+        assert_eq!(s.propose(2).count, 2);
+        assert_eq!(s.propose(0).count, 0);
+        assert_eq!(s.propose(99).count, 15);
 
-            let n = build_pair(&mut tokens, 12);
-            assert_eq!(context_lookup_append(s, tokens.as_ptr(), n as c_int), 1);
-            let p = context_lookup_propose(s, 15);
-            assert_eq!(p.count, 15);
-            assert_eq!(p.matched, 12);
-            assert_eq!(p.source, 12);
-            assert_eq!(&p.tokens[..15], &tokens[12..27]);
-            assert_eq!(context_lookup_propose(s, 2).count, 2);
-            assert_eq!(context_lookup_propose(s, 0).count, 0);
-            assert_eq!(context_lookup_propose(s, 99).count, 15);
+        assert!(!s.append(&tokens[..512]));
+        assert!(same_draft(p, s.propose(15)));
 
-            assert_eq!(context_lookup_append(s, tokens.as_ptr(), 512), 0);
-            assert!(same_draft(p, context_lookup_propose(s, 15)));
+        assert!(s.record_verification(15, 0));
+        assert!(s.record_verification(15, 0));
+        assert_eq!(s.propose(15).count, 0);
+        assert!(s.record_verification(15, 1));
+        assert_eq!(s.propose(15).count, 15);
 
-            assert_eq!(context_lookup_record_verification(s, 15, 0), 1);
-            assert_eq!(context_lookup_record_verification(s, 15, 0), 1);
-            assert_eq!(context_lookup_propose(s, 15).count, 0);
-            assert_eq!(context_lookup_record_verification(s, 15, 1), 1);
-            assert_eq!(context_lookup_propose(s, 15).count, 15);
+        s.reset();
+        let n4 = build_pair(&mut tokens, 4);
+        assert!(s.append(&tokens[..n4]));
+        assert_eq!(s.propose(15).count, 0);
+        assert!(!s.record_verification(2, 3));
+        assert!(!s.record_verification(16, 1));
+        assert!(s.record_verification(15, 15));
+        assert_eq!(s.propose(15).count, 15);
+        assert!(s.record_verification(0, 0));
+        assert_eq!(s.propose(15).count, 15);
 
-            (*s).reset();
-            let n4 = build_pair(&mut tokens, 4);
-            assert_eq!(context_lookup_append(s, tokens.as_ptr(), n4 as c_int), 1);
-            assert_eq!(context_lookup_propose(s, 15).count, 0);
-            assert_eq!(context_lookup_record_verification(s, 2, 3), 0);
-            assert_eq!(context_lookup_record_verification(s, 16, 1), 0);
-            assert_eq!(context_lookup_record_verification(s, 15, 15), 1);
-            assert_eq!(context_lookup_propose(s, 15).count, 15);
-            assert_eq!(context_lookup_record_verification(s, 0, 0), 1);
-            assert_eq!(context_lookup_propose(s, 15).count, 15);
+        s.reset();
+        let n16 = build_pair(&mut tokens, 16);
+        assert!(s.append(&tokens[..n16]));
+        assert!(s.record_verification(15, 0));
+        assert!(s.record_verification(15, 0));
+        assert_eq!(s.propose(15).count, 15);
 
-            (*s).reset();
-            let n16 = build_pair(&mut tokens, 16);
-            assert_eq!(context_lookup_append(s, tokens.as_ptr(), n16 as c_int), 1);
-            assert_eq!(context_lookup_record_verification(s, 15, 0), 1);
-            assert_eq!(context_lookup_record_verification(s, 15, 0), 1);
-            assert_eq!(context_lookup_propose(s, 15).count, 15);
+        s.reset();
+        let n12 = build_pair(&mut tokens, 12);
+        tokens[14] = -7;
+        assert!(s.append(&tokens[..n12]));
+        assert_eq!(s.propose(15).count, 2);
+        let media_tok: i32 = -9;
+        assert!(s.append(&[media_tok]));
+        assert_eq!(s.propose(15).count, 0);
 
-            (*s).reset();
-            let n12 = build_pair(&mut tokens, 12);
-            tokens[14] = -7;
-            assert_eq!(context_lookup_append(s, tokens.as_ptr(), n12 as c_int), 1);
-            assert_eq!(context_lookup_propose(s, 15).count, 2);
-            let media_tok: i32 = -9;
-            assert_eq!(context_lookup_append(s, &raw const media_tok, 1), 1);
-            assert_eq!(context_lookup_propose(s, 15).count, 0);
+        s.reset();
+        tokens.fill(7);
+        assert!(s.append(&tokens[..512]));
+        let bounded = s.propose(15);
+        assert_eq!(bounded.examined, 64);
+        assert_eq!(bounded.matched, 64);
+        assert_eq!(bounded.count, 15);
+        assert_eq!(bounded.source, 497);
+        assert!(bounded.source >= 0 && bounded.source + bounded.count <= 512);
 
-            (*s).reset();
-            tokens.fill(7);
-            assert_eq!(context_lookup_append(s, tokens.as_ptr(), 512), 1);
-            let bounded = context_lookup_propose(s, 15);
-            assert_eq!(bounded.examined, 64);
-            assert_eq!(bounded.matched, 64);
-            assert_eq!(bounded.count, 15);
-            assert_eq!(bounded.source, 497);
-            assert!(bounded.source >= 0 && bounded.source + bounded.count <= 512);
+        s.reset();
+        assert_eq!(s.propose(15).count, 0);
+    }
 
-            (*s).reset();
-            assert_eq!(context_lookup_propose(s, 15).count, 0);
-            context_lookup_free(s);
-        }
+    /// Reset clears all window evidence, including a future match at the old offset.
+    #[test]
+    fn reset_forgets_the_continuation() {
+        let mut table = ContextLookup::with_window(128, Some(LookupWindow::default())).unwrap();
+        let text: Vec<i32> = (0..48).collect();
+        assert!(table.append(&text));
+        assert!(table.append(&text[..12]));
+        assert_eq!(table.propose_for_pass(15).as_slice(), &[12]);
+        assert!(table.record_verification(1, 1));
+        table.reset();
+        assert_eq!(table.position(), 0);
+        assert!(table.append(&text));
+        assert!(table.append(&text[..14]));
+        assert_eq!(table.position(), text.len() + 14);
+        assert_eq!(table.propose(15).count, 15);
+        assert_eq!(table.propose_for_pass(15).as_slice(), &[14]);
     }
 
     #[test]

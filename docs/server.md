@@ -398,6 +398,10 @@ reserves enough memory for all draft experts. The active set can grow
 over a long session, reducing the space available for the backbone.
 Fully resident models and GGUF overrides keep eager draft loading.
 
+The CLI and server track context matches and verification results
+separately for each request. Resetting the lookup history also clears
+the evidence used to size the next verification block.
+
 DeepSeek checks one token of a new context lookup match first. If
 the entire prefix is accepted and lookup continues at the same source,
 the next verification block can double in size, including its base

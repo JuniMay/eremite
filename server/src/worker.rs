@@ -1939,8 +1939,6 @@ struct Generation {
     /// The lookup that proposes tokens from the context, when the model uses
     /// one.
     lookup: Option<Lookup>,
-    /// The number of tokens that the lookup holds.
-    lookup_tokens: usize,
     /// The number of passes that ran the lookup's proposals.
     lookup_passes: usize,
     /// The number of proposals that the lookup offered.
@@ -5165,7 +5163,6 @@ impl WorkerModel {
             draft_passes: 0,
             drafts_accepted: 0,
             lookup: None,
-            lookup_tokens: prompt_tokens,
             lookup_passes: 0,
             lookup_offered: 0,
             lookup_accepted: 0,
@@ -5711,12 +5708,12 @@ impl WorkerModel {
         think_end: Option<i32>,
     ) {
         if let Some(lookup) = generation.lookup.as_mut()
-            && generation.lookup_tokens == generation.pos
+            && lookup.position() == generation.pos
         {
-            if !lookup.append(&[token]) {
-                panic!("context lookup exceeds the configured context");
-            }
-            generation.lookup_tokens += 1;
+            assert!(
+                lookup.append(&[token]),
+                "context lookup exceeds the configured context"
+            );
         }
         if generation.thinking {
             generation.reasoning_tokens += 1;
@@ -6008,9 +6005,8 @@ impl WorkerModel {
             let lookup_depth = self.settings.options.lookup as usize;
             // A verify pass's rows hold the token too.
             let verify_room = self.model.max_verify().saturating_sub(1);
-            let (mut rows, proposed_count, draft_count, pos) = {
+            let (proposal, draft_count, pos) = {
                 let generation = &mut self.generations[index];
-                let mut rows = vec![generation.next_token];
                 // The drafts or proposals that the pass may run. Suppose the
                 // pass keeps the token and all of them. The token sampled after
                 // them must still fit the token limit. It must also fit a
@@ -6020,21 +6016,17 @@ impl WorkerModel {
                 let room = (generation.max_new_tokens as isize - generation.generated as isize - 2)
                     .min(ctx as isize - generation.pos as isize - 2)
                     .min(verify_room as isize);
-                let mut proposed_count = 0;
-                if let Some(lookup) = generation.lookup.as_mut() {
-                    if generation.lookup_tokens != generation.pos
+                let proposal = if let Some(lookup) = &mut generation.lookup {
+                    if lookup.position() != generation.pos
                         || !lookup.append(&[generation.next_token])
                     {
                         panic!("context lookup history is not aligned with the generation");
                     }
-                    generation.lookup_tokens += 1;
-                    if room > 0 {
-                        let mut proposals = vec![0i32; self.model.max_verify()];
-                        proposed_count = lookup
-                            .propose_for_pass(lookup_depth.min(room as usize), &mut proposals);
-                        rows.extend_from_slice(&proposals[..proposed_count]);
-                    }
-                }
+                    lookup.propose_for_pass(lookup_depth.min(room.max(0) as usize))
+                } else {
+                    Default::default()
+                };
+                let proposed_count = proposal.as_slice().len();
                 let draft_count = if proposed_count > 0 {
                     generation.lookup_passes += 1;
                     generation.lookup_offered += proposed_count;
@@ -6050,7 +6042,7 @@ impl WorkerModel {
                         _ => max_drafts,
                     }
                 };
-                (rows, proposed_count, draft_count, generation.pos)
+                (proposal, draft_count, generation.pos)
             };
             // The rows the pass writes: the token and its drafts or proposals.
             self.make_room_to_grow(shared, state_id, pos + 1 + draft_count, states);
@@ -6059,14 +6051,15 @@ impl WorkerModel {
             let alone = self.running_calls.is_empty();
             let generation = &mut self.generations[index];
             generation.in_call = true;
-            if alone && proposed_count == 0 && generation.draft_choice.is_some() {
+            if alone && proposal.as_slice().is_empty() && generation.draft_choice.is_some() {
                 generation.timed_pass = Some(Instant::now());
             }
             let request_id = generation.job.id;
             let call = if draft_count > 0 {
-                if proposed_count == 0 {
-                    rows.resize(draft_count + 1, 0);
-                }
+                let mut rows = vec![0; draft_count + 1];
+                rows[0] = generation.next_token;
+                let proposed_count = proposal.as_slice().len();
+                rows[1..1 + proposed_count].copy_from_slice(proposal.as_slice());
                 if proposed_count == 0
                     && let Some(choice) = &generation.draft_choice
                 {

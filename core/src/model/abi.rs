@@ -594,6 +594,49 @@ pub type AlignAudioFn = unsafe extern "C" fn(
     usize,
 ) -> c_int;
 
+/// Writes a requested draft block and returns its optional proposal probabilities.
+pub type ProposeDrafts = unsafe extern "C" fn(
+    *mut ModelState,
+    c_int,
+    c_int,
+    *mut c_int,
+    c_int,
+    *mut Sampler,
+) -> *const c_double;
+
+/// How a registered draft head chooses the work worth verifying.
+#[derive(Clone, Copy)]
+pub(crate) enum DraftSchedule {
+    /// Select the requested width from previous pass timings.
+    Timed,
+    /// Score a parallel block before spending additional expert reads.
+    Streamed {
+        /// Checks the family's active options before previewing unfiltered draws.
+        allows_preview: unsafe fn(&Options) -> bool,
+        /// Chooses a prefix of the completed block using this pass's synchronized data.
+        select: unsafe fn(c_int, &DraftChoice, Option<DraftPreview>) -> c_int,
+    },
+}
+
+/// The proposal entry and the verification policy that can interpret its output.
+#[derive(Clone, Copy)]
+pub struct DraftHead {
+    /// Produces all requested tokens for callers that need the full block.
+    pub propose: ProposeDrafts,
+    /// Selects work for a normal generation pass.
+    pub(crate) schedule: DraftSchedule,
+}
+
+impl DraftHead {
+    /// Registers a head whose measured throughput determines the proposal width.
+    pub(crate) const fn timed(propose: ProposeDrafts) -> Self {
+        Self {
+            propose,
+            schedule: DraftSchedule::Timed,
+        }
+    }
+}
+
 /// Full strongly typed model family operations table.
 pub struct ModelOps {
     /// Human-readable family name for logs.
@@ -714,17 +757,8 @@ pub struct ModelOps {
     >,
     /// Populates video model input/output limits.
     pub read_video_limits: Option<unsafe extern "C" fn(*mut VideoLimits)>,
-    /// Proposes up to `n` draft tokens after `token` at `pos`.
-    pub propose_drafts: Option<
-        unsafe extern "C" fn(
-            *mut ModelState,
-            c_int,
-            c_int,
-            *mut c_int,
-            c_int,
-            *mut Sampler,
-        ) -> *const c_double,
-    >,
+    /// Draft head and its scheduling capabilities, if the model has one.
+    pub propose_drafts: Option<DraftHead>,
     /// Evaluates `m` verification rows starting at `pos`.
     pub verify:
         Option<unsafe extern "C" fn(*mut ModelState, *const c_int, c_int, c_int) -> *const c_float>,
@@ -778,7 +812,7 @@ pub struct ModelOps {
     pub pass_release: Option<unsafe extern "C" fn()>,
 }
 
-/// One pass's proposal policy. Only an eligible DeepSeek pass gets a private draw sequence.
+/// One pass's proposal policy and optional private draw sequence.
 pub struct DraftPolicy<'a> {
     /// Operations for this model family.
     ops: &'a ModelOps,
@@ -803,18 +837,31 @@ impl DraftPolicy<'_> {
     /// # Safety
     /// The active pass just proposed `count` drafts for this family and sampler.
     pub unsafe fn verification_prefix(self, count: c_int, choice: &DraftChoice) -> c_int {
-        // SAFETY: Only the registered DeepSeek family can supply a preview.
-        unsafe {
-            match self.preview {
-                Some(draws) => super::deepseek::preview_prefix(count, draws),
-                None => self.ops.verification_prefix(count, choice),
+        match self.ops.draft_schedule() {
+            DraftSchedule::Timed => count,
+            DraftSchedule::Streamed { select, .. } => {
+                // SAFETY: The active proposal and selector belong to the same registration.
+                unsafe { select(count, choice, self.preview) }
             }
         }
     }
 }
 
 impl ModelOps {
-    /// Previews unfiltered draws only with native DeepSeek experts and exact routing.
+    /// Returns this head's policy, including the plain path when no head is active.
+    fn draft_schedule(&self) -> DraftSchedule {
+        self.propose_drafts
+            .map_or(DraftSchedule::Timed, |head| head.schedule)
+    }
+
+    /// Returns the full-width entry for a model with an active draft head.
+    pub fn draft_proposer(&self) -> ProposeDrafts {
+        self.propose_drafts
+            .expect("model family missing draft head")
+            .propose
+    }
+
+    /// Previews only unfiltered draws on a head that supports the active settings.
     ///
     /// # Safety
     /// The active member of `options.family` must match this registration.
@@ -825,47 +872,29 @@ impl ModelOps {
             limit: MaxDrafts::new(count as u8).expect("registered family draft limit"),
             preview: None,
         };
-        if self.uses_streamed_drafts() && options.draft > 0 && options.routes_fd < 0 {
-            // SAFETY: The caller supplied options for the registered family.
-            let ds = unsafe { options.family.deepseek };
-            if ds.experts.is_null() && ds.substitute <= 0.0 {
-                policy.preview = DraftPreview::new(sampler);
-            }
+        if options.draft > 0 && options.routes_fd < 0
+            && let DraftSchedule::Streamed { allows_preview, .. } = self.draft_schedule()
+            // SAFETY: The options belong to the model that registered this callback.
+            && unsafe { allows_preview(options) }
+        {
+            policy.preview = DraftPreview::new(sampler);
         }
         policy
     }
 
-    /// Identifies the registered family that schedules drafts by expert read cost.
-    fn uses_streamed_drafts(&self) -> bool {
-        core::ptr::eq(self, &super::deepseek::deepseek_ops)
-    }
-
     /// Starts separate lookup evidence for a request on a streamed family.
     pub fn lookup_window(&self) -> Option<crate::engine::draft_choice::LookupWindow> {
-        self.uses_streamed_drafts().then(Default::default)
+        matches!(self.draft_schedule(), DraftSchedule::Streamed { .. }).then(Default::default)
     }
 
     /// Selects a proposal width bounded by the request and the model's draft head.
     pub fn next_draft_count(&self, choice: &mut DraftChoice, room: c_int) -> DraftCount {
         let count = room.clamp(0, self.max_drafts);
         let limit = MaxDrafts::new(count as u8).expect("registered family draft limit");
-        if self.uses_streamed_drafts() {
+        if matches!(self.draft_schedule(), DraftSchedule::Streamed { .. }) {
             limit.clamp_count(choice.next_streamed_count(count) as u8)
         } else {
             choice.next_draft_count(limit)
-        }
-    }
-
-    /// Returns the number of proposed tokens worth verifying on this pass.
-    ///
-    /// # Safety
-    /// The active pass just completed this family's draft proposal for `count` tokens.
-    pub unsafe fn verification_prefix(&self, count: c_int, choice: &DraftChoice) -> c_int {
-        if self.uses_streamed_drafts() {
-            // SAFETY: The registered DeepSeek pass owns the completed proposal.
-            unsafe { super::deepseek::draft_prefix(count, choice) }
-        } else {
-            count
         }
     }
 

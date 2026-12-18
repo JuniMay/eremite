@@ -22,10 +22,6 @@ use crate::engine::expert_store::{
     EXPERT_STORE_RESERVE_GIB_MAX, EXPERT_STORE_RESERVE_GIB_MIN, ExpertStoreCounts, MemorySettings,
     expert_store_read_times, expert_store_set_memory, expert_store_wait_for_all_reads,
 };
-use crate::engine::lookup::{
-    ContextLookup, context_lookup_append, context_lookup_free, context_lookup_new,
-    context_lookup_propose,
-};
 use crate::engine::media::{Media, media_expand_prompt, media_free, media_span_length};
 use crate::engine::pass::{
     PASS_WAIT_GPU, PASS_WAIT_OTHER, PASS_WAIT_READ, Pass, PassWait, pass_free, pass_has_notify,
@@ -167,10 +163,6 @@ pub type EremitePartialImageFn = unsafe extern "C" fn(*mut c_void, *const u8, us
 pub type EremiteState = ModelState;
 /// Opaque rolling state snapshot handle.
 pub type EremiteSnapshot = ModelSnapshot;
-/// Opaque context-copy draft lookup handle.
-pub type EremiteLookup = ContextLookup;
-/// Opaque adaptive speculative draft-count selector handle.
-pub type EremiteDraftChoice = DraftChoice;
 /// Opaque BPE tokenizer handle.
 pub type EremiteTokenizer = Tokenizer;
 
@@ -1331,12 +1323,6 @@ pub type eremite_prefill_info = EremitePrefillInfo;
 /// C-ABI alias for [`EremiteStream`].
 #[allow(non_camel_case_types)]
 pub type eremite_stream = EremiteStream;
-/// C-ABI alias for [`EremiteLookup`].
-#[allow(non_camel_case_types)]
-pub type eremite_lookup = EremiteLookup;
-/// C-ABI alias for [`EremiteDraftChoice`].
-#[allow(non_camel_case_types)]
-pub type eremite_draft_choice = EremiteDraftChoice;
 /// C-ABI alias for [`EremiteAudioWord`].
 #[allow(non_camel_case_types)]
 pub type eremite_audio_word = EremiteAudioWord;
@@ -4157,9 +4143,7 @@ pub unsafe extern "C" fn eremite_propose_drafts(
     // SAFETY: Caller supplies valid model, state, draft output buffer, and sampler.
     unsafe {
         require_states(m);
-        let f = (*(*m).ops)
-            .propose_drafts
-            .unwrap_or_else(|| die_msg("model family missing propose_drafts callback"));
+        let f = (*(*m).ops).draft_proposer();
         f(s, token, pos, drafts, n, &raw mut (*sampler).sp)
     }
 }
@@ -4371,97 +4355,6 @@ pub unsafe extern "C" fn eremite_sample_verify_drafts(
             accepted,
         )
     }
-}
-
-// ---- context-copy drafts ----
-
-/// Allocates a context lookup table for up to `capacity` tokens, or returns null.
-pub extern "C" fn eremite_lookup_new(capacity: c_int) -> *mut EremiteLookup {
-    context_lookup_new(capacity)
-}
-
-/// Frees a context lookup table created by [`eremite_lookup_new`].
-///
-/// # Safety
-/// `x` must be null or returned by [`eremite_lookup_new`] and not yet freed.
-pub unsafe extern "C" fn eremite_lookup_free(x: *mut EremiteLookup) {
-    // SAFETY: Delegates directly to `context_lookup_free`.
-    unsafe { context_lookup_free(x) };
-}
-
-/// Appends `n` committed tokens to lookup `x`, returning `0` if full or invalid.
-///
-/// # Safety
-/// `x` may be null; when `n > 0`, `tokens` must be readable for `n` entries.
-pub unsafe extern "C" fn eremite_lookup_append(
-    x: *mut EremiteLookup,
-    tokens: *const i32,
-    n: c_int,
-) -> c_int {
-    // SAFETY: Delegates directly to `context_lookup_append`.
-    unsafe { context_lookup_append(x, tokens, n) }
-}
-
-/// Writes up to `max` context-copy draft tokens into `drafts` and returns the count written.
-///
-/// # Safety
-/// `x` may be null; `drafts` must be writable for up to `max` entries when proposals exist.
-pub unsafe extern "C" fn eremite_lookup_propose(
-    x: *const EremiteLookup,
-    max: c_int,
-    drafts: *mut i32,
-) -> c_int {
-    // SAFETY: Only copies when `d.count > 0`, avoiding null-pointer memcpy on empty drafts.
-    unsafe {
-        let d = context_lookup_propose(x, max);
-        if d.count > 0 {
-            ptr::copy_nonoverlapping(d.tokens.as_ptr(), drafts, d.count as usize);
-        }
-        d.count
-    }
-}
-
-/// Allocates and initializes an adaptive draft-count selector.
-pub extern "C" fn eremite_draft_choice_new() -> *mut EremiteDraftChoice {
-    let x = xmalloc(size_of::<DraftChoice>()).cast::<DraftChoice>();
-    // SAFETY: `x` is freshly allocated and sized for one `DraftChoice`.
-    unsafe { ptr::write(x, DraftChoice::new()) };
-    x
-}
-
-/// Frees an adaptive draft-count selector.
-///
-/// # Safety
-/// `x` must be null or returned by `eremite_draft_choice_new` and not yet freed.
-pub unsafe extern "C" fn eremite_draft_choice_free(x: *mut EremiteDraftChoice) {
-    // SAFETY: Matches allocation by `xmalloc`.
-    unsafe { libc::free(x.cast::<c_void>()) };
-}
-
-/// Returns the next speculative draft count in `0..=most`.
-///
-/// # Safety
-/// `x` must point to a live initialized `EremiteDraftChoice`.
-pub unsafe extern "C" fn eremite_draft_choice_next_count(
-    x: *mut EremiteDraftChoice,
-    most: c_int,
-) -> c_int {
-    // SAFETY: Caller supplies a live, exclusively accessed `DraftChoice`.
-    unsafe { (*x).next_count(most) }
-}
-
-/// Records one verification pass with `count` drafts, `kept` accepted, lasting `seconds`.
-///
-/// # Safety
-/// `x` must point to a live initialized `EremiteDraftChoice`.
-pub unsafe extern "C" fn eremite_draft_choice_record_pass(
-    x: *mut EremiteDraftChoice,
-    count: c_int,
-    kept: c_int,
-    seconds: c_double,
-) {
-    // SAFETY: Caller supplies a live, exclusively accessed `DraftChoice`.
-    unsafe { (*x).record_pass(count, kept, seconds) };
 }
 
 // ---- images and audio alignment ----

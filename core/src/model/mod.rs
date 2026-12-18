@@ -390,17 +390,12 @@ pub const fn engine_is_loaded_moe<M: LiveEngineFamily + MoeModel>() -> EngineIsL
     }
 }
 
-/// Number of compiled-in model families in [`REGISTERED_FAMILIES`].
-const REGISTERED_FAMILY_COUNT: usize = 7;
-
 /// Model family registration tying a [`ModelFamily`] implementation to its [`ModelOps`] table.
 struct RegisteredFamily {
     /// Human-readable family name declared by [`ModelFamily::FAMILY`].
     family: &'static str,
     /// Accepted checkpoint `model_type` or `_class_name` values declared by [`ModelFamily::MODEL_TYPES`].
     model_types: &'static [&'static str],
-    /// Maximum draft proposals per pass declared by [`ModelFamily::MAX_DRAFTS`].
-    max_drafts: c_int,
     /// Static MoE routing geometry declared by [`MoeModel::ROUTED_GEOMETRY`], or `None` for dense models.
     routed_geometry: Option<RoutedGeometry>,
     /// Static runtime operations table for this family.
@@ -408,7 +403,24 @@ struct RegisteredFamily {
 }
 
 /// Validates family metadata shared by dense and MoE registrations in `const` evaluation.
-const fn validate_family_metadata<M: ModelFamily>() {
+const fn validate_family_metadata<M: ModelFamily>(ops: &ModelOps) {
+    assert!(
+        ops.max_drafts == M::MAX_DRAFTS.get() as c_int,
+        "draft ceiling disagrees with family metadata"
+    );
+    assert!(
+        ops.propose_drafts.is_some() == (ops.max_drafts > 0),
+        "draft ceiling and proposal entry must agree"
+    );
+    if ops.max_drafts > 0 {
+        assert!(
+            ops.drafts_per_pass.is_some()
+                && ops.max_verify.is_some()
+                && ops.verify.is_some()
+                && ops.accept.is_some(),
+            "a draft head requires verification and acceptance"
+        );
+    }
     assert!(
         !M::FAMILY.is_empty(),
         "ModelFamily::FAMILY must be non-empty"
@@ -430,7 +442,7 @@ const fn validate_family_metadata<M: ModelFamily>() {
 /// Registers a non-MoE family operations table, verifying [`LiveEngineFamily`]
 /// and dense [`EngineLoadEntry`] / [`EngineIdleEntry`] wiring at compile time.
 const fn register_family<M: LiveEngineFamily>(ops: &'static ModelOps) -> RegisteredFamily {
-    validate_family_metadata::<M>();
+    validate_family_metadata::<M>(ops);
     assert!(
         matches!(ops.load, Some(entry) if matches!(entry.kind(), EngineLoadKind::Dense)),
         "non-MoE family ModelOps::load must be constructed via engine_load_dense"
@@ -454,7 +466,6 @@ const fn register_family<M: LiveEngineFamily>(ops: &'static ModelOps) -> Registe
     RegisteredFamily {
         family: M::FAMILY,
         model_types: M::MODEL_TYPES,
-        max_drafts: M::MAX_DRAFTS.get() as c_int,
         routed_geometry: None,
         ops,
     }
@@ -466,7 +477,7 @@ const fn register_family<M: LiveEngineFamily>(ops: &'static ModelOps) -> Registe
 const fn register_moe_family<M: LiveEngineFamily + MoeModel>(
     ops: &'static ModelOps,
 ) -> RegisteredFamily {
-    validate_family_metadata::<M>();
+    validate_family_metadata::<M>(ops);
     assert!(
         matches!(ops.load, Some(entry) if matches!(entry.kind(), EngineLoadKind::Moe)),
         "MoE family ModelOps::load must be constructed via engine_load_moe"
@@ -493,7 +504,6 @@ const fn register_moe_family<M: LiveEngineFamily + MoeModel>(
     RegisteredFamily {
         family: M::FAMILY,
         model_types: M::MODEL_TYPES,
-        max_drafts: M::MAX_DRAFTS.get() as c_int,
         routed_geometry: Some(M::ROUTED_GEOMETRY),
         ops,
     }
@@ -515,7 +525,7 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// All registered model families compiled into this engine.
-static REGISTERED_FAMILIES: [RegisteredFamily; REGISTERED_FAMILY_COUNT] = [
+static REGISTERED_FAMILIES: &[RegisteredFamily] = &[
     register_moe_family::<deepseek::DeepSeekModel>(&deepseek::deepseek_ops),
     register_moe_family::<inkling2::Inkling2Model>(&inkling2::inkling2_ops),
     register_family::<lfm3::Lfm3Model>(&lfm3::lfm3_ops),
@@ -530,25 +540,19 @@ static REGISTERED_FAMILIES: [RegisteredFamily; REGISTERED_FAMILY_COUNT] = [
 ];
 
 const _: () = {
-    let all_types: [&'static [&'static str]; REGISTERED_FAMILY_COUNT] = [
-        deepseek::DeepSeekModel::MODEL_TYPES,
-        inkling2::Inkling2Model::MODEL_TYPES,
-        lfm3::Lfm3Model::MODEL_TYPES,
-        minimax_h3::traits_impl::MinimaxH3ImageModel::MODEL_TYPES,
-        minimax_h3::traits_impl::MinimaxH3VideoModel::MODEL_TYPES,
-        nemotron::NemotronModel::MODEL_TYPES,
-        qwen4::Qwen4Model::MODEL_TYPES,
-    ];
     let mut fi = 0;
-    while fi < all_types.len() {
+    while fi < REGISTERED_FAMILIES.len() {
         let mut ti = 0;
-        while ti < all_types[fi].len() {
+        while ti < REGISTERED_FAMILIES[fi].model_types.len() {
             let mut fj = fi;
-            while fj < all_types.len() {
+            while fj < REGISTERED_FAMILIES.len() {
                 let mut tj = if fj == fi { ti + 1 } else { 0 };
-                while tj < all_types[fj].len() {
+                while tj < REGISTERED_FAMILIES[fj].model_types.len() {
                     assert!(
-                        !bytes_eq(all_types[fi][ti].as_bytes(), all_types[fj][tj].as_bytes()),
+                        !bytes_eq(
+                            REGISTERED_FAMILIES[fi].model_types[ti].as_bytes(),
+                            REGISTERED_FAMILIES[fj].model_types[tj].as_bytes()
+                        ),
                         "duplicate ModelFamily::MODEL_TYPES entry across registered families"
                     );
                     tj += 1;
@@ -560,11 +564,6 @@ const _: () = {
         fi += 1;
     }
 };
-
-/// Returns all registered model families bound to their [`ModelFamily`] metadata.
-fn registered_families() -> &'static [RegisteredFamily; REGISTERED_FAMILY_COUNT] {
-    &REGISTERED_FAMILIES
-}
 
 /// Resolves the [`ModelOps`] table matching `dir/config.json` (`model_type`) or
 /// `dir/model_index.json` (`_class_name`), terminating if unsupported.
@@ -590,12 +589,11 @@ pub unsafe fn model_find_family(dir: *const c_char) -> *const ModelOps {
     let Some(model_type) = root.get(key).and_then(serde_json::Value::as_str) else {
         die_msg(&format!("{}: no {key}", path.display()));
     };
-    for entry in registered_families() {
+    for entry in REGISTERED_FAMILIES {
         if entry.model_types.contains(&model_type) {
             // SAFETY: `entry.ops.family` is a static NUL-terminated family label.
             let ops_family = unsafe { CStr::from_ptr(entry.ops.family) }.to_bytes();
             if ops_family != entry.family.as_bytes()
-                || entry.ops.max_drafts != entry.max_drafts
                 || entry.ops.routed_geometry != entry.routed_geometry
             {
                 die_msg(&format!(
@@ -829,12 +827,12 @@ mod tests {
 
     #[test]
     fn registered_families_match_model_family_metadata() {
-        for entry in registered_families() {
+        for entry in REGISTERED_FAMILIES {
             assert!(!entry.ops.family.is_null());
             assert!(!entry.ops.model_types.is_null());
             assert!(entry.ops.load.is_some());
             assert!(entry.ops.dense_weight_slot.is_some());
-            assert_eq!(entry.ops.max_drafts, entry.max_drafts);
+            assert_eq!(entry.ops.max_drafts > 0, entry.ops.propose_drafts.is_some());
             // SAFETY: Static NUL-terminated family label and null-terminated type list.
             unsafe {
                 let family = CStr::from_ptr(entry.ops.family)
@@ -854,7 +852,7 @@ mod tests {
 
     #[test]
     fn registered_moe_families_report_consistent_routed_slots() {
-        for entry in registered_families() {
+        for entry in REGISTERED_FAMILIES {
             let mut c = abi::ModelCounters::default();
             if let Some(read_counters) = entry.ops.read_counters {
                 // SAFETY: Every registered family's `read_counters` is safe before load.
@@ -903,7 +901,7 @@ mod tests {
 
     #[test]
     fn sealed_engine_load_and_idle_entries_match_family_kind() {
-        for entry in registered_families() {
+        for entry in REGISTERED_FAMILIES {
             let expected = if entry.routed_geometry.is_some() {
                 EngineLoadKind::Moe
             } else {
@@ -939,7 +937,7 @@ mod tests {
     /// Verifies every registered family wires a sealed `is_loaded` entry rather than falling back.
     #[test]
     fn every_registered_family_exposes_is_loaded_entry() {
-        for entry in registered_families() {
+        for entry in REGISTERED_FAMILIES {
             let expected = if entry.routed_geometry.is_some() {
                 EngineLoadKind::Moe
             } else {

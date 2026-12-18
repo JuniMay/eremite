@@ -10,7 +10,6 @@
 //! one more draft when the observed throughput of the prefix improves.
 
 use core::ffi::{c_double, c_int};
-use core::ptr;
 
 use crate::bytes::{DraftCount, MAX_DRAFT_CEILING, MaxDrafts};
 
@@ -244,42 +243,9 @@ impl DraftChoice {
     }
 }
 
-/// Initializes a draft choice state with no measurements.
-///
-/// # Safety
-/// `choice` must be non-null, properly aligned, and writable for one `DraftChoice`.
-pub unsafe extern "C" fn draft_choice_init(choice: *mut DraftChoice) {
-    // SAFETY: Caller supplies a valid writable destination, which may be uninitialized.
-    unsafe { ptr::write(choice, DraftChoice::new()) };
-}
-
-/// Returns the draft count for the next verification pass in `0..=most`.
-///
-/// # Safety
-/// `choice` must point to a live, initialized `DraftChoice`.
-pub unsafe extern "C" fn draft_choice_next_count(choice: *mut DraftChoice, most: c_int) -> c_int {
-    // SAFETY: Caller supplies a live, exclusively accessed `DraftChoice`.
-    unsafe { (*choice).next_count(most) }
-}
-
-/// Records one completed verification pass's draft count, kept prefix, and elapsed seconds.
-///
-/// # Safety
-/// `choice` must point to a live, initialized `DraftChoice`.
-pub unsafe extern "C" fn draft_choice_record_pass(
-    choice: *mut DraftChoice,
-    count: c_int,
-    kept: c_int,
-    seconds: c_double,
-) {
-    // SAFETY: Caller supplies a live, exclusively accessed `DraftChoice`.
-    unsafe { (*choice).record_pass(count, kept, seconds) };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::mem::MaybeUninit;
 
     /// A continuing match earns width. A rejection, a gap or a new copy starts over.
     #[test]
@@ -365,46 +331,41 @@ mod tests {
 
     #[test]
     fn warmup_selection_adaptation_and_exploration_match_policy() {
-        let mut raw = MaybeUninit::<DraftChoice>::uninit();
-        let c = raw.as_mut_ptr();
-        // SAFETY: `raw` is stack-allocated and valid for writing one `DraftChoice`.
-        unsafe {
-            draft_choice_init(c);
-            let total_warm = (4 * DRAFT_CHOICE_WARM) as usize;
-            let mut order = [0 as c_int; 4 * DRAFT_CHOICE_WARM as usize];
-            for slot in &mut order {
-                let k = draft_choice_next_count(c, 3);
-                *slot = k;
-                draft_choice_record_pass(c, k, k, 0.04 + 0.01 * f64::from(k));
-            }
-            for (i, &k) in order.iter().enumerate().take(total_warm) {
-                assert_eq!(k, 3 - (i as c_int) % 4);
-            }
-            assert_eq!(draft_choice_next_count(c, 3), 3);
-            assert_eq!(draft_choice_next_count(c, 2), 2);
-
-            for _ in 0..64 {
-                draft_choice_record_pass(c, 3, 0, 0.07);
-            }
-            assert_eq!(draft_choice_next_count(c, 3), 0);
-            assert!((*c).kept[1] < 0.01);
-            assert_eq!((*c).kept_n[1], DRAFT_CHOICE_MEMORY);
-
-            draft_choice_init(c);
-            for _ in 0..DRAFT_CHOICE_WARM {
-                for k in 0..=3 {
-                    draft_choice_record_pass(c, k, k, 0.04 + 0.01 * f64::from(k));
-                }
-            }
-            let choices = 4 * DRAFT_CHOICE_EXPLORE;
-            let mut explored = 0;
-            for _ in 0..choices {
-                if draft_choice_next_count(c, 3) != 3 {
-                    explored += 1;
-                }
-            }
-            assert_eq!(explored, choices / DRAFT_CHOICE_EXPLORE);
+        let mut c = DraftChoice::new();
+        let total_warm = (4 * DRAFT_CHOICE_WARM) as usize;
+        let mut order = [0 as c_int; 4 * DRAFT_CHOICE_WARM as usize];
+        for slot in &mut order {
+            let k = c.next_count(3);
+            *slot = k;
+            c.record_pass(k, k, 0.04 + 0.01 * f64::from(k));
         }
+        for (i, &k) in order.iter().enumerate().take(total_warm) {
+            assert_eq!(k, 3 - (i as c_int) % 4);
+        }
+        assert_eq!(c.next_count(3), 3);
+        assert_eq!(c.next_count(2), 2);
+
+        for _ in 0..64 {
+            c.record_pass(3, 0, 0.07);
+        }
+        assert_eq!(c.next_count(3), 0);
+        assert!(c.kept[1] < 0.01);
+        assert_eq!(c.kept_n[1], DRAFT_CHOICE_MEMORY);
+
+        c = DraftChoice::new();
+        for _ in 0..DRAFT_CHOICE_WARM {
+            for k in 0..=3 {
+                c.record_pass(k, k, 0.04 + 0.01 * f64::from(k));
+            }
+        }
+        let choices = 4 * DRAFT_CHOICE_EXPLORE;
+        let mut explored = 0;
+        for _ in 0..choices {
+            if c.next_count(3) != 3 {
+                explored += 1;
+            }
+        }
+        assert_eq!(explored, choices / DRAFT_CHOICE_EXPLORE);
     }
 
     #[test]

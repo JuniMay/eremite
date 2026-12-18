@@ -1613,7 +1613,7 @@ fn model_deepseek_draft_preview() {
         unsafe {
             deepseek_restore_rewind_point();
             let policy = deepseek_ops.draft_policy(options, &sampler);
-            let proposal = deepseek_ops.propose_drafts.expect("DSpark proposal");
+            let proposal = deepseek_ops.draft_proposer();
             let q = proposal(
                 active.cast(),
                 first,
@@ -1881,9 +1881,7 @@ unsafe fn job_decode(j: *mut PassJob) {
         let mut done: c_int = 0;
         while done < (*j).decode {
             if drafts_wanted != 0 {
-                let propose_fn = (*ops)
-                    .propose_drafts
-                    .expect("model family missing propose_drafts");
+                let propose_fn = (*ops).draft_proposer();
                 let verify_fn = (*ops).verify.expect("model family missing verify");
                 let accept_fn = (*ops).accept.expect("model family missing accept");
                 let mut rows = [0 as c_int; (PASSES_MAX_DRAFTS + 1) as usize];

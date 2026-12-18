@@ -6209,7 +6209,7 @@ pub static inkling2_ops: ModelOps = ModelOps {
     fit_image_size: None,
     generate_video: None,
     read_video_limits: None,
-    propose_drafts: Some(ink2_propose_drafts),
+    propose_drafts: Some(crate::model::abi::DraftHead::timed(ink2_propose_drafts)),
     verify: Some(ink2_verify),
     accept: Some(ink2_accept),
     set_history: None,
