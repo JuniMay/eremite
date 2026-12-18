@@ -33,6 +33,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::http::StatusCode;
+use eremite_core::view::status::Speculation;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -554,7 +555,7 @@ struct ModelStatus {
     /// muxing videos.
     total_video_seconds: f64,
     /// Live cumulative speculative verification counters since the start.
-    speculation: SpeculationTotals,
+    speculation: Speculation,
     /// The number of requests that started with each kind of plan, by the
     /// plan's word in the log.
     plan_counts: HashMap<&'static str, u64>,
@@ -1484,43 +1485,6 @@ fn build_model_memory_json(shared: &Shared) -> Vec<Value> {
         .collect()
 }
 
-/// Cumulative speculative verification counts for one model, updated on each
-/// finished verify pass with model draft-head and context-lookup kept separate.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SpeculationTotals {
-    /// Verify passes proposed by the model's draft head.
-    draft_passes: u64,
-    /// Tokens proposed by the model's draft head.
-    draft_offered: u64,
-    /// Tokens accepted from the model's draft head.
-    draft_accepted: u64,
-    /// Verify passes proposed by context-copy lookup.
-    lookup_passes: u64,
-    /// Tokens proposed by context-copy lookup.
-    lookup_offered: u64,
-    /// Tokens accepted from context-copy lookup.
-    lookup_accepted: u64,
-}
-
-impl SpeculationTotals {
-    /// Records one completed verify pass that offered `offered` candidate
-    /// tokens and kept `accepted` of them.
-    fn record_verify(&mut self, offered: usize, accepted: usize, is_lookup: bool) {
-        if offered == 0 {
-            return;
-        }
-        if is_lookup {
-            self.lookup_passes += 1;
-            self.lookup_offered += offered as u64;
-            self.lookup_accepted += accepted as u64;
-        } else {
-            self.draft_passes += 1;
-            self.draft_offered += offered as u64;
-            self.draft_accepted += accepted as u64;
-        }
-    }
-}
-
 /// Builds the status of the model at `model_index` as JSON. It shows what the
 /// model is doing, its requests, its state cache, its counters, its expert
 /// cache and the process's memory. Returns null for an unknown index.
@@ -1650,14 +1614,7 @@ pub fn build_model_status_json(model_index: usize) -> Value {
         "prefill_prune": options.deepseek().is_some_and(|deepseek| deepseek.prunes_prefill()),
         "split_decoding_calls": status.split_calls,
         "drafts": status.drafts_per_pass,
-        "speculation": {
-            "draft_passes": status.speculation.draft_passes,
-            "draft_offered": status.speculation.draft_offered,
-            "draft_accepted": status.speculation.draft_accepted,
-            "lookup_passes": status.speculation.lookup_passes,
-            "lookup_offered": status.speculation.lookup_offered,
-            "lookup_accepted": status.speculation.lookup_accepted,
-        },
+        "speculation": status.speculation,
         "model_decode": {
             "computed_rows": stats.decode_rows,
             "seconds": stats.decode_seconds,
@@ -1899,6 +1856,19 @@ struct Prefill {
     must_run_alone: bool,
 }
 
+/// Updates the live counters and the per-request completion summary for a verification.
+fn record_verification(
+    model: &mut Speculation,
+    request: &mut Speculation,
+    offered: usize,
+    accepted: usize,
+    is_lookup: bool,
+) {
+    for counts in [model, request] {
+        counts.record_verify(offered, accepted, is_lookup);
+    }
+}
+
 /// A request from its prefill to its end.
 struct Generation {
     /// The submitted request.
@@ -1932,19 +1902,11 @@ struct Generation {
     next_token: i32,
     /// The kept tokens not sent to the client yet.
     unsent_tokens: Vec<u32>,
-    /// The number of verify passes that ran drafts or proposals.
-    draft_passes: usize,
-    /// The number of drafts and proposals that the verify passes accepted.
-    drafts_accepted: usize,
+    /// Verification counts for this request's completion summary.
+    speculation: Speculation,
     /// The lookup that proposes tokens from the context, when the model uses
     /// one.
     lookup: Option<Lookup>,
-    /// The number of passes that ran the lookup's proposals.
-    lookup_passes: usize,
-    /// The number of proposals that the lookup offered.
-    lookup_offered: usize,
-    /// The number of proposals that the passes accepted.
-    lookup_accepted: usize,
     /// Chooses how many drafts each pass runs, when the model drafts.
     draft_choice: Option<DraftChoice>,
     /// Start time for a pass running alone. Its completed width determines the timing sample.
@@ -5160,12 +5122,8 @@ impl WorkerModel {
             cancelled: false,
             next_token: 0,
             unsent_tokens: Vec::new(),
-            draft_passes: 0,
-            drafts_accepted: 0,
+            speculation: Speculation::default(),
             lookup: None,
-            lookup_passes: 0,
-            lookup_offered: 0,
-            lookup_accepted: 0,
             draft_choice: None,
             timed_pass: None,
             max_new_tokens,
@@ -5865,16 +5823,16 @@ impl WorkerModel {
             sampling.temperature,
             sampling.top_p,
             sampling.top_k,
-            generation.draft_passes,
-            generation.drafts_accepted
+            generation.speculation.draft_passes,
+            generation.speculation.draft_accepted
         ));
         if generation.lookup.is_some() {
             self.log_line(&format!(
                 "req {}: context lookup {} passes, {} offered, {} accepted",
                 generation.job.id,
-                generation.lookup_passes,
-                generation.lookup_offered,
-                generation.lookup_accepted
+                generation.speculation.lookup_passes,
+                generation.speculation.lookup_offered,
+                generation.speculation.lookup_accepted
             ));
         }
         let mut status = lock(&shared.models[self.model_index].status);
@@ -6028,8 +5986,6 @@ impl WorkerModel {
                 };
                 let proposed_count = proposal.as_slice().len();
                 let draft_count = if proposed_count > 0 {
-                    generation.lookup_passes += 1;
-                    generation.lookup_offered += proposed_count;
                     proposed_count
                 } else {
                     let max_drafts = self.model.drafts_per_pass().min(room.max(0) as usize);
@@ -6278,8 +6234,6 @@ impl WorkerModel {
         let (state_id, prev_pos, new_pos) = {
             let generation = &mut self.generations[index];
             let prev_pos = generation.pos;
-            generation.draft_passes += usize::from(offered > 0);
-            generation.drafts_accepted += accepted;
             // A discarded proposal took work that a plain decode avoids.
             if offered > 0
                 && let (Some(started_at), Some(draft_choice)) =
@@ -6292,7 +6246,6 @@ impl WorkerModel {
             {
                 // The drafts offered: every row but the token's.
                 lookup.record_verification(offered, accepted);
-                generation.lookup_accepted += accepted;
             }
             let mut kept = 0;
             for &token in &rows[..=accepted] {
@@ -6312,9 +6265,13 @@ impl WorkerModel {
             (generation.state_id, prev_pos, generation.pos)
         };
         if offered > 0 {
-            lock(&shared.models[self.model_index].status)
-                .speculation
-                .record_verify(offered, accepted, proposed_count > 0);
+            record_verification(
+                &mut lock(&shared.models[self.model_index].status).speculation,
+                &mut self.generations[index].speculation,
+                offered,
+                accepted,
+                proposed_count > 0,
+            );
         }
         self.maybe_take_interval_snapshot(shared, states, state_id, prev_pos, new_pos);
         // Row 0 is the request's own token.
@@ -8126,11 +8083,22 @@ mod tests {
         );
     }
 
+    /// A lookup pass must not inflate the draft counts in the request summary.
+    #[test]
+    fn verification_summary_matches_the_live_counters() {
+        let mut model = Speculation::default();
+        let mut request = Speculation::default();
+        record_verification(&mut model, &mut request, 3, 2, false);
+        record_verification(&mut model, &mut request, 15, 15, true);
+        assert_eq!((request.draft_passes, request.draft_accepted), (1, 2));
+        assert_eq!(request, model);
+    }
+
     /// Draft-head and context-lookup verify passes accumulate into separate
     /// counters, and zero-offer calls are ignored.
     #[test]
     fn speculation_totals_track_draft_and_lookup_separately() {
-        let mut totals = SpeculationTotals::default();
+        let mut totals = Speculation::default();
         totals.record_verify(0, 0, false);
         totals.record_verify(0, 0, true);
         totals.record_verify(5, 3, false);
@@ -8138,7 +8106,7 @@ mod tests {
         totals.record_verify(8, 6, true);
         assert_eq!(
             totals,
-            SpeculationTotals {
+            Speculation {
                 draft_passes: 2,
                 draft_offered: 9,
                 draft_accepted: 5,

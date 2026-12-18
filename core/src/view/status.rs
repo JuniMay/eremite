@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// What a model does, as its status says.
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -291,7 +291,7 @@ pub struct Decode {
 }
 
 /// A model's live cumulative speculative verification counters since the start.
-#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct Speculation {
     /// Verify passes proposed by the model's draft head.
@@ -306,6 +306,25 @@ pub struct Speculation {
     pub lookup_offered: u64,
     /// Tokens accepted from context-copy lookup.
     pub lookup_accepted: u64,
+}
+
+impl Speculation {
+    /// Records one completed verify pass that offered `offered` candidate
+    /// tokens and kept `accepted` of them.
+    pub fn record_verify(&mut self, offered: usize, accepted: usize, is_lookup: bool) {
+        if offered == 0 {
+            return;
+        }
+        if is_lookup {
+            self.lookup_passes += 1;
+            self.lookup_offered += offered as u64;
+            self.lookup_accepted += accepted as u64;
+        } else {
+            self.draft_passes += 1;
+            self.draft_offered += offered as u64;
+            self.draft_accepted += accepted as u64;
+        }
+    }
 }
 
 /// The engine's counters of a model, and the system's memory.
