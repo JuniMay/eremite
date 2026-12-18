@@ -172,7 +172,7 @@ impl ModelFamily for NemotronModel {
 
     const FAMILY: &'static str = "Nemotron-H";
     const MODEL_TYPES: &'static [&'static str] = &["nemo_speechlm", "nemotron_h"];
-    const MAX_DRAFTS: MaxDrafts = MaxDrafts::exact::<8>();
+    const MAX_DRAFTS: MaxDrafts = MaxDrafts::exact::<{ NEMO_MTP_MAX_DRAFTS as u8 }>();
 
     fn open(dir: &Path, options: &Self::Options) -> Result<Self, LoadError> {
         if options.gpu.is_null() || options.work.is_null() {

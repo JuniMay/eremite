@@ -56,7 +56,7 @@ use super::ops;
 use super::scales::{self, SCALE_LAYER};
 use super::traits_impl::DeepSeekModel;
 use super::types::{
-    ATT_CHUNKS, ATT_ROWS, AttTarget, BATCH_ROWS, BLOCK, CACHE_LAYERS, CED_MAX_TOKENS, CHUNK, DIM,
+    ATT_CHUNKS, ATT_ROWS, AttTarget, BATCH_ROWS, BLOCK, CACHE_LAYERS, CED_TOKENS, CHUNK, DIM,
     DRAFT_EXPERTS, DRAFTS, DS_KV_PAGE_TOKENS, DeepSeekForwardInfo, EMPTY_BUF, EMPTY_FILE_SPAN,
     EMPTY_TENSOR, ENGRAM_DIM, ENGRAM_ROWS, ETAB_STRIDE, EXPERT_S, EXPERT_W, EXPERTS, FEW,
     GG_CODE_SPECS, GGUF_BLOCK_ELEMS, GGUF_Q6_K_BLOCK_BYTES, GgKernels, HC, HEAD_DIM, HEADS,
@@ -2093,8 +2093,8 @@ pub(super) unsafe fn prepare_weights(dir: *const c_char, options: *const Options
                 "--lookup takes off or 1 to {VERIFY_DRAFTS} drafts"
             ));
         }
-        if d_opt.ced != 0 && (d_opt.ced < WINDOW || d_opt.ced > CED_MAX_TOKENS) {
-            die_msg("--ced takes off or 128 to 1048576 replay tokens");
+        if d_opt.ced != 0 && !CED_TOKENS.contains(&d_opt.ced) {
+            die_msg(&format!("--{}", super::ced_error()));
         }
         engram_init(&raw mut ngram, dir);
 

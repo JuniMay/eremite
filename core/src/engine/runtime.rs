@@ -16,7 +16,7 @@ use crate::base::{
     die_hook, die_msg, log_hook, monotonic_seconds, say_msg, shutdown_request, shutdown_requested,
     shutdown_requests, shutdown_watch, xmalloc,
 };
-use crate::bytes::MAX_DRAFT_CEILING;
+use crate::bytes::GIB;
 use crate::engine::draft_choice::DraftChoice;
 use crate::engine::expert_store::{
     EXPERT_STORE_RESERVE_GIB_MAX, EXPERT_STORE_RESERVE_GIB_MIN, ExpertStoreCounts, MemorySettings,
@@ -45,6 +45,7 @@ use crate::gpu::{
     gpu_set_thread_state, gpu_sync, gpu_times, gpu_wait_until_finished,
 };
 use crate::kernels::kernel_library_source;
+use crate::limits::{MAX_CONTEXT_TOKENS, MAX_DRAFT_CEILING};
 use crate::memory::{
     Memory, MemoryAccount, MemoryTimes, memory_account_breakdown, memory_counted,
     memory_current_limit, memory_kept_file_cache, memory_maintain, memory_new, memory_occupied,
@@ -59,7 +60,7 @@ use crate::model::abi::{
     Options, Qwen4Options, VIDEO_ERROR_BYTES, VideoLimits, VideoMediaInput, VideoRequest,
     VideoResult, VideoVariant,
 };
-use crate::model::deepseek::deepseek_ops;
+use crate::model::deepseek::{self, deepseek_ops};
 use crate::model::inkling2::inkling2_ops;
 use crate::model::qwen4::qwen4_ops;
 use crate::model::{model_create, model_find_family, model_load, model_set_request_running};
@@ -100,7 +101,7 @@ pub const EREMITE_IMAGE_BACKGROUND_OPAQUE: c_int = 1;
 pub const EREMITE_IMAGE_BACKGROUND_TRANSPARENT: c_int = 2;
 
 /// Capacity in bytes of [`EremiteImageResult::error`], including its NUL terminator.
-pub const EREMITE_IMAGE_ERROR_BYTES: usize = 256;
+pub const EREMITE_IMAGE_ERROR_BYTES: usize = IMAGE_ERROR_BYTES;
 
 /// Video generation stage when no video call is running.
 pub const EREMITE_VIDEO_STAGE_NONE: c_int = 0;
@@ -115,18 +116,10 @@ pub const EREMITE_VIDEO_VARIANT_FL2VA: c_int = 0;
 pub const EREMITE_VIDEO_VARIANT_REF2VA: c_int = 1;
 
 /// Capacity in bytes of [`EremiteVideoResult::error`], including its NUL terminator.
-pub const EREMITE_VIDEO_ERROR_BYTES: usize = 256;
+pub const EREMITE_VIDEO_ERROR_BYTES: usize = VIDEO_ERROR_BYTES;
 
-/// Number of bytes in one gibibyte (`1024^3`).
-const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 /// Maximum number of registered model instances in one process (one per family).
 const MAX_MODELS: usize = 8;
-/// Maximum context window length in tokens accepted by [`eremite_open`].
-const MAX_CONTEXT_TOKENS: c_int = 1 << 20;
-/// Maximum speculative verification draft proposals allowed for lookup.
-const VERIFY_DRAFTS: c_int = MAX_DRAFT_CEILING as c_int;
-/// Minimum DeepSeek CED replay window in tokens (matches DeepSeek sliding window size).
-const DEEPSEEK_WINDOW: c_int = 128;
 /// Maximum family settings folded into a saved state's SHA-256 identity digest.
 const IDENTITY_SETTINGS_MOST: usize = 6;
 /// Length in bytes of a saved state's SHA-256 identity digest.
@@ -1867,8 +1860,10 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
             };
         }
 
+        let range_error;
         let bad: Option<&str> = if !(1..=MAX_CONTEXT_TOKENS).contains(&options.ctx) {
-            Some("ctx takes 1 to 1048576 tokens")
+            range_error = format!("ctx takes 1 to {MAX_CONTEXT_TOKENS} tokens");
+            Some(&range_error)
         } else if (has_image_limits && options.ctx > img_limits.max_prompt_tokens)
             || (has_video_limits && options.ctx > vid_limits.max_prompt_tokens)
         {
@@ -1949,14 +1944,12 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
             Some("experts, ced, substitute and packed state rows apply to DeepSeek models only")
         } else if options.draft < 0 || options.draft > ops_ref.max_drafts {
             Some("draft exceeds this model's proposal limit")
-        } else if !(0..=VERIFY_DRAFTS).contains(&options.lookup) {
-            Some("lookup takes off or 1 to 15 proposals")
-        } else if !is_image
-            && !is_video
-            && d.ced != 0
-            && !(DEEPSEEK_WINDOW..=MAX_CONTEXT_TOKENS).contains(&d.ced)
-        {
-            Some("ced takes off or 128 to 1048576 replay tokens")
+        } else if !(0..=c_int::from(MAX_DRAFT_CEILING)).contains(&options.lookup) {
+            range_error = format!("lookup takes off or 1 to {MAX_DRAFT_CEILING} proposals");
+            Some(&range_error)
+        } else if !is_image && !is_video && d.ced != 0 && !deepseek::CED_TOKENS.contains(&d.ced) {
+            range_error = deepseek::ced_error();
+            Some(&range_error)
         } else if !cfg.memory_gb.is_finite() || cfg.memory_gb < 0.0 {
             Some("memory takes 0 (none) or a GiB limit")
         } else if (is_decide || is_image || is_video) && is_nonempty_cstr(cfg.state_tag) {

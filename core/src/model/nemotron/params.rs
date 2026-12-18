@@ -14,6 +14,8 @@ use crate::engine::safetensors::{
 use crate::engine::weights::Tensor as WgTensor;
 use crate::gpu::Buf;
 
+/// Context for a transcription request when the server has no explicit limit.
+pub const NEMO_TRANSCRIBE_CONTEXT_TOKENS: i32 = 65_536;
 /// Total transformer and state-space layers in the hybrid backbone.
 pub const NEMO_LAYERS: usize = 52;
 /// Number of Mamba-2 selective state-space layers in the backbone.
@@ -71,7 +73,7 @@ pub const NEMO_NVFP4_BLOCK: usize = 16;
 /// Maximum distinct sequence states decoded in one batched pass.
 pub const NEMO_MAX_BATCH_ROWS: usize = 8;
 /// Maximum sequential rows evaluated in one speculative verify pass.
-pub const NEMO_MAX_VERIFY: usize = 16;
+pub const NEMO_MAX_VERIFY: usize = crate::limits::MAX_VERIFY_ROWS;
 /// Maximum draft proposals produced per pass by the multi-token prediction head.
 pub const NEMO_MTP_MAX_DRAFTS: c_int = 8;
 /// Fixed power-of-two token count per shared KV page (multiple of 64-row attention tile).

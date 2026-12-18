@@ -76,11 +76,11 @@ pub use traits_impl::{
     DeepSeekWeights, DeepSeekWorkspace,
 };
 pub use types::{
-    BATCH_ROWS, BLOCK, CACHE_LAYERS, DIM, DRAFT_EXPERTS, DRAFT_TOPK, DRAFTS, DS_KV_PAGE_TOKENS,
-    DeepSeekForwardInfo, ENGRAM_DIM, ENGRAM_ROWS, EXPERTS, ExpertRef, HC, HC_EPS, HEAD_DIM, HEADS,
-    IDX_DIM, IDX_HEADS, IDX_TOPK, IMAGE_TOKEN, INTER, LAYERS, MIX, NOISE, NORM_EPS, OGROUPS, ORANK,
-    QRANK, REWIND, ROPE_DIM, STREAM_BYTES, Snapshot, State, TOPK, VERIFY_DRAFTS, VIT_K, VOCAB,
-    WINDOW,
+    BATCH_ROWS, BLOCK, CACHE_LAYERS, CED_TOKENS, DIM, DRAFT_EXPERTS, DRAFT_TOPK, DRAFTS,
+    DS_KV_PAGE_TOKENS, DeepSeekForwardInfo, ENGRAM_DIM, ENGRAM_ROWS, EXPERTS, ExpertRef, HC,
+    HC_EPS, HEAD_DIM, HEADS, IDX_DIM, IDX_HEADS, IDX_TOPK, IMAGE_TOKEN, INTER, LAYERS, MIX, NOISE,
+    NORM_EPS, OGROUPS, ORANK, PREDICT, QRANK, REWIND, ROPE_DIM, STREAM_BYTES, Snapshot, State,
+    TOPK, VERIFY_DRAFTS, VIT_K, VOCAB, WINDOW,
 };
 pub use vision::{deepseek_encode_image, deepseek_run_bench, deepseek_set_prefill_images};
 
@@ -90,6 +90,15 @@ use state::{
     vision_weights,
 };
 use types::{CHAT_MAX_IMAGES, PHASE_BUCKETS, SyncCStrPtr};
+
+/// Describes the allowed bounded decoder replay setting.
+pub fn ced_error() -> String {
+    format!(
+        "ced takes off or {} to {} replay tokens",
+        CED_TOKENS.start(),
+        CED_TOKENS.end()
+    )
+}
 
 /// Serialized state region and snapshot format version for DeepSeek V4.1.
 const STATE_VERSION: c_int = 1;

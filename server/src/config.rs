@@ -2,25 +2,18 @@
 //! server-wide settings. The models file beside it holds the list of the
 //! models that the server serves, each with its own options.
 
+use eremite_core::limits::{
+    DEFAULT_RESERVE_GIB, MAX_CONTEXT_TOKENS, MAX_DRAFT_CEILING, MAX_MEMORY_GIB, MIN_RESERVE_GIB,
+};
+use eremite_core::model::{deepseek, inkling2, nemotron, qwen4};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 use crate::engine;
 use crate::ui::terminal::ThemeChoice;
 
-/// The most tokens that a context holds. A model also takes at most its own
-/// context.
-const MAX_CONTEXT_TOKENS: i32 = 1 << 20;
 /// Default token spacing between periodic interval snapshots when enabled.
 const DEFAULT_SNAPSHOT_INTERVAL: usize = 8192;
-/// The fewest decoder tokens that a bounded replay (ced) computes again.
-/// The reason for this value is unknown.
-const MIN_CED_TOKENS: i32 = 128;
-/// The most GiB that a memory budget takes. The reason for this value is
-/// unknown.
-const MAX_MEMORY_GIB: f64 = 1024.0;
-/// The fewest GiB that the reserve takes. The reason for this value is unknown.
-const MIN_RESERVE_GIB: f64 = 2.0;
 /// The most GiB that saved states may take on the SSD. The reason for this
 /// value is unknown.
 const MAX_STATE_DISK_GIB: f64 = 65536.0;
@@ -30,22 +23,6 @@ const MAX_COUNT: f64 = 65536.0;
 /// The most seconds that a time setting takes. The reason for this value is
 /// unknown.
 const MAX_SECONDS: f64 = 1e6;
-/// The most context-copy proposals of one pass: a verify pass takes its token
-/// and up to 15 more rows. A model's lookup gives up to this many unless its
-/// entry says otherwise.
-const MOST_LOOKUP_PROPOSALS: i32 = 15;
-/// The most draft-head proposals per pass that DeepSeek V4.1 supports.
-const MAX_DEEPSEEK_DRAFTS: usize = 5;
-/// The most draft-head proposals per pass that Inkling-2-Mini supports.
-const MAX_INKLING2_DRAFTS: usize = 7;
-/// The most draft-head proposals per pass that Nemotron-3.5-Transcribe supports.
-const MAX_NEMOTRON_DRAFTS: usize = 8;
-/// The most draft-head proposals per pass that Qwen4-35B-A3B supports.
-const MAX_QWEN4_DRAFTS: usize = 8;
-/// Default context capacity in tokens for Nemotron-3.5-Transcribe when `ctx`
-/// is omitted (matches the checkpoint's trained context size, fitting 1-hour
-/// recordings plus transcripts).
-const DEFAULT_NEMOTRON_CONTEXT_TOKENS: i32 = 65_536;
 /// Keys of a model entry that belong only to DeepSeek models.
 const DEEPSEEK_ONLY_KEYS: [&str; 2] = ["experts", "ced"];
 /// Keys of a model entry that belong only to FP8-KV families (Inkling-2-Mini and Qwen4-35B-A3B).
@@ -154,10 +131,10 @@ pub fn list_model_keys(family: engine::Architecture) -> Vec<&'static str> {
 /// when the family has no draft head.
 pub fn max_drafts_for_family(family: engine::Architecture) -> usize {
     match family {
-        engine::Architecture::DeepSeek => MAX_DEEPSEEK_DRAFTS,
-        engine::Architecture::Inkling2 => MAX_INKLING2_DRAFTS,
-        engine::Architecture::Qwen4 => MAX_QWEN4_DRAFTS,
-        engine::Architecture::NemotronTranscribe => MAX_NEMOTRON_DRAFTS,
+        engine::Architecture::DeepSeek => deepseek::deepseek_ops.max_drafts as usize,
+        engine::Architecture::Inkling2 => inkling2::inkling2_ops.max_drafts as usize,
+        engine::Architecture::Qwen4 => qwen4::qwen4_ops.max_drafts as usize,
+        engine::Architecture::NemotronTranscribe => nemotron::nemotron_ops.max_drafts as usize,
         engine::Architecture::D1
         | engine::Architecture::MinimaxH3Image
         | engine::Architecture::MinimaxH3Video => 0,
@@ -204,7 +181,7 @@ impl ModelConfig {
             engine: engine::Options {
                 model: model.into(),
                 ctx: MAX_CONTEXT_TOKENS,
-                lookup: MOST_LOOKUP_PROPOSALS,
+                lookup: i32::from(MAX_DRAFT_CEILING),
                 ..Default::default()
             },
             idle_unload: None,
@@ -310,7 +287,7 @@ impl ModelConfig {
             ));
         }
         if !self.keys.iter().any(|key| key == "ctx") {
-            self.engine.ctx = DEFAULT_NEMOTRON_CONTEXT_TOKENS;
+            self.engine.ctx = nemotron::NEMO_TRANSCRIBE_CONTEXT_TOKENS;
         }
         if !self.keys.iter().any(|key| key == "lookup") {
             self.engine.lookup = 0;
@@ -385,15 +362,15 @@ impl ModelConfig {
                 options.minimax_h3_mut()?.variant = Some(v);
             }
             "ctx" => options.ctx = integer()?,
-            "ced" => options.deepseek_mut()?.ced = match value {
-                Value::String(text) if text == "off" => 0,
-                _ => integer()
-                    .ok()
-                    .filter(|tokens| (MIN_CED_TOKENS..=MAX_CONTEXT_TOKENS).contains(tokens))
-                    .ok_or(format!(
-                        "ced takes off or {MIN_CED_TOKENS} to {MAX_CONTEXT_TOKENS} replay tokens"
-                    ))?,
-            },
+            "ced" => {
+                options.deepseek_mut()?.ced = match value {
+                    Value::String(text) if text == "off" => 0,
+                    _ => integer()
+                        .ok()
+                        .filter(|tokens| deepseek::CED_TOKENS.contains(tokens))
+                        .ok_or_else(deepseek::ced_error)?,
+                }
+            }
             "draft" => options.draft = integer()?,
             "lookup" => {
                 options.lookup = match value {
@@ -738,7 +715,7 @@ impl Default for Budgets {
     fn default() -> Self {
         Self {
             memory_gb: 0.0,
-            reserve_gb: 10.0,
+            reserve_gb: DEFAULT_RESERVE_GIB,
             gpu_timeout_s: 60.0,
             video_encode_timeout_s: 120.0,
             media_track_timeout_s: 30.0,
@@ -1843,7 +1820,7 @@ mod tests {
                 model.engine.draft,
                 model.engine.memory_gb
             ),
-            (DEFAULT_NEMOTRON_CONTEXT_TOKENS, 0, 0, 5.0)
+            (65_536, 0, 0, 5.0)
         );
         let custom = fit(json!({"model": "/m/nemotron", "ctx": 32768, "idle_unload": 30})).unwrap();
         assert_eq!(custom.engine.ctx, 32_768);

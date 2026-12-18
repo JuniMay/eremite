@@ -16,7 +16,7 @@ pub const CONTEXT_LOOKUP_MATCH: usize = 64;
 /// Maximum earlier occurrences inspected per hash index.
 pub const CONTEXT_LOOKUP_SEARCH: usize = 64;
 /// Maximum supported token history capacity.
-pub const CONTEXT_LOOKUP_MAX_CAPACITY: usize = 1_048_576;
+pub const CONTEXT_LOOKUP_MAX_CAPACITY: usize = crate::limits::MAX_CONTEXT_TOKENS as usize;
 
 /// Smallest hash-table bucket count (power of two).
 const MIN_BUCKETS: usize = 64;
