@@ -5371,6 +5371,8 @@ pub(super) unsafe fn init_once(
 }
 
 impl LiveEngineFamily for Inkling2Model {
+    const ATTENTION_WINDOW: Option<c_int> = Some(INK2_WINDOW);
+
     fn open_options(
         gpu: *mut Gpu,
         work_slot: *mut MemorySlot,

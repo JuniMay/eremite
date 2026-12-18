@@ -386,6 +386,8 @@ pub(super) unsafe fn live_engine_model_mut() -> Option<&'static mut EngineModel<
 }
 
 impl LiveEngineFamily for DeepSeekModel {
+    const ATTENTION_WINDOW: Option<c_int> = Some(super::WINDOW);
+
     fn open_options(
         gpu: *mut Gpu,
         work: *mut MemorySlot,
