@@ -11,9 +11,10 @@ use core::ffi::{c_double, c_int, c_void};
 use core::ptr;
 
 use crate::engine::expert_store::{
-    ExpertPlace, ExpertStore, ExpertStoreCounts, expert_store_age_and_resize as real_es_age,
-    expert_store_cancel_read_aheads as real_es_cancel, expert_store_count_use as real_es_count_use,
-    expert_store_counts as real_es_counts, expert_store_credit_near_misses as real_es_credit_near,
+    ExpertPlace, ExpertStore, ExpertStoreCounts, expert_store_active_counts as real_es_counts,
+    expert_store_age_and_resize as real_es_age, expert_store_cancel_read_aheads as real_es_cancel,
+    expert_store_count_use as real_es_count_use,
+    expert_store_credit_near_misses as real_es_credit_near,
     expert_store_get_buffer as real_es_get_buffer, expert_store_hold as real_es_hold,
     expert_store_hold_layer as real_es_hold_layer, expert_store_is_ready as real_es_is_ready,
     expert_store_layer_is_reachable as real_es_layer_reachable,
@@ -187,7 +188,7 @@ pub(super) type EsIntHook = unsafe fn(*mut ExpertStore) -> c_int;
 /// Hook callback type standing in for `expert_store_layer_is_reachable`.
 #[cfg(test)]
 pub(super) type EsReachableHook = unsafe fn(*mut ExpertStore, c_int, *mut u64) -> c_int;
-/// Hook callback type standing in for `expert_store_counts`.
+/// Hook callback type standing in for `expert_store_active_counts`.
 #[cfg(test)]
 pub(super) type EsCountsHook = unsafe fn(*mut ExpertStore) -> *mut ExpertStoreCounts;
 /// Hook callback type standing in for `expert_store_locate`.
@@ -291,7 +292,7 @@ pub(super) struct TestHooks {
     pub es_mapped_count: Option<EsIntHook>,
     /// Override for `expert_store_layer_is_reachable`.
     pub es_layer_is_reachable: Option<EsReachableHook>,
-    /// Override for `expert_store_counts`.
+    /// Override for `expert_store_active_counts`.
     pub es_counts: Option<EsCountsHook>,
     /// Override for `expert_store_locate`.
     pub es_locate: Option<EsLocateHook>,

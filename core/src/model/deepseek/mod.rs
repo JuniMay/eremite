@@ -12,9 +12,7 @@ use core::ptr;
 use crate::base::die_msg;
 use crate::bytes::{ActiveExpertsPerLayer, ExpertsPerLayer, RoutedGeometry, RoutedLayers};
 use crate::engine::expert_store::{
-    expert_store_bytes, expert_store_bytes_without_slot, expert_store_set_other_passes,
-    expert_store_set_request_running, expert_store_slot_bytes, expert_store_slot_limit,
-    expert_store_slot_maximum,
+    expert_store_bytes, expert_store_set_other_passes, expert_store_set_request_running,
 };
 use crate::engine::media::Media;
 use crate::engine::pass::PassWait;
@@ -87,9 +85,9 @@ pub use types::{
 pub use vision::{deepseek_encode_image, deepseek_run_bench, deepseek_set_prefill_images};
 
 use state::{
-    active, all_logits, core_weights, deepseek_pass_release, end_token, expert_stats,
-    experts_store, gpu, opt, other_passes, parked, phase_s, required_bytes, snapshot_alloc,
-    snapshot_parts, state_regions, vision_weights,
+    active, all_logits, core_weights, deepseek_pass_release, end_token, experts_store, gpu, opt,
+    other_passes, parked, phase_s, required_bytes, snapshot_alloc, snapshot_parts, state_regions,
+    vision_weights,
 };
 use types::{CHAT_MAX_IMAGES, PHASE_BUCKETS, SyncCStrPtr};
 
@@ -468,8 +466,6 @@ unsafe extern "C" fn ds_counters(c: *mut ModelCounters) {
             prefill_rows_now: prefill_n,
             layers: LAYERS,
             dense_bytes: dense,
-            decode: decode_stats,
-            prefill: prefill_stats,
             experts: LAYERS * EXPERTS,
             ..ModelCounters::default()
         };
@@ -477,15 +473,7 @@ unsafe extern "C" fn ds_counters(c: *mut ModelCounters) {
         if experts_store.is_null() {
             return;
         }
-        (*c).cache = *expert_stats();
-        (*c).cache_bytes = expert_store_bytes(experts_store);
-        (*c).slot_bytes = expert_store_slot_bytes(experts_store);
-        (*c).cache_slots = ops::expert_store_slot_count(experts_store);
-        (*c).mapped = ops::expert_store_mapped_count(experts_store);
-        (*c).cap = expert_store_slot_limit(experts_store);
-        (*c).max_slots = expert_store_slot_maximum(experts_store);
-        (*c).uncached_bytes =
-            expert_store_bytes_without_slot(experts_store, &raw mut (*c).uncached);
+        (*c).read_expert_store(experts_store);
         (*c).required_bytes = required_bytes;
     }
 }
@@ -560,7 +548,7 @@ unsafe extern "C" fn ds_report(out: *mut libc::FILE, at: c_int, tokens: c_int) {
             );
             write_stream(out, &line);
             REPORT_ROWS0 = decode_rows;
-            REPORT_UNIQUE0 = (*expert_stats()).row_unique;
+            REPORT_UNIQUE0 = decode_stats.row_unique;
             REPORT_WORKSPACE = deepseek_workspace_bytes();
             ptr::copy_nonoverlapping(ph, ph0, PHASE_BUCKETS);
             REPORT_GAP0 = gpu_times(gpu).idle_seconds;
@@ -568,7 +556,7 @@ unsafe extern "C" fn ds_report(out: *mut libc::FILE, at: c_int, tokens: c_int) {
         }
         let computed = decode_rows - REPORT_ROWS0;
         let selected = computed * (LAYERS as u64) * (TOPK as u64);
-        let unique = (*expert_stats()).row_unique - REPORT_UNIQUE0;
+        let unique = decode_stats.row_unique - REPORT_UNIQUE0;
         let line1 = format!(
             "{{\"decode_experts\":{{\"computed_rows\":{computed},\"selected\":{selected},\"unique_layer_requests\":{unique}}}}}\n"
         );

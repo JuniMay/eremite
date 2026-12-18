@@ -7,7 +7,7 @@ use core::ptr;
 use std::ffi::CString;
 
 use crate::base::die_msg;
-use crate::engine::expert_store::{ExpertStoreCounts, FileSpan};
+use crate::engine::expert_store::FileSpan;
 use crate::engine::safetensors::{
     Tensor as StTensor, TensorIndex, tensor_index_get, tensor_index_has,
 };
@@ -108,29 +108,6 @@ pub(super) const EMPTY_FILE_SPAN: FileSpan = FileSpan {
     fd: 0,
     off: 0,
     len: 0,
-};
-
-/// Zeroed expert store counters suitable for static initialization.
-pub(super) const EMPTY_COUNTS: ExpertStoreCounts = ExpertStoreCounts {
-    hits: 0,
-    misses: 0,
-    prefetch_hits: 0,
-    prefetches: 0,
-    bytes: 0,
-    evictions: 0,
-    late: 0,
-    cancelled: 0,
-    substituted: 0,
-    remaps: 0,
-    given_back: 0,
-    decode_uses: 0,
-    row_own: 0,
-    row_ahead: 0,
-    row_late: 0,
-    row_sub: 0,
-    row_ssd: 0,
-    row_unique: 0,
-    read_s: 0.0,
 };
 
 /// One grouped-expert work tile matching `NemoMoeTile` in `nemotron.metal`.

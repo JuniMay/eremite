@@ -10,8 +10,9 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds};
 use crate::bytes::PassRows;
 use crate::engine::expert_store::{
-    EXPERT_STORE_PARTS, ExpertPlace, ExpertStoreCounts, credit_prompt_routes,
-    expert_store_has_slot, expert_store_read_and_wait, expert_store_resize_in_prompt,
+    EXPERT_STORE_PARTS, ExpertInterval, ExpertPhase, ExpertPlace, RouteSource,
+    credit_prompt_routes, expert_store_has_slot, expert_store_phase_counts,
+    expert_store_read_and_wait, expert_store_resize_in_prompt, near_miss_ids, top_unselected,
 };
 use crate::engine::pass::{PassWait, pass_wait, pass_wait_group};
 use crate::engine::runtime::stream_prefill_chunk_done;
@@ -126,10 +127,6 @@ const PAIR_KEY_ROW_SHIFT: u32 = 4;
 const PAIR_KEY_ROW_MASK: u32 = 0xff;
 /// Bit mask extracting the slot index from a packed pair key.
 const PAIR_KEY_SLOT_MASK: u32 = 0x0f;
-/// Bitmask for origin-code cyclic shift from `ExpertPlace` / tally order to `route_from`.
-const ROUTE_FROM_MOD: usize = 5;
-/// Cyclic offset converting tally index (`0` SSD .. `4` sub) to `route_from` (`0` mem .. `4` SSD).
-const ROUTE_FROM_SHIFT: usize = 4;
 /// Input width divisor for `x_bf16` conversion threadgroups.
 const X_BF16_COLS_PER_TG: u32 = 256;
 /// Number of bytes per FP32 scalar.
@@ -1081,7 +1078,11 @@ unsafe fn predict_residual(c: *mut GpuCommandBuffer, m: c_int, l: c_int) {
     }
 }
 
-/// Selects each row's top `KEEP` experts on the CPU from residual router logits `GPR` into `PC`.
+/// Selects each row's top `KEEP` experts from the residual router scores.
+///
+/// # Safety
+/// The engine must own the active pass and layer `l`. The GPU must have
+/// finished writing `m` rows of `GPR`, and `PC` must hold `m` writable rows.
 unsafe fn forecast_keep(m: c_int, l: c_int) {
     // SAFETY: `GPR`, `PC`, and `L[l].gate_bias` are host-visible mapped buffers.
     unsafe {
@@ -1092,17 +1093,12 @@ unsafe fn forecast_keep(m: c_int, l: c_int) {
             for (t, slot) in key.iter_mut().enumerate() {
                 *slot = router_score(*lg.add(t)) + *bias.add(t);
             }
-            let pc = PC.ptr.cast::<c_int>().add(r * (PREDICT as usize));
-            for k in 0..KEEP as usize {
-                let mut best = 0usize;
-                for t in 1..EXPERTS as usize {
-                    if key[t] > key[best] {
-                        best = t;
-                    }
-                }
-                *pc.add(k) = best as c_int;
-                key[best] = f32::NEG_INFINITY;
-            }
+            // A forecast ranks the entire layer, including resident experts.
+            const { assert!(KEEP <= PREDICT && KEEP <= EXPERTS) };
+            let pc = PC.ptr.cast::<c_int>().add(r * PREDICT as usize);
+            let best = &mut *pc.cast::<[c_int; KEEP as usize]>();
+            let count = top_unselected(&key, &[0; EXPERTS as usize], best, |x, y| x > y);
+            debug_assert_eq!(count, KEEP as usize);
         }
     }
 }
@@ -3404,34 +3400,18 @@ pub fn deepseek_read_routes(row: usize, mut out: crate::bytes::RouteRowMut<'_>) 
     }
 }
 
-/// Selects up to `NEAR_MISSES` unselected expert indices with the highest logits in one row.
-pub(super) fn top_near_misses(
-    row_logits: &[f32],
-    used: &[u8; EXPERTS as usize],
-    out: &mut [usize; NEAR_MISSES as usize],
-) -> usize {
-    let cap = NEAR_MISSES as usize;
-    let mut top_val = [0.0f32; NEAR_MISSES as usize];
-    let mut nt = 0usize;
-    for (e, (&val, &is_used)) in row_logits.iter().zip(used.iter()).enumerate() {
-        if is_used == 0 && (nt < cap || val > top_val[nt - 1]) {
-            let mut k = if nt < cap {
-                let cur = nt;
-                nt += 1;
-                cur
-            } else {
-                nt - 1
-            };
-            while k > 0 && val > top_val[k - 1] {
-                out[k] = out[k - 1];
-                top_val[k] = top_val[k - 1];
-                k -= 1;
-            }
-            out[k] = e;
-            top_val[k] = val;
-        }
+/// Records one expert in the active pass's route history.
+///
+/// # Safety
+/// Only the engine thread writes the current pass's route tables.
+#[inline]
+unsafe fn save_route(row: usize, layer: usize, k: usize, id: c_int, source: RouteSource) {
+    // SAFETY: These arrays are local to this pass. No references survive the write.
+    unsafe {
+        route_id[row][layer][k] = id as u16;
+        route_from[row][layer][k] = source as u8;
+        route_step[row][layer] = route_steps;
     }
-    nt
 }
 
 /// Gives cache credit in the same score order as the decode router.
@@ -3446,31 +3426,25 @@ unsafe fn near_misses(
 ) {
     // SAFETY: Decode selects text tokens. The gate bias covers every expert in this layer.
     unsafe {
-        let experts = EXPERTS as usize;
-        let bias =
-            core::slice::from_raw_parts((*layer_ptr(l)).gate_bias.ptr.cast::<f32>(), experts);
-        let gate_logits = core::slice::from_raw_parts(GL.ptr.cast::<f32>(), (m as usize) * experts);
-        let mut list = [0 as c_int; EXPERTS as usize];
-        let mut n = 0usize;
-        let mut listed = [false; EXPERTS as usize];
-        for row_logits in gate_logits.as_chunks::<{ EXPERTS as usize }>().0 {
-            let mut scores = [0.0; EXPERTS as usize];
-            for ((score, &value), &correction) in scores.iter_mut().zip(row_logits).zip(bias) {
-                *score = router_score(value) + correction;
-            }
-            if let Some(p) = planner.take() {
-                p.observe(l as usize, &scores);
-            }
-            let mut top = [0usize; NEAR_MISSES as usize];
-            let nt = top_near_misses(&scores, used, &mut top);
-            for &e in &top[..nt] {
-                if !listed[e] {
-                    listed[e] = true;
-                    list[n] = e as c_int;
-                    n += 1;
+        let bias = &*(*layer_ptr(l))
+            .gate_bias
+            .ptr
+            .cast::<[f32; EXPERTS as usize]>();
+        let gate_logits =
+            core::slice::from_raw_parts(GL.ptr.cast::<[f32; EXPERTS as usize]>(), m as usize);
+        let mut list = [0; EXPERTS as usize];
+        let n = near_miss_ids::<{ EXPERTS as usize }, { NEAR_MISSES as usize }>(
+            gate_logits,
+            bias,
+            used,
+            &mut list,
+            router_score,
+            |scores| {
+                if let Some(p) = planner.take() {
+                    p.observe(l as usize, scores);
                 }
-            }
-        }
+            },
+        );
         let counts = decode_stats;
         ops::finish_decode_layer(experts_store, l, &list[..n], used, &counts);
         if other_passes == 0 {
@@ -3540,49 +3514,17 @@ pub(super) unsafe fn routed_rows(
                 let first = used[e as usize] == 0;
                 // Earlier router picks have more votes. Count a shared expert once.
                 used[e as usize] = used[e as usize].max((TOPK as usize - k) as u8);
-                let where_idx = if args.approx && e != orig_e {
-                    4usize
+                let source = if args.approx && e != orig_e {
+                    RouteSource::Substitute
                 } else {
-                    match ops::expert_store_locate(experts_store, l, e) {
-                        ExpertPlace::OnSsd => 0,
-                        ExpertPlace::InMemory => 1,
-                        ExpertPlace::ReadAhead => 2,
-                        ExpertPlace::BeingReadAhead => 3,
-                    }
+                    RouteSource::from(ops::expert_store_locate(experts_store, l, e))
                 };
-                if first && matches!(where_idx, 0 | 2 | 3) {
+                if first && source.transferred() {
                     extra[r] += 1;
                 }
-                match where_idx {
-                    0 => (*stats).row_ssd += 1,
-                    1 => (*stats).row_own += 1,
-                    2 => (*stats).row_ahead += 1,
-                    3 => (*stats).row_late += 1,
-                    _ => (*stats).row_sub += 1,
-                }
+                source.count(stats);
                 if record && out_row < FEW {
-                    let id_slot = (&raw mut route_id)
-                        .cast::<[[u16; TOPK as usize]; LAYERS as usize]>()
-                        .add(out_row as usize)
-                        .cast::<[u16; TOPK as usize]>()
-                        .add(l as usize)
-                        .cast::<u16>()
-                        .add(k);
-                    let from_slot = (&raw mut route_from)
-                        .cast::<[[u8; TOPK as usize]; LAYERS as usize]>()
-                        .add(out_row as usize)
-                        .cast::<[u8; TOPK as usize]>()
-                        .add(l as usize)
-                        .cast::<u8>()
-                        .add(k);
-                    let step_slot = (&raw mut route_step)
-                        .cast::<[u64; LAYERS as usize]>()
-                        .add(out_row as usize)
-                        .cast::<u64>()
-                        .add(l as usize);
-                    *id_slot = e as u16;
-                    *from_slot = ((where_idx + ROUTE_FROM_SHIFT) % ROUTE_FROM_MOD) as u8;
-                    *step_slot = route_steps;
+                    save_route(out_row as usize, l as usize, k, e, source);
                 }
             }
         }
@@ -4553,31 +4495,10 @@ unsafe fn record_fast_stats(b: &Batch) {
                 for k in 0..TOPK as usize {
                     let e = *rt.add(r * RT_ROW_INTS + k);
                     used[e as usize] = true;
-                    (*stats).row_own += 1;
+                    RouteSource::Memory.count(stats);
                     let out_row = b.row + r as c_int;
                     if out_row < FEW {
-                        let id_slot = (&raw mut route_id)
-                            .cast::<[[u16; TOPK as usize]; LAYERS as usize]>()
-                            .add(out_row as usize)
-                            .cast::<[u16; TOPK as usize]>()
-                            .add(l as usize)
-                            .cast::<u16>()
-                            .add(k);
-                        let from_slot = (&raw mut route_from)
-                            .cast::<[[u8; TOPK as usize]; LAYERS as usize]>()
-                            .add(out_row as usize)
-                            .cast::<[u8; TOPK as usize]>()
-                            .add(l as usize)
-                            .cast::<u8>()
-                            .add(k);
-                        let step_slot = (&raw mut route_step)
-                            .cast::<[u64; LAYERS as usize]>()
-                            .add(out_row as usize)
-                            .cast::<u64>()
-                            .add(l as usize);
-                        *id_slot = e as u16;
-                        *from_slot = 0;
-                        *step_slot = route_steps;
+                        save_route(out_row as usize, l as usize, k, e, RouteSource::Memory);
                     }
                 }
             }
@@ -4946,32 +4867,6 @@ pub(super) unsafe fn step_rows(
     }
 }
 
-/// Accumulates deltas from `before` to current store counters into `sum`.
-unsafe fn stats_add(sum: *mut ExpertStoreCounts, before: &ExpertStoreCounts) {
-    // SAFETY: Caller supplies writable `sum` and valid `experts_store`.
-    unsafe {
-        let cur = &*expert_stats();
-        (*sum).hits += cur.hits - before.hits;
-        (*sum).misses += cur.misses - before.misses;
-        (*sum).prefetch_hits += cur.prefetch_hits - before.prefetch_hits;
-        (*sum).prefetches += cur.prefetches - before.prefetches;
-        (*sum).bytes += cur.bytes - before.bytes;
-        (*sum).evictions += cur.evictions - before.evictions;
-        (*sum).late += cur.late - before.late;
-        (*sum).cancelled += cur.cancelled - before.cancelled;
-        (*sum).substituted += cur.substituted - before.substituted;
-        (*sum).remaps += cur.remaps - before.remaps;
-        (*sum).given_back += cur.given_back - before.given_back;
-        (*sum).read_s += cur.read_s - before.read_s;
-        (*sum).row_own += cur.row_own - before.row_own;
-        (*sum).row_ahead += cur.row_ahead - before.row_ahead;
-        (*sum).row_late += cur.row_late - before.row_late;
-        (*sum).row_sub += cur.row_sub - before.row_sub;
-        (*sum).row_ssd += cur.row_ssd - before.row_ssd;
-        (*sum).row_unique += cur.row_unique - before.row_unique;
-    }
-}
-
 /// Executes [`step_rows`] and credits decode timing and expert cache statistics.
 unsafe fn step(
     c: *mut GpuCommandBuffer,
@@ -4982,11 +4877,12 @@ unsafe fn step(
 ) {
     // SAFETY: Single engine thread updates decode statistics around `step_rows`.
     unsafe {
-        let c0 = *expert_stats();
+        let _phase = ExpertInterval::begin(experts_store, ExpertPhase::Decode);
         let g0 = gpu_times(gpu).busy_seconds;
         let t0 = monotonic_seconds();
         step_rows(c, tokens, m, pos, pass_guard);
-        stats_add(&raw mut decode_stats, &c0);
+        // Use completed passes for the next read-cost estimate.
+        decode_stats = expert_store_phase_counts(experts_store, ExpertPhase::Decode);
         decode_rows += m as u64;
         decode_gpu_s += gpu_times(gpu).busy_seconds - g0;
         decode_s += monotonic_seconds() - t0;
@@ -5348,7 +5244,7 @@ unsafe fn prefill(
         } else {
             retained
         };
-        let c0 = *expert_stats();
+        let _phase = ExpertInterval::begin(experts_store, ExpertPhase::Prefill);
         prefill_n = n;
         prefill_layer = 0;
         let mut write_pos = pos0;
@@ -5627,7 +5523,7 @@ unsafe fn prefill(
             prompt_pass = 0;
         }
         age_pass(&mut pass_guard);
-        stats_add(&raw mut prefill_stats, &c0);
+        prefill_stats = expert_store_phase_counts(experts_store, ExpertPhase::Prefill);
         prefill_rows += n as u64;
         prefill_layer = 0;
         prefill_n = 0;

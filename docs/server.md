@@ -209,6 +209,21 @@ counts updated after each finished verify pass, with model draft-head counts
 context-copy lookup counts (`lookup_passes`, `lookup_offered`,
 `lookup_accepted`).
 
+For DeepSeek and Qwen4, `model_decode.computed_rows` includes each
+target row that ran, even when verification rejected the proposal.
+Use generated tokens for throughput. One expert can serve several
+rows in the same layer. The cache counts that demand once, while
+`engine_counters.decode_expert_sources` counts every selection.
+The five source counts are resident, ready from prefetch, still being
+prefetched, substituted and read on demand.
+
+Each cache operation belongs to the phase that started it. A read started
+during prefill still contributes to `prefill_read_bytes` if it finishes
+during decode. Overlapping passes share one set of totals. Cache traffic
+outside prefill and target decode, including draft preparation, appears in
+the overall byte count. GPU seconds include completed work on the main
+queue. A read wait and GPU work can overlap.
+
 A model's status lists its `sessions` in the order of their tokens, each with
 its `session` number, its `place`, its `tokens`, its `idle_seconds`, its
 `bytes`, its `snapshots`, and the tokens that it shares `shared_with_next`

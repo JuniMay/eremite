@@ -67,7 +67,7 @@ use super::types::{
     PACKED_COMP_ROW_BYTES, PACKED_KEY_ROW_BYTES, PASS_STACK_BYTES, PHASE_BUCKETS, PREDICT,
     PassWorkDemand, PrefixCapture, QB_ROWS, QRANK, REWIND, RT_ROW_INTS, SCORE_BUF_TARGET_BYTES,
     STREAM_BYTES, SignalWait, Snapshot, State, TOPK, VERIFY_DRAFTS, VOCAB, VitState, WINDOW, XB_K,
-    empty_memory_slot, empty_options, empty_store_counts, from_store_pass_var, to_weight_tensor,
+    empty_memory_slot, empty_options, from_store_pass_var, to_weight_tensor,
 };
 
 /// Initial allocation capacity for the active-pass shared workspace demand array.
@@ -122,11 +122,11 @@ pub static mut expert_spans: [c_int; CACHE_LAYERS as usize] = [0; CACHE_LAYERS a
 
 /// Exported cumulative expert cache counts attributed to decode rows.
 #[allow(non_upper_case_globals)]
-pub static mut decode_stats: ExpertStoreCounts = empty_store_counts();
+pub static mut decode_stats: ExpertStoreCounts = ExpertStoreCounts::ZERO;
 
 /// Exported cumulative expert cache counts attributed to prompt prefill rows.
 #[allow(non_upper_case_globals)]
-pub static mut prefill_stats: ExpertStoreCounts = empty_store_counts();
+pub static mut prefill_stats: ExpertStoreCounts = ExpertStoreCounts::ZERO;
 
 /// Exported cumulative decoded token rows since load.
 #[allow(non_upper_case_globals)]
@@ -852,7 +852,7 @@ pub(super) unsafe fn ds_opt() -> DeepSeekOptions {
     unsafe { opt.family.deepseek }
 }
 
-/// Returns the active expert store's cumulative counter block pointer.
+/// Returns the engine counters of the current pass.
 #[inline(always)]
 pub(super) unsafe fn expert_stats() -> *mut ExpertStoreCounts {
     // SAFETY: Caller ensures `experts_store` is initialized (or hooked in tests).
