@@ -224,6 +224,8 @@ pub struct ModelCounters {
     pub experts: c_int,
     /// Count of uncached routed experts.
     pub uncached: c_int,
+    /// Bytes of reusable expert buffers mapped for the GPU.
+    pub mapped_bytes: u64,
 }
 
 impl ModelCounters {
@@ -239,6 +241,7 @@ impl ModelCounters {
             self.slot_bytes = expert_store::expert_store_slot_bytes(store);
             self.cache_slots = expert_store::expert_store_slot_count(store);
             self.mapped = expert_store::expert_store_mapped_count(store);
+            self.mapped_bytes = expert_store::expert_store_mapped_bytes(store);
             self.cap = expert_store::expert_store_slot_limit(store);
             self.max_slots = expert_store::expert_store_slot_maximum(store);
             self.uncached_bytes =
@@ -1069,9 +1072,10 @@ const _: () = {
     assert!(size_of::<Options>() == 104);
     assert!(offset_of!(Options, fp8_kv) == 24);
     assert!(offset_of!(Options, family) == 32);
-    assert!(size_of::<ModelCounters>() == 656);
+    assert!(size_of::<ModelCounters>() == 664);
     assert!(offset_of!(ModelCounters, decode) == 152);
     assert!(offset_of!(ModelCounters, cache_bytes) == 608);
+    assert!(offset_of!(ModelCounters, mapped_bytes) == 656);
     assert!(size_of::<ModelPlan>() == 24);
     assert!(size_of::<ImageRequest>() == 96);
     assert!(size_of::<ImageResult>() == 296);

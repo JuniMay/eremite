@@ -74,7 +74,7 @@ use crate::platform::threads::{
 use crate::video::video_set_track_load_timeout;
 
 /// Public C-ABI version expected in [`EremiteProcess::abi`] and [`EremiteConfig::abi`].
-pub const EREMITE_ABI: c_int = 20;
+pub const EREMITE_ABI: c_int = 21;
 
 /// Image generation stage when no image call is running.
 pub const EREMITE_IMAGE_STAGE_NONE: c_int = 0;
@@ -943,6 +943,8 @@ pub struct EremiteStats {
     pub demand_read_s: c_double,
     /// Summed seconds spent in background read-ahead reads.
     pub background_read_s: c_double,
+    /// Bytes of reusable expert buffers mapped for the GPU.
+    pub mapped_bytes: u64,
 }
 
 impl EremiteStats {
@@ -1015,6 +1017,7 @@ impl EremiteStats {
             ssd_busy_s: 0.0,
             demand_read_s: 0.0,
             background_read_s: 0.0,
+            mapped_bytes: 0,
         }
     }
 }
@@ -1342,13 +1345,14 @@ const _: () = {
     assert!(size_of::<EremitePrefillInfo>() == size_of::<ModelPlan>());
     assert!(size_of::<EremiteAudioWord>() == size_of::<AudioWord>());
     assert!(size_of::<EremiteCacheCounts>() == 136);
-    assert!(size_of::<EremiteStats>() == 912);
+    assert!(size_of::<EremiteStats>() == 920);
     assert!(offset_of!(EremiteStats, decode_rows) == 408);
     assert!(offset_of!(EremiteStats, generated_videos) == 488);
     assert!(offset_of!(EremiteStats, slot_bytes) == 552);
     assert!(offset_of!(EremiteStats, pressure) == 696);
     assert!(offset_of!(EremiteStats, model_memory_limit) == 720);
     assert!(offset_of!(EremiteStats, thread_s) == 800);
+    assert!(offset_of!(EremiteStats, mapped_bytes) == 912);
 };
 
 // ---- global single-engine-thread state ----
@@ -4762,6 +4766,7 @@ pub unsafe extern "C" fn eremite_read_stats(m: *const EremiteModel, s: *mut Erem
         out.cache = copy_cache_counts(&c.cache);
         out.slots = c.cache_slots;
         out.mapped = c.mapped;
+        out.mapped_bytes = c.mapped_bytes;
         out.cap = c.cap;
         out.max_slots = c.max_slots;
         out.experts = c.experts;

@@ -1759,7 +1759,7 @@ fn build_engine_counters_json(stats: &engine::Stats) -> Value {
         "video_step": stats.video_step,
         "video_steps_total": stats.video_steps_total,
         "expert_read_bytes": stats.cache.bytes,
-        "mapped_expert_bytes": stats.mapped.max(0) as u64 * stats.slot_bytes,
+        "mapped_expert_bytes": stats.mapped_bytes,
         "memory": {
             "footprint": stats.footprint,
             "available": stats.available,
@@ -7524,7 +7524,8 @@ mod tests {
             prefill_layer: 31,
             prefill_rows_now: 399,
             mapped: 3,
-            slot_bytes: 1 << 20,
+            slot_bytes: 2 << 20,
+            mapped_bytes: 3 << 20,
             gpu_limit: i64::MAX,
             total: 128 << 30,
             pressure: 1,
