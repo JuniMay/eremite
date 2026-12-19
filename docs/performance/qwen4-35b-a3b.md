@@ -19,10 +19,17 @@ We sampled model commitments and the server process footprint about
 twice a second. The footprint includes server overhead. Medians cover
 decode, including the expert slot count. Peaks cover the entire request.
 
-Draft and lookup counts show **accepted / offered** tokens.
 [Expert reads](../server.md#throughput) cover target decoding and
-verification. They exclude prefill, draft
-preparation and embedding reads.
+verification. They exclude prefill, draft preparation and embedding reads.
+
+**Draft acceptance** measures how often the target model kept tokens
+from the draft head. **Lookup acceptance** covers tokens copied from
+earlier context. Each rate divides tokens accepted by tokens offered
+for verification from that source over the whole request. Candidates
+discarded before verification do not count.
+
+To calculate a source’s **share of output**, divide its accepted tokens
+by all generated tokens, including reasoning.
 
 | Workload | Prompt (tokens) | Reused (tokens) | Generated (tokens) | Reasoning (tokens) | End |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -48,17 +55,26 @@ lines in a quantization module. Only the ICQ question produced answer text.
 |  | Draft | 1236.05 | 63.04 | 70.26 |
 |  | Draft + lookup | 1125.68 | 77.06 | 102.39 |
 
-| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Draft (tokens) | Lookup (tokens) | Expert reads (MB/token) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Rust KV implementation | Plain | 36.257 | 36.465 | 38.33 | 10,240 | Off | Off | 0.0124 |
-|  | Draft | 37.154 | 37.335 | 39.36 | 10,240 | 1,820 / 2,794 | Off | 0.0070 |
-|  | Draft + lookup | 37.169 | 37.335 | 40.54 | 10,240 | 1,768 / 2,770 | 87 / 300 | 0.0139 |
-| ICQ question | Plain | 36.378 | 36.607 | 39.60 | 10,240 | Off | Off | 0.0095 |
-|  | Draft | 37.281 | 37.486 | 39.99 | 10,240 | 172 / 271 | Off | 0.0095 |
-|  | Draft + lookup | 37.296 | 37.486 | 40.54 | 10,240 | 162 / 247 | 6 / 15 | 0.0095 |
-| Python completion | Plain | 36.710 | 36.900 | 40.95 | 10,240 | Off | Off | 0.0023 |
-|  | Draft | 37.634 | 37.796 | 40.90 | 10,240 | 1,974 / 2,733 | Off | 0.0023 |
-|  | Draft + lookup | 37.655 | 37.796 | 40.75 | 10,240 | 1,200 / 1,751 | 1,288 / 2,115 | 0.0015 |
+| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Expert reads (MB/token) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 36.257 | 36.465 | 38.33 | 10,240 | 0.0124 |
+|  | Draft | 37.154 | 37.335 | 39.36 | 10,240 | 0.0070 |
+|  | Draft + lookup | 37.169 | 37.335 | 40.54 | 10,240 | 0.0139 |
+| ICQ question | Plain | 36.378 | 36.607 | 39.60 | 10,240 | 0.0095 |
+|  | Draft | 37.281 | 37.486 | 39.99 | 10,240 | 0.0095 |
+|  | Draft + lookup | 37.296 | 37.486 | 40.54 | 10,240 | 0.0095 |
+| Python completion | Plain | 36.710 | 36.900 | 40.95 | 10,240 | 0.0023 |
+|  | Draft | 37.634 | 37.796 | 40.90 | 10,240 | 0.0023 |
+|  | Draft + lookup | 37.655 | 37.796 | 40.75 | 10,240 | 0.0015 |
+
+| Workload | Mode | Draft acceptance | Lookup acceptance |
+| --- | --- | ---: | ---: |
+| Rust KV implementation | Draft | 65.1% (1,820 of 2,794 offered tokens) | Off |
+|  | Draft + lookup | 63.8% (1,768 of 2,770 offered tokens) | 29.0% (87 of 300 offered tokens) |
+| ICQ question | Draft | 63.5% (172 of 271 offered tokens) | Off |
+|  | Draft + lookup | 65.6% (162 of 247 offered tokens) | 40.0% (6 of 15 offered tokens) |
+| Python completion | Draft | 72.2% (1,974 of 2,733 offered tokens) | Off |
+|  | Draft + lookup | 68.5% (1,200 of 1,751 offered tokens) | 60.9% (1,288 of 2,115 offered tokens) |
 
 ## 20 GiB model budget
 
@@ -74,17 +90,26 @@ lines in a quantization module. Only the ICQ question produced answer text.
 |  | Draft | 367.77 | 34.86 | 42.95 |
 |  | Draft + lookup | 390.70 | 36.48 | 56.93 |
 
-| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Draft (tokens) | Lookup (tokens) | Expert reads (MB/token) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Rust KV implementation | Plain | 19.998 | 20.000 | 20.31 | 4,805 | Off | Off | 95.5 |
-|  | Draft | 19.999 | 20.000 | 20.31 | 4,506 | 1,931 / 3,391 | Off | 127.6 |
-|  | Draft + lookup | 19.999 | 20.000 | 20.29 | 4,499 | 1,802 / 2,880 | 85 / 285 | 125.8 |
-| ICQ question | Plain | 19.998 | 20.000 | 20.24 | 4,763 | Off | Off | 151.0 |
-|  | Draft | 19.998 | 19.999 | 20.26 | 4,461 | 156 / 207 | Off | 206.6 |
-|  | Draft + lookup | 19.997 | 19.999 | 20.27 | 4,456 | 158 / 221 | 6 / 15 | 212.2 |
-| Python completion | Plain | 19.998 | 20.000 | 20.24 | 4,652 | Off | Off | 181.6 |
-|  | Draft | 19.998 | 20.000 | 20.26 | 4,343 | 2,006 / 2,889 | Off | 224.2 |
-|  | Draft + lookup | 19.998 | 20.000 | 20.27 | 4,336 | 1,233 / 2,139 | 1,289 / 2,084 | 227.2 |
+| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Expert reads (MB/token) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 19.998 | 20.000 | 20.31 | 4,805 | 95.5 |
+|  | Draft | 19.999 | 20.000 | 20.31 | 4,506 | 127.6 |
+|  | Draft + lookup | 19.999 | 20.000 | 20.29 | 4,499 | 125.8 |
+| ICQ question | Plain | 19.998 | 20.000 | 20.24 | 4,763 | 151.0 |
+|  | Draft | 19.998 | 19.999 | 20.26 | 4,461 | 206.6 |
+|  | Draft + lookup | 19.997 | 19.999 | 20.27 | 4,456 | 212.2 |
+| Python completion | Plain | 19.998 | 20.000 | 20.24 | 4,652 | 181.6 |
+|  | Draft | 19.998 | 20.000 | 20.26 | 4,343 | 224.2 |
+|  | Draft + lookup | 19.998 | 20.000 | 20.27 | 4,336 | 227.2 |
+
+| Workload | Mode | Draft acceptance | Lookup acceptance |
+| --- | --- | ---: | ---: |
+| Rust KV implementation | Draft | 56.9% (1,931 of 3,391 offered tokens) | Off |
+|  | Draft + lookup | 62.6% (1,802 of 2,880 offered tokens) | 29.8% (85 of 285 offered tokens) |
+| ICQ question | Draft | 75.4% (156 of 207 offered tokens) | Off |
+|  | Draft + lookup | 71.5% (158 of 221 offered tokens) | 40.0% (6 of 15 offered tokens) |
+| Python completion | Draft | 69.4% (2,006 of 2,889 offered tokens) | Off |
+|  | Draft + lookup | 57.6% (1,233 of 2,139 offered tokens) | 61.9% (1,289 of 2,084 offered tokens) |
 
 ## 8 GiB model budget
 
@@ -100,17 +125,26 @@ lines in a quantization module. Only the ICQ question produced answer text.
 |  | Draft | 240.74 | 10.84 | 13.58 |
 |  | Draft + lookup | 205.78 | 12.05 | 22.74 |
 
-| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Draft (tokens) | Lookup (tokens) | Expert reads (MB/token) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Rust KV implementation | Plain | 7.999 | 8.000 | 8.28 | 791 | Off | Off | 782.7 |
-|  | Draft | 7.999 | 8.000 | 8.29 | 491 | 1,603 / 2,390 | Off | 913.8 |
-|  | Draft + lookup | 7.998 | 8.000 | 8.29 | 486 | 1,475 / 2,209 | 85 / 285 | 948.9 |
-| ICQ question | Plain | 7.999 | 8.000 | 8.24 | 751 | Off | Off | 954.9 |
-|  | Draft | 7.999 | 7.999 | 8.26 | 449 | 157 / 212 | Off | 999.0 |
-|  | Draft + lookup | 7.999 | 7.999 | 8.23 | 444 | 156 / 212 | 6 / 15 | 978.3 |
-| Python completion | Plain | 7.999 | 8.000 | 8.23 | 640 | Off | Off | 990.2 |
-|  | Draft | 7.998 | 8.000 | 8.26 | 331 | 1,706 / 2,239 | Off | 1054.5 |
-|  | Draft + lookup | 7.999 | 8.000 | 8.23 | 326 | 1,071 / 1,453 | 1,296 / 2,174 | 956.3 |
+| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Expert reads (MB/token) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 7.999 | 8.000 | 8.28 | 791 | 782.7 |
+|  | Draft | 7.999 | 8.000 | 8.29 | 491 | 913.8 |
+|  | Draft + lookup | 7.998 | 8.000 | 8.29 | 486 | 948.9 |
+| ICQ question | Plain | 7.999 | 8.000 | 8.24 | 751 | 954.9 |
+|  | Draft | 7.999 | 7.999 | 8.26 | 449 | 999.0 |
+|  | Draft + lookup | 7.999 | 7.999 | 8.23 | 444 | 978.3 |
+| Python completion | Plain | 7.999 | 8.000 | 8.23 | 640 | 990.2 |
+|  | Draft | 7.998 | 8.000 | 8.26 | 331 | 1054.5 |
+|  | Draft + lookup | 7.999 | 8.000 | 8.23 | 326 | 956.3 |
+
+| Workload | Mode | Draft acceptance | Lookup acceptance |
+| --- | --- | ---: | ---: |
+| Rust KV implementation | Draft | 67.1% (1,603 of 2,390 offered tokens) | Off |
+|  | Draft + lookup | 66.8% (1,475 of 2,209 offered tokens) | 29.8% (85 of 285 offered tokens) |
+| ICQ question | Draft | 74.1% (157 of 212 offered tokens) | Off |
+|  | Draft + lookup | 73.6% (156 of 212 offered tokens) | 40.0% (6 of 15 offered tokens) |
+| Python completion | Draft | 76.2% (1,706 of 2,239 offered tokens) | Off |
+|  | Draft + lookup | 73.7% (1,071 of 1,453 offered tokens) | 59.6% (1,296 of 2,174 offered tokens) |
 
 ### Snapshot handling
 
