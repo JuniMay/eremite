@@ -1,5 +1,5 @@
 //! Qwen4-35B-A3B (`qwen4_moe`) hybrid Gated DeltaNet, sparse QSA attention,
-//! 4-stream rank-256 hyper-connections, layer-1 PLE, and FP8 `[128, 128]` MoE.
+//! 4-stream rank-256 hyper-connections, layer-1 PLE, and FP8 or NVFP4 routed experts.
 
 use core::ffi::{CStr, c_char, c_double, c_float, c_int, c_void};
 use core::mem::size_of;
@@ -10,7 +10,7 @@ use crate::base::{die_msg, is_shutdown_requested, monotonic_seconds};
 use crate::bytes::{ModelBytes, PassRows};
 use crate::engine::expert_store::{
     EXPERT_STORE_PASS_VARIABLES, ExpertInterval, ExpertLayout, ExpertPhase, ExpertStore,
-    ExpertStoreHandle, FileSpan, RouteSource, expert_store_active_counts, expert_store_bytes,
+    ExpertStoreHandle, RouteSource, expert_store_active_counts, expert_store_bytes,
     expert_store_bytes_without_slot, expert_store_cancel_read_aheads, expert_store_count_use,
     expert_store_credit_near_misses, expert_store_eviction_generation, expert_store_get_buffer,
     expert_store_hold, expert_store_locate, expert_store_mapped_count, expert_store_minimum_bytes,
@@ -49,6 +49,8 @@ use crate::traits::{
     ConcurrentCommandEncoder, EngineModel, ExpertStoreCell, ModelMemorySummary, WeightGroupHandle,
 };
 
+/// Expert tensor validation, streaming and indirect addresses.
+mod experts;
 /// Configuration validation, constants, and Metal parameter blocks.
 pub mod params;
 /// Per-layer n-gram embedding hashing, SSD streaming, and accounted shard caching.
@@ -62,21 +64,23 @@ pub mod wrapper;
 
 pub use wrapper::Qwen4Model;
 
+use experts::{EXPERT_PARTS, ExpertMetadata, ExpertScales, InputScales};
 use params::{
-    FusedRowDesc, MmParam, MvParam, MvmParam, Q4_ATTN_HD, Q4_ATTN_KV_DIM, Q4_ATTN_KVH,
-    Q4_ATTN_Q_DIM, Q4_ATTN_QG_DIM, Q4_ATTN_QH, Q4_DEFAULT_CTX, Q4_EOS_ID, Q4_EXPERT_MATRICES,
-    Q4_EXPERT_SCALE_BYTES, Q4_EXPERT_WEIGHT_BYTES, Q4_EXPERTS, Q4_GDN_CHUNK, Q4_GDN_CONV_DIM,
-    Q4_GDN_HD, Q4_GDN_LAYERS, Q4_GDN_SEQ_MAX_ROWS, Q4_GDN_V_DIM, Q4_GDN_VH, Q4_HC, Q4_HC_HIDDEN,
-    Q4_HC_RANK, Q4_HIDDEN, Q4_IDX_BUDGET_GROUPS, Q4_IDX_GROUP, Q4_IDX_HD, Q4_IDX_QH, Q4_IDX_QK_DIM,
-    Q4_IMAGE_PAD_ID, Q4_KV_FP8_IK_BF_OFF, Q4_KV_IK_BF_OFF, Q4_LAYERS, Q4_MAX_ATTN_PARTS,
-    Q4_MAX_BATCH_ROWS, Q4_MAX_DRAFTS, Q4_MAX_VERIFY, Q4_MOE_INTER, Q4_MOE_MM_TILE, Q4_PLE_HEADS,
-    Q4_PLE_LAYER, Q4_PREFILL_CHUNK, Q4_QSA_LAYERS, Q4_ROPE_DIM, Q4_ROPE_HALF, Q4_SHARED_INTER,
-    Q4_STATE_VERSION, Q4_STOP_TOKENS, Q4_TOPK, Q4_VOCAB, Q4AttendDecodeParam, Q4AttendPrefillParam,
-    Q4EmbedParam, Q4ExpertAddr, Q4GdnChunkParam, Q4GdnConvParam, Q4GdnDecodeParam, Q4GdnNormParam,
-    Q4GdnVerifyParam, Q4HcMixParam, Q4HcScaleParam, Q4IdxPrepParam, Q4IdxScoreParam,
-    Q4IdxTopkParam, Q4MoeCombineParam, Q4MoeMmParam, Q4MoeMvParam, Q4MoeTile, Q4MtpCombineParam,
-    Q4NormParam, Q4PleConvParam, Q4PleDequantParam, Q4PleGateParam, Q4QsaStoreParam, Q4RouteParam,
-    Q4VisionScatterParam, Qwen4Config,
+    ExpertFormat, FusedRowDesc, MmParam, MvParam, MvmParam, Q4_ATTN_HD, Q4_ATTN_KV_DIM,
+    Q4_ATTN_KVH, Q4_ATTN_Q_DIM, Q4_ATTN_QG_DIM, Q4_ATTN_QH, Q4_DEFAULT_CTX, Q4_EOS_ID,
+    Q4_EXPERT_MATRICES, Q4_EXPERT_SCALE_BYTES, Q4_EXPERT_WEIGHT_BYTES, Q4_EXPERTS, Q4_GDN_CHUNK,
+    Q4_GDN_CONV_DIM, Q4_GDN_HD, Q4_GDN_LAYERS, Q4_GDN_SEQ_MAX_ROWS, Q4_GDN_V_DIM, Q4_GDN_VH, Q4_HC,
+    Q4_HC_HIDDEN, Q4_HC_RANK, Q4_HIDDEN, Q4_IDX_BUDGET_GROUPS, Q4_IDX_GROUP, Q4_IDX_HD, Q4_IDX_QH,
+    Q4_IDX_QK_DIM, Q4_IMAGE_PAD_ID, Q4_KV_FP8_IK_BF_OFF, Q4_KV_IK_BF_OFF, Q4_LAYERS,
+    Q4_MAX_ATTN_PARTS, Q4_MAX_BATCH_ROWS, Q4_MAX_DRAFTS, Q4_MAX_VERIFY, Q4_MOE_INTER,
+    Q4_MOE_MM_TILE, Q4_PLE_HEADS, Q4_PLE_LAYER, Q4_PREFILL_CHUNK, Q4_QSA_LAYERS, Q4_ROPE_DIM,
+    Q4_ROPE_HALF, Q4_SHARED_INTER, Q4_STATE_VERSION, Q4_STOP_TOKENS, Q4_TOPK, Q4_VOCAB,
+    Q4AttendDecodeParam, Q4AttendPrefillParam, Q4EmbedParam, Q4ExpertAddr, Q4GdnChunkParam,
+    Q4GdnConvParam, Q4GdnDecodeParam, Q4GdnNormParam, Q4GdnVerifyParam, Q4HcMixParam,
+    Q4HcScaleParam, Q4IdxPrepParam, Q4IdxScoreParam, Q4IdxTopkParam, Q4MoeCombineParam,
+    Q4MoeMmParam, Q4MoeMvParam, Q4MoeTile, Q4MtpCombineParam, Q4NormParam, Q4PleConvParam,
+    Q4PleDequantParam, Q4PleGateParam, Q4QsaStoreParam, Q4RouteParam, Q4VisionScatterParam,
+    Qwen4Config,
 };
 use ple::{PleCache, PleMetadata};
 use state::{
@@ -110,7 +114,7 @@ const PASS_STACK_BYTES: usize = 512 << 10;
 const TOTAL_BACKBONE_EXPERTS: usize = Q4_LAYERS * Q4_EXPERTS;
 /// Number of threadgroup threads used by `mv_bf16` and `mvm_bf16`.
 const MV_THREADS: u32 = 256;
-/// Number of threadgroup threads used by cooperative `mm_bf16` and `q4_moe_fp8_*_mm`.
+/// Threadgroup size for cooperative dense and routed matrix multiplication.
 const MM_THREADS: u32 = 128;
 /// Tile size (M, N, K) of cooperative `mm_bf16`.
 const MM_TILE: u32 = 64;
@@ -160,6 +164,15 @@ unsafe impl Sync for ModelTypeList {}
 
 /// Supported `config.json` `model_type` values served by the Qwen4 family.
 static Q4_MODEL_TYPES: ModelTypeList = ModelTypeList([c"qwen4_moe".as_ptr(), ptr::null()]);
+
+/// Matching vector kernels for one expert weight format.
+#[derive(Clone, Copy)]
+struct ExpertVectors {
+    /// Gate and up projections followed by SwiGLU.
+    up: c_int,
+    /// Down projection and ordered reduction.
+    down: c_int,
+}
 
 /// Compiled Metal compute pipeline IDs used across Qwen4 execution.
 #[derive(Clone, Copy)]
@@ -238,14 +251,18 @@ struct Q4Kernels {
     shared_gate_dot: c_int,
     /// Shared expert SwiGLU activation.
     swiglu_bf: c_int,
-    /// Indirect decode FP8 `[128, 128]` fused gate + up + SwiGLU.
-    moe_fp8_up_swiglu_mv: c_int,
-    /// Indirect decode FP8 `[128, 128]` down-proj reduce + shared expert + HC inject.
-    moe_fp8_down_reduce_mv: c_int,
-    /// Indirect prefill cooperative `matmul2d` FP8 gate + up + SwiGLU.
-    moe_fp8_up_swiglu_mm: c_int,
-    /// Indirect prefill cooperative `matmul2d` FP8 down-proj scaled by route weight.
-    moe_fp8_down_mm: c_int,
+    /// Quantizes the routed input to E2M1 with E4M3 block scales on ModelOpt checkpoints.
+    quant_gate_up: c_int,
+    /// Quantizes the intermediate routed activations before the down projection.
+    quant_down: c_int,
+    /// Routed draft projections. ModelOpt stores the draft head in BF16.
+    draft: ExpertVectors,
+    /// Routed backbone projections.
+    routed: ExpertVectors,
+    /// Indirect prefill cooperative `matmul2d` gate + up + SwiGLU.
+    moe_up_swiglu_mm: c_int,
+    /// Indirect prefill cooperative `matmul2d` down-proj scaled by route weight.
+    moe_down_mm: c_int,
     /// Prefill MoE gather-reduce + shared expert + HC residual inject.
     moe_combine_inject: c_int,
     /// MTP embedding and per-stream hidden feature combination.
@@ -293,20 +310,28 @@ impl Q4Kernels {
             route_topk: -1,
             shared_gate_dot: -1,
             swiglu_bf: -1,
-            moe_fp8_up_swiglu_mv: -1,
-            moe_fp8_down_reduce_mv: -1,
-            moe_fp8_up_swiglu_mm: -1,
-            moe_fp8_down_mm: -1,
+            quant_gate_up: -1,
+            quant_down: -1,
+            draft: ExpertVectors { up: -1, down: -1 },
+            routed: ExpertVectors { up: -1, down: -1 },
+            moe_up_swiglu_mm: -1,
+            moe_down_mm: -1,
             moe_combine_inject: -1,
             mtp_combine: -1,
         }
     }
 
-    /// Resolves every required compute pipeline on `gpu`.
-    unsafe fn resolve(gpu: *mut Gpu) -> Self {
+    /// Selects expert kernels once at load time.
+    unsafe fn resolve(gpu: *mut Gpu, format: ExpertFormat) -> Self {
         // SAFETY: `gpu` is live and every literal is a static NUL-terminated kernel name.
         unsafe {
             let find = |name: &'static CStr| gpu_find_kernel(gpu, name.as_ptr());
+            let nv = format == ExpertFormat::Nvfp4;
+            let moe = |fp8, nvfp4| find(if nv { nvfp4 } else { fp8 });
+            let routed = ExpertVectors {
+                up: moe(c"q4_moe_fp8_up_swiglu_mv", c"q4_moe_nvfp4_up_swiglu_mv"),
+                down: moe(c"q4_moe_fp8_down_reduce_mv", c"q4_moe_nvfp4_down_reduce_mv"),
+            };
             Self {
                 mv_bf16: find(c"mv_bf16"),
                 mv_bf16_2: find(c"mv_bf16_2"),
@@ -345,10 +370,23 @@ impl Q4Kernels {
                 route_topk: find(c"q4_route_topk"),
                 shared_gate_dot: find(c"q4_shared_gate_dot"),
                 swiglu_bf: find(c"q4_swiglu_bf"),
-                moe_fp8_up_swiglu_mv: find(c"q4_moe_fp8_up_swiglu_mv"),
-                moe_fp8_down_reduce_mv: find(c"q4_moe_fp8_down_reduce_mv"),
-                moe_fp8_up_swiglu_mm: find(c"q4_moe_fp8_up_swiglu_mm"),
-                moe_fp8_down_mm: find(c"q4_moe_fp8_down_mm"),
+                quant_gate_up: if nv {
+                    find(c"q4_nvfp4_quant_gate_up")
+                } else {
+                    -1
+                },
+                quant_down: if nv { find(c"q4_nvfp4_quant_down") } else { -1 },
+                draft: if nv {
+                    ExpertVectors {
+                        up: find(c"q4_moe_bf16_up_swiglu_mv"),
+                        down: find(c"q4_moe_bf16_down_reduce_mv"),
+                    }
+                } else {
+                    routed
+                },
+                routed,
+                moe_up_swiglu_mm: moe(c"q4_moe_fp8_up_swiglu_mm", c"q4_moe_nvfp4_up_swiglu_mm"),
+                moe_down_mm: moe(c"q4_moe_fp8_down_mm", c"q4_moe_nvfp4_down_mm"),
                 moe_combine_inject: find(c"q4_moe_combine_inject"),
                 mtp_combine: find(c"q4_mtp_combine"),
             }
@@ -458,8 +496,8 @@ struct LayerWeights {
     moe: MoeDenseWeights,
 }
 
-/// Dense and resident FP8 expert weights for the native 1-layer MTP drafter.
-#[derive(Clone, Copy, Default)]
+/// Dense and resident expert weights for the native one-layer MTP drafter.
+#[derive(Default)]
 struct MtpWeights {
     /// Zero-centered RMSNorm applied to next-token embedding `[2048]` BF16.
     pre_fc_norm_emb: Buf,
@@ -479,14 +517,22 @@ struct MtpWeights {
     moe: MoeDenseWeights,
     /// Final 4-stream hyper-connection mixer before shared `lm_head`.
     final_mixer: HcWeights,
-    /// Consolidated contiguous FP8 weights for all `256 * 3` MTP experts (`768 MiB`).
+    /// Descriptors retained for reloading the FP8 draft matrices.
+    fp8_weights: Box<[Tensor]>,
+    /// Descriptors retained for reloading the FP8 draft scales.
+    fp8_scales: Box<[Tensor]>,
+    /// All FP8 draft matrices, or the fused BF16 gate and up matrices.
     expert_weights: Buf,
+    /// Separate BF16 down projections of the NVIDIA draft head.
+    expert_down: Buf,
     /// Consolidated contiguous FP32 block scales for all `256 * 3` MTP experts (`192 KiB`).
     expert_scales: Buf,
 }
 
 /// All always-resident backbone dense GPU weight buffers.
 struct BackboneWeights {
+    /// Immutable expert addresses, file ranges and scales.
+    experts: ExpertMetadata,
     /// Token embedding table `[248320, 2048]` BF16.
     embed_tokens: Buf,
     /// Untied output projection table `[248320, 2048]` BF16.
@@ -495,7 +541,7 @@ struct BackboneWeights {
     final_mixer: HcWeights,
     /// Precomputed partial RoPE inverse frequencies `[32]` FP32.
     inv_freq: Buf,
-    /// Consolidated FP32 `[128, 128]` block scales for all `40 * 256` routed experts (`7.5 MiB`).
+    /// Consolidated FP32 scales for FP8 experts. NVFP4 block scales stay in expert slots.
     expert_scales: Buf,
     /// Layer-1 PLE projection and dilated conv1d weights.
     ple: PleDenseWeights,
@@ -511,8 +557,9 @@ struct BackboneWeights {
 
 impl BackboneWeights {
     /// Allocates a zero-initialized `BackboneWeights` box at a stable address for `WeightGroup`.
-    fn new_boxed() -> Box<Self> {
+    fn new_boxed(experts: ExpertMetadata) -> Box<Self> {
         Box::new(Self {
+            experts,
             embed_tokens: Buf::default(),
             lm_head: Buf::default(),
             final_mixer: HcWeights::default(),
@@ -527,31 +574,15 @@ impl BackboneWeights {
     }
 }
 
-/// Locates one merged weight matrix (`gate`, `up`, or `down`) inside an `ExpertStore` slot.
-#[derive(Clone, Copy, Default)]
-struct ExpertPartLoc {
-    /// Index into `ExpertStore`'s `at[..]` merged span array (`0..3`).
-    span_idx: u8,
-    /// Byte offset inside that merged span (`0`, `1_048_576`, or `2_097_152`).
-    sub_off: u32,
-}
-
-/// Per-expert layout mapping `[gate, up, down]` matrices to merged file spans.
-#[derive(Clone, Copy, Default)]
-struct ExpertLoc {
-    /// Span index and intra-span offset for `[gate, up, down]`.
-    mat: [ExpertPartLoc; Q4_EXPERT_MATRICES],
-}
-
-/// Parameter pointer passed to `fill_expert_scales` during backbone load.
+/// Parameter pointer passed to `fill_expert_tensors` during backbone load.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ScaleFillParam {
+struct TensorFillParam {
     /// Pointer to boxed immutable list of equal-sized tensor descriptors.
     tensors: *const Tensor,
     /// Total tensor count.
     count: usize,
-    /// Byte length of each tensor descriptor.
+    /// Byte length of each tensor payload.
     elem_bytes: usize,
 }
 
@@ -878,18 +909,6 @@ static mut TEXT_WEIGHTS_HANDLE: Option<WeightGroupHandle<OwnedWeightGroup>> = No
 static mut EXPERT_STORE_RAW: *mut ExpertStore = ptr::null_mut();
 /// Typestate cell around the routed `ExpertStoreHandle`.
 static mut EXPERT_STORE_CELL: Option<ExpertStoreCell<ExpertStoreHandle>> = None;
-/// Immutable flattened `[40 * 256 * 3]` merged `FileSpan` array owned for `ExpertStore`.
-static mut EXPERT_SPANS: Option<Box<[FileSpan]>> = None;
-/// Per-layer `[40]` active span count array passed inside `ExpertLayout`.
-static mut EXPERT_SPAN_COUNTS: [c_int; Q4_LAYERS] = [Q4_EXPERT_MATRICES as c_int; Q4_LAYERS];
-/// Per-expert mapping from `[gate, up, down]` to merged `ExpertStore` span + offset.
-static mut EXPERT_LOCS: Option<Box<[ExpertLoc]>> = None;
-/// Immutable scale tensor descriptors read by `fill_expert_scales`.
-static mut SCALE_TENSORS: Option<Box<[Tensor]>> = None;
-/// Immutable MTP FP8 expert weight tensor descriptors (`256 * 3`).
-static mut MTP_WEIGHT_TENSORS: Option<Box<[Tensor]>> = None;
-/// Immutable MTP FP32 expert scale tensor descriptors (`256 * 3`).
-static mut MTP_SCALE_TENSORS: Option<Box<[Tensor]>> = None;
 /// Resident indirect `Q4ExpertAddr[256]` table for `mtp.layers.0`.
 static mut MTP_ADDR_BUF: Buf = Buf {
     gpu: ptr::null_mut(),
@@ -1167,23 +1186,53 @@ unsafe extern "C" fn fill_inv_freq(buf: *mut Buf, params: *const c_void) {
     }
 }
 
-/// Reads `count` equal-sized checkpoint tensors sequentially into one resident GPU buffer.
-unsafe extern "C" fn fill_expert_scales(buf: *mut Buf, params: *const c_void) {
-    // SAFETY: `buf` holds `count * elem_bytes` bytes and `params` points to `ScaleFillParam`.
+/// Reads equally sized FP8 matrices or FP32 scale tables into one resident GPU buffer.
+unsafe extern "C" fn fill_expert_tensors(buf: *mut Buf, params: *const c_void) {
+    // SAFETY: `buf` holds `count * elem_bytes` bytes and `params` points to `TensorFillParam`.
     unsafe {
-        let p = &*params.cast::<ScaleFillParam>();
+        let p = &*params.cast::<TensorFillParam>();
         let tensors = core::slice::from_raw_parts(p.tensors, p.count);
         let dst = core::slice::from_raw_parts_mut((*buf).ptr, p.count * p.elem_bytes);
-        for (i, t) in tensors.iter().enumerate() {
-            let off = i * p.elem_bytes;
-            t.read_exact(&mut dst[off..off + p.elem_bytes]);
+        for (tensor, bytes) in tensors.iter().zip(dst.chunks_exact_mut(p.elem_bytes)) {
+            tensor.read_exact(bytes);
         }
     }
 }
 
-/// Registers one required dense tensor in `wg`, enabling aligned direct I/O when 16-byte aligned.
+/// Registers equally sized FP8 weights or FP32 scales from stable descriptors.
+///
+/// # Safety
+/// The group, output handle and descriptors stay live through every reload.
+unsafe fn add_expert_tensors(
+    wg: *mut WeightGroup,
+    dst: *mut Buf,
+    tensors: &[Tensor],
+    elem_bytes: usize,
+) {
+    let param = TensorFillParam {
+        tensors: tensors.as_ptr(),
+        count: tensors.len(),
+        elem_bytes,
+    };
+    // SAFETY: The group copies the parameter and the caller retains all tensor descriptors.
+    unsafe {
+        weight_group_add_generated(
+            wg,
+            dst,
+            tensors.len() * elem_bytes,
+            fill_expert_tensors,
+            (&raw const param).cast(),
+            size_of::<TensorFillParam>(),
+        )
+    };
+}
+
+/// Registers a BF16 dense tensor and uses aligned I/O when the matrix layout allows it.
 unsafe fn add_dense(wg: *mut WeightGroup, index: &TensorIndex, dst: *mut Buf, name: &str) {
     let t = index.get(name.as_bytes());
+    if t.dtype != i32::from(b'b') {
+        die_msg(&format!("qwen4: {name} must be BF16"));
+    }
     let aligned = c_int::from(t.size >= ALIGN_READ_MIN_BYTES && (t.off & ALIGN_16_MASK) == 0);
     // SAFETY: `wg` and `dst` stay at stable addresses for the process lifetime.
     unsafe { weight_group_add_tensor(wg, dst, t, aligned) };
@@ -1228,55 +1277,51 @@ unsafe fn add_hc(
     }
 }
 
-/// Coalesces adjacent `[gate, up, down]` FP8 tensors sharing one file descriptor into 1..=3 spans.
-fn build_merged_expert_spans(
-    tensors: [Tensor; Q4_EXPERT_MATRICES],
-) -> ([FileSpan; Q4_EXPERT_MATRICES], ExpertLoc) {
-    let mut order = [0usize, 1, 2];
-    order.sort_by_key(|&i| (tensors[i].fd, tensors[i].off));
-
-    let mut spans = [FileSpan::default(); Q4_EXPERT_MATRICES];
-    let mut loc = ExpertLoc::default();
-    let mut nspan = 0usize;
-
-    for &mat_i in &order {
-        let t = tensors[mat_i];
-        if t.size != Q4_EXPERT_WEIGHT_BYTES as u64 {
-            die_msg(&format!(
-                "qwen4 expert weight matrix size {}, expected {Q4_EXPERT_WEIGHT_BYTES}",
-                t.size
-            ));
+/// Registers the sparse attention projections and indexer for one layer.
+///
+/// # Safety
+/// The weight group and destination remain live at fixed addresses across reloads.
+unsafe fn add_qsa(wg: *mut WeightGroup, index: &TensorIndex, dst: *mut QsaWeights, prefix: &str) {
+    // SAFETY: Each field belongs to the layer owned by the weight group.
+    unsafe {
+        for (field, name) in [
+            (&raw mut (*dst).q_proj, "q_proj"),
+            (&raw mut (*dst).k_proj, "k_proj"),
+            (&raw mut (*dst).v_proj, "v_proj"),
+            (&raw mut (*dst).o_proj, "o_proj"),
+            (&raw mut (*dst).q_norm, "q_norm"),
+            (&raw mut (*dst).k_norm, "k_norm"),
+            (&raw mut (*dst).index_qk_proj, "indexer.index_qk_proj"),
+            (&raw mut (*dst).index_q_norm, "indexer.q_layernorm"),
+            (&raw mut (*dst).index_k_norm, "indexer.k_layernorm"),
+        ] {
+            add_dense(wg, index, field, &format!("{prefix}.{name}.weight"));
         }
-        if (t.off & 7) != 0 {
-            die_msg(&format!(
-                "qwen4 expert weight offset {} is not 8-byte aligned",
-                t.off
-            ));
-        }
-        if nspan > 0 {
-            let prev = &mut spans[nspan - 1];
-            if prev.fd == t.fd && prev.off + prev.len == t.off {
-                loc.mat[mat_i] = ExpertPartLoc {
-                    span_idx: (nspan - 1) as u8,
-                    sub_off: prev.len as u32,
-                };
-                prev.len += t.size;
-                continue;
-            }
-        }
-        spans[nspan] = FileSpan {
-            fd: t.fd,
-            off: t.off,
-            len: t.size,
-        };
-        loc.mat[mat_i] = ExpertPartLoc {
-            span_idx: nspan as u8,
-            sub_off: 0,
-        };
-        nspan += 1;
     }
+}
 
-    (spans, loc)
+/// Registers the router and shared expert for a backbone or draft layer.
+///
+/// # Safety
+/// The weight group and destination remain live at fixed addresses across reloads.
+unsafe fn add_moe_dense(
+    wg: *mut WeightGroup,
+    index: &TensorIndex,
+    dst: *mut MoeDenseWeights,
+    prefix: &str,
+) {
+    // SAFETY: Each field belongs to the layer owned by the weight group.
+    unsafe {
+        for (field, name) in [
+            (&raw mut (*dst).gate, "gate"),
+            (&raw mut (*dst).sh_gate_proj, "shared_expert.gate_proj"),
+            (&raw mut (*dst).sh_up_proj, "shared_expert.up_proj"),
+            (&raw mut (*dst).sh_down_proj, "shared_expert.down_proj"),
+            (&raw mut (*dst).sh_gate, "shared_expert_gate"),
+        ] {
+            add_dense(wg, index, field, &format!("{prefix}.{name}.weight"));
+        }
+    }
 }
 
 /// Opens checkpoint metadata, registers dense `WeightGroup`, builds `ExpertStore`, and opens `PleCache`.
@@ -1296,10 +1341,10 @@ pub(super) unsafe fn init_model_metadata(
         }
         GPU = gpu;
         WORK_SLOT = work_slot;
-        KERNELS = Q4Kernels::resolve(gpu);
 
         let dir_str = CStr::from_ptr(dir).to_string_lossy();
         let cfg = Qwen4Config::load(Path::new(dir_str.as_ref()));
+        KERNELS = Q4Kernels::resolve(gpu, cfg.expert_format);
         let opts = &*options;
         QUIET = opts.quiet != 0;
         MAX_CTX = if opts.ctx > 0 {
@@ -1330,7 +1375,8 @@ pub(super) unsafe fn init_model_metadata(
         TENSOR_INDEX = index_ptr;
         let index = &*index_ptr;
 
-        let mut weights_box = BackboneWeights::new_boxed();
+        let mut weights_box =
+            BackboneWeights::new_boxed(ExpertMetadata::load(index, cfg.expert_format));
         let wb: *mut BackboneWeights = &raw mut *weights_box;
         let wg = weight_group_new(gpu, account, c"qwen4 backbone".as_ptr());
         TEXT_WEIGHTS_RAW = wg;
@@ -1399,11 +1445,6 @@ pub(super) unsafe fn init_model_metadata(
             &format!("{ple_p}.conv1d.weight"),
         );
 
-        let mut spans = vec![FileSpan::default(); TOTAL_BACKBONE_EXPERTS * Q4_EXPERT_MATRICES]
-            .into_boxed_slice();
-        let mut locs = vec![ExpertLoc::default(); TOTAL_BACKBONE_EXPERTS].into_boxed_slice();
-        let mut scale_tensors = Vec::with_capacity(TOTAL_BACKBONE_EXPERTS * Q4_EXPERT_MATRICES);
-
         for l in 0..Q4_LAYERS {
             let lp = format!("model.language_model.layers.{l}");
             let lw = &raw mut (*wb).layers[l];
@@ -1425,61 +1466,7 @@ pub(super) unsafe fn init_model_metadata(
             if cfg.is_qsa[l] {
                 let qi = usize::from(cfg.qsa_idx[l]);
                 let qw = &raw mut (*wb).qsa[qi];
-                let ap = format!("{lp}.self_attn");
-                add_dense(
-                    wg,
-                    index,
-                    &raw mut (*qw).q_proj,
-                    &format!("{ap}.q_proj.weight"),
-                );
-                add_dense(
-                    wg,
-                    index,
-                    &raw mut (*qw).k_proj,
-                    &format!("{ap}.k_proj.weight"),
-                );
-                add_dense(
-                    wg,
-                    index,
-                    &raw mut (*qw).v_proj,
-                    &format!("{ap}.v_proj.weight"),
-                );
-                add_dense(
-                    wg,
-                    index,
-                    &raw mut (*qw).o_proj,
-                    &format!("{ap}.o_proj.weight"),
-                );
-                add_dense(
-                    wg,
-                    index,
-                    &raw mut (*qw).q_norm,
-                    &format!("{ap}.q_norm.weight"),
-                );
-                add_dense(
-                    wg,
-                    index,
-                    &raw mut (*qw).k_norm,
-                    &format!("{ap}.k_norm.weight"),
-                );
-                add_dense(
-                    wg,
-                    index,
-                    &raw mut (*qw).index_qk_proj,
-                    &format!("{ap}.indexer.index_qk_proj.weight"),
-                );
-                add_dense(
-                    wg,
-                    index,
-                    &raw mut (*qw).index_q_norm,
-                    &format!("{ap}.indexer.q_layernorm.weight"),
-                );
-                add_dense(
-                    wg,
-                    index,
-                    &raw mut (*qw).index_k_norm,
-                    &format!("{ap}.indexer.k_layernorm.weight"),
-                );
+                add_qsa(wg, index, qw, &format!("{lp}.self_attn"));
             } else {
                 let gi = usize::from(cfg.gdn_idx[l]);
                 let gw = &raw mut (*wb).gdn[gi];
@@ -1525,81 +1512,19 @@ pub(super) unsafe fn init_model_metadata(
                 );
             }
 
-            let mp = format!("{lp}.mlp");
-            add_dense(
-                wg,
-                index,
-                &raw mut (*lw).moe.gate,
-                &format!("{mp}.gate.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*lw).moe.sh_gate_proj,
-                &format!("{mp}.shared_expert.gate_proj.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*lw).moe.sh_up_proj,
-                &format!("{mp}.shared_expert.up_proj.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*lw).moe.sh_down_proj,
-                &format!("{mp}.shared_expert.down_proj.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*lw).moe.sh_gate,
-                &format!("{mp}.shared_expert_gate.weight"),
-            );
-
-            for e in 0..Q4_EXPERTS {
-                let ep = format!("{mp}.experts.{e}");
-                let tg = index.get(format!("{ep}.gate_proj.weight").as_bytes());
-                let tu = index.get(format!("{ep}.up_proj.weight").as_bytes());
-                let td = index.get(format!("{ep}.down_proj.weight").as_bytes());
-                let sg = index.get(format!("{ep}.gate_proj.weight_scale_inv").as_bytes());
-                let su = index.get(format!("{ep}.up_proj.weight_scale_inv").as_bytes());
-                let sd = index.get(format!("{ep}.down_proj.weight_scale_inv").as_bytes());
-                for (label, st) in [("gate", sg), ("up", su), ("down", sd)] {
-                    if st.size != Q4_EXPERT_SCALE_BYTES as u64 {
-                        die_msg(&format!(
-                            "qwen4 layer {l} expert {e} {label} scale size {}, expected {Q4_EXPERT_SCALE_BYTES}",
-                            st.size
-                        ));
-                    }
-                }
-                scale_tensors.extend_from_slice(&[sg, su, sd]);
-
-                let (merged, loc) = build_merged_expert_spans([tg, tu, td]);
-                let flat = l * Q4_EXPERTS + e;
-                locs[flat] = loc;
-                spans[flat * Q4_EXPERT_MATRICES..(flat + 1) * Q4_EXPERT_MATRICES]
-                    .copy_from_slice(&merged);
-            }
+            add_moe_dense(wg, index, &raw mut (*lw).moe, &format!("{lp}.mlp"));
         }
 
-        let scale_box = scale_tensors.into_boxed_slice();
-        let scale_param = ScaleFillParam {
-            tensors: scale_box.as_ptr(),
-            count: scale_box.len(),
-            elem_bytes: Q4_EXPERT_SCALE_BYTES,
-        };
-        weight_group_add_generated(
-            wg,
-            &raw mut (*wb).expert_scales,
-            scale_box.len() * Q4_EXPERT_SCALE_BYTES,
-            fill_expert_scales,
-            (&raw const scale_param).cast::<c_void>(),
-            size_of::<ScaleFillParam>(),
-        );
+        let metadata = &(*wb).experts;
+        if let ExpertScales::Fp8(scales) = &metadata.scales {
+            add_expert_tensors(
+                wg,
+                &raw mut (*wb).expert_scales,
+                scales,
+                Q4_EXPERT_SCALE_BYTES,
+            );
+        }
 
-        let mut mtp_w_box: Option<Box<[Tensor]>> = None;
-        let mut mtp_s_box: Option<Box<[Tensor]>> = None;
         if ACTIVE_DRAFTS > 0 {
             let mw = &raw mut (*wb).mtp;
             add_dense(
@@ -1637,135 +1562,50 @@ pub(super) unsafe fn init_model_metadata(
                 "mtp.layers.0.mlp_hyper_connection",
                 true,
             );
-            let ap = "mtp.layers.0.self_attn";
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).qsa.q_proj,
-                &format!("{ap}.q_proj.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).qsa.k_proj,
-                &format!("{ap}.k_proj.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).qsa.v_proj,
-                &format!("{ap}.v_proj.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).qsa.o_proj,
-                &format!("{ap}.o_proj.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).qsa.q_norm,
-                &format!("{ap}.q_norm.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).qsa.k_norm,
-                &format!("{ap}.k_norm.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).qsa.index_qk_proj,
-                &format!("{ap}.indexer.index_qk_proj.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).qsa.index_q_norm,
-                &format!("{ap}.indexer.q_layernorm.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).qsa.index_k_norm,
-                &format!("{ap}.indexer.k_layernorm.weight"),
-            );
+            add_qsa(wg, index, &raw mut (*mw).qsa, "mtp.layers.0.self_attn");
             let mp = "mtp.layers.0.mlp";
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).moe.gate,
-                &format!("{mp}.gate.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).moe.sh_gate_proj,
-                &format!("{mp}.shared_expert.gate_proj.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).moe.sh_up_proj,
-                &format!("{mp}.shared_expert.up_proj.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).moe.sh_down_proj,
-                &format!("{mp}.shared_expert.down_proj.weight"),
-            );
-            add_dense(
-                wg,
-                index,
-                &raw mut (*mw).moe.sh_gate,
-                &format!("{mp}.shared_expert_gate.weight"),
-            );
-            let mut mw_list = Vec::with_capacity(Q4_EXPERTS * Q4_EXPERT_MATRICES);
-            let mut ms_list = Vec::with_capacity(Q4_EXPERTS * Q4_EXPERT_MATRICES);
-            for e in 0..Q4_EXPERTS {
-                let ep = format!("{mp}.experts.{e}");
-                let tg = index.get(format!("{ep}.gate_proj.weight").as_bytes());
-                let tu = index.get(format!("{ep}.up_proj.weight").as_bytes());
-                let td = index.get(format!("{ep}.down_proj.weight").as_bytes());
-                let sg = index.get(format!("{ep}.gate_proj.weight_scale_inv").as_bytes());
-                let su = index.get(format!("{ep}.up_proj.weight_scale_inv").as_bytes());
-                let sd = index.get(format!("{ep}.down_proj.weight_scale_inv").as_bytes());
-                mw_list.extend_from_slice(&[tg, tu, td]);
-                ms_list.extend_from_slice(&[sg, su, sd]);
+            add_moe_dense(wg, index, &raw mut (*mw).moe, mp);
+            match cfg.expert_format {
+                ExpertFormat::Nvfp4 => {
+                    let gate_up = experts::tensor(
+                        index,
+                        &format!("{mp}.experts.gate_up_proj"),
+                        b'b',
+                        &[Q4_EXPERTS, 2 * Q4_MOE_INTER, Q4_HIDDEN],
+                    );
+                    let down = experts::tensor(
+                        index,
+                        &format!("{mp}.experts.down_proj"),
+                        b'b',
+                        &[Q4_EXPERTS, Q4_HIDDEN, Q4_MOE_INTER],
+                    );
+                    weight_group_add_tensor(wg, &raw mut (*mw).expert_weights, gate_up, 0);
+                    weight_group_add_tensor(wg, &raw mut (*mw).expert_down, down, 0);
+                }
+                ExpertFormat::Fp8 => {
+                    let mut weights = Vec::with_capacity(Q4_EXPERTS * Q4_EXPERT_MATRICES);
+                    let mut scales = Vec::with_capacity(Q4_EXPERTS * Q4_EXPERT_MATRICES);
+                    for e in 0..Q4_EXPERTS {
+                        let (w, s) = experts::fp8_matrices(index, &format!("{mp}.experts.{e}"));
+                        weights.extend(w);
+                        scales.extend(s);
+                    }
+                    (*mw).fp8_weights = weights.into_boxed_slice();
+                    (*mw).fp8_scales = scales.into_boxed_slice();
+                    add_expert_tensors(
+                        wg,
+                        &raw mut (*mw).expert_weights,
+                        &(*mw).fp8_weights,
+                        Q4_EXPERT_WEIGHT_BYTES,
+                    );
+                    add_expert_tensors(
+                        wg,
+                        &raw mut (*mw).expert_scales,
+                        &(*mw).fp8_scales,
+                        Q4_EXPERT_SCALE_BYTES,
+                    );
+                }
             }
-            let mwb = mw_list.into_boxed_slice();
-            let msb = ms_list.into_boxed_slice();
-            let mwp = ScaleFillParam {
-                tensors: mwb.as_ptr(),
-                count: mwb.len(),
-                elem_bytes: Q4_EXPERT_WEIGHT_BYTES,
-            };
-            let msp = ScaleFillParam {
-                tensors: msb.as_ptr(),
-                count: msb.len(),
-                elem_bytes: Q4_EXPERT_SCALE_BYTES,
-            };
-            weight_group_add_generated(
-                wg,
-                &raw mut (*mw).expert_weights,
-                mwb.len() * Q4_EXPERT_WEIGHT_BYTES,
-                fill_expert_scales,
-                (&raw const mwp).cast::<c_void>(),
-                size_of::<ScaleFillParam>(),
-            );
-            weight_group_add_generated(
-                wg,
-                &raw mut (*mw).expert_scales,
-                msb.len() * Q4_EXPERT_SCALE_BYTES,
-                fill_expert_scales,
-                (&raw const msp).cast::<c_void>(),
-                size_of::<ScaleFillParam>(),
-            );
-            mtp_w_box = Some(mwb);
-            mtp_s_box = Some(msb);
         }
 
         let layout = ExpertLayout {
@@ -1774,9 +1614,9 @@ pub(super) unsafe fn init_model_metadata(
             experts: Q4_EXPERTS as c_int,
             chosen: Q4_TOPK as c_int,
             stage_experts: 0,
-            parts: Q4_EXPERT_MATRICES as c_int,
-            span: spans.as_ptr(),
-            spans: (&raw const EXPERT_SPAN_COUNTS).cast::<c_int>(),
+            parts: EXPERT_PARTS as c_int,
+            span: metadata.spans.as_ptr(),
+            spans: metadata.counts.as_ptr(),
             extra: 0,
             transform: None,
             context: ptr::null_mut(),
@@ -1796,11 +1636,6 @@ pub(super) unsafe fn init_model_metadata(
         let ple_cache = PleCache::new(ple_meta, account, backbone_dep);
 
         WEIGHTS = Some(weights_box);
-        SCALE_TENSORS = Some(scale_box);
-        MTP_WEIGHT_TENSORS = mtp_w_box;
-        MTP_SCALE_TENSORS = mtp_s_box;
-        EXPERT_SPANS = Some(spans);
-        EXPERT_LOCS = Some(locs);
         if cfg.has_vision {
             qwen4_vision_init(gpu, WORK_SLOT, index_ptr, wg);
         }
@@ -1881,33 +1716,19 @@ unsafe fn build_expert_addr(
     layer: usize,
     expert: usize,
     buf: *const Buf,
-    at: &[u32; Q4_EXPERT_MATRICES],
+    at: &[u32; EXPERT_PARTS],
 ) -> Q4ExpertAddr {
-    // SAFETY: `WEIGHTS` and `EXPERT_LOCS` are immutable after `init_model_metadata`.
+    // SAFETY: Each held buffer is live and expert metadata is immutable after loading.
     unsafe {
         let wb = static_ref(&raw const WEIGHTS)
             .as_ref()
             .expect("weights loaded");
-        let locs = static_ref(&raw const EXPERT_LOCS)
-            .as_ref()
-            .expect("expert locs loaded");
-        let flat = layer * Q4_EXPERTS + expert;
-        let loc = locs[flat];
-        let base = buf_addr(&*buf);
-        let w_at = |m: usize| -> u64 {
-            let p = loc.mat[m];
-            base + u64::from(at[usize::from(p.span_idx)]) + u64::from(p.sub_off)
-        };
-        let s_base = buf_addr(&wb.expert_scales)
-            + ((flat * Q4_EXPERT_MATRICES * Q4_EXPERT_SCALE_BYTES) as u64);
-        Q4ExpertAddr {
-            w_gate: w_at(0),
-            s_gate: s_base,
-            w_up: w_at(1),
-            s_up: s_base + (Q4_EXPERT_SCALE_BYTES as u64),
-            w_down: w_at(2),
-            s_down: s_base + ((2 * Q4_EXPERT_SCALE_BYTES) as u64),
-        }
+        wb.experts.address(
+            layer * Q4_EXPERTS + expert,
+            buf_addr(&*buf),
+            at,
+            buf_addr(&wb.expert_scales),
+        )
     }
 }
 
@@ -1936,7 +1757,7 @@ unsafe fn populate_all_resident_tables(store: *mut ExpertStore) -> bool {
                     Q4_EXPERTS,
                 );
                 for (e, slot) in dst.iter_mut().enumerate() {
-                    let mut at = [0u32; Q4_EXPERT_MATRICES];
+                    let mut at = [0u32; EXPERT_PARTS];
                     let mut fresh = 0 as c_int;
                     let bp = expert_store_get_buffer(
                         store,
@@ -1993,6 +1814,10 @@ pub(super) unsafe fn refresh_after_load(all_resident_hint: bool) {
                 Q4_EXPERTS,
             );
             for (e, slot) in dst.iter_mut().enumerate() {
+                if matches!(wb.experts.scales, ExpertScales::Nvfp4(_)) {
+                    *slot = experts::bf16_draft_address(e, w_base, buf_addr(&wb.mtp.expert_down));
+                    continue;
+                }
                 let wb_e = w_base + ((e * Q4_EXPERT_MATRICES * Q4_EXPERT_WEIGHT_BYTES) as u64);
                 let sb_e = s_base + ((e * Q4_EXPERT_MATRICES * Q4_EXPERT_SCALE_BYTES) as u64);
                 *slot = Q4ExpertAddr {
@@ -2002,6 +1827,7 @@ pub(super) unsafe fn refresh_after_load(all_resident_hint: bool) {
                     s_up: sb_e + (Q4_EXPERT_SCALE_BYTES as u64),
                     w_down: wb_e + ((2 * Q4_EXPERT_WEIGHT_BYTES) as u64),
                     s_down: sb_e + ((2 * Q4_EXPERT_SCALE_BYTES) as u64),
+                    factor: [1.0; 4],
                 };
             }
         }
@@ -3296,6 +3122,207 @@ unsafe fn dispatch_vision_scatter(
     }
 }
 
+/// Dispatches one in-place activation quantizer on complete groups of sixteen.
+///
+/// # Safety
+/// The command is open, the input has at least `count` elements, and every previous
+/// reader has finished. Only the routed path consumes the tensor after this dispatch.
+unsafe fn quantize_nvfp4(
+    c: *mut GpuCommandBuffer,
+    kernel: c_int,
+    input: *const Buf,
+    scale: f32,
+    count: usize,
+) {
+    // Four adjacent float or bfloat elements per lane.
+    const ELEMENTS: usize = 4 * ELEM_THREADS as usize;
+    debug_assert!(count.is_multiple_of(ELEMENTS));
+    // SAFETY: The caller supplies full threadgroups and the buffer matching the pipeline.
+    unsafe {
+        gpu_select_kernel(c, kernel);
+        gpu_bind_buffer(c, 0, input, 0);
+        bind_val(c, 1, &scale);
+        gpu_run_kernel(c, (count / ELEMENTS) as u32, 1, 1, ELEM_THREADS, 1, 1);
+    }
+}
+
+/// Routes the original activations before any in-place quantization for the experts.
+///
+/// # Safety
+/// The open encoder owns workspace for `m` rows and the specified route ID range.
+#[inline]
+unsafe fn encode_router(
+    enc: &mut ConcurrentCommandEncoder<MetalConcurrentBackend>,
+    moe: &MoeDenseWeights,
+    m: usize,
+    route_ids_off: usize,
+    inputs: Option<InputScales>,
+) {
+    // SAFETY: The second group waits for the original input's readers in the first.
+    unsafe {
+        let rp = Q4RouteParam { rows: m as u32 };
+        enc.parallel(|scope| {
+            let c = scope.encoder_mut().raw_mut();
+            dispatch_linear_3(
+                c,
+                &raw const WORK.mixed,
+                &raw const moe.gate,
+                &raw const WORK.route_logits,
+                Q4_EXPERTS,
+                &raw const moe.sh_gate_proj,
+                &raw const WORK.sh_g,
+                Q4_SHARED_INTER,
+                &raw const moe.sh_up_proj,
+                &raw const WORK.sh_u,
+                Q4_SHARED_INTER,
+                m,
+                Q4_HIDDEN,
+                true,
+            );
+            gpu_select_kernel(c, KERNELS.shared_gate_dot);
+            gpu_bind_buffer(c, 0, &raw const moe.sh_gate, 0);
+            gpu_bind_buffer(c, 1, &raw const WORK.mixed, 0);
+            gpu_bind_buffer(c, 2, &raw const WORK.sh_gate, 0);
+            bind_val(c, 3, &rp);
+            gpu_run_kernel(c, m as u32, 1, 1, ELEM_THREADS, 1, 1);
+        });
+
+        let sw_count = (m * Q4_SHARED_INTER) as u32;
+        enc.parallel(|scope| {
+            let c = scope.encoder_mut().raw_mut();
+            gpu_select_kernel(c, KERNELS.route_topk);
+            gpu_bind_buffer(c, 0, &raw const WORK.route_logits, 0);
+            gpu_bind_buffer(c, 1, &raw const WORK.route_ids, route_ids_off);
+            gpu_bind_buffer(c, 2, &raw const WORK.route_wts, 0);
+            bind_val(c, 3, &rp);
+            gpu_run_kernel(c, m as u32, 1, 1, Q4_EXPERTS as u32, 1, 1);
+
+            gpu_select_kernel(c, KERNELS.swiglu_bf);
+            gpu_bind_buffer(c, 0, &raw const WORK.sh_g, 0);
+            gpu_bind_buffer(c, 1, &raw const WORK.sh_u, 0);
+            gpu_bind_buffer(c, 2, &raw const WORK.sh_g, 0);
+            bind_val(c, 3, &sw_count);
+            gpu_run_kernel(c, sw_count.div_ceil(ELEM_THREADS), 1, 1, ELEM_THREADS, 1, 1);
+
+            // The dense router and shared expert have finished reading the original input.
+            if let Some(scales) = inputs {
+                quantize_nvfp4(
+                    c,
+                    KERNELS.quant_gate_up,
+                    &raw const WORK.mixed,
+                    scales.gate_up,
+                    m * Q4_HIDDEN,
+                );
+            }
+        });
+    }
+}
+
+/// Runs the shared expert's BF16 down projection.
+///
+/// # Safety
+/// The open command owns the shared activations and output for all rows.
+#[inline]
+unsafe fn shared_down(c: *mut GpuCommandBuffer, moe: &MoeDenseWeights, rows: usize) {
+    // SAFETY: The workspace holds the completed shared SwiGLU result.
+    unsafe {
+        dispatch_linear(
+            c,
+            &raw const moe.sh_down_proj,
+            &raw const WORK.sh_g,
+            0,
+            &raw const WORK.sh_out,
+            0,
+            rows,
+            Q4_HIDDEN,
+            Q4_SHARED_INTER,
+            true,
+        );
+    }
+}
+
+/// Quantizes the intermediate projections only for routed NVFP4 experts.
+///
+/// # Safety
+/// The up projection has finished writing every selected row.
+#[inline]
+unsafe fn quantize_down(c: *mut GpuCommandBuffer, inputs: Option<InputScales>, rows: usize) {
+    if let Some(scales) = inputs {
+        // SAFETY: There is one intermediate vector per selected expert.
+        unsafe {
+            quantize_nvfp4(
+                c,
+                KERNELS.quant_down,
+                &raw const WORK.moe_inter,
+                scales.down,
+                rows * Q4_TOPK * Q4_MOE_INTER,
+            );
+        }
+    }
+}
+
+impl ExpertVectors {
+    /// Runs the small-batch expert projections and injects their result into the residual.
+    ///
+    /// # Safety
+    /// The expert addresses must stay valid until the command completes. The encoder
+    /// owns the selected route IDs and workspace for the specified rows.
+    #[inline]
+    unsafe fn encode(
+        self,
+        enc: &mut ConcurrentCommandEncoder<MetalConcurrentBackend>,
+        rows: usize,
+        addresses: *const Buf,
+        route_ids_off: usize,
+        shared: Option<&MoeDenseWeights>,
+        inputs: Option<InputScales>,
+    ) {
+        let params = Q4MoeMvParam {
+            rows: rows as u32,
+            has_shared: 1,
+            has_inject: 1,
+        };
+        // SAFETY: The two projections read independent inputs. The reduction waits for both.
+        unsafe {
+            enc.parallel(|scope| {
+                let c = scope.encoder_mut().raw_mut();
+                // Streaming already ran the shared projection before the router wait.
+                if let Some(moe) = shared {
+                    shared_down(c, moe, rows);
+                }
+                gpu_select_kernel(c, self.up);
+                gpu_bind_buffer(c, 0, addresses, 0);
+                gpu_bind_buffer(c, 1, &raw const WORK.mixed, 0);
+                gpu_bind_buffer(c, 2, &raw const WORK.route_ids, route_ids_off);
+                gpu_bind_buffer(c, 3, &raw const WORK.moe_inter, 0);
+                bind_val(c, 4, &params);
+                gpu_run_kernel(
+                    c,
+                    (Q4_MOE_INTER / 32) as u32,
+                    (rows * Q4_TOPK) as u32,
+                    1,
+                    ELEM_THREADS,
+                    1,
+                    1,
+                );
+            });
+            let c = enc.cmd_ptr();
+            quantize_down(c, inputs, rows);
+            gpu_select_kernel(c, self.down);
+            gpu_bind_buffer(c, 0, addresses, 0);
+            gpu_bind_buffer(c, 1, &raw const WORK.moe_inter, 0);
+            gpu_bind_buffer(c, 2, &raw const WORK.route_ids, route_ids_off);
+            gpu_bind_buffer(c, 3, &raw const WORK.route_wts, 0);
+            gpu_bind_buffer(c, 4, &raw const WORK.sh_out, 0);
+            gpu_bind_buffer(c, 5, &raw const WORK.sh_gate, 0);
+            gpu_bind_buffer(c, 6, &raw const WORK.hc_inj, 0);
+            gpu_bind_buffer(c, 7, &raw const WORK.h, 0);
+            bind_val(c, 8, &params);
+            gpu_run_kernel(c, (Q4_HIDDEN / 16) as u32, rows as u32, 1, MM_THREADS, 1, 1);
+        }
+    }
+}
+
 /// Executes the Qwen4 40-layer forward pass for decode batch, sequential prefill, or verify.
 ///
 /// When `all_resident && m < MOE_MM_MIN_ROWS`, encodes all 40 layers into a single
@@ -4058,119 +4085,28 @@ unsafe fn run_forward(
             encode_hc_mix(e, &wb.layers[l].mlp_hc, m, eps, true);
 
             let moe = &wb.layers[l].moe;
-            let rp = Q4RouteParam { rows: m as u32 };
-            e.parallel(|scope| {
-                let c = scope.encoder_mut().raw_mut();
-                dispatch_linear_3(
-                    c,
-                    &raw const WORK.mixed,
-                    &raw const moe.gate,
-                    &raw const WORK.route_logits,
-                    Q4_EXPERTS,
-                    &raw const moe.sh_gate_proj,
-                    &raw const WORK.sh_g,
-                    Q4_SHARED_INTER,
-                    &raw const moe.sh_up_proj,
-                    &raw const WORK.sh_u,
-                    Q4_SHARED_INTER,
-                    m,
-                    Q4_HIDDEN,
-                    true,
-                );
-                gpu_select_kernel(c, KERNELS.shared_gate_dot);
-                gpu_bind_buffer(c, 0, &raw const moe.sh_gate, 0);
-                gpu_bind_buffer(c, 1, &raw const WORK.mixed, 0);
-                gpu_bind_buffer(c, 2, &raw const WORK.sh_gate, 0);
-                bind_val(c, 3, &rp);
-                gpu_run_kernel(c, m as u32, 1, 1, ELEM_THREADS, 1, 1);
-            });
-
-            let sw_count = (m * Q4_SHARED_INTER) as u32;
+            let inputs = match &wb.experts.scales {
+                ExpertScales::Fp8(_) => None,
+                ExpertScales::Nvfp4(scales) => Some(scales[l]),
+            };
             let route_ids_off = if fast_all_resident {
                 l * m * Q4_TOPK * size_of::<u32>()
             } else {
                 0
             };
-            e.parallel(|scope| {
-                let c = scope.encoder_mut().raw_mut();
-                gpu_select_kernel(c, KERNELS.route_topk);
-                gpu_bind_buffer(c, 0, &raw const WORK.route_logits, 0);
-                gpu_bind_buffer(c, 1, &raw const WORK.route_ids, route_ids_off);
-                gpu_bind_buffer(c, 2, &raw const WORK.route_wts, 0);
-                bind_val(c, 3, &rp);
-                gpu_run_kernel(c, m as u32, 1, 1, Q4_EXPERTS as u32, 1, 1);
-
-                gpu_select_kernel(c, KERNELS.swiglu_bf);
-                gpu_bind_buffer(c, 0, &raw const WORK.sh_g, 0);
-                gpu_bind_buffer(c, 1, &raw const WORK.sh_u, 0);
-                gpu_bind_buffer(c, 2, &raw const WORK.sh_g, 0);
-                bind_val(c, 3, &sw_count);
-                gpu_run_kernel(c, sw_count.div_ceil(ELEM_THREADS), 1, 1, ELEM_THREADS, 1, 1);
-            });
-
+            encode_router(e, moe, m, route_ids_off, inputs);
             if fast_all_resident {
-                let mvp = Q4MoeMvParam {
-                    rows: m as u32,
-                    has_shared: 1,
-                    has_inject: 1,
-                };
-                // Run shared expert `down_proj` in parallel with routed `gate + up + SwiGLU`!
-                e.parallel(|scope| {
-                    let c = scope.encoder_mut().raw_mut();
-                    dispatch_linear(
-                        c,
-                        &raw const moe.sh_down_proj,
-                        &raw const WORK.sh_g,
-                        0,
-                        &raw const WORK.sh_out,
-                        0,
-                        m,
-                        Q4_HIDDEN,
-                        Q4_SHARED_INTER,
-                        true,
-                    );
-                    gpu_select_kernel(c, KERNELS.moe_fp8_up_swiglu_mv);
-                    gpu_bind_buffer(c, 0, &raw const LAYER_ADDR_BUFS[l], 0);
-                    gpu_bind_buffer(c, 1, &raw const WORK.mixed, 0);
-                    gpu_bind_buffer(c, 2, &raw const WORK.route_ids, route_ids_off);
-                    gpu_bind_buffer(c, 3, &raw const WORK.moe_inter, 0);
-                    bind_val(c, 4, &mvp);
-                    gpu_run_kernel(
-                        c,
-                        (Q4_MOE_INTER / 32) as u32,
-                        (m * Q4_TOPK) as u32,
-                        1,
-                        ELEM_THREADS,
-                        1,
-                        1,
-                    );
-                });
-                let c = e.cmd_ptr();
-                gpu_select_kernel(c, KERNELS.moe_fp8_down_reduce_mv);
-                gpu_bind_buffer(c, 0, &raw const LAYER_ADDR_BUFS[l], 0);
-                gpu_bind_buffer(c, 1, &raw const WORK.moe_inter, 0);
-                gpu_bind_buffer(c, 2, &raw const WORK.route_ids, route_ids_off);
-                gpu_bind_buffer(c, 3, &raw const WORK.route_wts, 0);
-                gpu_bind_buffer(c, 4, &raw const WORK.sh_out, 0);
-                gpu_bind_buffer(c, 5, &raw const WORK.sh_gate, 0);
-                gpu_bind_buffer(c, 6, &raw const WORK.hc_inj, 0);
-                gpu_bind_buffer(c, 7, &raw const WORK.h, 0);
-                bind_val(c, 8, &mvp);
-                gpu_run_kernel(c, (Q4_HIDDEN / 16) as u32, m as u32, 1, MM_THREADS, 1, 1);
-            } else {
-                // Finish shared expert `down_proj` before syncing router outputs to CPU.
-                dispatch_linear(
-                    e.cmd_ptr(),
-                    &raw const moe.sh_down_proj,
-                    &raw const WORK.sh_g,
-                    0,
-                    &raw const WORK.sh_out,
-                    0,
+                KERNELS.routed.encode(
+                    e,
                     m,
-                    Q4_HIDDEN,
-                    Q4_SHARED_INTER,
-                    true,
+                    &raw const LAYER_ADDR_BUFS[l],
+                    route_ids_off,
+                    Some(moe),
+                    inputs,
                 );
+            } else {
+                // Finish the shared projection before waiting for the router.
+                shared_down(e.cmd_ptr(), moe, m);
                 let route_seq = commit_enc(enc.take().expect("encoder open"));
                 gpu_wait_until_finished(GPU, route_seq);
                 LAST_COMMITTED = 0;
@@ -4254,7 +4190,7 @@ unsafe fn run_forward(
                     );
                     let mut any_fresh = false;
                     for &eid in uniq {
-                        let mut at = [0u32; Q4_EXPERT_MATRICES];
+                        let mut at = [0u32; EXPERT_PARTS];
                         let mut fresh = 0 as c_int;
                         let bp = expert_store_get_buffer(
                             store,
@@ -4279,40 +4215,9 @@ unsafe fn run_forward(
 
                 let mut next_enc = MetalConcurrentBackend::begin(GPU);
                 if m < MOE_MM_MIN_ROWS {
-                    let mvp = Q4MoeMvParam {
-                        rows: m as u32,
-                        has_shared: 1,
-                        has_inject: 1,
-                    };
-                    let c = next_enc.cmd_ptr();
-                    gpu_select_kernel(c, KERNELS.moe_fp8_up_swiglu_mv);
-                    gpu_bind_buffer(c, 0, addr_buf, 0);
-                    gpu_bind_buffer(c, 1, &raw const WORK.mixed, 0);
-                    gpu_bind_buffer(c, 2, &raw const WORK.route_ids, 0);
-                    gpu_bind_buffer(c, 3, &raw const WORK.moe_inter, 0);
-                    bind_val(c, 4, &mvp);
-                    gpu_run_kernel(
-                        c,
-                        (Q4_MOE_INTER / 32) as u32,
-                        (m * Q4_TOPK) as u32,
-                        1,
-                        ELEM_THREADS,
-                        1,
-                        1,
-                    );
-
-                    let c = next_enc.cmd_ptr();
-                    gpu_select_kernel(c, KERNELS.moe_fp8_down_reduce_mv);
-                    gpu_bind_buffer(c, 0, addr_buf, 0);
-                    gpu_bind_buffer(c, 1, &raw const WORK.moe_inter, 0);
-                    gpu_bind_buffer(c, 2, &raw const WORK.route_ids, 0);
-                    gpu_bind_buffer(c, 3, &raw const WORK.route_wts, 0);
-                    gpu_bind_buffer(c, 4, &raw const WORK.sh_out, 0);
-                    gpu_bind_buffer(c, 5, &raw const WORK.sh_gate, 0);
-                    gpu_bind_buffer(c, 6, &raw const WORK.hc_inj, 0);
-                    gpu_bind_buffer(c, 7, &raw const WORK.h, 0);
-                    bind_val(c, 8, &mvp);
-                    gpu_run_kernel(c, (Q4_HIDDEN / 16) as u32, m as u32, 1, MM_THREADS, 1, 1);
+                    KERNELS
+                        .routed
+                        .encode(&mut next_enc, m, addr_buf, 0, None, inputs);
                 } else {
                     // Bucket `(row, slot)` pairs by expert into `<= 64`-pair cooperative tiles.
                     let mut counts = [0u32; Q4_EXPERTS];
@@ -4382,7 +4287,7 @@ unsafe fn run_forward(
                         k: Q4_MOE_INTER as u32,
                     };
                     let c = next_enc.cmd_ptr();
-                    gpu_select_kernel(c, KERNELS.moe_fp8_up_swiglu_mm);
+                    gpu_select_kernel(c, KERNELS.moe_up_swiglu_mm);
                     gpu_bind_buffer(c, 0, addr_buf, 0);
                     gpu_bind_buffer(c, 1, &raw const WORK.mixed, 0);
                     gpu_bind_buffer(c, 2, &raw const WORK.ptok, 0);
@@ -4392,7 +4297,8 @@ unsafe fn run_forward(
                     gpu_run_kernel(c, (Q4_MOE_INTER / 64) as u32, ntiles_u, 1, MM_THREADS, 1, 1);
 
                     let c = next_enc.cmd_ptr();
-                    gpu_select_kernel(c, KERNELS.moe_fp8_down_mm);
+                    quantize_down(c, inputs, m);
+                    gpu_select_kernel(c, KERNELS.moe_down_mm);
                     gpu_bind_buffer(c, 0, addr_buf, 0);
                     gpu_bind_buffer(c, 1, &raw const WORK.moe_inter, 0);
                     gpu_bind_buffer(c, 2, &raw const WORK.pw, 0);
@@ -5953,98 +5859,10 @@ pub(super) unsafe extern "C" fn q4_propose_drafts(
             encode_hc_inject(&mut enc, 1);
 
             encode_hc_mix(&mut enc, &mw.mlp_hc, 1, eps, true);
-            let rp_p = Q4RouteParam { rows: 1 };
-            enc.parallel(|scope| {
-                let c = scope.encoder_mut().raw_mut();
-                dispatch_linear_3(
-                    c,
-                    &raw const WORK.mixed,
-                    &raw const mw.moe.gate,
-                    &raw const WORK.route_logits,
-                    Q4_EXPERTS,
-                    &raw const mw.moe.sh_gate_proj,
-                    &raw const WORK.sh_g,
-                    Q4_SHARED_INTER,
-                    &raw const mw.moe.sh_up_proj,
-                    &raw const WORK.sh_u,
-                    Q4_SHARED_INTER,
-                    1,
-                    Q4_HIDDEN,
-                    true,
-                );
-                gpu_select_kernel(c, KERNELS.shared_gate_dot);
-                gpu_bind_buffer(c, 0, &raw const mw.moe.sh_gate, 0);
-                gpu_bind_buffer(c, 1, &raw const WORK.mixed, 0);
-                gpu_bind_buffer(c, 2, &raw const WORK.sh_gate, 0);
-                bind_val(c, 3, &rp_p);
-                gpu_run_kernel(c, 1, 1, 1, ELEM_THREADS, 1, 1);
-            });
-
-            let sw_count = Q4_SHARED_INTER as u32;
-            enc.parallel(|scope| {
-                let c = scope.encoder_mut().raw_mut();
-                gpu_select_kernel(c, KERNELS.route_topk);
-                gpu_bind_buffer(c, 0, &raw const WORK.route_logits, 0);
-                gpu_bind_buffer(c, 1, &raw const WORK.route_ids, 0);
-                gpu_bind_buffer(c, 2, &raw const WORK.route_wts, 0);
-                bind_val(c, 3, &rp_p);
-                gpu_run_kernel(c, 1, 1, 1, Q4_EXPERTS as u32, 1, 1);
-
-                gpu_select_kernel(c, KERNELS.swiglu_bf);
-                gpu_bind_buffer(c, 0, &raw const WORK.sh_g, 0);
-                gpu_bind_buffer(c, 1, &raw const WORK.sh_u, 0);
-                gpu_bind_buffer(c, 2, &raw const WORK.sh_g, 0);
-                bind_val(c, 3, &sw_count);
-                gpu_run_kernel(c, sw_count.div_ceil(ELEM_THREADS), 1, 1, ELEM_THREADS, 1, 1);
-            });
-
-            let mvp = Q4MoeMvParam {
-                rows: 1,
-                has_shared: 1,
-                has_inject: 1,
-            };
-            enc.parallel(|scope| {
-                let c = scope.encoder_mut().raw_mut();
-                dispatch_linear(
-                    c,
-                    &raw const mw.moe.sh_down_proj,
-                    &raw const WORK.sh_g,
-                    0,
-                    &raw const WORK.sh_out,
-                    0,
-                    1,
-                    Q4_HIDDEN,
-                    Q4_SHARED_INTER,
-                    true,
-                );
-                gpu_select_kernel(c, KERNELS.moe_fp8_up_swiglu_mv);
-                gpu_bind_buffer(c, 0, &raw const MTP_ADDR_BUF, 0);
-                gpu_bind_buffer(c, 1, &raw const WORK.mixed, 0);
-                gpu_bind_buffer(c, 2, &raw const WORK.route_ids, 0);
-                gpu_bind_buffer(c, 3, &raw const WORK.moe_inter, 0);
-                bind_val(c, 4, &mvp);
-                gpu_run_kernel(
-                    c,
-                    (Q4_MOE_INTER / 32) as u32,
-                    Q4_TOPK as u32,
-                    1,
-                    ELEM_THREADS,
-                    1,
-                    1,
-                );
-            });
-            let c = enc.cmd_ptr();
-            gpu_select_kernel(c, KERNELS.moe_fp8_down_reduce_mv);
-            gpu_bind_buffer(c, 0, &raw const MTP_ADDR_BUF, 0);
-            gpu_bind_buffer(c, 1, &raw const WORK.moe_inter, 0);
-            gpu_bind_buffer(c, 2, &raw const WORK.route_ids, 0);
-            gpu_bind_buffer(c, 3, &raw const WORK.route_wts, 0);
-            gpu_bind_buffer(c, 4, &raw const WORK.sh_out, 0);
-            gpu_bind_buffer(c, 5, &raw const WORK.sh_gate, 0);
-            gpu_bind_buffer(c, 6, &raw const WORK.hc_inj, 0);
-            gpu_bind_buffer(c, 7, &raw const WORK.h, 0);
-            bind_val(c, 8, &mvp);
-            gpu_run_kernel(c, (Q4_HIDDEN / 16) as u32, 1, 1, MM_THREADS, 1, 1);
+            encode_router(&mut enc, &mw.moe, 1, 0, None);
+            KERNELS
+                .draft
+                .encode(&mut enc, 1, &raw const MTP_ADDR_BUF, 0, Some(&mw.moe), None);
 
             encode_hc_mix(&mut enc, &mw.final_mixer, 1, eps, false);
             dispatch_linear(

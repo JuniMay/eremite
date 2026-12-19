@@ -91,15 +91,22 @@ impl PleMetadata {
 
         let scale_name = format!("{PLE_PREFIX}.ngram_embedding.weight_scale");
         let scale_t = index.get(scale_name.as_bytes());
-        let mut scale_raw = [0u8; 2];
-        if scale_t.size != 2 {
-            die_msg(&format!(
-                "qwen4 PLE weight_scale expected 2-byte BF16, got {} bytes",
-                scale_t.size
-            ));
+        let weight_scale = match (scale_t.dtype, scale_t.size) {
+            (dtype, 2) if dtype == i32::from(b'b') => {
+                let mut raw = [0u8; 2];
+                scale_t.read_exact(&mut raw);
+                bf16_to_f32(u16::from_le_bytes(raw))
+            }
+            (dtype, 4) if dtype == i32::from(b'f') => {
+                let mut raw = [0u8; 4];
+                scale_t.read_exact(&mut raw);
+                f32::from_le_bytes(raw)
+            }
+            _ => die_msg("qwen4 PLE needs one BF16 or FP32 weight scale"),
+        };
+        if !weight_scale.is_finite() || weight_scale <= 0.0 {
+            die_msg("qwen4 PLE needs a positive finite weight scale");
         }
-        scale_t.read_exact(&mut scale_raw);
-        let weight_scale = bf16_to_f32(u16::from_le_bytes(scale_raw));
 
         let mut shards = Vec::with_capacity(Q4_PLE_SHARDS);
         let mut rows_per_shard = 0u64;
@@ -214,6 +221,9 @@ fn read_i64_tensor(index: &TensorIndex, name: &str, dst: &mut [i64]) {
 
 /// Validates shape and byte size of one `shard_s.weight` PLE tensor.
 fn validate_shard_tensor(t: &Tensor, shard: usize, rows_per_shard: &mut u64) {
+    if t.dtype != i32::from(b'8') {
+        die_msg(&format!("qwen4 PLE shard_{shard} must be FP8 E4M3"));
+    }
     if t.ndim != 2 || t.shape[1] != Q4_PLE_HEAD_DIM as i64 || t.shape[0] <= 0 {
         die_msg(&format!(
             "qwen4 PLE shard_{shard} unexpected shape ndim={} [{}, {}]",

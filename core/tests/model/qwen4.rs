@@ -38,12 +38,10 @@ use crate::common::{
 const MODEL_ENV: &str = "EREMITE_QWEN4_MODEL";
 /// Context length configured for the full-suite Qwen4 engine test.
 const SUITE_CONTEXT: c_int = 4096;
-/// All-resident memory cap in GiB so all 10,240 experts and 128 PLE shards stay cached.
-const RESIDENT_MEMORY_GB: f64 = 72.0;
-/// Streaming memory cap in GiB forcing expert eviction and SSD-backed PLE streaming.
-const STREAMING_MEMORY_GB_ARG: &str = "24";
-/// Resident memory cap argument passed to the CLI binary for streaming parity checks.
-const RESIDENT_MEMORY_GB_ARG: &str = "72";
+/// Enough for all FP8 or NVFP4 expert slots. The n-gram table streams independently.
+const FULL_CAPACITY_GIB: u32 = 40;
+/// Fewer slots than the full expert set for either checkpoint.
+const STREAMING_GIB: u32 = 20;
 /// Reserved system memory in GiB kept free by the memory guard pool.
 const RESERVE_GB: f64 = 2.0;
 /// Number of native MTP drafts per pass enabled in the full-suite test.
@@ -130,6 +128,19 @@ unsafe fn decode_runtime_tokens(
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Both official formats must open from the checkpoint's configuration alone.
+#[test]
+#[ignore = "requires local checkpoint"]
+fn qwen4_checkpoint_layout() {
+    use eremite_core::model::qwen4::params::Qwen4Config;
+    let Some(checkpoint) = require_env(MODEL_ENV) else {
+        return;
+    };
+    let cfg = Qwen4Config::load(std::path::Path::new(&checkpoint));
+    assert!(cfg.has_vision);
+    assert_eq!(cfg.mtp_layers, 1);
 }
 
 /// Verifies `tiktoken.model` loading, round-trip encoding, and special-token anti-injection.
@@ -261,7 +272,7 @@ fn checkpoint_suite(name: &'static str, fp8_kv: bool) {
         unsafe {
             let proc_cfg = EremiteProcess {
                 abi: EREMITE_ABI,
-                memory_gb: RESIDENT_MEMORY_GB,
+                memory_gb: f64::from(FULL_CAPACITY_GIB),
                 reserve_gb: RESERVE_GB,
                 ..EremiteProcess::default()
             };
@@ -708,7 +719,7 @@ fn qwen4_streaming_counts_each_selection_once() {
         let dir = to_cstring(&checkpoint);
         let process = EremiteProcess {
             abi: EREMITE_ABI,
-            memory_gb: STREAMING_MEMORY_GB_ARG.parse().unwrap(),
+            memory_gb: f64::from(STREAMING_GIB),
             reserve_gb: RESERVE_GB,
             ..EremiteProcess::default()
         };
@@ -830,8 +841,19 @@ unsafe fn check_attention_split(model: *mut EremiteModel, streamed: bool) {
         eremite_state_free(model, peer);
         eremite_state_free(model, branch);
         eremite_state_free(model, state);
+        // The slot ceiling alone ignores the other model allocations.
+        let cache_and_weights = stats.dense_bytes + stats.slot_bytes * (stats.experts as u64);
         if streamed {
             assert!(stats.uncached > 0, "expected a streamed model");
+            assert!(
+                cache_and_weights > stats.model_memory_limit,
+                "the smaller budget must force streaming"
+            );
+        } else {
+            assert!(
+                cache_and_weights <= stats.model_memory_limit,
+                "all expert slots must fit beside the dense weights"
+            );
         }
         assert_eq!(stats.decode_rows, 1);
         let counts = stats.decode;
@@ -858,10 +880,10 @@ unsafe fn check_attention_split(model: *mut EremiteModel, streamed: bool) {
     }
 }
 
-/// Verifies byte-identical greedy CLI output between all-resident (`72 GiB`) and SSD-streaming (`24 GiB`) runs.
+/// Verifies byte-identical greedy CLI output at both expert memory limits.
 #[test]
 #[ignore = "requires local checkpoint"]
-fn qwen4_streaming_matches_resident_greedy() {
+fn qwen4_greedy_matches_across_expert_cache_budgets() {
     let Some(checkpoint) = require_env(MODEL_ENV) else {
         return;
     };
@@ -873,13 +895,13 @@ fn qwen4_streaming_matches_resident_greedy() {
         bin.display()
     );
 
-    let run_cli = |mem_arg: &str| {
+    let run_cli = |mem_arg: u32| {
         let out = Command::new(&bin)
             .args([
                 "-m",
                 &checkpoint,
                 "--memory",
-                mem_arg,
+                &mem_arg.to_string(),
                 "--reserve",
                 "2",
                 "--draft",
@@ -903,11 +925,11 @@ fn qwen4_streaming_matches_resident_greedy() {
         out.stdout
     };
 
-    let resident = run_cli(RESIDENT_MEMORY_GB_ARG);
-    let streaming = run_cli(STREAMING_MEMORY_GB_ARG);
-    assert!(!resident.is_empty(), "resident run emitted empty stdout");
+    let full = run_cli(FULL_CAPACITY_GIB);
+    let streaming = run_cli(STREAMING_GIB);
+    assert!(!full.is_empty(), "large-budget run emitted empty stdout");
     assert_eq!(
-        resident, streaming,
-        "24 GiB SSD-streaming greedy output differs from 72 GiB resident output"
+        full, streaming,
+        "SSD-streaming greedy output differs from the higher memory budget"
     );
 }

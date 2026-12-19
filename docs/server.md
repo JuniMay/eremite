@@ -132,7 +132,7 @@ For installation, access rules and moving saved counters, see
 ### Model settings
 
 Every model accepts the first five keys. The model directory determines
-the family. Use distinct IDs when serving multiple versions.
+the family. A server process can load one checkpoint per family.
 
 | Key | Default | Purpose |
 | --- | --- | --- |
@@ -156,6 +156,25 @@ stores attention data for earlier tokens so the model can reuse it.
 | `snapshot_prefill` | Inherit | Override prompt and branch snapshots. |
 | `snapshot_interval` | Inherit | Override the periodic snapshot interval. |
 | `state_tag` | Weight identity | Allow compatible models in one family to read each other's saved states. See [sessions](#sessions). |
+
+#### Qwen4 checkpoints
+
+Set `model` to the local directory of either `Qwen/Qwen4-35B-A3B-FP8`
+or `nvidia/Qwen4-35B-A3B-NVFP4`. Both use the default request ID
+`qwen4-35b-a3b`. The checkpoint selects the expert kernels automatically.
+The `fp8_kv` setting controls the attention cache independently.
+
+For NVIDIA's ModelOpt export, the engine streams packed four-bit expert
+weights and their FP8 scales together. It quantizes routed activations
+in groups of 16 using the checkpoint's calibration. The vision encoder,
+shared experts and draft head use BF16. Both formats stream the FP8
+n-gram embedding table from disk.
+
+At an 8 GiB model budget, NVFP4 with drafting enabled can process long
+prompts in much smaller chunks and produce different text from plain
+decoding with the same seed. With lookup also enabled, a verification
+pass can run out of memory after prefill succeeds. In the three workloads
+tested at 16 and 28 GiB, both speculative modes matched plain decoding.
 
 #### MiniMax settings
 

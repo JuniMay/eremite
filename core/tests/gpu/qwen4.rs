@@ -12,6 +12,7 @@ use eremite_core::kernels::kernel_library_source;
 use eremite_core::memory::{
     Memory, MemorySlot, memory_free, memory_new, memory_set_limit, memory_shared,
 };
+use eremite_core::model::qwen4::params::Q4ExpertAddr as ExpertAddr;
 
 /// Memory limit configured for each Qwen4 GPU test (1 GiB).
 const TEST_MEMORY_LIMIT: u64 = 1u64 << 30;
@@ -548,24 +549,6 @@ struct AttendPrefillParam {
 struct RouteParam {
     /// Number of token rows.
     rows: u32,
-}
-
-/// Device GPU addresses for one FP8 block-scaled routed expert.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct ExpertAddr {
-    /// Gate projection FP8 weight address.
-    w_gate: u64,
-    /// Gate projection FP32 block scale address.
-    s_gate: u64,
-    /// Up projection FP8 weight address.
-    w_up: u64,
-    /// Up projection FP32 block scale address.
-    s_up: u64,
-    /// Down projection FP8 weight address.
-    w_down: u64,
-    /// Down projection FP32 block scale address.
-    s_down: u64,
 }
 
 /// Parameter block for decode MoE matrix-vector kernels.
@@ -2337,6 +2320,7 @@ fn gpu_qwen4_router_and_fp8_moe() {
                 s_up: su.address,
                 w_down: wd.address,
                 s_down: sd.address,
+                factor: [1.0; 4],
             };
             exp_bufs.extend([wg, sg, wu, su, wd, sd]);
         }
@@ -2650,6 +2634,318 @@ fn gpu_qwen4_router_and_fp8_moe() {
             tpairs_b,
             inter_mm,
             pair_out,
+        ] {
+            gpu_free(&raw mut b);
+        }
+        env.close();
+    }
+}
+
+/// The eight magnitudes encoded by an E2M1 nibble, in code order.
+const FP4_LEVELS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+
+/// Independent scalar reference. Compare against midpoints and resolve ties by code parity.
+fn nvfp4_reference(input: &[f32], scale: f32) -> Vec<f32> {
+    let mut result = Vec::with_capacity(input.len());
+    for block in input.as_chunks::<16>().0 {
+        let max = block.iter().copied().map(f32::abs).fold(0.0, f32::max);
+        let per_block = fp8_to_f32(f32_to_fp8((max / (6.0 * scale)).clamp(1.0 / 512.0, 448.0)));
+        for &v in block {
+            let normalized = v.abs() * (scale * per_block).recip();
+            let index = FP4_LEVELS
+                .windows(2)
+                .enumerate()
+                .position(|(i, pair)| {
+                    let mid = (pair[0] + pair[1]) * 0.5;
+                    normalized < mid || (normalized == mid && i.is_multiple_of(2))
+                })
+                .unwrap_or(7);
+            result.push((FP4_LEVELS[index] * per_block).copysign(v));
+        }
+    }
+    result
+}
+
+/// Checks all E2M1 ties, zero groups, saturation and very small block scales.
+#[test]
+#[ignore = "requires Metal GPU"]
+fn gpu_qwen4_nvfp4_activation() {
+    // SAFETY: Both buffers span one full dispatch and remain live until synchronization.
+    unsafe {
+        let env = GpuEnv::open();
+        let gate = env.alloc(HIDDEN * size_of::<f32>());
+        let down = env.alloc(HIDDEN * size_of::<u16>());
+        let mut rng = Rng::new(SEED);
+        let mut input: Vec<f32> = (0..HIDDEN).map(|_| bf(rng.next_f32() * 4.0)).collect();
+        input[..16].copy_from_slice(&[
+            6.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -6.0, -0.25, -0.75, -1.25, -1.75, -2.5,
+            -3.5, -5.0,
+        ]);
+        input[16..32].fill(0.0);
+        input[32..48].fill(1.0 / 512.0);
+        input[48..64].fill(8192.0);
+        for scale in [1.0, 0.0015811012, 17.904762] {
+            core::slice::from_raw_parts_mut(gate.ptr.cast::<f32>(), HIDDEN).copy_from_slice(&input);
+            for (i, &v) in input.iter().enumerate() {
+                *down.ptr.cast::<u16>().add(i) = f32_to_bf16(v);
+            }
+            let mut cmd = env.begin();
+            for (kernel, buf) in [
+                (c"q4_nvfp4_quant_gate_up", &gate),
+                (c"q4_nvfp4_quant_down", &down),
+            ] {
+                gpu_select_kernel(&raw mut cmd, env.kernel(kernel));
+                gpu_bind_buffer(&raw mut cmd, 0, buf, 0);
+                bind_val(&raw mut cmd, 1, &scale);
+                gpu_run_kernel(&raw mut cmd, (HIDDEN / 1024) as u32, 1, 1, 256, 1, 1);
+            }
+            gpu_commit(&raw mut cmd);
+            gpu_sync(env.gpu);
+            for (i, want) in nvfp4_reference(&input, scale).into_iter().enumerate() {
+                assert_eq!(
+                    *gate.ptr.cast::<f32>().add(i),
+                    want,
+                    "gate {i}, scale {scale}"
+                );
+                assert_eq!(
+                    bf16_to_f32(*down.ptr.cast::<u16>().add(i)),
+                    want,
+                    "down {i}, scale {scale}"
+                );
+            }
+        }
+        for mut b in [gate, down] {
+            gpu_free(&raw mut b);
+        }
+        env.close();
+    }
+}
+
+/// Compares a packed expert's products with scalar unpacking in double precision.
+fn assert_projection(name: &str, reference: &[f32], actual: &[f32]) {
+    assert_eq!(reference.len(), actual.len());
+    let mut energy = 0.0f64;
+    let mut noise = 0.0f64;
+    let mut peak = 0.0f32;
+    for (&expected, &got) in reference.iter().zip(actual) {
+        assert!(expected.is_finite() && got.is_finite());
+        energy += f64::from(expected).powi(2);
+        noise += f64::from(expected - got).powi(2);
+        peak = peak.max((expected - got).abs());
+    }
+    let snr = 10.0 * (energy / noise).log10();
+    println!("{name}: {snr:.2} dB, max absolute error {peak}");
+    // Permit only small changes in rounding order between GPU generations.
+    const MIN_SNR_DB: f64 = 50.0;
+    assert!(energy > 0.0 && snr >= MIN_SNR_DB, "{name}: {snr:.2} dB");
+}
+
+/// Synthetic inputs isolate each W4A4 projection and the full-precision draft projections.
+/// Select one expert with unit weight to expose the down projection before residual addition.
+#[test]
+#[ignore = "requires Metal GPU"]
+fn gpu_qwen4_nvfp4_and_bf16_draft_experts() {
+    // SAFETY: Allocations cover the full expert, all eight routing slots, and every output.
+    // Commit the resident buffers before GPU use and release them only after synchronization.
+    unsafe {
+        let env = GpuEnv::open();
+        let mut rng = Rng::new(SEED);
+        let mut addrs = env.alloc(size_of::<ExpertAddr>());
+        let ids = env.alloc(TOPK * size_of::<u32>());
+        let route = env.alloc(TOPK * size_of::<f32>());
+        core::slice::from_raw_parts_mut(ids.ptr.cast::<u32>(), TOPK).fill(0);
+        core::slice::from_raw_parts_mut(route.ptr.cast::<f32>(), TOPK).fill(0.0);
+        *route.ptr.cast::<f32>() = 1.0;
+        let tile = env.alloc(size_of::<MoeTile>());
+        *tile.ptr.cast::<MoeTile>() = MoeTile {
+            expert: 0,
+            start: 0,
+            count: 1,
+            pad: 0,
+        };
+        let x = env.alloc(HIDDEN * size_of::<f32>());
+        let mid = env.alloc(TOPK * MOE_INTER * size_of::<u16>());
+        let prefill_mid = env.alloc(MOE_INTER * size_of::<u16>());
+        let inputs = env.alloc(TOPK * MOE_INTER * size_of::<u16>());
+        let result = env.alloc(HIDDEN * size_of::<f32>());
+        let prefill_result = env.alloc(HIDDEN * size_of::<f32>());
+        let input = nvfp4_reference(
+            &(0..HIDDEN)
+                .map(|_| bf(rng.next_f32() * 2.0))
+                .collect::<Vec<_>>(),
+            1.0,
+        );
+        let activations = nvfp4_reference(
+            &(0..MOE_INTER)
+                .map(|_| bf(rng.next_f32() * 4.0))
+                .collect::<Vec<_>>(),
+            1.0,
+        );
+        core::slice::from_raw_parts_mut(x.ptr.cast::<f32>(), HIDDEN).copy_from_slice(&input);
+        for i in 0..TOPK * MOE_INTER {
+            *inputs.ptr.cast::<u16>().add(i) = f32_to_bf16(activations[i % MOE_INTER]);
+        }
+        let mvp = MoeMvParam {
+            rows: 1,
+            has_shared: 0,
+            has_inject: 0,
+        };
+        // Deliberately use the checkpoint's weaker eight-byte alignment.
+        let offset = 8;
+        for packed in [true, false] {
+            let mut weights = Vec::new();
+            let mut projections = Vec::new();
+            let mut pointers = Vec::new();
+            let factor = if packed {
+                [0.015625, 0.03125, 0.0078125, 0.0]
+            } else {
+                [1.0; 4]
+            };
+            for (i, n) in [MOE_INTER, MOE_INTER, HIDDEN].into_iter().enumerate() {
+                let inp = if i == 2 { &activations } else { &input };
+                let k = inp.len();
+                let count = n * k;
+                let w = env.alloc(offset + if packed { count / 2 } else { count * 2 });
+                let s = env.alloc(count / 16);
+                let scales = core::slice::from_raw_parts_mut(s.ptr, count / 16);
+                for sc in scales.iter_mut() {
+                    *sc = 1 + rng.next_fp8() % 64;
+                }
+                let mut product = vec![0.0f32; n];
+                for (row, out) in product.iter_mut().enumerate() {
+                    let mut sum = 0.0f64;
+                    for (j, &v) in inp.iter().enumerate() {
+                        let index = row * k + j;
+                        let value = if packed {
+                            let byte = w.ptr.add(offset + index / 2);
+                            if index.is_multiple_of(2) {
+                                *byte = rng.next_fp8();
+                            }
+                            let nib = (*byte >> ((index % 2) * 4)) & 15;
+                            let mag = FP4_LEVELS[(nib & 7) as usize];
+                            (if nib < 8 { mag } else { -mag }) * fp8_to_f32(scales[index / 16])
+                        } else {
+                            let bits = f32_to_bf16(rng.next_f32() * 0.05);
+                            *w.ptr.add(offset).cast::<u16>().add(index) = bits;
+                            bf16_to_f32(bits)
+                        };
+                        sum += f64::from(value) * f64::from(v);
+                    }
+                    *out = bf((sum * f64::from(factor[i])) as f32);
+                }
+                projections.push(product);
+                pointers.push((w.address + offset as u64, s.address));
+                weights.extend([w, s]);
+            }
+            *addrs.ptr.cast::<ExpertAddr>() = ExpertAddr {
+                w_gate: pointers[0].0,
+                s_gate: pointers[0].1,
+                w_up: pointers[1].0,
+                s_up: pointers[1].1,
+                w_down: pointers[2].0,
+                s_down: pointers[2].1,
+                factor,
+            };
+            let mut cmd = env.begin();
+            let mut select = |kernel: &CStr, bu: &[&Buf]| {
+                gpu_select_kernel(&raw mut cmd, env.kernel(kernel));
+                for (index, &buf) in bu.iter().enumerate() {
+                    gpu_bind_buffer(&raw mut cmd, index as i32, buf, 0);
+                }
+                &raw mut cmd
+            };
+            let c = select(
+                if packed {
+                    c"q4_moe_nvfp4_up_swiglu_mv"
+                } else {
+                    c"q4_moe_bf16_up_swiglu_mv"
+                },
+                &[&addrs, &x, &ids, &mid],
+            );
+            bind_val(c, 4, &mvp);
+            gpu_run_kernel(c, (MOE_INTER / 32) as u32, TOPK as u32, 1, 256, 1, 1);
+            let c = select(
+                if packed {
+                    c"q4_moe_nvfp4_down_reduce_mv"
+                } else {
+                    c"q4_moe_bf16_down_reduce_mv"
+                },
+                &[&addrs, &inputs, &ids, &route, &x, &x, &x, &result],
+            );
+            bind_val(c, 8, &mvp);
+            gpu_run_kernel(c, (HIDDEN / 16) as u32, 1, 1, 128, 1, 1);
+            if packed {
+                let c = select(
+                    c"q4_moe_nvfp4_up_swiglu_mm",
+                    &[&addrs, &x, &ids, &tile, &prefill_mid],
+                );
+                bind_val(
+                    c,
+                    5,
+                    &MoeMmParam {
+                        ntiles: 1,
+                        n: MOE_INTER as u32,
+                        k: HIDDEN as u32,
+                    },
+                );
+                gpu_run_kernel(c, (MOE_INTER / 64) as u32, 1, 1, 128, 1, 1);
+                let c = select(
+                    c"q4_moe_nvfp4_down_mm",
+                    &[&addrs, &inputs, &route, &tile, &prefill_result],
+                );
+                bind_val(
+                    c,
+                    5,
+                    &MoeMmParam {
+                        ntiles: 1,
+                        n: HIDDEN as u32,
+                        k: MOE_INTER as u32,
+                    },
+                );
+                gpu_run_kernel(c, (HIDDEN / 64) as u32, 1, 1, 128, 1, 1);
+            }
+            gpu_commit(&raw mut cmd);
+            gpu_sync(env.gpu);
+            let expected: Vec<f32> = projections[0]
+                .iter()
+                .zip(&projections[1])
+                .map(|(&g, &u)| bf(bf(silu(g)) * u))
+                .collect();
+            let read_mid = |buf: &Buf| {
+                core::slice::from_raw_parts(buf.ptr.cast::<u16>(), MOE_INTER)
+                    .iter()
+                    .copied()
+                    .map(bf16_to_f32)
+                    .collect::<Vec<_>>()
+            };
+            let read_out =
+                |buf: &Buf| core::slice::from_raw_parts(buf.ptr.cast::<f32>(), HIDDEN).to_vec();
+            let label = if packed { "NVFP4" } else { "BF16 draft" };
+            assert_projection(&format!("{label} up MV"), &expected, &read_mid(&mid));
+            assert_projection(
+                &format!("{label} down MV"),
+                &projections[2],
+                &read_out(&result),
+            );
+            if packed {
+                assert_projection("NVFP4 up MM", &expected, &read_mid(&prefill_mid));
+                assert_projection("NVFP4 down MM", &projections[2], &read_out(&prefill_result));
+            }
+            for mut b in weights {
+                gpu_free(&raw mut b);
+            }
+        }
+        gpu_free(&raw mut addrs);
+        for mut b in [
+            ids,
+            route,
+            tile,
+            x,
+            mid,
+            prefill_mid,
+            inputs,
+            result,
+            prefill_result,
         ] {
             gpu_free(&raw mut b);
         }
