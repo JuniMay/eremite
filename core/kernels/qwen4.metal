@@ -288,6 +288,7 @@ struct Q4ExpertAddr {
   device const float *s_up;
   device const uchar *w_down;
   device const float *s_down;
+  float4 factor; // NVFP4 activation scale times weight scale, gate/up/down.
 };
 
 struct Q4MoeMvParam {
@@ -2047,10 +2048,73 @@ kernel void q4_swiglu_bf(device const float *g [[buffer(0)]],
   out[i] = bf(bf(q4_silu(g[i])) * u[i]);
 }
 
-// Decode / small-batch indirect FP8 [128, 128] fused `gate_proj + up_proj + SwiGLU`.
+// Quantize each routed activation once. Four lanes share 16 values. The
+// E2M1 value times its E4M3 block scale is exactly representable in BF16.
+// Keep the tensor scales for the FP32 accumulator's final multiplication.
+constant constexpr uint Q4_NV_GROUP = 16u;
+constant constexpr float Q4_NV_LIMIT = 6.0f;
+constant constexpr float Q4_MIN_E4M3 = 1.0f / Q4_FP8_SUBNORMAL_INV;
+
+template <typename V>
+kernel void q4_quantize_nvfp4(device V *values [[buffer(0)]],
+                              constant float &scale [[buffer(1)]],
+                              uint i [[thread_position_in_grid]]) {
+  float4 v = float4(values[i]);
+  float4 a = fabs(v);
+  float peak = max(max(a.x, a.y), max(a.z, a.w));
+  peak = max(peak, simd_shuffle_xor(peak, 1u));
+  peak = max(peak, simd_shuffle_xor(peak, 2u));
+  float normalized = clamp(peak / (Q4_NV_LIMIT * scale), Q4_MIN_E4M3, Q4_FP8_MAX_VAL);
+  float block = fp8(q4_fp8_encode(normalized));
+  float4 z = a * (1.0f / (block * scale));
+  // E2M1 spacing doubles at 2 and 4. rint breaks halfway ties to even.
+  float4 step = select(select(float4(0.5f), float4(1.0f), z >= 2.0f), float4(2.0f), z >= 4.0f);
+  float4 q = min(rint(z / step) * step, float4(Q4_NV_LIMIT));
+  values[i] = V(copysign(q * block, v));
+}
+template [[host_name("q4_nvfp4_quant_gate_up")]] kernel void q4_quantize_nvfp4<float4>(device float4 *, constant float &, uint);
+template [[host_name("q4_nvfp4_quant_down")]] kernel void q4_quantize_nvfp4<bfloat4>(device bfloat4 *, constant float &, uint);
+
+// Specialize the indirect projections so FP8 keeps its original reduction order.
+enum Q4Projection { Q4Fp8, Q4Nvfp4, Q4Bf16 };
+
+// One simdgroup accumulates four output rows, one group of 16 inputs per lane.
+// Both NVFP4 and unquantized BF16 loads require only eight-byte alignment.
+template <Q4Projection F, uint K, typename V>
+inline float4 q4_expert_dot4(device const uchar *weight, device const float *scales,
+                             device const V *x, uint n0, uint lane) {
+  constexpr uint groups = K / Q4_NV_GROUP;
+  float4 acc = 0.0f;
+  for (uint g = lane; g < groups; g += Q4_SIMD) {
+    float4 x0 = float4(x[g * 4]), x1 = float4(x[g * 4 + 1]);
+    float4 x2 = float4(x[g * 4 + 2]), x3 = float4(x[g * 4 + 3]);
+#pragma unroll
+    for (uint r = 0; r < 4; ++r) {
+      uint index = (n0 + r) * groups + g;
+      float4 a, b, c, d;
+      float s = 1.0f;
+      if (F == Q4Nvfp4) {
+        uint2 packed = ((device const uint2 *)weight)[index];
+        fp4x8(packed.x, a, b);
+        fp4x8(packed.y, c, d);
+        s = fp8(((device const uchar *)scales)[index]);
+      } else {
+        device const bfloat4 *w = (device const bfloat4 *)weight + index * 4;
+        a = float4(w[0]); b = float4(w[1]);
+        c = float4(w[2]); d = float4(w[3]);
+      }
+      float4 v = (a * x0 + b * x1) + (c * x2 + d * x3);
+      acc[r] += ((v.x + v.y) + (v.z + v.w)) * s;
+    }
+  }
+  return float4(simd_sum(acc.x), simd_sum(acc.y), simd_sum(acc.z), simd_sum(acc.w));
+}
+
+// Decode / small-batch indirect fused `gate_proj + up_proj + SwiGLU`.
 // 16 consecutive lanes cover exactly one 128-byte FP8 K-block (`16 * uint2`).
 // Grid: (512 / 32 = 16, rows * 8), threadgroup: 256 (8 simdgroups, 4 rows each).
-kernel void q4_moe_fp8_up_swiglu_mv(device const Q4ExpertAddr *experts [[buffer(0)]],
+template <Q4Projection F>
+kernel void q4_moe_up_swiglu_mv(device const Q4ExpertAddr *experts [[buffer(0)]],
                                     device const float *x [[buffer(1)]],
                                     device const uint *route_ids [[buffer(2)]],
                                     device bfloat *inter [[buffer(3)]],
@@ -2066,39 +2130,50 @@ kernel void q4_moe_fp8_up_swiglu_mv(device const Q4ExpertAddr *experts [[buffer(
 
   uint e = route_ids[pair];
   Q4ExpertAddr ea = experts[e];
-  uint nb = n0 >> 7u;  // 0..3; all 4 rows share one 128-row scale block.
-  uint kb_half = lane >> 4u;
-  uint in_blk = lane & 15u;
-  constexpr uint k_blocks = Q4_HIDDEN / Q4_FP8_BLK;  // 16
-  constexpr uint chunks = Q4_HIDDEN / 8u;            // 256
+  float4 ag, au;
+  if (F == Q4Fp8) {
+    uint nb = n0 >> 7u;  // 0..3; all 4 rows share one 128-row scale block.
+    uint kb_half = lane >> 4u;
+    uint in_blk = lane & 15u;
+    constexpr uint k_blocks = Q4_HIDDEN / Q4_FP8_BLK;  // 16
+    constexpr uint chunks = Q4_HIDDEN / 8u;            // 256
 
-  device const float4 *xr = (device const float4 *)(x + (ulong)row_tok * Q4_HIDDEN);
-  device const uint2 *wg = (device const uint2 *)(ea.w_gate + (ulong)n0 * Q4_HIDDEN);
-  device const uint2 *wu = (device const uint2 *)(ea.w_up + (ulong)n0 * Q4_HIDDEN);
-  device const float *sg_row = ea.s_gate + nb * k_blocks;
-  device const float *su_row = ea.s_up + nb * k_blocks;
+    device const float4 *xr = (device const float4 *)(x + (ulong)row_tok * Q4_HIDDEN);
+    device const uint2 *wg = (device const uint2 *)(ea.w_gate + (ulong)n0 * Q4_HIDDEN);
+    device const uint2 *wu = (device const uint2 *)(ea.w_up + (ulong)n0 * Q4_HIDDEN);
+    device const float *sg_row = ea.s_gate + nb * k_blocks;
+    device const float *su_row = ea.s_up + nb * k_blocks;
 
-  float4 ag = float4(0.0f);
-  float4 au = float4(0.0f);
-  for (uint step = 0u; step < k_blocks / 2u; step++) {
-    uint kb = step * 2u + kb_half;
-    uint c = kb * 16u + in_blk;
-    float sc_g = sg_row[kb] * Q4_FP8_UNSCALE;
-    float sc_u = su_row[kb] * Q4_FP8_UNSCALE;
-    float4 x0 = xr[2u * c];
-    float4 x1 = xr[2u * c + 1u];
+    ag = float4(0.0f);
+    au = float4(0.0f);
+    for (uint step = 0u; step < k_blocks / 2u; step++) {
+      uint kb = step * 2u + kb_half;
+      uint c = kb * 16u + in_blk;
+      float sc_g = sg_row[kb] * Q4_FP8_UNSCALE;
+      float sc_u = su_row[kb] * Q4_FP8_UNSCALE;
+      float4 x0 = xr[2u * c];
+      float4 x1 = xr[2u * c + 1u];
 #pragma unroll
-    for (uint r = 0u; r < 4u; r++) {
-      uint2 qg = wg[r * chunks + c];
-      float4 pg = fp8x4(qg.x) * x0 + fp8x4(qg.y) * x1;
-      ag[r] += (pg.x + pg.y + pg.z + pg.w) * sc_g;
-      uint2 qu = wu[r * chunks + c];
-      float4 pu = fp8x4(qu.x) * x0 + fp8x4(qu.y) * x1;
-      au[r] += (pu.x + pu.y + pu.z + pu.w) * sc_u;
+      for (uint r = 0u; r < 4u; r++) {
+        uint2 qg = wg[r * chunks + c];
+        float4 pg = fp8x4(qg.x) * x0 + fp8x4(qg.y) * x1;
+        ag[r] += (pg.x + pg.y + pg.z + pg.w) * sc_g;
+        uint2 qu = wu[r * chunks + c];
+        float4 pu = fp8x4(qu.x) * x0 + fp8x4(qu.y) * x1;
+        au[r] += (pu.x + pu.y + pu.z + pu.w) * sc_u;
+      }
+    }
+    ag = float4(simd_sum(ag.x), simd_sum(ag.y), simd_sum(ag.z), simd_sum(ag.w));
+    au = float4(simd_sum(au.x), simd_sum(au.y), simd_sum(au.z), simd_sum(au.w));
+  } else {
+    device const float4 *xr = (device const float4 *)(x + (ulong)row_tok * Q4_HIDDEN);
+    ag = q4_expert_dot4<F, Q4_HIDDEN>(ea.w_gate, ea.s_gate, xr, n0, lane);
+    au = q4_expert_dot4<F, Q4_HIDDEN>(ea.w_up, ea.s_up, xr, n0, lane);
+    if (F == Q4Nvfp4) {
+      ag *= ea.factor.x;
+      au *= ea.factor.y;
     }
   }
-  ag = float4(simd_sum(ag.x), simd_sum(ag.y), simd_sum(ag.z), simd_sum(ag.w));
-  au = float4(simd_sum(au.x), simd_sum(au.y), simd_sum(au.z), simd_sum(au.w));
   if (lane < 4u) {
     float gv = bf(ag[lane]);
     float uv = bf(au[lane]);
@@ -2106,11 +2181,12 @@ kernel void q4_moe_fp8_up_swiglu_mv(device const Q4ExpertAddr *experts [[buffer(
   }
 }
 
-// Decode / small-batch fused indirect FP8 [128, 128] `down_proj` across all 8
+// Decode / small-batch fused indirect `down_proj` across all 8
 // routed experts + weighted sum + optional gated shared expert + optional
 // 4-stream hyper-connection residual injection into `h` (zero extra DRAM writes).
 // Grid: (2048 / 16 = 128, rows), threadgroup: 128 (4 simdgroups, 4 rows each).
-kernel void q4_moe_fp8_down_reduce_mv(device const Q4ExpertAddr *experts [[buffer(0)]],
+template <Q4Projection F>
+kernel void q4_moe_down_reduce_mv(device const Q4ExpertAddr *experts [[buffer(0)]],
                                       device const bfloat *inter [[buffer(1)]],
                                       device const uint *route_ids [[buffer(2)]],
                                       device const float *route_wts [[buffer(3)]],
@@ -2141,23 +2217,29 @@ kernel void q4_moe_fp8_down_reduce_mv(device const Q4ExpertAddr *experts [[buffe
     Q4ExpertAddr ea = experts[e];
     device const bfloat4 *hr =
         (device const bfloat4 *)(inter + (pair_base + k) * Q4_MOE_INTER);
-    device const uint2 *wd = (device const uint2 *)(ea.w_down + (ulong)n0 * Q4_MOE_INTER);
-    device const float *sd_row = ea.s_down + nb * k_blocks;
-    float4 acc = float4(0.0f);
-    for (uint step = 0u; step < k_blocks / 2u; step++) {
-      uint kb = step * 2u + kb_half;
-      uint c = kb * 16u + in_blk;
-      float sc = sd_row[kb] * Q4_FP8_UNSCALE;
-      float4 x0 = float4(hr[2u * c]);
-      float4 x1 = float4(hr[2u * c + 1u]);
+    float4 acc;
+    if (F == Q4Fp8) {
+      device const uint2 *wd = (device const uint2 *)(ea.w_down + (ulong)n0 * Q4_MOE_INTER);
+      device const float *sd_row = ea.s_down + nb * k_blocks;
+      acc = float4(0.0f);
+      for (uint step = 0u; step < k_blocks / 2u; step++) {
+        uint kb = step * 2u + kb_half;
+        uint c = kb * 16u + in_blk;
+        float sc = sd_row[kb] * Q4_FP8_UNSCALE;
+        float4 x0 = float4(hr[2u * c]);
+        float4 x1 = float4(hr[2u * c + 1u]);
 #pragma unroll
-      for (uint r = 0u; r < 4u; r++) {
-        uint2 qd = wd[r * chunks + c];
-        float4 pd = fp8x4(qd.x) * x0 + fp8x4(qd.y) * x1;
-        acc[r] += (pd.x + pd.y + pd.z + pd.w) * sc;
+        for (uint r = 0u; r < 4u; r++) {
+          uint2 qd = wd[r * chunks + c];
+          float4 pd = fp8x4(qd.x) * x0 + fp8x4(qd.y) * x1;
+          acc[r] += (pd.x + pd.y + pd.z + pd.w) * sc;
+        }
       }
+      acc = float4(simd_sum(acc.x), simd_sum(acc.y), simd_sum(acc.z), simd_sum(acc.w));
+    } else {
+      acc = q4_expert_dot4<F, Q4_MOE_INTER>(ea.w_down, ea.s_down, hr, n0, lane);
+      if (F == Q4Nvfp4) acc *= ea.factor.z;
     }
-    acc = float4(simd_sum(acc.x), simd_sum(acc.y), simd_sum(acc.z), simd_sum(acc.w));
     if (lane < 4u) {
       total[lane] = bf(total[lane] + bf(bf(acc[lane]) * rw));
     }
@@ -2216,10 +2298,38 @@ inline void q4_stage_fp8_block_tile(device const uchar *w, device const float *s
   }
 }
 
-// Prefill grouped FP8 [128, 128] cooperative `matmul2d` `gate + up + SwiGLU`.
+// Every Qwen4 matrix dimension is a multiple of the cooperative 64-wide tile.
+// Each thread stages two 16-column groups. Packed codes and scales stream together.
+template <Q4Projection F>
+inline void q4_stage_expert_tile(device const uchar *w, device const float *s,
+                                 uint n0, uint k0, uint n, uint k,
+                                 threadgroup bfloat *ws, uint t) {
+  if (F == Q4Fp8) {
+    q4_stage_fp8_block_tile(w, s, n0, k0, n, k, ws, t);
+    return;
+  }
+  uint row = t >> 1u, half_k = (t & 1u) * 32u;
+  uint start = ((n0 + row) * k + k0 + half_k) / Q4_NV_GROUP;
+  threadgroup bfloat4 *dst = (threadgroup bfloat4 *)(ws + row * Q4_MOE_MM_TILE + half_k);
+#pragma unroll
+  for (uint i = 0; i < 2; ++i) {
+    uint2 packed = ((device const uint2 *)w)[start + i];
+    float sc = fp8(((device const uchar *)s)[start + i]);
+    float4 a, b, c, d;
+    fp4x8(packed.x, a, b);
+    fp4x8(packed.y, c, d);
+    dst[i * 4] = bfloat4(a * sc);
+    dst[i * 4 + 1] = bfloat4(b * sc);
+    dst[i * 4 + 2] = bfloat4(c * sc);
+    dst[i * 4 + 3] = bfloat4(d * sc);
+  }
+}
+
+// Prefill grouped cooperative `matmul2d` `gate + up + SwiGLU`.
 // Each `Q4MoeTile` groups up to 64 `(token, k_slot)` pairs sharing one expert.
 // Grid: (512 / 64 = 8, ntiles), threadgroup: 128 (4 simdgroups).
-kernel void q4_moe_fp8_up_swiglu_mm(device const Q4ExpertAddr *experts [[buffer(0)]],
+template <Q4Projection F>
+kernel void q4_moe_up_swiglu_mm(device const Q4ExpertAddr *experts [[buffer(0)]],
                                     device const float *x [[buffer(1)]],
                                     device const uint *ptok [[buffer(2)]],
                                     device const Q4MoeTile *tiles [[buffer(3)]],
@@ -2264,8 +2374,8 @@ kernel void q4_moe_fp8_up_swiglu_mm(device const Q4ExpertAddr *experts [[buffer(
     } else {
       for (uint j = 0u; j < 8u; j++) xd[j] = bfloat4(bfloat(0.0f));
     }
-    q4_stage_fp8_block_tile(ea.w_gate, ea.s_gate, n0, k0, Q4_MOE_INTER, Q4_HIDDEN, wsg, t);
-    q4_stage_fp8_block_tile(ea.w_up, ea.s_up, n0, k0, Q4_MOE_INTER, Q4_HIDDEN, wsu, t);
+    q4_stage_expert_tile<F>(ea.w_gate, ea.s_gate, n0, k0, Q4_MOE_INTER, Q4_HIDDEN, wsg, t);
+    q4_stage_expert_tile<F>(ea.w_up, ea.s_up, n0, k0, Q4_MOE_INTER, Q4_HIDDEN, wsu, t);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     op.run(tx, twg, cg);
     op.run(tx, twu, cu);
@@ -2277,17 +2387,18 @@ kernel void q4_moe_fp8_up_swiglu_mm(device const Q4ExpertAddr *experts [[buffer(
       auto at = cg.get_multidimensional_index(i);
       uint col = n0 + at[0], row = at[1];
       if (row < tl.count && col < Q4_MOE_INTER) {
-        float gv = bf(cg[i]);
-        float uv = bf(cu[i]);
+        float gv = bf(F == Q4Nvfp4 ? cg[i] * ea.factor.x : cg[i]);
+        float uv = bf(F == Q4Nvfp4 ? cu[i] * ea.factor.y : cu[i]);
         pair_inter[(ulong)(tl.start + row) * Q4_MOE_INTER + col] = bfloat(bf(bf(q4_silu(gv)) * uv));
       }
     }
   }
 }
 
-// Prefill grouped FP8 [128, 128] cooperative `matmul2d` `down_proj` scaled by routing weight `pw`.
+// Prefill grouped cooperative `matmul2d` `down_proj` scaled by routing weight `pw`.
 // Grid: (2048 / 64 = 32, ntiles), threadgroup: 128 (4 simdgroups).
-kernel void q4_moe_fp8_down_mm(device const Q4ExpertAddr *experts [[buffer(0)]],
+template <Q4Projection F>
+kernel void q4_moe_down_mm(device const Q4ExpertAddr *experts [[buffer(0)]],
                                device const bfloat *pair_inter [[buffer(1)]],
                                device const float *pw [[buffer(2)]],
                                device const Q4MoeTile *tiles [[buffer(3)]],
@@ -2327,7 +2438,7 @@ kernel void q4_moe_fp8_down_mm(device const Q4ExpertAddr *experts [[buffer(0)]],
     } else {
       for (uint j = 0u; j < 8u; j++) xd[j] = bfloat4(bfloat(0.0f));
     }
-    q4_stage_fp8_block_tile(ea.w_down, ea.s_down, n0, k0, Q4_HIDDEN, Q4_MOE_INTER, ws, t);
+    q4_stage_expert_tile<F>(ea.w_down, ea.s_down, n0, k0, Q4_HIDDEN, Q4_MOE_INTER, ws, t);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     op.run(tx, tw, c);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2339,11 +2450,26 @@ kernel void q4_moe_fp8_down_mm(device const Q4ExpertAddr *experts [[buffer(0)]],
       uint col = n0 + at[0], row = at[1];
       if (row < tl.count && col < Q4_HIDDEN) {
         uint pidx = tl.start + row;
-        pair_out[(ulong)pidx * Q4_HIDDEN + col] = bf(bf(c[i]) * pw[pidx]);
+        float value = F == Q4Nvfp4 ? c[i] * ea.factor.z : c[i];
+        pair_out[(ulong)pidx * Q4_HIDDEN + col] = bf(bf(value) * pw[pidx]);
       }
     }
   }
 }
+
+// Resolve the format once at load time. BF16 serves the one-token draft only.
+#define Q4_EXPERT_KERNELS(name) \
+  typedef decltype(q4_moe_##name<Q4Fp8>) q4_moe_##name##_t; \
+  template [[host_name("q4_moe_fp8_" #name)]] kernel q4_moe_##name##_t q4_moe_##name<Q4Fp8>; \
+  template [[host_name("q4_moe_nvfp4_" #name)]] kernel q4_moe_##name##_t q4_moe_##name<Q4Nvfp4>;
+
+Q4_EXPERT_KERNELS(up_swiglu_mv)
+Q4_EXPERT_KERNELS(down_reduce_mv)
+Q4_EXPERT_KERNELS(up_swiglu_mm)
+Q4_EXPERT_KERNELS(down_mm)
+#undef Q4_EXPERT_KERNELS
+template [[host_name("q4_moe_bf16_up_swiglu_mv")]] kernel q4_moe_up_swiglu_mv_t q4_moe_up_swiglu_mv<Q4Bf16>;
+template [[host_name("q4_moe_bf16_down_reduce_mv")]] kernel q4_moe_down_reduce_mv_t q4_moe_down_reduce_mv<Q4Bf16>;
 
 // Prefill MoE gather-reduce + gated shared expert + 4-stream HC residual inject.
 // `tok_pairs[row * 8 + k]` gives the grouped pair index of `(row, k)`.

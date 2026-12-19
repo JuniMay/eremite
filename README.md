@@ -96,7 +96,7 @@ checkpoint directory.
 | Model | Input | Output |
 | --- | --- | --- |
 | DeepSeek V4.1 Flash | Text, images | Text |
-| Qwen4-35B-A3B | Text, images, video | Text |
+| Qwen4-35B-A3B ([FP8 or NVFP4](docs/server.md#qwen4-checkpoints)) | Text, images, video | Text |
 | Liquid d1 | Text, images | Decisions and scores |
 | MiniMax-H3-Image | Text, images | Images |
 | MiniMax-H3 Video | Text, reference media | Video with audio |

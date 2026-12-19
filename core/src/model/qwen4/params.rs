@@ -140,8 +140,10 @@ pub const Q4_MOE_INTER: usize = 512;
 pub const Q4_SHARED_INTER: usize = 512;
 /// FP8 E4M3 quantization block edge (`[128, 128]`).
 pub const Q4_FP8_BLK: usize = 128;
-/// Byte size of one routed expert weight matrix (`512 * 2048` FP8 bytes = 1 MiB).
-pub const Q4_EXPERT_WEIGHT_BYTES: usize = Q4_MOE_INTER * Q4_HIDDEN;
+/// Number of values per expert matrix before packing.
+pub const Q4_EXPERT_ELEMENTS: usize = Q4_MOE_INTER * Q4_HIDDEN;
+/// Byte size of one FP8 expert weight matrix.
+pub const Q4_EXPERT_WEIGHT_BYTES: usize = Q4_EXPERT_ELEMENTS;
 /// Number of FP32 block scales per routed expert matrix (`4 * 16 = 64`).
 pub const Q4_EXPERT_SCALE_ELEMS: usize = (Q4_MOE_INTER / Q4_FP8_BLK) * (Q4_HIDDEN / Q4_FP8_BLK);
 /// Byte size of one routed expert matrix's FP32 block scale tensor (`256` bytes).
@@ -207,9 +209,88 @@ pub const Q4_VIS_MERGE: usize = 2;
 /// Serialized state part and snapshot format version for Qwen4.
 pub const Q4_STATE_VERSION: i32 = 1;
 
+/// Number of E2M1 values sharing one E4M3 scale.
+pub const Q4_NVFP4_GROUP: usize = 16;
+
+/// Routed weight and draft formats validated before loading the checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertFormat {
+    /// FP8 matrices with 128 by 128 FP32 scales, including the draft head.
+    Fp8,
+    /// NVIDIA ModelOpt FP4 weights and activations, with a BF16 draft head.
+    Nvfp4,
+}
+
+impl ExpertFormat {
+    /// Accept only the two handled tensor layouts. Dense projections must stay BF16.
+    fn parse(config: Option<&Value>) -> Result<Self, &'static str> {
+        // Preserve the FP8 default for configurations without this field. Tensor checks still apply.
+        let Some(qc) = config else {
+            return Ok(Self::Fp8);
+        };
+        match qc["quant_method"].as_str() {
+            Some("fp8") => {
+                let size = qc["weight_block_size"].as_array();
+                if size.is_none_or(|a| {
+                    a.len() != 2 || a.iter().any(|x| x.as_u64() != Some(Q4_FP8_BLK as u64))
+                }) {
+                    return Err("qwen4 config expects fp8 weight_block_size == [128, 128]");
+                }
+                Ok(Self::Fp8)
+            }
+            Some("modelopt") if qc["quant_algo"] == "MIXED_PRECISION" => {
+                let layers = qc["quantized_layers"]
+                    .as_object()
+                    .ok_or("qwen4 missing ModelOpt layer formats")?;
+                let groups = qc["config_groups"]
+                    .as_object()
+                    .ok_or("qwen4 missing ModelOpt quantization groups")?;
+                let ple = format!(
+                    "model.language_model.layers.{Q4_PLE_LAYER}.ple.ple_embedding.ngram_embedding"
+                );
+                if layers.len() != Q4_LAYERS + 1
+                    || qc["quantized_layers"][&ple]["quant_algo"] != "FP8"
+                {
+                    return Err("qwen4 expects only NVFP4 experts and an FP8 n-gram table");
+                }
+                for layer in 0..Q4_LAYERS {
+                    let name = format!("model.language_model.layers.{layer}.mlp.experts");
+                    let entry = &qc["quantized_layers"][&name];
+                    let group = groups
+                        .values()
+                        .find(|group| {
+                            group["targets"]
+                                .as_array()
+                                .is_some_and(|targets| targets.iter().any(|v| v == &name))
+                        })
+                        .ok_or("qwen4 missing ModelOpt expert group")?;
+                    if entry["quant_algo"] != "NVFP4"
+                        || entry["group_size"] != Q4_NVFP4_GROUP
+                        || ["weights", "input_activations"].iter().any(|&key| {
+                            let q = &group[key];
+                            q["num_bits"] != 4
+                                || q["type"] != "float"
+                                || q["group_size"] != Q4_NVFP4_GROUP
+                                || q["dynamic"] != false
+                        })
+                    {
+                        return Err(
+                            "qwen4 expects static ModelOpt NVFP4 weights and activations in groups of 16",
+                        );
+                    }
+                }
+                Ok(Self::Nvfp4)
+            }
+            _ => Err("qwen4 supports FP8 or ModelOpt mixed-precision NVFP4 checkpoints"),
+        }
+    }
+}
+
 /// Validated metadata parsed from a Qwen4-35B-A3B checkpoint `config.json`.
 #[derive(Clone, Debug)]
 pub struct Qwen4Config {
+    /// Routing kernels and draft weight layout for this checkpoint.
+    pub expert_format: ExpertFormat,
     /// Maximum supported position length from `text_config.max_position_embeddings`.
     pub max_position_embeddings: i32,
     /// End-of-text token ID used to reset PLE n-gram segments.
@@ -334,23 +415,8 @@ impl Qwen4Config {
             die_msg("qwen4 config expects ple_layer_ids == [2]");
         }
 
-        if let Some(qc) = root.get("quantization_config") {
-            let method = qc
-                .get("quant_method")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if method != "fp8" {
-                die_msg(&format!("qwen4 config quant_method={method}, expected fp8"));
-            }
-            let bs = qc.get("weight_block_size").and_then(Value::as_array);
-            if bs.is_none_or(|a| {
-                a.len() != 2
-                    || a[0].as_i64() != Some(Q4_FP8_BLK as i64)
-                    || a[1].as_i64() != Some(Q4_FP8_BLK as i64)
-            }) {
-                die_msg("qwen4 config expects fp8 weight_block_size == [128, 128]");
-            }
-        }
+        let expert_format = ExpertFormat::parse(root.get("quantization_config"))
+            .unwrap_or_else(|error| die_msg(error));
 
         let layer_types = tc
             .get("layer_types")
@@ -424,6 +490,7 @@ impl Qwen4Config {
             .unwrap_or(Q4_VIDEO_PAD_ID as i64) as i32;
 
         Self {
+            expert_format,
             max_position_embeddings: max_pos,
             eos_token_id,
             rms_norm_eps,
@@ -745,25 +812,30 @@ pub struct Q4RouteParam {
     pub rows: u32,
 }
 
-/// Indirect GPU virtual addresses for one routed FP8 block-scaled expert.
-#[repr(C)]
+/// GPU addresses of one routed expert with FP8, NVFP4 or BF16 weights.
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
 pub struct Q4ExpertAddr {
-    /// Gate projection FP8 weight GPU address.
+    /// Gate projection weight GPU address.
     pub w_gate: u64,
-    /// Gate projection FP32 block scale GPU address.
+    /// Gate projection block scale address, zero for BF16.
     pub s_gate: u64,
-    /// Up projection FP8 weight GPU address.
+    /// Up projection weight GPU address.
     pub w_up: u64,
-    /// Up projection FP32 block scale GPU address.
+    /// Up projection block scale address, zero for BF16.
     pub s_up: u64,
-    /// Down projection FP8 weight GPU address.
+    /// Down projection weight GPU address.
     pub w_down: u64,
-    /// Down projection FP32 block scale GPU address.
+    /// Down projection block scale address, zero for BF16.
     pub s_down: u64,
+    /// NVFP4 tensor factors in gate, up, down order with a final padding lane.
+    pub factor: [f32; 4],
 }
 
-/// Parameter block for `q4_moe_fp8_up_swiglu_mv` and `q4_moe_fp8_down_reduce_mv`.
+// Six pointers and one float4 fit 256 descriptors in one 16 KiB page.
+const _: () = assert!(size_of::<Q4ExpertAddr>() == 64);
+
+/// Geometry and output options shared by the routed matrix-vector kernels.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Q4MoeMvParam {
@@ -789,7 +861,7 @@ pub struct Q4MoeTile {
     pub pad: u32,
 }
 
-/// Parameter block for `q4_moe_fp8_up_swiglu_mm` and `q4_moe_fp8_down_mm`.
+/// Geometry shared by the routed prefill matrix kernels.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Q4MoeMmParam {
@@ -828,4 +900,43 @@ pub struct Q4MtpCombineParam {
 /// Converts raw BF16 bit pattern to `f32`.
 pub const fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Unsupported group geometry or calibration must not be interpreted as NVFP4.
+    #[test]
+    fn modelopt_requires_matching_weight_and_activation_groups() {
+        let paths: Vec<_> = (0..Q4_LAYERS)
+            .map(|i| format!("model.language_model.layers.{i}.mlp.experts"))
+            .collect();
+        let mut config = json!({
+            "quant_method":"modelopt",
+            "quant_algo":"MIXED_PRECISION",
+            "quantized_layers":{"model.language_model.layers.1.ple.ple_embedding.ngram_embedding":{"quant_algo":"FP8"}},
+            "config_groups":{"experts":{
+                "targets":paths,
+                "weights":{"num_bits":4,"type":"float","group_size":16,"dynamic":false},
+                "input_activations":{"num_bits":4,"type":"float","group_size":16,"dynamic":false}
+            }}
+        });
+        for path in &paths {
+            config["quantized_layers"][path] = json!({"quant_algo":"NVFP4","group_size":16});
+        }
+        assert_eq!(ExpertFormat::parse(Some(&config)), Ok(ExpertFormat::Nvfp4));
+        for (kind, field, value) in [
+            ("weights", "num_bits", json!(8)),
+            ("weights", "group_size", json!(32)),
+            ("input_activations", "dynamic", json!(true)),
+        ] {
+            let mut invalid = config.clone();
+            invalid["config_groups"]["experts"][kind][field] = value;
+            assert!(ExpertFormat::parse(Some(&invalid)).is_err());
+        }
+        config["quantized_layers"][&paths[0]]["quant_algo"] = json!("FP8");
+        assert!(ExpertFormat::parse(Some(&config)).is_err());
+    }
 }

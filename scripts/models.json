@@ -230,16 +230,41 @@
             }
           ],
           "bytes": 60200000000
+        },
+        {
+          "id": "nvfp4",
+          "name": "Checkpoint, NVFP4",
+          "note": "with its BF16 vision encoder and MTP draft head",
+          "folder": "nvidia/Qwen4-35B-A3B-NVFP4",
+          "files": [
+            "nvidia/Qwen4-35B-A3B-NVFP4/config.json",
+            "nvidia/Qwen4-35B-A3B-NVFP4/model.safetensors.index.json"
+          ],
+          "download": [
+            {
+              "repository": "nvidia/Qwen4-35B-A3B-NVFP4"
+            }
+          ],
+          "bytes": 46921000000
         }
       ],
       "models": [
         {
-          "name": "Qwen4-35B-A3B",
+          "name": "Qwen4-35B-A3B-FP8",
           "needs": [
             "checkpoint"
           ],
           "entry": {
             "model": "Qwen/Qwen4-35B-A3B-FP8"
+          }
+        },
+        {
+          "name": "Qwen4-35B-A3B-NVFP4",
+          "needs": [
+            "nvfp4"
+          ],
+          "entry": {
+            "model": "nvidia/Qwen4-35B-A3B-NVFP4"
           }
         }
       ]

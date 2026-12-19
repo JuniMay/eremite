@@ -94,7 +94,7 @@ pub mod lfm3;
 pub mod minimax_h3;
 /// Nemotron-H hybrid Mamba/attention/MoE family, audio encoder, and CTC aligner.
 pub mod nemotron;
-/// Qwen4-35B-A3B hybrid Gated DeltaNet, sparse QSA attention, PLE, and FP8 MoE family.
+/// Qwen4-35B-A3B hybrid Gated DeltaNet, sparse QSA attention, PLE, and FP8 or NVFP4 experts.
 pub mod qwen4;
 
 pub use abi::{Model, ModelOps, Options};
