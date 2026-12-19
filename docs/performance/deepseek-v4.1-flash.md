@@ -17,10 +17,19 @@ Eremite adjusts its expert cache to available RAM, so it may use less.
 
 Model memory and expert slot medians cover decode. Peaks are the
 highest samples during the whole request. The process footprint
-includes server overhead. Draft and lookup counts show
-**accepted / offered** tokens. [Expert reads](../server.md#throughput)
-cover target decoding and verification. They exclude prefill, draft
-preparation and embedding reads.
+includes server overhead.
+
+[Expert reads](../server.md#throughput) cover target decoding and
+verification. They exclude prefill, draft preparation and embedding reads.
+
+**Draft acceptance** measures how often the target model kept tokens
+from the draft head. **Lookup acceptance** covers tokens copied from
+earlier context. Each rate divides tokens accepted by tokens offered
+for verification from that source over the whole request. Candidates
+discarded before verification do not count.
+
+To calculate a source’s **share of output**, divide its accepted tokens
+by all generated tokens, including reasoning.
 
 | Workload | Prompt (tokens) | Reused (tokens) | Generated (tokens) | Reasoning (tokens) | End |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -46,17 +55,26 @@ lines in a quantization module. Only the ICQ question produced answer text.
 |  | Draft | 434.32 | 21.81 | 30.15 |
 |  | Draft + lookup | 448.39 | 21.07 | 27.71 |
 
-| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Draft (tokens) | Lookup (tokens) | Expert reads (MB/token) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Rust KV implementation | Plain | 99.997 | 99.999 | 101.67 | 5,360 | Off | Off | 214.5 |
-|  | Draft | 99.991 | 99.997 | 100.86 | 5,103 | 1,716 / 2,179 | Off | 249.4 |
-|  | Draft + lookup | 99.991 | 99.999 | 100.88 | 5,101 | 1,713 / 2,178 | 2 / 4 | 249.7 |
-| ICQ question | Plain | 99.989 | 99.995 | 101.67 | 5,359 | Off | Off | 525.5 |
-|  | Draft | 100.000 | 100.000 | 100.86 | 5,075 | 201 / 280 | Off | 611.4 |
-|  | Draft + lookup | 99.984 | 99.989 | 100.88 | 5,072 | 193 / 267 | 7 / 16 | 621.3 |
-| Python completion | Plain | 99.993 | 99.998 | 101.18 | 5,358 | Off | Off | 306.1 |
-|  | Draft | 99.987 | 99.994 | 100.86 | 5,055 | 2,533 / 3,014 | Off | 362.0 |
-|  | Draft + lookup | 99.989 | 99.997 | 100.62 | 5,055 | 1,946 / 2,387 | 576 / 765 | 372.2 |
+| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Expert reads (MB/token) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 99.997 | 99.999 | 101.67 | 5,360 | 214.5 |
+|  | Draft | 99.991 | 99.997 | 100.86 | 5,103 | 249.4 |
+|  | Draft + lookup | 99.991 | 99.999 | 100.88 | 5,101 | 249.7 |
+| ICQ question | Plain | 99.989 | 99.995 | 101.67 | 5,359 | 525.5 |
+|  | Draft | 100.000 | 100.000 | 100.86 | 5,075 | 611.4 |
+|  | Draft + lookup | 99.984 | 99.989 | 100.88 | 5,072 | 621.3 |
+| Python completion | Plain | 99.993 | 99.998 | 101.18 | 5,358 | 306.1 |
+|  | Draft | 99.987 | 99.994 | 100.86 | 5,055 | 362.0 |
+|  | Draft + lookup | 99.989 | 99.997 | 100.62 | 5,055 | 372.2 |
+
+| Workload | Mode | Draft acceptance | Lookup acceptance |
+| --- | --- | ---: | ---: |
+| Rust KV implementation | Draft | 78.8% (1,716 of 2,179 offered tokens) | Off |
+|  | Draft + lookup | 78.7% (1,713 of 2,178 offered tokens) | 50.0% (2 of 4 offered tokens) |
+| ICQ question | Draft | 71.8% (201 of 280 offered tokens) | Off |
+|  | Draft + lookup | 72.3% (193 of 267 offered tokens) | 43.8% (7 of 16 offered tokens) |
+| Python completion | Draft | 84.0% (2,533 of 3,014 offered tokens) | Off |
+|  | Draft + lookup | 81.5% (1,946 of 2,387 offered tokens) | 75.3% (576 of 765 offered tokens) |
 
 ## 80 GiB model budget
 
@@ -72,17 +90,26 @@ lines in a quantization module. Only the ICQ question produced answer text.
 |  | Draft | 398.66 | 17.98 | 24.93 |
 |  | Draft + lookup | 397.52 | 17.48 | 23.85 |
 
-| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Draft (tokens) | Lookup (tokens) | Expert reads (MB/token) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Rust KV implementation | Plain | 79.987 | 79.999 | 81.76 | 4,148 | Off | Off | 338.9 |
-|  | Draft | 79.997 | 79.999 | 80.84 | 3,891 | 1,568 / 1,929 | Off | 389.8 |
-|  | Draft + lookup | 79.998 | 79.999 | 80.85 | 3,889 | 1,558 / 1,916 | 2 / 4 | 389.7 |
-| ICQ question | Plain | 79.995 | 79.995 | 81.76 | 4,148 | Off | Off | 697.7 |
-|  | Draft | 79.989 | 79.993 | 80.84 | 3,863 | 199 / 270 | Off | 808.3 |
-|  | Draft + lookup | 79.990 | 79.996 | 80.85 | 3,861 | 191 / 254 | 7 / 16 | 813.0 |
-| Python completion | Plain | 79.998 | 80.000 | 80.90 | 4,147 | Off | Off | 467.6 |
-|  | Draft | 79.994 | 79.997 | 80.86 | 3,842 | 2,445 / 2,810 | Off | 553.9 |
-|  | Draft + lookup | 79.995 | 79.997 | 80.49 | 3,843 | 1,840 / 2,160 | 582 / 782 | 569.6 |
+| Workload | Mode | Model median (GiB) | Model peak (GiB) | Process peak (GiB) | Expert slots | Expert reads (MB/token) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Rust KV implementation | Plain | 79.987 | 79.999 | 81.76 | 4,148 | 338.9 |
+|  | Draft | 79.997 | 79.999 | 80.84 | 3,891 | 389.8 |
+|  | Draft + lookup | 79.998 | 79.999 | 80.85 | 3,889 | 389.7 |
+| ICQ question | Plain | 79.995 | 79.995 | 81.76 | 4,148 | 697.7 |
+|  | Draft | 79.989 | 79.993 | 80.84 | 3,863 | 808.3 |
+|  | Draft + lookup | 79.990 | 79.996 | 80.85 | 3,861 | 813.0 |
+| Python completion | Plain | 79.998 | 80.000 | 80.90 | 4,147 | 467.6 |
+|  | Draft | 79.994 | 79.997 | 80.86 | 3,842 | 553.9 |
+|  | Draft + lookup | 79.995 | 79.997 | 80.49 | 3,843 | 569.6 |
+
+| Workload | Mode | Draft acceptance | Lookup acceptance |
+| --- | --- | ---: | ---: |
+| Rust KV implementation | Draft | 81.3% (1,568 of 1,929 offered tokens) | Off |
+|  | Draft + lookup | 81.3% (1,558 of 1,916 offered tokens) | 50.0% (2 of 4 offered tokens) |
+| ICQ question | Draft | 73.7% (199 of 270 offered tokens) | Off |
+|  | Draft + lookup | 75.2% (191 of 254 offered tokens) | 43.8% (7 of 16 offered tokens) |
+| Python completion | Draft | 87.0% (2,445 of 2,810 offered tokens) | Off |
+|  | Draft + lookup | 85.2% (1,840 of 2,160 offered tokens) | 74.4% (582 of 782 offered tokens) |
 
 ## Setup
 
@@ -181,7 +208,12 @@ These runs used the change in `totals.prefilled_tokens` and
 Decode time came from the worker’s prefill completion and generation end
 messages, timed to 1 ms. For new runs use the same
 [timing boundaries](../server.md#throughput) directly from `timing`.
-Keep draft and lookup proposals separate.
+
+For each request, take the changes in the `speculation` counters from
+`/v1/status`. Pair `draft_accepted` with `draft_offered` and
+`lookup_accepted` with `lookup_offered`. A single verification pass
+can check several tokens. If a source offers no tokens, its acceptance
+rate is undefined.
 
 ### Five-second samples
 
@@ -201,9 +233,8 @@ modes and budgets. The programming tasks produced no final answers, so
 these results cannot establish code quality. Each row reports one
 request, which limits conclusions about repeatability.
 
-Use the separate `speculation` counters in `/v1/status`. The worker’s
-summary combines both sources. We checked the sum against the log
-for each request.
+For these runs, we checked the total accepted tokens and verification
+passes across both sources against the worker’s summary for each request.
 
 The [packed verification check](../../.agents/skills/eremite-checks/SKILL.md#checkpoints)
 compares serial and verified logits and cache state after acceptance
