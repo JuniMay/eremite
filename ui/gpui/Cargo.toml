@@ -1,0 +1,21 @@
+[package]
+name = "eremite-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Reusable GPUI controls and interaction state for Eremite"
+
+[dependencies]
+gpui = "=0.3.0"
+image = { version = "0.25", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1"
+
+[dev-dependencies]
+# Only the gallery opens windows and saves its own preview frames.
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[features]
+snapshots = ["gpui/test-support", "gpui_platform/test-support"]

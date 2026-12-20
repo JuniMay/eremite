@@ -109,6 +109,7 @@ entry uses Flash-1017. To run Flash-1214 or another local checkpoint,
 ## Documentation
 
 - [Desktop app](docs/app.md) and [server API](docs/server.md)
+- [GPUI component library and gallery](ui/gpui/README.md)
 - [Codex setup](docs/codex.md) and [media skills](skills/README.md)
 - Performance guides for [DeepSeek](docs/performance/deepseek-v4.1-flash.md) and [Qwen4](docs/performance/qwen4-35b-a3b.md)
 - [Build and test](.agents/skills/eremite-checks/SKILL.md) and [troubleshooting](.agents/skills/eremite-troubleshooting/SKILL.md)

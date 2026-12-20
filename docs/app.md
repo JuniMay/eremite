@@ -15,6 +15,14 @@ GPUI compiles its Metal shaders when the app starts (its `runtime_shaders`
 feature), as the engine compiles its kernels, so a build needs no Metal
 toolchain. The app links no engine code: it reads the server over HTTP.
 
+## Component library
+
+The [component library and gallery](../ui/gpui/README.md) use GPUI 0.3.
+The desktop app still uses GPUI 0.2.2. Each builds separately. The
+[terminal interface](../server/src/ui/) uses Ratatui. The app and the
+terminal interface share [view data](../core/src/view/), independently
+of their controls.
+
 ## The server it reads
 
 The app reads the server's own settings file: the one that
