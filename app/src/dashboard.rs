@@ -2,7 +2,7 @@
 use super::*;
 
 /// Chart range labels on the historical axis.
-pub fn axis(colors: Colors, x: f32, y: f32, w: f32, period: usize) -> Div {
+pub fn axis(colors: Colors, x: f32, y: f32, w: f32, period: usize, seconds: Option<f64>) -> Div {
     let labels = [
         ["60s", "45s", "30s", "15s", "Now"],
         ["5m", "3m 45s", "2m 30s", "1m 15s", "Now"],
@@ -14,6 +14,12 @@ pub fn axis(colors: Colors, x: f32, y: f32, w: f32, period: usize) -> Div {
             continue;
         }
         let left = (w - 52.) * i as f32 / 4.;
+        let t = match seconds {
+            Some(n) if i < 4 => {
+                eremite_app::text::format_duration((n * (4 - i) as f64 / 4.).round() as u64)
+            }
+            _ => t.to_owned(),
+        };
         let n = text([left, 0., 52., 20.], t, ui().meta, colors.faint);
         out = out.child(match i {
             0 => n,
@@ -26,6 +32,25 @@ pub fn axis(colors: Colors, x: f32, y: f32, w: f32, period: usize) -> Div {
 impl Desktop {
     /// One current reading shared by the overview and its detail pane.
     fn reading(&self, id: usize) -> (String, &'static str) {
+        if let Some(l) = &self.live
+            && !matches!(id, MEMORY | STATES)
+        {
+            let now = l
+                .monitor
+                .history
+                .as_ref()
+                .map(|h| h.rates(h.windows.now, None));
+            let (idx, unit) = match id {
+                BUSY => (1, "%"),
+                DISK => (2, "GB/s"),
+                DRAFT => (3, "%"),
+                _ => (0, "tok/s"),
+            };
+            return (
+                monitor::value(now.and_then(|rates| monitor::metrics(rates)[idx])),
+                unit,
+            );
+        }
         match id {
             MEMORY => (format!("{:.1}", self.usage().used()), "GiB"),
             STATES => (format!("{:.1}", self.usage().parts[3]), "GiB"),
@@ -37,6 +62,68 @@ impl Desktop {
     }
     /// Show additional context rather than repeating the current reading.
     fn breakdown(&self, id: usize) -> Vec<(&'static str, String)> {
+        if id != MEMORY
+            && let Some(l) = &self.live
+        {
+            let m = &l.monitor;
+            let Some(h) = &m.history else { return vec![] };
+            let recent = h.rates(h.windows.recent, None);
+            let lifetime: Vec<_> = m.status.models.iter().map(|s| s.status.clone()).collect();
+            let run = eremite_core::view::samples::Measurements::for_models(&lifetime).rates();
+            let rate = |v: Option<f64>| format!("{} tok/s", monitor::value(v));
+            let pc = |v: Option<f64>| format!("{}%", monitor::value(v.map(|n| n * 100.)));
+            return match id {
+                STATES => vec![
+                    (
+                        "Sessions",
+                        lifetime
+                            .iter()
+                            .map(|m| m.sessions.len())
+                            .sum::<usize>()
+                            .to_string(),
+                    ),
+                    (
+                        "Snapshots",
+                        lifetime
+                            .iter()
+                            .flat_map(|m| &m.sessions)
+                            .map(|s| s.snapshots.len())
+                            .sum::<usize>()
+                            .to_string(),
+                    ),
+                ],
+                THROUGHPUT => vec![
+                    ("Prefill", rate(recent.prefill_tokens_per_second)),
+                    ("Recent", rate(recent.decode_tokens_per_second)),
+                    ("This run", rate(run.decode_tokens_per_second)),
+                ],
+                BUSY => vec![
+                    ("Recent", pc(recent.target_gpu_fraction)),
+                    ("This run", pc(run.target_gpu_fraction)),
+                ],
+                DISK => vec![
+                    (
+                        "Read wait",
+                        format!("{} ms/tok", monitor::value(recent.read_wait_ms_per_token)),
+                    ),
+                    ("Expert hits", pc(recent.expert_hit_fraction)),
+                    ("Expert ready", pc(recent.expert_ready_fraction)),
+                ],
+                DRAFT => {
+                    let (passes, offered, accepted) = h
+                        .measurements(h.windows.recent, None)
+                        .speculation
+                        .draft_counts();
+                    vec![
+                        ("Accepted", accepted.to_string()),
+                        ("Proposed", offered.to_string()),
+                        ("Passes", passes.to_string()),
+                        ("Lookup", pc(recent.lookup_acceptance)),
+                    ]
+                }
+                _ => vec![],
+            };
+        }
         let rows = match id {
             MEMORY => {
                 let u = self.usage();
@@ -148,28 +235,22 @@ impl Desktop {
             node = node.child(self.colors.rule(left, top + height * f, width));
         }
         if self.running {
-            node = node.child(plot(
+            node = node.child(self.plot(
                 [left, top, width, height],
                 0,
                 self.period,
                 self.colors.ink,
                 true,
-                true,
             ));
             if legend {
-                node = node.child(plot(
+                node = node.child(self.plot(
                     [left, top + height * 0.53, width, height * 0.47],
                     4,
                     self.period,
                     self.colors.middle,
                     false,
-                    true,
                 ));
             }
-            let cy = top + height * (1. - 58.4 / 80.);
-            node = node
-                .child(dot(w - left, cy, m.small + m.unit, self.colors.surface))
-                .child(dot(w - left, cy, m.gap, self.colors.ink));
         }
         node.child(axis(
             self.colors,
@@ -177,6 +258,7 @@ impl Desktop {
             h - m.line - m.unit,
             width,
             self.period,
+            self.history_seconds(self.period),
         ))
     }
     /// Fit the allocation ring to the plot height, leaving a column for the legend.
@@ -209,7 +291,7 @@ impl Desktop {
             .child(
                 text(
                     [x, center, side, m.line],
-                    format!("of {} GiB", usage.capacity),
+                    format!("of {:.0} GiB", usage.capacity),
                     m.meta,
                     self.colors.sub,
                 )
@@ -270,7 +352,7 @@ impl Desktop {
     /// Request table reused by the full History view.
     pub fn requests(&self, [x, y, w, h]: Rect, rows: usize) -> Div {
         let mut node = place(x, y, w, h).overflow_hidden();
-        if !self.running || self.active.is_empty() {
+        if !self.running || self.request_rows(self.page == 2).is_empty() {
             return node.child(text(
                 [0., 8., w, 27.],
                 "No active requests",
@@ -313,7 +395,12 @@ impl Desktop {
                 ))
             }
         }
-        for (i, [id, model, status, progress]) in data().requests.iter().take(rows).enumerate() {
+        for (i, [id, model, status, progress]) in self
+            .request_rows(self.page == 2)
+            .iter()
+            .take(rows)
+            .enumerate()
+        {
             let top = start + i as f32 * ui().control;
             let color = match status.as_str() {
                 "Waiting" => self.colors.wait,
@@ -358,7 +445,7 @@ impl Desktop {
         let mut node = place(x, y, w, h).overflow_hidden();
         let lower = query.to_lowercase();
         let mut count = 0;
-        for [time, src, msg] in &data().log {
+        for [time, src, msg] in self.log_rows() {
             if ![time, src, msg]
                 .iter()
                 .any(|s| s.to_lowercase().contains(&lower))
@@ -602,7 +689,7 @@ impl Desktop {
                         &self.usage().shares(self.colors),
                     ))
                 } else {
-                    panel = panel.child(plot(
+                    panel = panel.child(self.plot(
                         [ui().inset, 130., w - 2. * ui().inset, 69.],
                         match id {
                             BUSY => 1,
@@ -612,7 +699,6 @@ impl Desktop {
                         },
                         0,
                         self.colors.ink,
-                        true,
                         true,
                     ));
                 }

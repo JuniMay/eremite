@@ -12,7 +12,7 @@
   ["server","Saved states","Idle unload","idle_unload","600","sec","count"],
   ["server","Waits","GPU timeout","gpu_timeout","60","sec","positive"],
   ["server","Waits","Request timeout","http_timeout","60","sec","positive"],
-  ["server","Waits","Maximum queued requests","maximum","16","","positive"],
+  ["server","Waits","Maximum queued requests","max_waiting_requests","16","","positive"],
   ["models","Model","Serve on restart","serve","off","","switch"],
   ["models","Model","Name in requests","id","","","text"],
   ["models","Memory","Dedicated memory","memory","0","GiB","decimal"],

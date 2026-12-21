@@ -2,6 +2,31 @@
 use super::*;
 use gpui::{Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
 
+/// Dispatch one isolated replay. No check uses the live endpoint.
+pub(super) fn start(v: Entity<Desktop>, mode: String, small: bool, w: &mut Window) {
+    w.on_next_frame(move |w, cx| {
+        let now = Instant::now();
+        match mode.as_str() {
+            "--edges-check" => edges(v, 0, now, w, cx),
+            "--choice-check" => choices(v, 0, now, w, cx),
+            "--layout-check" => layout_check(v, 0, now, w, cx),
+            "--sidebar-check" => sidebar(v, 0, now, w, cx),
+            "--scale-check" => scale(v, 0, now, false, w, cx),
+            "--library-check" => {
+                w.activate_window();
+                scale(v, 0, now, true, w, cx)
+            }
+            "--kv-check" => cache(v, 0, now, w, cx),
+            "--resize-check" => resize(v, 0, now, w, cx),
+            "--visual-check" => polish(v, 0, now, w, cx),
+            "--empty-check" => empty(v, 0, now, w, cx),
+            "--review-check" => review(v, 0, now, small, w, cx),
+            "--motion-check" => observe(v, 0, now, w, cx),
+            "--smoke" => run(v, 0, now, small, w, cx),
+            other => panic!("Unknown window check {other}"),
+        }
+    })
+}
 /// Send a pointer event through the normal window event dispatcher.
 fn mouse(phase: u8, x: f32, y: f32, w: &mut Window, cx: &mut App) {
     let position = point(px(x), px(y));
@@ -1851,6 +1876,21 @@ pub(super) fn sidebar(
             w.appearance(),
             s.d.dark()
         );
+        // The composited window is outside GPUI. Check each painted edge separately.
+        let frame = w.render_to_image().expect("native frame content");
+        let (width, height) = frame.dimensions();
+        let inset = (ui().unit * w.scale_factor()) as u32;
+        for ((x, y), (a, b)) in [
+            ((0, height / 2), (inset, height / 2)),
+            ((width - 1, height / 2), (width - 1 - inset, height / 2)),
+            ((width / 2, 0), (width / 2, inset)),
+            ((width / 2, height - 1), (width / 2, height - 1 - inset)),
+        ] {
+            verify(
+                frame.get_pixel(x, y) == frame.get_pixel(a, b),
+                "no extra stroke at the window edge",
+            );
+        }
         verify(
             dark == s.d.dark(),
             "native frame matches the application appearance",
@@ -2493,4 +2533,140 @@ pub(super) fn edges(
         _ => unreachable!(),
     }
     w.on_next_frame(move |w, cx| edges(view, step + 1, Instant::now(), w, cx));
+}
+
+/// Check an explicit loopback configuration without installing a menu or using the clipboard.
+#[cfg(feature = "snapshots")]
+pub(super) fn live_check(view: Entity<Desktop>, w: &mut Window, _cx: &mut App) {
+    let start = std::env::args().any(|arg| arg == "--test-start");
+    let now = Instant::now();
+    w.on_next_frame(move |w, cx| live_step(view, start, 0, now, w, cx))
+}
+/// Exercise the connected render path through page changes and private process startup.
+#[cfg(feature = "snapshots")]
+fn live_step(
+    view: Entity<Desktop>,
+    start: bool,
+    step: usize,
+    since: Instant,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    use eremite_app::server_run::ServerRun;
+    let s = view.read(cx);
+    let live = s.live.as_ref().expect("connected test");
+    let elapsed = since.elapsed().as_secs_f32();
+    if elapsed > 45. || matches!(live.run, ServerRun::Failed { .. }) {
+        eprintln!("Connected test failed at {step} ({})", live.label());
+        if live.owns_child() {
+            view.update(cx, |s, cx| {
+                s.stop_armed = true;
+                s.power(cx);
+                cx.notify()
+            });
+        }
+        std::process::exit(1)
+    }
+    if step == 0 {
+        assert!(live.address().starts_with("127.0.0.1:"));
+        if start && s.running {
+            panic!("test endpoint already occupied")
+        }
+    }
+    let ready = elapsed > s.d[eremite_gpui::Param::Settle] * 3. / 1000.;
+    let mut next = step;
+    if ready {
+        match step {
+            0 if start && live.run == ServerRun::Stopped => {
+                view.update(cx, |s, cx| {
+                    s.power(cx);
+                    cx.notify()
+                });
+                next = 1
+            }
+            0 | 1 if s.running && !s.active.is_empty() => {
+                assert_eq!(s.active.len(), live.monitor.status.models.len());
+                assert!(!start || live.owns_child());
+                println!("Connected with {} model(s)", s.active.len());
+                snapshot("live-overview", false, w);
+                click(ui().line, nav_y(1), w, cx);
+                next = 2
+            }
+            2..=4 if s.page == step - 1 => {
+                snapshot(
+                    ["live-memory", "live-history", "live-models"][step - 2],
+                    false,
+                    w,
+                );
+                if step == 4
+                    && !start
+                    && live.monitor.status.models[0].kind == eremite_app::feed::Kind::Chat
+                {
+                    assert!(!live.monitor.status.models[0].status.sessions.is_empty());
+                    view.update(cx, |s, cx| {
+                        s.canvas.reader_open = true;
+                        s.sync_reader(cx);
+                        cx.notify()
+                    });
+                    next = 7;
+                } else {
+                    if step == 4 {
+                        tap_footer(
+                            Frame::new(
+                                w.viewport_size().width.as_f32(),
+                                w.viewport_size().height.as_f32(),
+                                false,
+                            ),
+                            0,
+                            w,
+                            cx,
+                        )
+                    } else {
+                        click(ui().line, nav_y(step), w, cx)
+                    }
+                    next += 1;
+                }
+            }
+            7 if s.session_data.ready => {
+                assert!(s.reader.copy(false, true).is_some_and(|s| !s.is_empty()));
+                snapshot("live-reader", false, w);
+                view.update(cx, |s, cx| {
+                    s.close_reader();
+                    s.experts = true;
+                    cx.notify()
+                });
+                next = 8
+            }
+            8 => {
+                snapshot("live-experts", false, w);
+                view.update(cx, |s, cx| {
+                    s.go(SETTINGS);
+                    cx.notify()
+                });
+                next = 5
+            }
+            5 if s.page == SETTINGS => {
+                snapshot("live-settings", false, w);
+                if start {
+                    assert!(live.owns_child());
+                    view.update(cx, |s, cx| {
+                        s.stop_armed = true;
+                        s.power(cx);
+                        cx.notify()
+                    });
+                }
+                next = 6
+            }
+            6 if !start || (!live.owns_child() && live.run == ServerRun::Stopped) => {
+                println!(
+                    "Connected dashboard, memory, history, models, settings and shutdown passed"
+                );
+                w.remove_window();
+                return;
+            }
+            _ => {}
+        }
+    }
+    let since = if next == step { since } else { Instant::now() };
+    w.on_next_frame(move |w, cx| live_step(view, start, next, since, w, cx))
 }

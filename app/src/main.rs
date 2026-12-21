@@ -1,4 +1,4 @@
-//! A disconnected model server page. Only the Library inspects local files.
+//! Eremite desktop. The HTTP client and native shell share one window.
 mod chrome;
 mod controls;
 mod dashboard;
@@ -6,17 +6,40 @@ mod dashboard;
 mod experts;
 mod layout;
 mod library;
+mod live;
 /// Unified memory and the simulated allocation breakdown.
 mod memory;
 mod model_tabs;
+mod monitor;
+mod native;
 mod pages;
 mod paths;
+mod preferences;
 /// Session wrapping and local scrolling.
 mod reader;
+#[cfg(feature = "snapshots")]
 mod replay;
+/// In a regular build the optimizer removes all instrumentation.
+#[cfg(not(feature = "snapshots"))]
+mod replay {
+    use super::*;
+    /// No measurement element in production.
+    pub fn watch(_: &'static str) -> Option<Div> {
+        None
+    }
+    /// Render the normal tree without a timing sample.
+    pub fn measure(_: Frame, build: impl FnOnce() -> (Div, f32)) -> (Div, f32) {
+        build()
+    }
+    /// Render the normal inventory.
+    pub fn time_library(build: impl FnOnce() -> (Div, f32)) -> (Div, f32) {
+        build()
+    }
+}
 mod settings;
 /// Simulated state branches and session selection.
 mod states;
+mod transfers;
 mod visual;
 use eremite_gpui::{
     Axis, Design, Finish, Paint, Rect, Style, Theme, Transitions, field::TextField, motion::Cues,
@@ -38,11 +61,18 @@ use std::{
     time::Instant,
 };
 use visual::*;
-actions!(server_window, [Exit, Next, Previous]);
+actions!(server_window, [Exit, Hide, OpenSettings, Next, Previous]);
 
-/// Stable gallery measurements and simulated server readings.
-#[derive(Deserialize)]
-struct Samples {
+/// Shared layout configuration. Only snapshot builds load test data.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Layout {
+    /// Ordered fonts for the fixed-width session reader.
+    fonts: Vec<String>,
+    /// Upper bound for zooming the cache tree.
+    max_zoom: f32,
+    /// Minimum visible branches before scrolling the page.
+    session_rows: usize,
     /// Opening size.
     window: [f32; 2],
     /// Size of the narrow preview and replay.
@@ -72,25 +102,34 @@ struct Samples {
     /// Example running models.
     models: Vec<String>,
 }
-/// Sample data never comes from a server.
-fn data() -> &'static Samples {
-    /// Decode examples once across render passes.
-    static DATA: OnceLock<Samples> = OnceLock::new();
-    DATA.get_or_init(|| {
-        serde_json::from_str(include_str!("../assets/samples.json")).expect("server samples")
+/// Load window geometry once and keep example data out of the shipping binary.
+fn data() -> &'static Layout {
+    static LAYOUT: OnceLock<Layout> = OnceLock::new();
+    LAYOUT.get_or_init(|| {
+        let layout: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/layout.json")).expect("window layout");
+        #[cfg(any(test, feature = "snapshots"))]
+        let layout = {
+            let mut settings = layout;
+            let samples: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(include_str!("../assets/samples.json")).expect("test samples");
+            settings.as_object_mut().unwrap().extend(samples);
+            settings
+        };
+        serde_json::from_value(layout).expect("window layout")
     })
 }
 /// Shared server appearance for controls and page measurements.
 fn design() -> Design {
-    /// Parsed once for this example.
+    /// Parsed once for this application.
     static STYLE: OnceLock<Design> = OnceLock::new();
     *STYLE.get_or_init(|| {
         let mut d = Design::default()
             .with_style(
-                Style::from_json(include_str!("../assets/style.json")).expect("preview measures"),
+                Style::from_json(include_str!("../assets/style.json")).expect("desktop measures"),
             )
             .with_theme(
-                Theme::from_json(include_str!("../assets/theme.json")).expect("preview colors"),
+                Theme::from_json(include_str!("../assets/theme.json")).expect("desktop colors"),
             );
         d.bounce = false;
         d.with_corner_reference(Some(control_height(d)))
@@ -107,6 +146,12 @@ const SETTINGS: usize = 5;
 type Id = (&'static str, usize);
 /// State owned by one desktop window.
 struct Desktop {
+    /// Absent for isolated replays.
+    live: Option<live::Live>,
+    /// Active downloads survive page switches.
+    downloads: transfers::Downloads,
+    /// Responses for the selected model and cache entry.
+    session_data: states::Selection,
     /// Shared style and theme.
     d: Design,
     /// Chart and label colors for the same appearance.
@@ -238,6 +283,9 @@ impl Desktop {
         })
         .detach();
         Self {
+            live: None,
+            downloads: Default::default(),
+            session_data: Default::default(),
             d,
             colors: Colors::new(d),
             paint: Paint::default(),
@@ -294,6 +342,9 @@ impl Desktop {
     }
     /// Respond only to an explicit copy command in the visible session.
     fn copy_session(&mut self, whole: bool, cx: &mut Context<Self>) {
+        if self.live.is_some() && !self.session_data.ready {
+            return;
+        }
         let Some(value) = self.reader.copy(self.raw, whole) else {
             return;
         };
@@ -387,11 +438,15 @@ impl Render for Desktop {
         if self.detail.is_some() || detail.fraction == 0. {
             self.drawer = self.detail;
         }
-        for progress in self.transfers.values_mut() {
+        for progress in self.transfers.values_mut().filter(|_| self.live.is_none()) {
             running |= progress.advance(dt);
         }
-        let playing =
-            self.page == 3 && self.running && self.experts && w.is_visible() && !self.d.reduced;
+        let playing = self.live.is_none()
+            && self.page == 3
+            && self.running
+            && self.experts
+            && w.is_visible()
+            && !self.d.reduced;
         self.routes.advance(now, playing);
         if self.page == 3 {
             running |= self
@@ -411,7 +466,10 @@ impl Render for Desktop {
             && self.canvas.reader_open
             && !self.experts
         {
-            self.reader.prepare(model, self.session, rect);
+            self.sync_reader(cx);
+            if self.live.is_none() || self.session_data.ready {
+                self.reader.prepare(model, self.session, rect);
+            }
         }
         running |= self.reader.advance(now, dt, self.d);
         self.paint.begin(self.d);
@@ -425,7 +483,26 @@ impl Render for Desktop {
             .text_size(px(ui().body))
             .line_height(px(self.d.content()))
             .text_color(rgb(self.colors.ink))
-            .on_action(|_: &Exit, w, _| w.remove_window())
+            .on_action(cx.listener(|s, _: &Exit, w, cx| {
+                if s.live.is_some() {
+                    cx.quit()
+                } else {
+                    w.remove_window()
+                }
+            }))
+            .on_action(cx.listener(|s, _: &OpenSettings, w, cx| {
+                s.go(SETTINGS);
+                w.activate_window();
+                cx.notify()
+            }))
+            .on_action(cx.listener(|s, _: &Hide, w, cx| {
+                if s.live.is_none() {
+                    w.remove_window();
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                eremite_app::appkit::hide_window(w, cx)
+            }))
             .on_action(|_: &Next, w, cx| w.focus_next(cx))
             .on_action(|_: &Previous, w, cx| w.focus_prev(cx))
             .capture_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
@@ -510,6 +587,7 @@ impl Render for Desktop {
         let mut height = 0.;
         let pages = panels.paint([0., 0., f.w, f.h], |key| {
             let (content, full) = match key {
+                0..=3 if self.live.is_some() && !self.running => self.offline(f, cx),
                 0 => self.overview(f, cx),
                 1 => replay::measure(f, || self.memory(f.w, f.h, w, cx)),
                 2 => self.history_page(f.w, w, cx),
@@ -589,7 +667,10 @@ impl Render for Desktop {
                 .opacity(0.27 + 0.48 * self.scroll.thumb.value.clamp(0., 1.)),
             );
         }
-        if let Some(id) = self.drawer.filter(|_| self.page == 0) {
+        if let Some(id) = self
+            .drawer
+            .filter(|_| self.page == 0 && (self.running || self.live.is_none()))
+        {
             root = root.child(self.inspector(f, id, detail.fraction, cx))
         }
         if let Some(message) = &self.message {
@@ -653,43 +734,53 @@ fn window_chrome() -> TitlebarOptions {
         )),
     }
 }
-/// Launch without linking a client, native shim, inference runtime or service.
-fn main() {
-    let args: Vec<_> = std::env::args_os().collect();
+/// A download runs in a separate cancellable process and never creates a window.
+fn main() -> std::process::ExitCode {
+    let args: Vec<_> = std::env::args().collect();
+    if eremite_app::download::find_download_argument(&args).is_some() {
+        return eremite_app::download::run_download(&args);
+    }
     let scan = args.iter().any(|s| s == "--inventory");
-    let motion_check = args.iter().any(|s| s == "--motion-check");
-    let review = args.iter().any(|s| s == "--review-check");
-    let empty = args.iter().any(|s| s == "--empty-check");
-    let resizing = args.iter().any(|s| s == "--resize-check");
-    let polish = args.iter().any(|s| s == "--visual-check");
-    let cache = args.iter().any(|s| s == "--kv-check");
-    let scale = args.iter().any(|s| s == "--scale-check");
-    let choices = args.iter().any(|s| s == "--choice-check");
-    let edges = args.iter().any(|s| s == "--edges-check");
-    let audit = args.iter().any(|s| s == "--layout-check");
-    let rail_check = args.iter().any(|s| s == "--sidebar-check");
-    let timing = args.iter().any(|s| s == "--library-check");
-    let many = args.iter().any(|s| s == "--many-models");
-    let smoke = edges
-        || choices
-        || audit
-        || rail_check
-        || timing
-        || scale
-        || cache
-        || resizing
-        || polish
-        || empty
-        || review
-        || motion_check
-        || args.iter().any(|s| s == "--smoke");
-    let path = args
-        .windows(2)
-        .find(|s| s[0] == "--models")
-        .map(|s| PathBuf::from(&s[1]))
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").expect("pass --models DIR")).join("Models")
-        });
+    let mode = args
+        .iter()
+        .find(|s| {
+            s.starts_with("--")
+                && (s.ends_with("-check")
+                    || s.as_str() == "--smoke"
+                    || s.as_str() == "--many-models")
+        })
+        .cloned()
+        .unwrap_or_default();
+    if !mode.is_empty() && !cfg!(feature = "snapshots") {
+        eprintln!("Window checks require a snapshots build.");
+        return std::process::ExitCode::FAILURE;
+    }
+    let check = mode == "--live-check";
+    let many = mode == "--many-models";
+    let empty = mode == "--empty-check";
+    let timing = mode == "--library-check";
+    let smoke = !mode.is_empty() && !many && !check;
+    let isolated = smoke || many || scan;
+    if check && (!args.contains(&"--config".to_owned()) || !args.contains(&"--log".to_owned())) {
+        eprintln!("An isolated live check requires --config and --log");
+        return std::process::ExitCode::FAILURE;
+    }
+    let (live, path) = if isolated {
+        (
+            None,
+            eremite_app::catalog::find_models_argument(&args).unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").expect("pass --models DIR")).join("Models")
+            }),
+        )
+    } else {
+        match live::Live::open(&args) {
+            Ok((l, path)) => (Some(l), path),
+            Err(e) => {
+                eprintln!("{e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    };
     let library = if empty {
         Library {
             root: path,
@@ -711,88 +802,72 @@ fn main() {
                 m.ready()
             )
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
     let small = args.iter().any(|s| s == "--compact");
     let [width, height] = if small { data().compact } else { data().window };
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx| {
-            sync_appearance(cx, design().dark());
-            cx.bind_keys([
-                KeyBinding::new("cmd-q", Exit, None),
-                KeyBinding::new("cmd-w", Exit, None),
-                KeyBinding::new("ctrl-q", Exit, None),
-                KeyBinding::new("tab", Next, None),
-                KeyBinding::new("shift-tab", Previous, None),
-            ]);
-            let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
-            let opening = cx.open_window(
-                WindowOptions {
-                    titlebar: Some(window_chrome()),
-                    window_background: gpui::WindowBackgroundAppearance::Transparent,
-                    app_owns_titlebar_drag: true,
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(data().minimum[0]), px(data().minimum[1]))),
-                    focus: !smoke || timing,
-                    ..Default::default()
-                },
-                move |w, cx| {
-                    let view = cx.new(|cx| {
-                        let mut preview = Desktop::new(library, smoke, w, cx);
-                        if many && !smoke {
-                            preview.tabs.samples = true;
-                            preview.go(3);
-                        }
-                        preview
-                    });
-                    if timing {
-                        cx.activate(true)
+    let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    if !isolated && !check {
+        app.on_reopen(native::reopen);
+    }
+    app.run(move |cx| {
+        sync_appearance(cx, design().dark());
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Exit, None),
+            KeyBinding::new("cmd-w", Hide, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("ctrl-q", Exit, None),
+            KeyBinding::new("tab", Next, None),
+            KeyBinding::new("shift-tab", Previous, None),
+        ]);
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+        let opening = cx.open_window(
+            WindowOptions {
+                titlebar: Some(window_chrome()),
+                window_background: gpui::WindowBackgroundAppearance::Transparent,
+                app_owns_titlebar_drag: true,
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(data().minimum[0]), px(data().minimum[1]))),
+                focus: !smoke || timing,
+                ..Default::default()
+            },
+            move |w, cx| {
+                let view = cx.new(|cx| {
+                    let mut desktop = Desktop::new(library, smoke || check, w, cx);
+                    if let Some(l) = live {
+                        desktop.connect(l, w, cx, check)
                     }
-                    if smoke {
-                        let v = view.clone();
-                        w.on_next_frame(move |w, cx| {
-                            if timing {
-                                w.activate_window()
-                            }
-                            if edges {
-                                replay::edges(v, 0, Instant::now(), w, cx)
-                            } else if choices {
-                                replay::choices(v, 0, Instant::now(), w, cx)
-                            } else if audit {
-                                replay::layout_check(v, 0, Instant::now(), w, cx)
-                            } else if rail_check {
-                                replay::sidebar(v, 0, Instant::now(), w, cx)
-                            } else if scale || timing {
-                                replay::scale(v, 0, Instant::now(), timing, w, cx)
-                            } else if cache {
-                                replay::cache(v, 0, Instant::now(), w, cx)
-                            } else if resizing {
-                                replay::resize(v, 0, Instant::now(), w, cx)
-                            } else if polish {
-                                replay::polish(v, 0, Instant::now(), w, cx)
-                            } else if empty {
-                                replay::empty(v, 0, Instant::now(), w, cx)
-                            } else if review {
-                                replay::review(v, 0, Instant::now(), small, w, cx)
-                            } else if motion_check {
-                                replay::observe(v, 0, Instant::now(), w, cx)
-                            } else {
-                                replay::run(v, 0, Instant::now(), small, w, cx)
-                            }
-                        })
-                    } else {
-                        cx.activate(true)
+                    if many && !smoke {
+                        desktop.tabs.samples = true;
+                        desktop.go(3);
                     }
-                    view
-                },
-            );
-            cx.spawn(async move |cx| {
-                if let Err(e) = opening.await {
-                    eprintln!("Could not open preview: {e}");
-                    cx.update(|cx| cx.quit());
+                    desktop
+                });
+                if check {
+                    #[cfg(feature = "snapshots")]
+                    replay::live_check(view.clone(), w, cx);
+                } else if !isolated {
+                    native::configure(&view, w, cx);
                 }
-            })
-            .detach();
+                if timing {
+                    cx.activate(true)
+                }
+                if smoke {
+                    #[cfg(feature = "snapshots")]
+                    replay::start(view.clone(), mode, small, w);
+                } else {
+                    cx.activate(true)
+                }
+                view
+            },
+        );
+        cx.spawn(async move |cx| {
+            if let Err(e) = opening.await {
+                eprintln!("Could not open Eremite: {e}");
+                cx.update(|cx| cx.quit());
+            }
         })
+        .detach();
+    });
+    std::process::ExitCode::SUCCESS
 }

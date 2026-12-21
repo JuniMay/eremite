@@ -105,6 +105,9 @@ impl Desktop {
     }
     /// Include both state and endpoint when the status indicator is inspected.
     fn service_label(&self) -> String {
+        if let Some(l) = &self.live {
+            return format!("{}  {}", l.label(), l.address());
+        }
         let state = if self.running { "Serving" } else { "Stopped" };
         format!("{state}  {}", self.forms.address())
     }
@@ -264,7 +267,7 @@ impl Desktop {
     }
 }
 impl Desktop {
-    /// Primary actions deliberately operate on local demonstration state only.
+    /// Keep lifecycle actions in one place for every page.
     pub(super) fn header(&self, f: Frame, cx: &Context<Self>) -> Div {
         let m = ui();
         let [x, y, side, h] = f.sidebar_button();
@@ -318,7 +321,9 @@ impl Desktop {
         } else {
             PAGES[page]
         };
-        let note = if page == 3 && self.tabs.samples {
+        let note = if let Some(l) = &self.live {
+            if page == 4 { "Local models" } else { l.label() }
+        } else if page == 3 && self.tabs.samples {
             "Simulated models"
         } else if page == 4 {
             "Read-only scan"
@@ -326,7 +331,10 @@ impl Desktop {
             "Simulation"
         };
         let action_width = (m.row - m.unit) * 3.;
-        let actions = if page >= SETTINGS || page == 4 {
+        let save = self.live.is_some() && page >= SETTINGS;
+        let actions = if save {
+            3. * (action_width + m.gap)
+        } else if page >= SETTINGS || page == 4 {
             2. * (action_width + m.gap)
         } else {
             action_width
@@ -359,6 +367,18 @@ impl Desktop {
                     }
                 }),
         );
+        if save {
+            actions_area = actions_area.child(self.button(
+                m.header_action(w - 2. * (action_width + m.gap) - m.gap, action_width),
+                ("save", 0),
+                "Save",
+                false,
+                |s, cx| {
+                    s.save_forms(cx);
+                },
+                cx,
+            ));
+        }
         if page >= SETTINGS {
             actions_area = actions_area
                 .child(self.button(
@@ -401,6 +421,8 @@ impl Desktop {
         } else {
             let t = if self.stop_armed {
                 "Confirm stop"
+            } else if let Some(l) = &self.live {
+                l.action()
             } else if self.running {
                 "Stop server"
             } else {
@@ -411,20 +433,7 @@ impl Desktop {
                 ("power", 0),
                 t,
                 !self.running || self.stop_armed,
-                |s, cx| {
-                    if !s.running {
-                        s.restart(cx);
-                        return;
-                    }
-                    if !s.stop_armed {
-                        s.stop_armed = true;
-                        return;
-                    }
-                    s.running = false;
-                    s.stop_armed = false;
-                    s.confirm = false;
-                    s.message = Some("Simulation stopped".into());
-                },
+                Self::power,
                 cx,
             ));
         }

@@ -129,7 +129,7 @@ impl Measures {
     }
     /// Room for the model heading, all visible session rows and a bottom inset.
     pub fn session_height(&self) -> f32 {
-        self.band + states::data().sessions.len() as f32 * (self.band + self.unit) + self.small
+        self.band + data().session_rows as f32 * (self.band + self.unit) + self.small
     }
     /// Anchor a corner control at equal distances from the top and trailing edges.
     pub fn corner(&self, width: f32, span: f32) -> Rect {
@@ -316,6 +316,7 @@ impl Frame {
         )
     }
     /// Reserve a wide detail panel on desktop, overlay it on narrow windows.
+    #[cfg(any(test, feature = "snapshots"))]
     pub fn new(width: f32, height: f32, detail: bool) -> Self {
         Self::animated(
             width,

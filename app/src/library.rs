@@ -1,5 +1,5 @@
 //! Catalog recipes and local checkpoint metadata. No engine or network client.
-use serde::Deserialize;
+use eremite_app::catalog::{self, Catalog, CatalogModel as Recipe, Part};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,51 +14,11 @@ const MAX_DEPTH: usize = 7;
 /// Snapshot of model type, modality and draft limit from the engine registry.
 type Registry = BTreeMap<String, (String, usize)>;
 
-/// A downloadable bundle can share parts with other models.
-#[derive(Deserialize)]
-struct Part {
-    /// Stable key within one family.
-    id: String,
-    /// Name to display.
-    name: String,
-    /// Files or glob patterns relative to the models directory.
-    files: Vec<String>,
-    /// Upstream repositories.
-    #[serde(default)]
-    download: Vec<Value>,
-    /// Approximate transfer size.
-    bytes: u64,
-}
-/// A runnable combination of parts.
-#[derive(Deserialize)]
-struct Recipe {
-    /// Display name.
-    name: String,
-    /// Mandatory parts.
-    needs: Vec<String>,
-    /// Offline settings, including the checkpoint path.
-    entry: Value,
-}
-/// Parts and recipes share a namespace within one family.
-#[derive(Deserialize)]
-struct Family {
-    /// Catalog heading.
-    name: String,
-    /// Downloadable resources.
-    parts: Vec<Part>,
-    /// Absent for download-only entries.
-    #[serde(default)]
-    models: Vec<Recipe>,
-}
-/// Repository catalog snapshot bundled with the example.
-#[derive(Deserialize)]
-struct Catalog {
-    /// Families ordered as in the source catalog.
-    families: Vec<Family>,
-}
-/// A required group of files, including any shards named by indexes.
+/// One part shared across any recipes which reference it.
 #[derive(Clone, Debug)]
 pub struct Bundle {
+    /// Stable catalog family and part ID, absent for local-only files.
+    pub download: Option<(String, String)>,
     /// Part name.
     pub name: String,
     /// File presence and any missing requirements.
@@ -261,15 +221,12 @@ impl Disk {
             Presence::Absent
         };
         Bundle {
+            download: None,
             name: part.name.clone(),
             state,
             bytes: part.bytes,
             missing,
-            sources: part
-                .download
-                .iter()
-                .filter_map(|v| v["repository"].as_str().map(str::to_owned))
-                .collect(),
+            sources: part.download.iter().map(|v| v.repository.clone()).collect(),
         }
     }
     /// Join a catalog recipe to disk evidence, without conflating revisions.
@@ -313,7 +270,7 @@ impl Disk {
             state,
             parts: bundles,
             bytes: found.iter().map(|f| self.sizes[f]).sum(),
-            entry: recipe.entry.clone(),
+            entry: Value::Object(recipe.entry.clone()),
         }
     }
     /// Recognize a checkpoint outside the catalog by its own directory and metadata.
@@ -338,6 +295,9 @@ impl Disk {
             name: "Local checkpoint".into(),
             files,
             download: vec![],
+            note: String::new(),
+            folder: None,
+            fills: Vec::new(),
             bytes: 0,
         };
         let mut found = BTreeSet::new();
@@ -370,11 +330,10 @@ impl Disk {
         for family in catalog.families {
             for p in &family.parts {
                 for source in &p.download {
-                    if let Some(path) = source["repository"].as_str() {
-                        reserved.insert(path.to_string());
-                    }
+                    reserved.insert(source.repository.clone());
                 }
             }
+            let first = models.len();
             for recipe in &family.models {
                 let model = self.recipe(reg, recipe, &family.parts, true);
                 reserved.insert(model.dir.clone());
@@ -385,9 +344,29 @@ impl Disk {
                     let recipe = Recipe {
                         name: family.name.clone(),
                         needs: vec![part.id.clone()],
-                        entry: serde_json::json!({"model":part.download[0]["repository"]}),
+                        options: vec![],
+                        entry: serde_json::Map::from_iter([(
+                            "model".into(),
+                            Value::String(
+                                part.download
+                                    .first()
+                                    .map(|d| d.repository.clone())
+                                    .unwrap_or_default(),
+                            ),
+                        )]),
                     };
                     models.push(self.recipe(reg, &recipe, &family.parts, false));
+                }
+            }
+            for model in &mut models[first..] {
+                for b in &mut model.parts {
+                    if let Some(part) = family
+                        .parts
+                        .iter()
+                        .find(|p| p.name == b.name && !p.download.is_empty())
+                    {
+                        b.download = Some((family.name.clone(), part.id.clone()));
+                    }
                 }
             }
         }
@@ -462,10 +441,10 @@ impl Library {
                     )
                 })
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             _ => Some("Model folder unavailable. Check the folder and refresh.".into()),
         };
-        let catalog =
-            serde_json::from_str(include_str!("../../scripts/models.json")).expect("model catalog");
+        let catalog = catalog::read_catalog().expect("model catalog");
         let registry =
             serde_json::from_str(include_str!("../assets/registry.json")).expect("engine types");
         Self {
@@ -484,7 +463,7 @@ mod tests {
     /// Load the same offline catalog with a synthetic set of local metadata.
     fn scan(disk: Disk) -> Vec<Model> {
         disk.inventory(
-            serde_json::from_str(include_str!("../../scripts/models.json")).unwrap(),
+            catalog::read_catalog().unwrap(),
             &serde_json::from_str(include_str!("../assets/registry.json")).unwrap(),
         )
     }
@@ -577,8 +556,7 @@ mod tests {
     /// A shared encoder, a complete metadata tree and the right model weights are independent.
     #[test]
     fn shared_parts_do_not_enable_the_wrong_model() {
-        let catalog: Catalog =
-            serde_json::from_str(include_str!("../../scripts/models.json")).unwrap();
+        let catalog: Catalog = catalog::read_catalog().unwrap();
         let family = catalog
             .families
             .iter()

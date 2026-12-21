@@ -1,0 +1,36 @@
+{
+  "window": [
+    1000,
+    650
+  ],
+  "compact": [
+    780,
+    556
+  ],
+  "minimum": [
+    720,
+    520
+  ],
+  "sidebar": 152,
+  "space": 12,
+  "detail": 276,
+  "tiles": [
+    "Throughput",
+    "GPU memory",
+    "GPU busy",
+    "SSD read",
+    "Draft accepted",
+    "States",
+    "Requests",
+    "Server log"
+  ],
+  "max_zoom": 8.0,
+  "fonts": [
+    "Menlo",
+    "SF Mono",
+    "Consolas",
+    "DejaVu Sans Mono",
+    "Liberation Mono"
+  ],
+  "session_rows": 6
+}

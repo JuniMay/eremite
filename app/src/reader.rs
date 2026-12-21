@@ -68,11 +68,14 @@ fn source(text: &SessionText, raw: bool) -> (String, Vec<usize>) {
             body.push_str("\n\n")
         }
         headings.push(body.len());
-        body.push_str(if message.role == "user" {
-            "You\n"
-        } else {
-            "Assistant\n"
-        });
+        let role = match message.role.as_str() {
+            "user" => "You",
+            "assistant" => "Assistant",
+            "" => "Message",
+            role => role,
+        };
+        body.push_str(role);
+        body.push('\n');
         for part in &message.parts {
             if let Part::Text(value) = part {
                 body.push_str(value)
@@ -157,6 +160,8 @@ impl Document {
 }
 /// The two formats keep independent scroll positions.
 pub struct Reader {
+    /// Fetched only for the selected session of a connected window.
+    remote: Option<SessionText>,
     /// Measured monospaced font for token content.
     pub(super) family: SharedString,
     /// Advance of one character at the selected size.
@@ -173,7 +178,7 @@ impl Reader {
     pub fn new(w: &Window) -> Self {
         let font_names = w.text_system().all_font_names();
         let mut font = w.text_style().font();
-        font.family = super::states::data()
+        font.family = data()
             .fonts
             .iter()
             .find(|s| font_names.contains(s))
@@ -189,15 +194,32 @@ impl Reader {
             family: font.family,
             character,
             selected: None,
+            remote: None,
             columns: 0,
             documents: Default::default(),
         }
     }
     /// Rewrap when the viewport changes. Anchor new sessions at the most recent reply.
+    pub fn clear(&mut self) {
+        self.selected = None;
+        self.documents = Default::default();
+        self.remote = None;
+    }
+    /// Replace the response and rewrap it on the next draw.
+    pub fn set_transcript(&mut self, text: SessionText) {
+        self.remote = Some(text);
+        self.columns = 0;
+    }
+    /// Reflow the visible text on width changes.
     pub fn prepare(&mut self, model: usize, session: usize, rect: Rect) {
         let changed = self.selected != Some((model, session));
         let columns = ((rect[2] - data().space) / self.character).floor().max(1.) as usize;
-        let reflow = (changed || columns != self.columns).then(|| transcript(session));
+        let reflow = (changed || columns != self.columns).then(|| {
+            self.remote.as_ref().map_or_else(
+                || std::borrow::Cow::Owned(transcript(session)),
+                std::borrow::Cow::Borrowed,
+            )
+        });
         for (format, doc) in self.documents.iter_mut().enumerate() {
             let position = if changed || doc.wheel.max == 0. {
                 1.
@@ -444,6 +466,7 @@ mod tests {
             family: "monospace".into(),
             character: 7.,
             selected: None,
+            remote: None,
             columns: 0,
             documents: Default::default(),
         };
@@ -467,6 +490,7 @@ mod tests {
             family: "monospace".into(),
             character: 7.,
             selected: None,
+            remote: None,
             columns: 0,
             documents: Default::default(),
         };

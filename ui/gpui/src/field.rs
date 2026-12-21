@@ -2,6 +2,20 @@
 use gpui::*;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
+gpui::actions!(
+    field,
+    [
+        /// Move the selection to the system clipboard.
+        Cut,
+        /// Copy the selection to the system clipboard.
+        Copy,
+        /// Insert one line from the system clipboard.
+        Paste,
+        /// Extend the selection to the entire field.
+        SelectAll,
+    ]
+);
+
 /// Caret stroke in logical points.
 const CARET_WIDTH: f32 = 2.;
 /// The editing of one line of text: the text, the selection and the text
@@ -216,6 +230,20 @@ impl TextField {
     fn show_change(&self, cx: &mut Context<Self>) {
         cx.notify()
     }
+    /// Copy or remove only the visible selection.
+    fn copy_selection(&mut self, cut: bool, win: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.selected.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            self.edit.text[self.edit.selected.clone()].to_owned(),
+        ));
+        if cut {
+            self.edit.replace(None, "");
+            win.notify_text_input_changed(&self.focus);
+            cx.notify()
+        }
+    }
     /// Handle character movement and editing keys.
     fn keyboard(&mut self, e: &KeyDownEvent, win: &mut Window, cx: &mut Context<Self>) {
         let k = e.keystroke.key.as_str();
@@ -284,6 +312,21 @@ impl Render for TextField {
             .items_center()
             .overflow_hidden()
             .cursor(CursorStyle::IBeam)
+            .on_action(cx.listener(|s, _: &Cut, w, cx| s.copy_selection(true, w, cx)))
+            .on_action(cx.listener(|s, _: &Copy, w, cx| s.copy_selection(false, w, cx)))
+            .on_action(cx.listener(|s, _: &SelectAll, w, cx| {
+                s.edit.selected = 0..s.edit.text.len();
+                s.edit.reversed = false;
+                w.notify_text_input_changed(&s.focus);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|s, _: &Paste, w, cx| {
+                if let Some(value) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    s.edit.replace(None, &value.replace(['\n', '\r'], " "));
+                    w.notify_text_input_changed(&s.focus);
+                    cx.notify()
+                }
+            }))
             .on_key_down(cx.listener(Self::keyboard))
             .on_mouse_down(
                 MouseButton::Left,

@@ -74,8 +74,9 @@ open build/eremite.app
 ```
 
 1. In **Library**, check the download size and fetch a model's required parts.
-2. In **Settings → Models**, enable **Serve** for that model.
-3. Click **Start server**. Check the default address with
+2. Open the gear at bottom left. Under **Models**, turn on **Serve on restart**
+   for that model and click **Save**.
+3. Return to Overview and click **Start server**. Check the default address with
    `curl -fsS http://127.0.0.1:8000/health`.
 
 The app creates its settings and API key under `~/.eremite` on first

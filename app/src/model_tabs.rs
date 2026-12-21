@@ -279,6 +279,7 @@ impl Desktop {
         self.tabs.rows = rows;
     }
     /// Number of items after eligibility checks or filtering.
+    #[cfg(feature = "snapshots")]
     pub fn result_count(&self) -> usize {
         self.tabs.rows.len()
     }

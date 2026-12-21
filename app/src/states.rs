@@ -8,14 +8,10 @@ use eremite_core::view::{
 use gpui::{PathBuilder, canvas};
 
 /// Session fixtures, ordered by their shared token prefixes.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct Sessions {
     /// Context capacity in tokens.
     pub context: u64,
-    /// Highest magnification available in the expanded tree.
-    max_zoom: f32,
-    /// Ordered fixed-pitch font choices.
-    pub fonts: Vec<String>,
     /// Recorded dimensions, simulated text.
     pub sessions: Vec<Session>,
     /// Common messages in reading order.
@@ -28,7 +24,14 @@ pub fn data() -> &'static Sessions {
     /// Decode once for the whole preview.
     static SESSIONS: OnceLock<Sessions> = OnceLock::new();
     SESSIONS.get_or_init(|| {
-        serde_json::from_str(include_str!("../assets/sessions.json")).expect("session samples")
+        #[cfg(any(test, feature = "snapshots"))]
+        {
+            serde_json::from_str(include_str!("../assets/sessions.json")).expect("session samples")
+        }
+        #[cfg(not(any(test, feature = "snapshots")))]
+        {
+            Sessions::default()
+        }
     })
 }
 /// Coordinates are fractions of the plot so resizing preserves the focal point.
@@ -56,7 +59,7 @@ impl Camera {
     }
     /// Keep the token and row under the cursor fixed until an edge is reached.
     fn magnify(&mut self, factor: f32, pivot: [f32; 2]) {
-        let target = (self.zoom * factor).clamp(1., data().max_zoom);
+        let target = (self.zoom * factor).clamp(1., super::data().max_zoom);
         let change = 1. - target / self.zoom;
         self.zoom = target;
         self.pan(std::array::from_fn(|i| {
@@ -181,8 +184,7 @@ pub fn text_rect(w: f32, h: f32) -> Rect {
     ]
 }
 /// Joining neighboring leaves after deletion preserves the shortest shared run between them.
-fn remaining(indices: &[usize]) -> Vec<Session> {
-    let original = &data().sessions;
+fn remaining(original: &[Session], indices: &[usize]) -> Vec<Session> {
     indices
         .iter()
         .enumerate()
@@ -232,7 +234,7 @@ fn run(from: [f32; 2], to: [f32; 2], weight: f32, ink: u32, ssd: bool) -> impl I
 impl Desktop {
     /// Model-scoped storage status for a stable leaf, even after its neighbors disappear.
     fn saved(&self, model: usize, leaf: usize) -> bool {
-        data().sessions[leaf].place == Place::Ssd
+        self.leaves(model)[leaf].place == Place::Ssd
             || self
                 .unloaded
                 .contains(&(self.library.entries[model].dir.clone(), leaf))
@@ -241,10 +243,31 @@ impl Desktop {
     fn tree(&self, width: f32, h: f32, model: usize, cx: &Context<Self>) -> Div {
         let m = ui();
         let dir = &self.library.entries[model].dir;
-        let indices: Vec<_> = (0..data().sessions.len())
+        let leaves = self.leaves(model);
+        if leaves.is_empty() {
+            let msg = self
+                .served(model)
+                .and_then(|m| m.status.load_error.as_deref())
+                .unwrap_or("No cached sessions");
+            return self
+                .card([0., 0., width, h])
+                .child(strong(
+                    [m.inset, m.small, width - 2. * m.inset, m.control],
+                    "KV cache",
+                    m.heading,
+                    self.colors.ink,
+                ))
+                .child(text(
+                    [m.inset, m.band, width - 2. * m.inset, m.row],
+                    msg.to_string(),
+                    m.body,
+                    self.colors.sub,
+                ));
+        }
+        let indices: Vec<_> = (0..leaves.len())
             .filter(|i| !self.deleted.contains(&(dir.clone(), *i)))
             .collect();
-        let sessions = remaining(&indices);
+        let sessions = remaining(leaves, &indices);
         let (nodes, rows) = build_session_tree(&sessions);
         let mut card = self
             .card([0., 0., width, h])
@@ -257,7 +280,7 @@ impl Desktop {
         let camera = self.canvas.displayed();
         let pitch = height / rows.max(1) as f32 * camera.zoom;
         let largest = sessions.iter().map(|s| s.tokens).max().unwrap_or(1);
-        let end = largest.div_ceil(1000) * 1000;
+        let end = largest.max(1).div_ceil(1000) * 1000;
         let x = |pos: u64| {
             m.inset + length * (camera.offset[0] + pos as f32 / end as f32 * camera.zoom)
         };
@@ -341,7 +364,7 @@ impl Desktop {
             ));
         }
         if wide {
-            let selected = &data().sessions[self.session];
+            let selected = leaves.get(self.session).unwrap_or(&leaves[0]);
             let info = nodes
                 .iter()
                 .enumerate()
@@ -498,6 +521,7 @@ impl Desktop {
                             if state.canvas.moved {
                                 return;
                             }
+                            state.invalidate_session();
                             state.canvas.reader_open = true;
                             state.session = index;
                             state.copied_until = None;
@@ -575,7 +599,13 @@ impl Desktop {
         }
         let pad = m.inset;
         let n = self.session;
-        let session = &data().sessions[n];
+        let Some(session) = self.leaves(model).get(n) else {
+            return tree;
+        };
+        let capacity = self
+            .served(model)
+            .map_or_else(|| data().context, |m| m.context_length as u64);
+        let number = session.number;
         let close = m.corner(width, m.control);
         let choices = (5. * m.control).min(width - 2. * m.inset - 4. * m.control);
         let choice_left = close[0] - m.gap - choices;
@@ -609,7 +639,11 @@ impl Desktop {
             ))
             .child(text(
                 [pad, m.band, width - 2. * pad, m.line],
-                format!("{} of {} tokens", session.tokens, data().context),
+                if capacity > 0 {
+                    format!("{} of {} tokens", session.tokens, capacity)
+                } else {
+                    format!("{} tokens", session.tokens)
+                },
                 m.caption,
                 self.colors.sub,
             ))
@@ -622,7 +656,7 @@ impl Desktop {
             .child(self.bar(
                 [pad, m.band + m.line + m.unit, width - 2. * pad, m.gap],
                 &[(
-                    session.tokens as f32 / data().context as f32,
+                    (session.tokens as f32 / capacity.max(session.tokens).max(1) as f32).min(1.),
                     self.colors.ink,
                 )],
             ));
@@ -633,6 +667,17 @@ impl Desktop {
             usize::from(self.raw),
         );
         panel = panel.child(panels.paint(rect, |index| {
+            if self.live.is_some() && !self.session_data.ready {
+                return text(
+                    [0., 0., rect[2], m.row],
+                    self.session_data
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Reading session…".into()),
+                    m.body,
+                    self.colors.sub,
+                );
+            }
             self.reader.view(self.colors, index, rect[2], rect[3], cx)
         }));
         let pad = m.small;
@@ -693,7 +738,11 @@ impl Desktop {
                     ("unload", n),
                     "Unload",
                     false,
-                    move |s, _| {
+                    move |s, cx| {
+                        if s.live.is_some() {
+                            s.change_state(model, number, false, cx);
+                            return;
+                        }
                         s.unloaded.insert((path.clone(), n));
                         s.confirm = false;
                     },
@@ -710,8 +759,12 @@ impl Desktop {
                     "Delete state"
                 },
                 self.confirm,
-                move |s, _| {
+                move |s, cx| {
                     if s.confirm {
+                        if s.live.is_some() {
+                            s.change_state(model, number, true, cx);
+                            return;
+                        }
                         s.deleted.insert((dir.clone(), n));
                         s.session = 0;
                     }
@@ -744,7 +797,7 @@ mod tests {
     /// The shared portion of newly adjacent branches is the minimum across skipped leaves.
     #[test]
     fn removing_a_leaf_preserves_the_fork() {
-        let sessions = remaining(&[0, 2, 4, 5]);
+        let sessions = remaining(&data().sessions, &[0, 2, 4, 5]);
         assert_eq!(sessions[0].shared_with_next, 6300);
         assert_eq!(sessions[1].shared_with_next, 2900);
         assert_eq!(sessions[3].shared_with_next, 0);
@@ -752,5 +805,125 @@ mod tests {
         assert_eq!(rows, sessions.len());
         assert_eq!(tree.iter().flat_map(|n| &n.ending).count(), rows);
         assert!(tree.iter().any(|n| n.children.len() > 1));
+    }
+}
+
+/// A server-side identity survives reordering of session rows.
+#[derive(Default)]
+pub(super) struct Selection {
+    /// Model ID and session number used for the visible request.
+    key: Option<(String, u64)>,
+    /// Tokens represented by the pending or displayed response.
+    tokens: u64,
+    /// A replaced selection drops its outstanding UI callback.
+    pending: Option<gpui::Task<()>>,
+    /// Fetch result for the transcript pane.
+    error: Option<String>,
+    /// Whether copy and text selection have real content.
+    pub ready: bool,
+}
+impl Desktop {
+    /// Resolve the leaf set for this panel, including outgoing panels.
+    fn leaves(&self, model: usize) -> &[Session] {
+        if self.live.is_some() {
+            return self
+                .served(model)
+                .map_or(&[], |m| m.status.sessions.as_slice());
+        }
+        &data().sessions
+    }
+    /// Clear stale response handlers and prevent copying the previous transcript.
+    pub(super) fn invalidate_session(&mut self) {
+        self.session_data = Selection::default();
+        self.reader.clear();
+        self.confirm = false;
+    }
+    /// Match selection by ID and refetch a changed session only after the prior request.
+    pub(super) fn sync_reader(&mut self, cx: &mut Context<Self>) {
+        if !self.canvas.reader_open || self.page != 3 || !self.running {
+            return;
+        }
+        let Some(l) = &self.live else { return };
+        let Some(model) = l.monitor.status.models.get(self.model) else {
+            return;
+        };
+        let list = &model.status.sessions;
+        if let Some((id, n)) = &self.session_data.key {
+            let Some(index) = list.iter().position(|s| s.number == *n && model.id == *id) else {
+                self.close_reader();
+                self.invalidate_session();
+                return;
+            };
+            self.session = index;
+        }
+        let Some(leaf) = list.get(self.session) else {
+            self.close_reader();
+            return;
+        };
+        let number = leaf.number;
+        if self.session_data.pending.is_some()
+            || (self.session_data.key.is_some() && self.session_data.tokens == leaf.tokens)
+        {
+            return;
+        }
+        let Some(settings) = l.settings.clone() else {
+            return;
+        };
+        let id = model.id.clone();
+        self.session_data.tokens = leaf.tokens;
+        self.session_data.key = Some((id.clone(), number));
+        let job = cx.background_spawn(async move {
+            eremite_app::feed::ask_session_text(&settings, &id, number)
+        });
+        self.session_data.pending = Some(cx.spawn(async move |weak, cx| {
+            let result = job.await;
+            let _ = weak.update(cx, |s, cx| {
+                s.session_data.pending = None;
+                match result {
+                    Ok(t) if t.session == number => {
+                        s.reader.set_transcript(t);
+                        s.session_data.ready = true;
+                        s.session_data.error = None
+                    }
+                    Ok(_) => {
+                        s.session_data.error = Some("Session changed. Select it again.".into())
+                    }
+                    Err(e) => s.session_data.error = Some(e),
+                }
+                cx.notify()
+            });
+        }));
+    }
+    /// Send the ID of the painted row, and wait for the server to confirm the change.
+    fn change_state(&mut self, model: usize, number: u64, delete: bool, cx: &mut Context<Self>) {
+        self.confirm = false;
+        let Some(id) = self.served(model).map(|m| m.id.clone()) else {
+            return;
+        };
+        if !self.running || self.session_data.key.as_ref() != Some(&(id.clone(), number)) {
+            return;
+        }
+        let Some(settings) = self.live.as_ref().and_then(|l| l.settings.clone()) else {
+            return;
+        };
+        let job = cx.background_spawn(async move {
+            if delete {
+                eremite_app::feed::ask_to_delete_session(&settings, &id, number)
+            } else {
+                eremite_app::feed::ask_to_unload_session(&settings, &id, number)
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = job.await;
+            let _ = weak.update(cx, |s, cx| {
+                s.message = Some(match result {
+                    Ok(()) if delete => "Session deleted".into(),
+                    Ok(()) => "Session unloaded".into(),
+                    Err(reason) => format!("State unchanged · {reason}"),
+                });
+                cx.notify()
+            });
+        })
+        .detach()
     }
 }

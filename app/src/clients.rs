@@ -811,7 +811,7 @@ trust_level = "trusted"
     /// and its other lines stay as they are.
     #[test]
     fn a_shell_profile_holds_one_block_of_eremite() {
-        let home = Path::new("/Users/someone");
+        let home = Path::new("test-home");
         assert_eq!(
             find_shell_profile("/bin/zsh", home),
             Some(home.join(".zshrc"))

@@ -9,7 +9,7 @@ use eremite_core::view::{
 /// One binary gibibyte.
 const GIB: f64 = 1_073_741_824.;
 /// Allocation for each example workload in GiB.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct Allocation {
     /// Simulated device capacity.
     pub capacity: f64,
@@ -21,7 +21,7 @@ pub struct Allocation {
     parts: HashMap<String, [f64; 4]>,
 }
 /// In-memory fixture in GiB. Wired and swap are counters, never extra partitions.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct System {
     /// OS and other applications, including wired pages.
     apps: f64,
@@ -37,7 +37,7 @@ struct System {
     swap: f64,
 }
 /// Server-owned allocations are released when the simulated process stops.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Server {
     /// Releasable guard pool.
     guard: f64,
@@ -108,7 +108,7 @@ impl Usage {
                 colors.middle,
                 colors.rule_color,
             ])
-            .map(|((_, n), color)| ((n / self.capacity) as f32, color))
+            .map(|((_, n), color)| ((n / self.capacity.max(f64::EPSILON)) as f32, color))
             .collect()
     }
 }
@@ -147,6 +147,11 @@ impl Desktop {
     }
     /// Project the simulation into the same memory groups used by the connected app.
     pub(super) fn allocations(&self) -> Vec<MemoryTile> {
+        if let Some(l) = &self.live {
+            return l.monitor.status.models.first().map_or_else(Vec::new, |m| {
+                group_allocations(list_memory_tiles(&m.status))
+            });
+        }
         let mut status = ModelStatus::default();
         for (i, profile) in self.profiles() {
             let [weights, experts, workspace, states] = profile.map(|v| (v * GIB).round() as u64);
@@ -506,11 +511,35 @@ impl Desktop {
             }
             area = area.child(group);
         }
-        let sys = &data().allocation.system;
+        let first = self
+            .live
+            .as_ref()
+            .and_then(|l| l.monitor.status.models.first());
+        let (reserve, files, wired, swap, capacity) = if let Some(status) = first {
+            let m = &status.status.engine_counters.memory;
+            (
+                status.status.reserve_gib,
+                m.file as f64 / GIB,
+                m.wired as f64 / GIB,
+                m.swap_used as f64 / GIB,
+                m.total as f64 / GIB,
+            )
+        } else if self.live.is_some() {
+            (0., 0., 0., 0., 0.)
+        } else {
+            let plan = &data().allocation;
+            (
+                plan.system.reserve,
+                plan.system.files,
+                plan.system.wired,
+                plan.system.swap,
+                plan.capacity,
+            )
+        };
         let free = Usage::from_groups(&tiles).free();
         let summary = format!(
             "Free {free:.1} ({:.1} reserved)    ·    File cache {:.1}    ·    Wired {:.1}    ·    Swap {:.1} GiB",
-            sys.reserve, sys.files, sys.wired, sys.swap
+            reserve, files, wired, swap
         );
         root = root
             .child(text(
@@ -527,7 +556,7 @@ impl Desktop {
             ))
             .child(right(
                 [w - 220., 0., 220., m.line],
-                format!("{} GiB installed", data().allocation.capacity),
+                format!("{capacity:.0} GiB installed"),
                 m.body,
                 self.colors.sub,
             ))

@@ -1,17 +1,19 @@
-//! Server sections backed by local examples and a read-only checkpoint inventory.
+//! History, model views and the on-disk checkpoint inventory.
 use super::*;
 use library::Model;
 
 /// A demonstration of the download controls, independent of file presence.
 #[derive(Default)]
 pub struct Transfer {
+    /// Progress, ETA or failure reported by the worker.
+    pub(super) note: Option<String>,
     /// Simulated progress in unit fractions.
     pub(super) fraction: f32,
     /// Whether to advance at the next frame.
     pub(super) active: bool,
 }
 impl Transfer {
-    /// A full preview transfer lasts eight seconds.
+    /// The replay timer advances only in isolated UI checks.
     pub fn advance(&mut self, dt: f32) -> bool {
         if self.active {
             self.fraction = (self.fraction + dt.min(0.1) / 8.).min(1.);
@@ -69,6 +71,10 @@ impl Desktop {
         self.experts = false;
         self.session = 0;
         self.library = library;
+        if self.live.is_some() {
+            self.sync_active();
+            self.load_forms();
+        }
         if switched {
             self.transfers.clear();
             self.unloaded.clear();
@@ -187,7 +193,7 @@ impl Desktop {
         let m = &self.library.entries[i];
         let u = ui();
         // A complete single part already has a status in its parent row.
-        let show_parts = m.parts.len() > 1 || m.state != Presence::Present;
+        let show_parts = m.parts.len() > 1 || m.state != Presence::Present || self.live.is_some();
         let h = if show_parts {
             u.inventory_row + m.parts.len() as f32 * u.part_row
         } else {
@@ -228,27 +234,44 @@ impl Desktop {
         let detail_w = size_x - detail_x - u.small;
         for (k, part) in m.parts.iter().enumerate() {
             let top = u.inventory_row + k as f32 * u.part_row;
-            let key = format!("{}/{}", m.dir, part.name);
+            let download = part.download.clone();
+            let key = match (&download, &self.live) {
+                (Some((family, id)), Some(_)) => {
+                    format!("{}/{family}/{id}", self.library.root.display())
+                }
+                _ => format!("{}/{}", m.dir, part.name),
+            };
             let status = self.transfers.get(&key);
             let amount = if part.bytes > 0 {
                 amount(part.bytes)
             } else {
                 "—".to_string()
             };
-            body = body
-                .child(self.colors.rule(inset, top, end - inset))
-                .child(strong(
-                    [inset, top, detail_x - inset - u.small, u.part_row],
-                    part.name.clone(),
-                    u.body,
-                    self.colors.ink,
-                ))
-                .child(right(
-                    [size_x, top, size_w, u.part_row],
-                    amount,
-                    u.caption,
-                    self.colors.sub,
+            let heading = strong(
+                [inset, top, detail_x - inset - u.small, u.part_row],
+                part.name.clone(),
+                u.body,
+                self.colors.ink,
+            );
+            body = body.child(self.colors.rule(inset, top, end - inset));
+            if let Some(repo) = part.sources.first().filter(|_| self.live.is_some()) {
+                let url = format!("https://huggingface.co/{repo}");
+                body = body.child(self.hit(
+                    heading,
+                    ("repository", k),
+                    format!("Open {repo}"),
+                    move |_, cx| cx.open_url(&url),
+                    cx,
                 ));
+            } else {
+                body = body.child(heading)
+            }
+            body = body.child(right(
+                [size_x, top, size_w, u.part_row],
+                amount,
+                u.caption,
+                self.colors.sub,
+            ));
             let center = top + u.part_row / 2.;
             if let Some(transfer) = status {
                 let fraction = transfer.fraction;
@@ -262,7 +285,12 @@ impl Desktop {
                 let block = u.line + u.unit + u.gap;
                 let label = [detail_x, center - block / 2., detail_w, u.line];
                 body = body
-                    .child(text(label, state, u.caption, self.colors.sub))
+                    .child(text(
+                        label,
+                        transfer.note.as_deref().unwrap_or(state).to_owned(),
+                        u.caption,
+                        self.colors.sub,
+                    ))
                     .child(right(
                         label,
                         format!("{:.0}%", fraction * 100.),
@@ -317,6 +345,7 @@ impl Desktop {
             if !part.sources.is_empty() && part.state != Presence::Present {
                 let caption = match status {
                     Some(p) if p.active => "Pause",
+                    Some(_) if self.live.is_some() => "Resume",
                     Some(p) if p.fraction >= 1. => "Replay",
                     Some(_) => "Resume",
                     None if part.state == Presence::Partial => "Resume",
@@ -334,16 +363,10 @@ impl Desktop {
                 body = body.child(
                     self.button(
                         [action_x, top + dy, action_w, action_h],
-                        ("simulate", k),
+                        ("download", k),
                         caption,
                         false,
-                        move |s, _| {
-                            let transfer = s.transfers.entry(key.clone()).or_default();
-                            if transfer.fraction >= 1. {
-                                transfer.fraction = 0.;
-                            }
-                            transfer.active = !transfer.active;
-                        },
+                        move |s, cx| s.transfer(key.clone(), download.clone(), cx),
                         cx,
                     )
                     .children(replay::watch("transfer-button")),
@@ -415,7 +438,11 @@ impl Desktop {
             ))
             .child(right(
                 [w - 204., u.control + u.gap, 204., u.line],
-                "Downloads are simulated",
+                if self.live.is_some() {
+                    "Hugging Face"
+                } else {
+                    "Downloads are simulated"
+                },
                 ui().caption,
                 self.colors.sub,
             ));
@@ -488,6 +515,7 @@ impl Desktop {
         self.model = i;
         self.experts = false;
         self.session = 0;
+        self.invalidate_session();
         self.go(3);
     }
     /// Historical charts and request rows share the dashboard's data source.
@@ -527,7 +555,11 @@ impl Desktop {
                     self.options(
                         [tool_width - 203., 0., 203., m.control],
                         ("period", 0),
-                        &["1 min", "5 min", "1 hr"],
+                        if self.live.is_some() {
+                            &["Now", "Recent", "History"]
+                        } else {
+                            &["1 min", "5 min", "1 hr"]
+                        },
                         self.period,
                         |s, i| s.period = i,
                         cx,
@@ -535,10 +567,12 @@ impl Desktop {
                 }
             }),
         );
-        let rows = ui().request_height;
+        let rows = ui()
+            .request_height
+            .max(m.band + m.line + self.request_rows(true).len() as f32 * m.control + m.small);
         let chart_h = m.chart_height;
         let history_h = chart_h + data().space + rows;
-        let log_h = m.group_header + m.control * data().log.len() as f32 + m.small;
+        let log_h = m.group_header + m.control * self.log_rows().len() as f32 + m.small;
         root = root.child(panels.paint([0., m.band, w, history_h.max(log_h)], |tab| {
             if tab == 1 {
                 let query = self.query.read(cx).edit.text.clone();
@@ -591,7 +625,21 @@ impl Desktop {
                             .children(replay::watch(if metric == 0 { "decode" } else { "busy" }))
                             .child(strong(
                                 [0., m.small, width, m.line],
-                                format!("{}    {}", names[metric], values[metric]),
+                                format!(
+                                    "{}    {}",
+                                    names[metric],
+                                    if let Some(l) = &self.live {
+                                        let number =
+                                            monitor::metrics(l.monitor.rates(period))[metric];
+                                        format!(
+                                            "{} {}",
+                                            monitor::value(number),
+                                            ["tok/s", "%", "GB/s", "%", "tok/s", "%"][metric]
+                                        )
+                                    } else {
+                                        values[metric].to_owned()
+                                    }
+                                ),
                                 m.title,
                                 self.colors.ink,
                             ));
@@ -604,12 +652,11 @@ impl Desktop {
                             ));
                         }
                         plot_view
-                            .child(plot(
+                            .child(self.plot(
                                 [0., m.band, width, graph_h],
                                 metric,
                                 period,
                                 self.colors.ink,
-                                true,
                                 true,
                             ))
                             .child(dashboard::axis(
@@ -618,6 +665,7 @@ impl Desktop {
                                 m.band + graph_h + m.small,
                                 width,
                                 period,
+                                self.history_seconds(period),
                             ))
                     }),
                 );
@@ -629,7 +677,10 @@ impl Desktop {
                         m.heading,
                         self.colors.ink,
                     ))
-                    .child(self.requests([edge, m.band, width, rows - m.band], 6)),
+                    .child(self.requests(
+                        [edge, m.band, width, rows - m.band],
+                        self.request_rows(true).len(),
+                    )),
             )
         }));
         (root, m.band + if self.logs { log_h } else { history_h })
@@ -643,7 +694,7 @@ impl Desktop {
             return (
                 text(
                     [0., 4., w, 32.],
-                    "No active models. Enable a model in Settings, then restart the simulation.",
+                    "No active models. Enable a model in Settings and restart the server.",
                     ui().body,
                     self.colors.sub,
                 ),
@@ -673,103 +724,30 @@ impl Desktop {
     fn model_view(&self, w: f32, room: f32, i: usize, cx: &Context<Self>) -> (Div, f32) {
         let chosen = &self.library.entries[i];
         let mut content = widgets::group();
-        if chosen.kind == "Decision" {
-            let m = ui();
-            let width = w - 2. * m.inset;
-            let rows = [
-                ("Task", "Choice"),
-                ("Questions", "12 of 16"),
-                ("Pass time", "84 ms"),
-            ];
-            let mut card = self
-                .card([0., 0., w, 2. * m.band + rows.len() as f32 * m.row])
-                .children(replay::watch("decision"))
-                .child(strong(
-                    [m.inset, 0., width, m.band],
-                    "Last decision batch",
-                    m.heading,
-                    self.colors.ink,
-                ))
-                .child(right(
-                    [m.inset, 0., width, m.band],
-                    "Simulated",
-                    m.caption,
-                    self.colors.sub,
-                ));
-            for (i, (label, value)) in rows.into_iter().enumerate() {
-                let top = m.band + i as f32 * m.row;
-                card = card
-                    .child(self.colors.rule(m.inset, top, width))
-                    .child(self.colors.pair(m.inset, top, width, label, value));
+        if chosen.kind != "Chat" {
+            if let Some(served) = self.served(i) {
+                return self.jobs(served, w, room);
             }
-            let y = m.band + rows.len() as f32 * m.row;
-            card = card.child(text(
-                [m.inset, y, width, m.band],
-                "Each batch runs independently. No session cache is retained.",
-                m.body,
-                self.colors.sub,
-            ));
-            return (card, room);
+            #[cfg(feature = "snapshots")]
+            {
+                use eremite_app::feed::{Kind, ServedModel};
+                let kind = match chosen.kind.as_str() {
+                    "Video" => Kind::Video,
+                    "Image" => Kind::Image,
+                    "Decision" => Kind::Decision,
+                    _ => Kind::Transcription,
+                };
+                let model = ServedModel {
+                    id: chosen.name.clone(),
+                    kind,
+                    ..Default::default()
+                };
+                return self.jobs(&model, w, room);
+            }
+            #[cfg(not(feature = "snapshots"))]
+            return (content, room);
         }
-        if matches!(chosen.kind.as_str(), "Image" | "Video" | "Audio") {
-            let mut jobs = self
-                .card([0., 0., w, 354.])
-                .children(replay::watch("jobs"))
-                .child(strong(
-                    [ui().inset, ui().small, w - 2. * ui().inset, ui().control],
-                    format!("{} jobs", chosen.kind),
-                    ui().heading,
-                    self.colors.ink,
-                ))
-                .child(right(
-                    [ui().inset, ui().small, w - 2. * ui().inset, ui().control],
-                    "18 completed",
-                    ui().body,
-                    self.colors.sub,
-                ))
-                .child(text(
-                    [ui().inset, 71., w - 2. * ui().inset, 30.],
-                    match chosen.kind.as_str() {
-                        "Video" => "#083    Generating video",
-                        "Audio" => "#083    Transcribing audio",
-                        _ => "#083    Generating image",
-                    },
-                    ui().label,
-                    self.colors.ink,
-                ))
-                .child(right(
-                    [ui().inset, 71., w - 2. * ui().inset, 30.],
-                    "12 of 24 steps",
-                    ui().label,
-                    self.colors.sub,
-                ));
-            jobs = jobs.child(self.bar(
-                [ui().inset, 118., w - 2. * ui().inset, ui().small],
-                &[(0.5, self.colors.ink)],
-            ));
-            jobs = jobs
-                .child(text(
-                    [ui().inset, 178., w - 2. * ui().inset, 26.],
-                    "1.5 s per step",
-                    ui().body,
-                    self.colors.sub,
-                ))
-                .child(self.colors.rule(ui().inset, 230., w - 2. * ui().inset))
-                .child(strong(
-                    [ui().inset, 246., w - 2. * ui().inset, 25.],
-                    "Waiting",
-                    ui().label,
-                    self.colors.ink,
-                ))
-                .child(text(
-                    [ui().inset, 283., w - 2. * ui().inset, 25.],
-                    format!("#087    {} job", chosen.kind),
-                    ui().body,
-                    self.colors.sub,
-                ));
-            return (jobs, 354.);
-        }
-        if chosen.kind == "Chat" {
+        {
             content = content.child(self.options(
                 [0., 0., 213., ui().control],
                 ("mode", 0),
@@ -782,19 +760,99 @@ impl Desktop {
                 cx,
             ));
         }
-        let top = if chosen.kind == "Chat" { ui().band } else { 0. };
-        let mode = usize::from(self.experts && chosen.kind == "Chat");
+        let top = ui().band;
+        let mode = usize::from(self.experts);
         let panes = self
             .motion
             .panels(("model-mode", i), Axis::Horizontal, mode);
         let height = room - top;
         content = content.child(panes.paint([0., top, w, height], |kind| {
             if kind == 1 {
-                self.expert_view(w, height, cx)
+                self.expert_view(w, height, i, cx)
             } else {
                 self.sessions(w, height, i, cx)
             }
         }));
         (content, room)
+    }
+}
+
+impl Desktop {
+    /// Decision and media models have job counters instead of chat sessions.
+    fn jobs(&self, served: &eremite_app::feed::ServedModel, w: f32, room: f32) -> (Div, f32) {
+        let s = &served.status;
+        let c = &s.engine_counters;
+        let m = ui();
+        let label = monitor::kind(served.kind);
+        let mut rows = vec![
+            ("Phase", format!("{:?} · {:.1} s", s.phase, s.phase_seconds)),
+            ("Requests", s.totals.requests.to_string()),
+            ("Prompt tokens", s.totals.prompt_tokens.to_string()),
+        ];
+        let steps = match served.kind {
+            eremite_app::feed::Kind::Image => {
+                rows.push(("Completed images", s.totals.generated_images.to_string()));
+                Some((c.image_step, c.image_steps_total, c.image_seconds))
+            }
+            eremite_app::feed::Kind::Video => {
+                rows.push(("Completed videos", s.totals.generated_videos.to_string()));
+                Some((c.video_step, c.video_steps_total, c.video_seconds))
+            }
+            _ => None,
+        };
+        if let Some((step, total, elapsed)) = steps {
+            rows.push((
+                "Generation",
+                format!("{step} of {total} steps · {elapsed:.1} s"),
+            ));
+        }
+        if let Some(e) = &s.load_error {
+            rows.push(("Load failed", e.clone()))
+        }
+        let height = 2. * m.band + (rows.len() + s.requests.len()) as f32 * m.row;
+        let pad = m.inset;
+        let inner = w - 2. * pad;
+        let mut panel = self
+            .card([0., 0., w, height])
+            .children(replay::watch(if label == "Decision" {
+                "decision"
+            } else {
+                "jobs"
+            }))
+            .child(strong(
+                [pad, m.small, inner, m.control],
+                format!("{label} · {}", served.id),
+                m.heading,
+                self.colors.ink,
+            ));
+        let mut y = m.band;
+        for (key, value) in rows {
+            panel = panel
+                .child(self.colors.rule(pad, y, inner))
+                .child(self.colors.pair(pad, y, inner, key, value));
+            y += m.row;
+        }
+        if let Some((step, total, _)) = steps
+            && total > 0
+        {
+            panel = panel.child(self.bar(
+                [pad, y, inner, m.gap],
+                &[(step as f32 / total as f32, self.colors.ink)],
+            ));
+            y += m.line;
+        }
+        for job in &s.requests {
+            panel = panel.child(text(
+                [pad, y, inner, m.row],
+                format!(
+                    "#{}    {:?}    {} prompt tokens    {} output tokens",
+                    job.id, job.status, job.prompt_tokens, job.generated_tokens
+                ),
+                m.body,
+                self.colors.ink,
+            ));
+            y += m.row;
+        }
+        (panel, room.max(height))
     }
 }

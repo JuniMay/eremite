@@ -1,13 +1,5 @@
 {
   "context": 32768,
-  "max_zoom": 8.0,
-  "fonts": [
-    "Menlo",
-    "SF Mono",
-    "Consolas",
-    "DejaVu Sans Mono",
-    "Liberation Mono"
-  ],
   "sessions": [
     {
       "session": 84,

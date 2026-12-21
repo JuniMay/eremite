@@ -1,4 +1,4 @@
-//! Local forms. No access to server configuration, client homes or key contents.
+//! Full-page settings editor. Persistence and validation live in preferences.
 use super::*;
 use std::net::Ipv4Addr;
 
@@ -63,13 +63,21 @@ fn editor_rect(content: f32, top: f32, field: &Row) -> Rect {
 /// Animated switches and editors retained separately per configuration scope.
 #[derive(Default)]
 pub struct Forms {
+    /// Baseline for conflict detection and sparse saves.
+    pub(super) loaded: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Fields as loaded, including inherited defaults.
+    pub(super) baseline: HashMap<String, String>,
+    /// Keys explicitly reset in the editor.
+    pub(super) reset: HashSet<String>,
+    /// Confirmation for removing configured entries.
+    pub(super) removing: bool,
     /// Draft values. Only valid values update the preview.
-    fields: HashMap<String, Entity<TextField>>,
+    pub(super) fields: HashMap<String, Entity<TextField>>,
     /// Last usable values in this window.
-    values: HashMap<String, String>,
+    pub(super) values: HashMap<String, String>,
 }
 impl Forms {
-    /// Address for the simulated endpoint.
+    /// The endpoint as edited, before the next restart.
     pub fn address(&self) -> String {
         format!(
             "{}:{}",
@@ -81,8 +89,8 @@ impl Forms {
     pub(super) fn get<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
         self.values.get(key).map_or(fallback, String::as_str)
     }
-    /// Pending switches only affect offline runtime state on restart.
-    fn served(&self, model: &library::Model) -> bool {
+    /// Pending switches affect the served list at the next start.
+    pub(super) fn served(&self, model: &library::Model) -> bool {
         let fallback = if data().models.contains(&model.name) {
             "on"
         } else {
@@ -106,7 +114,11 @@ impl Forms {
 }
 impl Desktop {
     /// Apply the preview's model list without opening any checkpoint.
-    pub fn restart(&mut self, cx: &Context<Self>) {
+    pub fn restart(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_some() {
+            self.restart_local(cx);
+            return;
+        }
         for (path, field) in &self.forms.fields {
             if let Some(row) = rows()
                 .iter()
@@ -149,6 +161,11 @@ impl Desktop {
     /// Short request name in the simulated runtime.
     pub fn runtime_name(&self, i: usize) -> String {
         let m = &self.library.entries[i];
+        if self.live.is_some() {
+            return self
+                .served(i)
+                .map_or_else(|| m.short().into(), |v| v.id.clone());
+        }
         let label = match m.name.as_str() {
             "Qwen4-35B-A3B-NVFP4" => "Qwen4-35B-A3B",
             "MiniMax-H3-Image" => "MiniMax-H3",
@@ -159,7 +176,7 @@ impl Desktop {
             .to_owned()
     }
     /// Initial client choice follows the same eligible set as the model editor.
-    fn client_default(&self) -> String {
+    pub(super) fn client_default(&self) -> String {
         self.active
             .iter()
             .copied()
@@ -169,7 +186,7 @@ impl Desktop {
             .unwrap_or_default()
     }
     /// Use a stable path so rescanning or reordering models cannot move settings between them.
-    fn scope(&self, page: usize) -> String {
+    pub(super) fn scope(&self, page: usize) -> String {
         match page {
             SETTINGS => "server/".into(),
             6 => self
@@ -182,6 +199,10 @@ impl Desktop {
     }
     /// Reset only the selected page or model.
     pub fn reset_settings(&mut self, _cx: &mut Context<Self>) {
+        if self.live.is_some() {
+            self.reset_page();
+            return;
+        }
         let prefix = self.scope(self.page);
         if prefix.is_empty() {
             return;
@@ -205,6 +226,14 @@ impl Desktop {
             return false;
         };
         let model = &self.library.entries[i];
+        if self.live.is_some()
+            && key != "serve"
+            && key != "id"
+            && let Some(served) = self.served(i)
+            && !served.settings.is_empty()
+        {
+            return served.settings.iter().any(|k| k == key);
+        }
         match scope {
             "models" => true,
             "text" => model.kind == "Chat" && (key != "draft" || model.drafts != 0),
@@ -270,6 +299,13 @@ impl Desktop {
         } else {
             default
         };
+        let base = self
+            .forms
+            .values
+            .get(&full)
+            .cloned()
+            .unwrap_or_else(|| base.to_owned());
+        let base = base.as_str();
         let [x, y, w, h] = r;
         let id = ("setting", idx);
         let mut group = place(x, y, w, h);
@@ -292,6 +328,7 @@ impl Desktop {
                     id,
                     label.clone(),
                     move |s, _| {
+                        s.forms.removing = false;
                         s.forms
                             .values
                             .insert(full.clone(), if on { "off" } else { "on" }.into());
@@ -376,7 +413,8 @@ impl Desktop {
                 let f = cx.new(|cx| TextField::number(base, label, cx));
                 cx.observe(&f, move |s, f, cx| {
                     let input = f.read(cx).edit.text.trim();
-                    if Forms::valid(kind, input, maximum) {
+                    s.forms.removing = false;
+                    if s.live.is_some() || Forms::valid(kind, input, maximum) {
                         s.forms.values.insert(full.clone(), input.to_owned());
                     }
                     cx.notify()
@@ -632,7 +670,11 @@ impl Desktop {
             body = body.child(card);
             y += card_h + gap;
         }
-        if page == 8 {
+        if page == 8 && self.live.is_some() {
+            let (panel, height) = self.client_actions(y, w, cx);
+            body = body.child(panel);
+            y += height;
+        } else if page == 8 {
             let default = self.client_default();
             let name = self.forms.get("clients/model", &default);
             let home = self.forms.get("clients/home", "~/.codex-eremite");

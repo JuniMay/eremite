@@ -229,78 +229,94 @@ pub fn icon(name: &'static str, x: f32, y: f32, s: f32, ink: u32) -> Div {
     place(x - s / 2., y - s / 2., s, s).child(widgets::symbol(glyph, s / 2., s / 2., s, ink))
 }
 /// Plot a uniformly sampled series with a common baseline and optional fill.
-pub fn plot(
-    [x, y, w, h]: Rect,
-    series: usize,
-    span: usize,
-    ink: u32,
-    area: bool,
-    live: bool,
-) -> Div {
-    let samples = &data().series[series];
-    let n = samples.len();
-    let values: Vec<f32> = (0..n)
-        .map(|i| {
-            if !live {
-                return 0.;
-            }
-            let take = (span * 2 + 1).min(i + 1);
-            samples[i + 1 - take..=i].iter().sum::<f32>() / take as f32
-        })
-        .collect();
-    let peak = match series {
-        0 => 80.,
-        2 => 4.,
-        _ => 100.,
-    };
-    let line = canvas(
-        |_, _, _| (),
-        move |b, _, window, _| {
-            let at = |i: usize, v: f32| {
-                point(
-                    b.left() + px(i as f32 * w / (n - 1) as f32),
-                    b.top() + px(h * (1. - v / peak)),
-                )
-            };
-            let draw = |p: &mut PathBuilder| {
-                p.move_to(at(0, values[0]));
-                for (i, v) in values.iter().copied().enumerate().skip(1) {
-                    let prev = values[i - 1];
-                    let mid = point(
-                        b.left() + px((i as f32 - 0.5) * w / (n - 1) as f32),
-                        b.top() + px(h * (1. - (prev + v) / (2. * peak))),
-                    );
-                    p.curve_to(mid, at(i - 1, prev));
-                }
-                p.line_to(at(n - 1, values[n - 1]));
-            };
-            if area {
-                let mut fill = PathBuilder::fill();
-                draw(&mut fill);
-                fill.line_to(at(n - 1, 0.));
-                fill.line_to(at(0, 0.));
-                fill.close();
-                if let Ok(p) = fill.build() {
-                    window.paint_path(
-                        p,
-                        linear_gradient(
-                            180.,
-                            linear_color_stop(rgba((ink << 8) | 36), 0.),
-                            linear_color_stop(rgba(ink << 8), 1.),
-                        ),
+impl Desktop {
+    /// Select a time window from the server's retention horizon.
+    pub(super) fn history_seconds(&self, period: usize) -> Option<f64> {
+        self.live
+            .as_ref()?
+            .monitor
+            .history
+            .as_ref()
+            .map(|h| monitor::periods(h.windows)[period])
+    }
+    /// Resolve data before drawing so fixture and server views share one renderer.
+    pub(super) fn plot(
+        &self,
+        [x, y, w, h]: Rect,
+        series: usize,
+        span: usize,
+        ink: u32,
+        area: bool,
+    ) -> Div {
+        let values = if let Some(l) = &self.live {
+            l.monitor.series(series, span)
+        } else {
+            let samples = &data().series[series];
+            (0..samples.len())
+                .map(|i| {
+                    let take = (span * 2 + 1).min(i + 1);
+                    samples[i + 1 - take..=i].iter().sum::<f32>() / take as f32
+                })
+                .collect()
+        };
+        let n = values.len();
+        if n < 2 {
+            return widgets::group();
+        }
+        let peak = if matches!(series, 1 | 3 | 5) {
+            100.
+        } else {
+            (values.iter().copied().fold(1f32, f32::max) * 1.1).ceil()
+        };
+        let line = canvas(
+            |_, _, _| (),
+            move |b, _, window, _| {
+                let at = |i: usize, v: f32| {
+                    point(
+                        b.left() + px(i as f32 * w / (n - 1) as f32),
+                        b.top() + px(h * (1. - v / peak)),
                     )
+                };
+                let draw = |p: &mut PathBuilder| {
+                    p.move_to(at(0, values[0]));
+                    for (i, v) in values.iter().copied().enumerate().skip(1) {
+                        let prev = values[i - 1];
+                        let mid = point(
+                            b.left() + px((i as f32 - 0.5) * w / (n - 1) as f32),
+                            b.top() + px(h * (1. - (prev + v) / (2. * peak))),
+                        );
+                        p.curve_to(mid, at(i - 1, prev));
+                    }
+                    p.line_to(at(n - 1, values[n - 1]));
+                };
+                if area {
+                    let mut fill = PathBuilder::fill();
+                    draw(&mut fill);
+                    fill.line_to(at(n - 1, 0.));
+                    fill.line_to(at(0, 0.));
+                    fill.close();
+                    if let Ok(p) = fill.build() {
+                        window.paint_path(
+                            p,
+                            linear_gradient(
+                                180.,
+                                linear_color_stop(rgba((ink << 8) | 36), 0.),
+                                linear_color_stop(rgba(ink << 8), 1.),
+                            ),
+                        )
+                    }
                 }
-            }
-            let mut p = PathBuilder::stroke(px(if area { 2. } else { 1.5 }));
-            draw(&mut p);
-            if let Ok(p) = p.build() {
-                window.paint_path(p, rgb(ink))
-            }
-        },
-    )
-    .absolute()
-    .inset_0();
-    place(x, y, w, h).child(line)
+                let mut p = PathBuilder::stroke(px(if area { 2. } else { 1.5 }));
+                draw(&mut p);
+                if let Ok(p) = p.build() {
+                    window.paint_path(p, rgb(ink))
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+        place(x, y, w, h).child(line)
+    }
 }
 /// Memory allocation in clockwise order. Overpaint one continuous base ring.
 pub fn ring(x: f32, y: f32, side: f32, shares: Vec<(f32, u32)>) -> Div {
