@@ -1,123 +1,91 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="-62.136 -62.136 636.272 636.272" fill="none">
-  <!-- On macOS's icon grid: the 512-unit tile spans 824 of the 1024-point canvas, 100 points from each edge. -->
-  <title>Eremite — Sandstone Arch Portal App Icon</title>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Eremite</title>
   <defs>
-    <!-- Apple continuous-curvature macOS squircle -->
-    <clipPath id="sq">
-      <path d="M156 0H356C418 0 454 8 479 33C504 58 512 94 512 156V356C512 418 504 454 479 479C454 504 418 512 356 512H156C94 512 58 504 33 479C8 454 0 418 0 356V156C0 94 8 58 33 33C58 8 94 0 156 0Z"/>
+    <!-- The continuous outer curve leaves 100 units of transparent space on each side. -->
+    <path id="tile" d="M352 100H672C770 100 827 113 869 155S924 254 924 352
+      V672C924 770 911 827 869 869S770 924 672 924
+      H352C254 924 197 911 155 869S100 770 100 672
+      V352C100 254 113 197 155 155S254 100 352 100Z"/>
+    <linearGradient id="edge" x2="0" y1="100" y2="924" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D9D9DB"/>
+      <stop offset=".36" stop-color="#E4E4E6"/>
+      <stop offset=".84" stop-color="#D7D7D8"/>
+      <stop offset="1" stop-color="#BDBEC0"/>
+    </linearGradient>
+    <linearGradient id="bevel" x2="0" y2="1">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset=".52" stop-color="#FAFAFA"/>
+      <stop offset="1" stop-color="#DADBDC"/>
+    </linearGradient>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#FCFCFC"/>
+      <stop offset=".5" stop-color="#F4F4F3"/>
+      <stop offset="1" stop-color="#E9E9EA"/>
+    </linearGradient>
+
+    <!-- The arch spans 424 of the original tile's 512 units. -->
+    <clipPath id="tileClip">
+      <use xlink:href="#tile"/>
     </clipPath>
-
-    <!-- Full-Span Arch Opening (424px wide, sleek 44px sandstone jambs and crown) -->
-    <clipPath id="portalClip">
-      <path d="M44 512V280C44 162.916 138.916 68 256 68C373.084 68 468 162.916 468 280V512H44Z"/>
+    <!-- Stop the light layers behind the opening to avoid a pale antialiased edge. -->
+    <clipPath id="surround">
+      <path d="M0 0H1024V1024H853V551H171V1024H0Z"/>
     </clipPath>
-
-    <!-- Warm Travertine Desert Sandstone Outer Arch -->
-    <linearGradient id="sandstone" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#F7F1E7"/>
-      <stop offset="48%" stop-color="#E5D8C5"/>
-      <stop offset="100%" stop-color="#C8B79E"/>
+    <path id="arch" d="M171 1024V551C171 362.67 323.67 210 512 210S853 362.67 853 551
+      V1024"/>
+    <linearGradient id="lip" x2="0" y2="1">
+      <stop stop-color="#BDBEC0"/>
+      <stop offset=".5" stop-color="#E4E4E6"/>
+      <stop offset="1" stop-color="#FFFFFF"/>
     </linearGradient>
-    <radialGradient id="sandstoneSheen" cx="256" cy="24" r="340" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFDF9" stop-opacity="0.58"/>
-      <stop offset="58%" stop-color="#F5ECE0" stop-opacity="0.08"/>
-      <stop offset="100%" stop-color="#B09C82" stop-opacity="0"/>
+    <linearGradient id="graphite" x2="0" y2="1">
+      <stop stop-color="#151617"/>
+      <stop offset=".09" stop-color="#202124"/>
+      <stop offset=".54" stop-color="#292A2C"/>
+      <stop offset="1" stop-color="#373839"/>
+    </linearGradient>
+    <!-- Light from the flame falls across the curved floor. -->
+    <radialGradient id="floor" cx=".5" cy=".19" r=".54">
+      <stop stop-color="#949598"/>
+      <stop offset=".48" stop-color="#626366"/>
+      <stop offset="1" stop-color="#303133"/>
     </radialGradient>
-
-    <!-- Recessed Carved Stone Reveal / Soffit -->
-    <linearGradient id="soffitGrad" x1="256" y1="54" x2="256" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#876A4D"/>
-      <stop offset="42%" stop-color="#70563C"/>
-      <stop offset="82%" stop-color="#9A7C5D"/>
-      <stop offset="100%" stop-color="#5E4630"/>
+    <linearGradient id="porcelain" x2="0" y2="1">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset=".72" stop-color="#FCFCFC"/>
+      <stop offset="1" stop-color="#E6E6E7"/>
     </linearGradient>
-
-    <!-- Deep Roasted Umber Sanctuary Interior -->
-    <linearGradient id="caveDepth" x1="256" y1="68" x2="256" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#120D0A"/>
-      <stop offset="42%" stop-color="#1E1610"/>
-      <stop offset="84%" stop-color="#2B1E14"/>
-      <stop offset="100%" stop-color="#22170F"/>
-    </linearGradient>
-
-    <!-- Restrained Ambient Firelight on Cave Walls -->
-    <radialGradient id="caveGlow" cx="256" cy="316" r="235" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FF9F2E" stop-opacity="0.22"/>
-      <stop offset="48%" stop-color="#C46210" stop-opacity="0.10"/>
-      <stop offset="82%" stop-color="#572604" stop-opacity="0.03"/>
-      <stop offset="100%" stop-color="#140F0B" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Curved Lit Cave Floor -->
-    <radialGradient id="caveFloor" cx="256" cy="470" r="196" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#E8A555" stop-opacity="0.65"/>
-      <stop offset="50%" stop-color="#7A5230" stop-opacity="0.74"/>
-      <stop offset="100%" stop-color="#2B1E15" stop-opacity="0.96"/>
-    </radialGradient>
-
-    <!-- Heroic Hovering Ember Flame -->
-    <linearGradient id="flameOuter" x1="256" y1="176" x2="256" y2="398" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFE07A"/>
-      <stop offset="46%" stop-color="#F79B22"/>
-      <stop offset="100%" stop-color="#CE560C"/>
-    </linearGradient>
-    <linearGradient id="flameInner" x1="256" y1="268" x2="256" y2="380" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFDF6"/>
-      <stop offset="60%" stop-color="#FFF1BD"/>
-      <stop offset="100%" stop-color="#FFD063"/>
-    </linearGradient>
-
-    <!-- Outer Squircle Specular Bevel -->
-    <linearGradient id="outerRim" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/>
-      <stop offset="32%" stop-color="#EFE4D4" stop-opacity="0.32"/>
-      <stop offset="78%" stop-color="#8A775F" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#4A3A28" stop-opacity="0.58"/>
-    </linearGradient>
-
-    <filter id="overhangBlur" x="0" y="20" width="512" height="512" filterUnits="userSpaceOnUse">
-      <feGaussianBlur stdDeviation="15"/>
-    </filter>
-    <filter id="softAura" x="120" y="130" width="272" height="310" filterUnits="userSpaceOnUse">
-      <feGaussianBlur stdDeviation="24"/>
-    </filter>
+    <path id="flame" fill-rule="evenodd" d="M474 329
+      C472 322 478 318 484 322
+      C547 363 580 421 572 486
+      C571 492 574 494 579 489
+      C595 473 605 454 608 432
+      C609 426 614 425 618 430
+      C649 471 670 519 670 570
+      C670 665 601 725 512 725
+      C424 725 354 663 354 578
+      C354 481 491 415 474 329Z
+      M518 530C515 527 513 527 511 532
+      C495 573 451 604 451 646
+      C451 680 478 701 512 701
+      C546 701 574 677 574 643
+      C574 602 550 563 518 530Z"/>
   </defs>
 
-  <g clip-path="url(#sq)">
-    <!-- Outer Sandstone Arch Structure -->
-    <rect width="512" height="512" fill="url(#sandstone)"/>
-    <rect width="512" height="512" fill="url(#sandstoneSheen)"/>
-
-    <!-- Recessed Stone Reveal / Soffit Ring -->
-    <path d="M32 512V280C32 156.288 132.288 56 256 56C379.712 56 480 156.288 480 280V512H32Z"
-          fill="url(#soffitGrad)"/>
-
-    <!-- Deep Full-Span Sanctuary Cave -->
-    <g clip-path="url(#portalClip)">
-      <rect x="44" y="68" width="424" height="444" fill="url(#caveDepth)"/>
-      <rect x="44" y="68" width="424" height="444" fill="url(#caveGlow)"/>
-
-      <!-- Deep Top Vault Shadow -->
-      <path d="M44 512V280C44 162.916 138.916 68 256 68C373.084 68 468 162.916 468 280V512"
-            stroke="#060403" stroke-width="32" stroke-opacity="0.76" fill="none" filter="url(#overhangBlur)"/>
-
-      <!-- Sweeping Curved Stone Floor -->
-      <path d="M44 470C132 426 380 426 468 470V512H44V470Z" fill="url(#caveFloor)"/>
-      <path d="M44 470C132 426 380 426 468 470" stroke="#FFE7AE" stroke-opacity="0.24" stroke-width="1.8" fill="none"/>
-
-      <!-- Restrained Soft Aura & Heroic Crisp Flame -->
-      <ellipse cx="256" cy="316" rx="64" ry="76" fill="#F5931D" fill-opacity="0.14" filter="url(#softAura)"/>
-      <path d="M245 176C253 216 327 262 327 326C327 368.5 295.2 398 256 398C216.8 398 185 368.5 185 326C185 280 230 240 245 176Z"
-            fill="url(#flameOuter)"/>
-      <path d="M251.5 268C258.5 292 292.5 314 292.5 343C292.5 363.8 276.2 380 256 380C235.8 380 219.5 363.8 219.5 343C219.5 316 241.5 296 251.5 268Z"
-            fill="url(#flameInner)"/>
+  <g clip-path="url(#tileClip)">
+    <g clip-path="url(#surround)">
+      <rect width="1024" height="1024" fill="url(#edge)"/>
+      <use xlink:href="#tile" transform="translate(512 508) scale(.99 .984) translate(-512 -512)" fill="url(#bevel)"/>
+      <use xlink:href="#tile" transform="translate(512 508) scale(.976) translate(-512 -512)" fill="url(#paper)"/>
+      <use xlink:href="#arch" fill="none" stroke="url(#lip)" stroke-width="20"/>
     </g>
-
-    <!-- Subtle Rim Light Along Carved Stone Edge -->
-    <path d="M44 512V280C44 162.916 138.916 68 256 68C373.084 68 468 162.916 468 280V512"
-          stroke="#FFE6B5" stroke-opacity="0.18" stroke-width="1.6" fill="none"/>
-
-    <path d="M156 2.5H356C416.8 2.5 452.2 10.5 477.1 34.9C501.5 59.8 509.5 95.2 509.5 156V356C509.5 416.8 501.5 452.2 477.1 477.1C452.2 501.5 416.8 509.5 356 509.5H156C95.2 509.5 59.8 501.5 34.9 477.1C10.5 452.2 2.5 416.8 2.5 356V156C2.5 95.2 10.5 59.8 34.9 34.9C59.8 10.5 95.2 2.5 156 2.5Z"
-          stroke="url(#outerRim)" stroke-width="5" fill="none"/>
+    <use xlink:href="#arch" fill="url(#graphite)"/>
+    <path d="M171 856C313 785.5 711 785.5 853 856V1024H171Z" fill="url(#floor)"/>
+    <path d="M171 856C313 785.5 711 785.5 853 856" fill="none"
+          stroke="#FCFCFC" stroke-opacity=".22" stroke-width="2"/>
   </g>
+  <use xlink:href="#flame" transform="translate(0 9)" fill="#151617" opacity=".4"/>
+  <use xlink:href="#flame" transform="translate(0 3)" fill="#C3C4C6"/>
+  <use xlink:href="#flame" fill="url(#porcelain)"/>
 </svg>
