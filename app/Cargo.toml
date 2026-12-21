@@ -26,17 +26,21 @@ sha2 = "0.10"
 # A Codex home's config.toml: read, and eremite's lines written into it while
 # its other lines, comments and spacing stay as they are.
 toml_edit = "0.22"
-# The characters of a text field: whole graphemes, as the system counts them.
+# Preserve extended grapheme clusters when selecting a session transcript.
 unicode-segmentation = "1"
 # The runtime of a download's process, on which Hugging Face's client runs.
 tokio = { version = "1", features = ["rt-multi-thread"] }
 # The requests to the server: plain HTTP to the server's own address, so no
 # TLS.
 ureq = { version = "3", default-features = false }
-# The window, its views and their drawing: Zed's GPU-accelerated UI framework.
-# runtime_shaders: its Metal shaders compile when the app starts, as the
-# engine's kernels do, so a build needs no Metal toolchain.
-gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+# Shared controls and the native GPUI window.
+eremite-gpui = { path = "../ui/gpui" }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[features]
+snapshots = ["eremite-gpui/snapshots", "gpui_platform/test-support", "dep:image"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The menu bar item and its menu, the window's hiding and the Dock's icon:
@@ -64,7 +68,3 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 ] }
 # The window's AppKit view, through which the app hides the window.
 raw-window-handle = "0.6"
-
-[dev-dependencies]
-# Windows, clicks and focus in the tests, without a screen.
-gpui = { version = "=0.2.2", features = ["runtime_shaders", "test-support"] }

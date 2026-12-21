@@ -1,5 +1,8 @@
 # The desktop app
 
+The [replacement dashboard](../app/src/README.md) currently runs in isolation.
+The following describes the server and client behavior for the connected build.
+
 `make app` builds `build/eremite-app`, eremite's desktop app for macOS. It is
 written in Rust with GPUI, the UI framework of the Zed editor. It shows what
 the server does, with the same views as the server's terminal UI, and keeps
@@ -18,7 +21,7 @@ toolchain. The app links no engine code: it reads the server over HTTP.
 ## Component library
 
 The [component library and gallery](../ui/gpui/README.md) use GPUI 0.3.
-The desktop app still uses GPUI 0.2.2. Each builds separately. The
+The desktop app uses the same controls and windowing version. The
 [terminal interface](../server/src/ui/) uses Ratatui. The app and the
 terminal interface share [view data](../core/src/view/), independently
 of their controls.

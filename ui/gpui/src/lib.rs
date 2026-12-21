@@ -12,6 +12,8 @@ pub mod composer;
 pub mod design;
 /// Single-line text editing and input-method support.
 pub mod field;
+/// Embedded symbols and the accompanying license.
+pub mod icons;
 /// Selection lists and vertical navigation.
 pub mod list;
 /// Pickers and cascading menus.
@@ -30,6 +32,8 @@ mod properties;
 pub mod surface;
 /// Drag, commit and cancel behavior for tracks.
 pub mod track;
+/// Directional panels, selection and expandable rows.
+pub mod transition;
 /// Reusable labels, icons and control faces.
 pub mod widgets;
 
@@ -42,6 +46,7 @@ pub use palette::Theme;
 pub use properties::ConfigError;
 use std::{sync::Arc, time::Instant};
 pub use surface::{Finish, Paint};
+pub use transition::{Axis, Disclosure, Transitions};
 pub use widgets::{Button, ButtonVariant, Rect};
 
 /// GPUI's public sprite interface consumes BGRA data on all backends.

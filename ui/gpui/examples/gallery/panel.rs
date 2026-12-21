@@ -320,19 +320,13 @@ pub struct Panel {
     strips: [track::Track; 3],
     /// Captured selector.
     pressed_strip: Option<usize>,
-    /// Focus transitions for active numeric fields.
-    editing: [motion::Spring; PER_PAGE],
-    /// Visibility of the active parameter group.
-    page_fade: motion::Spring,
-    /// Destination page.
-    requested: usize,
+    /// Inspector pages, disclosure and per-field focus transitions.
+    transitions: eremite_gpui::Transitions,
     /// Animated corner selection.
     curve: motion::Spring,
 
     /// Whether detailed adjustments are visible.
     pub tuning: bool,
-    /// Disclosure transition.
-    drawer: motion::Spring,
     /// A captured turn, independent of ordinary slider scrubbing.
     dial_drag: Option<crate::meter::DialDrag>,
     /// Animated fraction of the rim light range.
@@ -382,7 +376,7 @@ impl Panel {
             left: config().studio.preview,
             cues: Default::default(),
             paint: Default::default(),
-            tracks: (0..PER_PAGE)
+            tracks: (0..config().knobs.len())
                 .map(|_| track::Track::new(track::Kind::Slider, 0., 1., 0., 1., Instant::now()))
                 .collect(),
             switch_handle: track::Track::new(track::Kind::Switch, 0., 1., 0., 1., Instant::now()),
@@ -401,13 +395,10 @@ impl Panel {
                 )
             }),
             pressed_strip: None,
-            editing: [motion::Spring::default(); PER_PAGE],
-            page_fade: motion::Spring::at(1.),
-            requested: 0,
+            transitions: Default::default(),
             curve: motion::Spring::at(design.shape_mix),
 
             tuning: false,
-            drawer: motion::Spring::default(),
             dial_drag: None,
             dial: motion::Spring::at(design.ratio(Bevel)),
             night: motion::Spring::at(design.dark_mix),
@@ -446,7 +437,7 @@ impl Panel {
             .map(|(i, _)| config().knobs[i].key)
             .or_else(|| {
                 (0..config().pages[self.page].len())
-                    .find(|&j| self.cues.hot(("adjust", j)))
+                    .find(|&j| self.cues.hot(("adjust", self.setting(j))))
                     .map(|j| config().knobs[self.setting(j)].key)
             })
     }
@@ -479,7 +470,7 @@ impl Panel {
             Command::Tune => self.tuning = !self.tuning,
             Command::Bounce => self.current.design.bounce = !self.current.design.bounce,
             Command::Reduce => self.current.design.reduced = !self.current.design.reduced,
-            Command::Page(p) => self.requested = p,
+            Command::Page(p) => self.page = p,
             Command::Backdrop(k) => self.current.design.backdrop = k,
             Command::Reset => {
                 let reduced = self.current.design.reduced;
@@ -587,7 +578,7 @@ pub fn parse(i: usize, text: &str) -> Option<f32> {
 }
 /// First center and travel of a switch, with equal clearance at both ends.
 pub fn switch_track(d: Design, left: f32) -> (f32, f32) {
-    let width = d.content() * d[Toggle];
+    let width = d.switch_width();
     let travel = (width - d.inset() - d.switch_thumb()).max(d.inset());
     (left + (width - travel) / 2., travel)
 }
@@ -642,12 +633,12 @@ impl Render for Panel {
         d.response(&mut self.curve, f32::from(d.rounded), dt);
 
         d.response(&mut self.night, f32::from(d.dark()), dt);
-        d.response(&mut self.drawer, f32::from(self.tuning), dt);
+        self.transitions.begin(d, now);
+        let drawer = self.transitions.disclosure("tune", self.tuning);
         let dial_index = conf.index(Bevel);
         let spec = &conf.knobs[dial_index];
         let dial_goal = spec.fraction(d[Bevel]);
         d.response(&mut self.dial, dial_goal, dt);
-        let reveal = self.drawer.value.clamp(0., 1.);
         // The inspector uses the live theme and lighting in its own fixed-size column.
         let mut skin = d;
         skin.shape_mix = self.curve.value.clamp(0., 1.);
@@ -668,21 +659,7 @@ impl Render for Panel {
         let mut running = self.cues.advance(d, now)
             || self.curve.moving()
             || self.night.moving()
-            || self.drawer.moving()
             || self.dial.moving();
-        if self.page != self.requested {
-            if d.reduced || self.page_fade.value <= 0.04 {
-                self.page = self.requested;
-                self.page_fade = motion::Spring::at(if d.reduced { 1. } else { 0. });
-                self.page_fade.goal = 1.;
-            } else {
-                self.page_fade.goal = 0.;
-                d.motion().apply(&mut self.page_fade, dt);
-            }
-        } else {
-            d.response(&mut self.page_fade, 1., dt)
-        }
-        running |= self.page_fade.moving();
         let nav = u.nav;
         let mut pane = div()
             .id("tuning")
@@ -743,7 +720,7 @@ impl Render for Panel {
                 inner - u.gap,
                 nav / 2.,
                 u.thumb,
-                reveal * std::f32::consts::FRAC_PI_2,
+                drawer.angle(),
                 ink,
             ));
         pane = pane
@@ -869,7 +846,7 @@ impl Render for Panel {
             let t = &mut self.strips[i];
             spec.attach(t, skin);
             let next = match i {
-                0 => self.requested,
+                0 => self.page,
                 1 => d.backdrop,
                 _ => usize::from(d.rounded),
             };
@@ -921,103 +898,109 @@ impl Render for Panel {
             }
         }
         if self.tuning {
-            let alpha = self.page_fade.value.clamp(0., 1.) * reveal;
-            let mut rows =
-                place(0., (1. - alpha) * u.gap, u.width, row_top(PER_PAGE)).opacity(alpha);
-            for j in 0..conf.pages[self.page].len() {
-                let i = self.setting(j);
-                let s = &conf.knobs[i];
-                let y = row_top(j);
-                let val = self.current[s.key];
-                let p = s.fraction(val);
-                let valid = parse(i, &self.fields[i].read(cx).edit.text).is_some();
-                let box_width = u.nav * 2.;
-                let tx = pad + inner - box_width - u.nav;
-                let unit = if valid { s.unit.clone() } else { "!".into() };
-                let ink = if valid { grey } else { 0x272727 };
-                let center = u.row - u.gap * 2.;
-                let held = self.dragging.is_some_and(|(k, _)| k == i);
-                let handle = &mut self.tracks[j];
-                handle.design = skin;
-                handle.start = left;
-                handle.step = width;
-                handle.mirror_slider(p, held, now);
-                running |= handle.moving();
+            let top = row_top(0) - u.gap;
+            let height = row_top(PER_PAGE) + u.gap - top;
+            let panels = self.transitions.panels(
+                "inspector-page",
+                eremite_gpui::Axis::Horizontal,
+                self.page,
+            );
+            let rows = panels.paint([0., 0., u.width, height], |page| {
+                let mut rows = widgets::group();
+                for (j, i) in conf.pages[page].clone().enumerate() {
+                    let s = &conf.knobs[i];
+                    let y = row_top(j) - top;
+                    let val = self.current[s.key];
+                    let p = s.fraction(val);
+                    let valid = parse(i, &self.fields[i].read(cx).edit.text).is_some();
+                    let box_width = u.nav * 2.;
+                    let tx = pad + inner - box_width - u.nav;
+                    let unit = if valid { s.unit.clone() } else { "!".into() };
+                    let ink = if valid { grey } else { 0x272727 };
+                    let center = u.row - u.gap * 2.;
+                    let held = self.dragging.is_some_and(|(k, _)| k == i);
+                    let handle = &mut self.tracks[i];
+                    handle.design = skin;
+                    handle.start = left;
+                    handle.step = width;
+                    handle.mirror_slider(p, held, now);
+                    running |= handle.moving();
 
-                let (hot, _) = self.cues.values(("adjust", j));
-                let track = place(0., y + center - u.thumb * 0.75, u.width, u.thumb * 1.5)
-                    .id(("adjust", j))
-                    .role(Role::Slider)
-                    .aria_label(s.label.clone())
-                    .aria_numeric_value(val.into())
-                    .aria_min_numeric_value(s.min.into())
-                    .aria_max_numeric_value(s.max.into())
-                    .aria_numeric_value_step(s.step.into())
-                    .focusable()
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .focus_visible(|v| v.border_b_1().border_color(rgb(skin.focus_ink())))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |p, e: &MouseDownEvent, w, cx| {
-                            w.focus(&p.focus, cx);
-                            if e.click_count == 2 {
-                                p.set(i, p.initial[s.key], cx)
-                            } else {
-                                p.dragging = Some((i, p.current[s.key]));
-                                p.scrub(e.position.x.as_f32(), cx)
-                            }
-                        }),
-                    )
-                    .on_key_down(cx.listener(move |p, e: &KeyDownEvent, _, cx| {
-                        let inc = s.step * if e.keystroke.modifiers.shift { 10. } else { 1. };
-                        let Some(n) = s.key_value(val, &e.keystroke.key, inc) else {
-                            return;
-                        };
-                        p.set(i, n, cx);
-                        cx.stop_propagation()
-                    }));
-                rows = rows.child(widgets::slider(&self.paint, handle, y + center, hot));
-                let focused =
-                    gpui::Focusable::focus_handle(self.fields[i].read(cx), cx).is_focused(win);
-                d.response(&mut self.editing[j], if focused { 1. } else { 0. }, dt);
-                running |= self.editing[j].moving();
-                let track = motion::feedback(track, ("adjust", j), |p| &mut p.cues, cx);
-                rows = rows
-                    .child(
-                        place(pad, y, tx - pad, u.line)
-                            .child(if valid {
-                                s.label.clone()
-                            } else {
-                                format!("{}  ({}–{})", s.label, s.min, s.max)
-                            })
-                            .when(!valid, |v| v.text_size(px(u.caption)).text_color(rgb(ink))),
-                    )
-                    .child(
-                        widgets::Input {
-                            prefix: None,
-                            suffix: None,
-                            field: self.fields[i].clone(),
-                            valid,
-                            focus: self.editing[j].value,
-                        }
-                        .paint(
-                            &self.paint,
-                            skin,
-                            [tx, y - u.gap / 2., box_width, u.line + u.gap],
-                            cx,
+                    let (hot, _) = self.cues.values(("adjust", i));
+                    let track = place(0., y + center - u.thumb * 0.75, u.width, u.thumb * 1.5)
+                        .id(("adjust", i))
+                        .role(Role::Slider)
+                        .aria_label(s.label.clone())
+                        .aria_numeric_value(val.into())
+                        .aria_min_numeric_value(s.min.into())
+                        .aria_max_numeric_value(s.max.into())
+                        .aria_numeric_value_step(s.step.into())
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .focus_visible(|v| v.border_b_1().border_color(rgb(skin.focus_ink())))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |p, e: &MouseDownEvent, w, cx| {
+                                w.focus(&p.focus, cx);
+                                if e.click_count == 2 {
+                                    p.set(i, p.initial[s.key], cx)
+                                } else {
+                                    p.dragging = Some((i, p.current[s.key]));
+                                    p.scrub(e.position.x.as_f32(), cx)
+                                }
+                            }),
                         )
-                        .text_color(rgb(ink)),
-                    )
-                    .child(
-                        place(tx + box_width + u.gap / 2., y, u.nav, u.line)
-                            .text_size(px(u.caption))
-                            .text_color(rgb(ink))
-                            .child(unit),
-                    )
-                    .child(track);
-            }
-            pane = pane.child(rows);
+                        .on_key_down(cx.listener(move |p, e: &KeyDownEvent, _, cx| {
+                            let inc = s.step * if e.keystroke.modifiers.shift { 10. } else { 1. };
+                            let Some(n) = s.key_value(val, &e.keystroke.key, inc) else {
+                                return;
+                            };
+                            p.set(i, n, cx);
+                            cx.stop_propagation()
+                        }));
+                    rows = rows.child(widgets::slider(&self.paint, handle, y + center, hot));
+                    let focused =
+                        gpui::Focusable::focus_handle(self.fields[i].read(cx), cx).is_focused(win);
+                    let focus = self.transitions.selection(("field", i), f32::from(focused));
+                    let track = motion::feedback(track, ("adjust", i), |p| &mut p.cues, cx);
+                    rows = rows
+                        .child(
+                            place(pad, y, tx - pad, u.line)
+                                .child(if valid {
+                                    s.label.clone()
+                                } else {
+                                    format!("{}  ({}–{})", s.label, s.min, s.max)
+                                })
+                                .when(!valid, |v| v.text_size(px(u.caption)).text_color(rgb(ink))),
+                        )
+                        .child(
+                            widgets::Input {
+                                prefix: None,
+                                suffix: None,
+                                field: self.fields[i].clone(),
+                                valid,
+                                focus,
+                            }
+                            .paint(
+                                &self.paint,
+                                skin,
+                                [tx, y - u.gap / 2., box_width, u.line + u.gap],
+                                cx,
+                            )
+                            .text_color(rgb(ink)),
+                        )
+                        .child(
+                            place(tx + box_width + u.gap / 2., y, u.nav, u.line)
+                                .text_size(px(u.caption))
+                                .text_color(rgb(ink))
+                                .child(unit),
+                        )
+                        .child(track);
+                }
+                rows
+            });
+            pane = pane.child(drawer.clip([0., top, u.width, height], rows));
             let col = inner / 3.;
             let bottom = row_top(PER_PAGE) + u.gap;
             pane = pane.child(place(pad, bottom, inner, 1.).bg(rgb(divider)));
@@ -1080,7 +1063,7 @@ impl Render for Panel {
         );
         let t = &mut self.switch_handle;
         t.design = skin;
-        let sw = skin.content() * skin[Toggle];
+        let sw = skin.switch_width();
         let x = u.width - pad - sw;
         (t.start, t.step) = switch_track(skin, x);
         let v = f32::from(d.reduced);
@@ -1128,6 +1111,7 @@ impl Render for Panel {
             .child(widgets::switch(&self.paint, t, cy, hot))
             .child(motion::feedback(button, key, |p| &mut p.cues, cx));
         self.paint.end(win);
+        self.transitions.end(win);
         if running && win.is_visible() {
             win.request_animation_frame();
         }

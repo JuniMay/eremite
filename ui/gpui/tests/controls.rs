@@ -55,3 +55,36 @@ fn custom_bounds_are_independent_of_gallery_dimensions() {
     assert_eq!(scroll_thumb(10., d.list_row(), 5), (0., 10.));
     assert_eq!(scroll_thumb(48., d.list_row(), 0), (0., 48.));
 }
+
+/// Independent tab insets change painted and interactive bounds together.
+#[test]
+fn tab_insets_preserve_inputs_across_scales() {
+    let original = Design::default();
+    for fraction in [None, Some(0.), Some(1. / 16.), Some(0.15)] {
+        let style = original.style().with_tab_inset(fraction).unwrap();
+        for factor in [0.75, 1., 2.] {
+            let d = original.with_style(style).scaled(factor);
+            let h = d.outer();
+            let gap = fraction.map_or(d.inset(), |p| p * h);
+            let width = h * 8.;
+            let strip = Strip::new([0., 0., width, h], d, 4);
+            for n in 0..4 {
+                let mut t = Track::new(Kind::Tab, n as f32, 3., 0., 0., Instant::now());
+                strip.attach(&mut t, d);
+                let [x, y, w, face] = strip.cell(n);
+                assert_eq!(t.size(), (w, face));
+                assert_eq!(face, h - 2. * gap);
+                assert_eq!(y, gap);
+                assert!((x + w / 2. - t.center()).abs() < 0.001);
+                if n == 0 {
+                    assert!((x - gap).abs() < 0.001)
+                }
+                if n == 3 {
+                    assert!((width - x - w - gap).abs() < 0.001)
+                }
+            }
+            assert_eq!(d.row(), original.scaled(factor).row());
+            assert_eq!(d.outer(), original.scaled(factor).outer());
+        }
+    }
+}

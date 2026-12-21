@@ -13,7 +13,7 @@ serde_json = "1"
 unicode-segmentation = "1"
 
 [dev-dependencies]
-# Only the gallery opens windows and saves its own preview frames.
+# Only examples open windows or save their own preview frames.
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 

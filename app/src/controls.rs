@@ -1,0 +1,127 @@
+//! Buttons, fields and tabs share their drawing and pointer geometry.
+use super::*;
+impl Desktop {
+    /// Reusable accessible action, including press feedback for the keyboard.
+    pub(super) fn hit(
+        &self,
+        node: Div,
+        key: Id,
+        label: impl Into<SharedString>,
+        run: impl Fn(&mut Self, &mut Context<Self>) + Clone + 'static,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        widgets::action(
+            self.d,
+            node,
+            key,
+            label,
+            |s| &mut s.cues,
+            move |s, cx| {
+                s.message = None;
+                run(s, cx);
+                cx.notify()
+            },
+            cx,
+        )
+    }
+    /// Keep the regular pointer target around compact header and rail faces.
+    pub(super) fn shell_target(&self, [x, y, w, h]: Rect, face: Div) -> Div {
+        let extra = ((self.d.outer() - h) / 2.).max(0.);
+        if extra == 0. {
+            return face;
+        }
+        place(x - extra, y - extra, w + 2. * extra, h + 2. * extra)
+            .child(face.left(px(extra)).top(px(extra)))
+    }
+    /// Action with a standard raised face.
+    pub(super) fn button(
+        &self,
+        r: Rect,
+        id: Id,
+        title: &str,
+        primary: bool,
+        run: impl Fn(&mut Self, &mut Context<Self>) + Clone + 'static,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let node = widgets::button(
+            &self.paint,
+            self.d,
+            r,
+            title.to_owned(),
+            primary,
+            self.cues.feel(id),
+        )
+        .text_size(px(ui().caption));
+        let node = if id.0 == "canvas" {
+            node.children(replay::watch("tree-action"))
+        } else if matches!(id.0, "power" | "refresh" | "restart") {
+            node.children(replay::watch("header-action"))
+        } else {
+            node
+        };
+        self.hit(self.shell_target(r, node), id, title.to_owned(), run, cx)
+    }
+    /// A short row of mutually exclusive options.
+    pub(super) fn options(
+        &self,
+        [x, y, w, h]: Rect,
+        (id, offset): Id,
+        names: &[&str],
+        active: usize,
+        change: fn(&mut Self, usize),
+        cx: &Context<Self>,
+    ) -> Div {
+        let selected = active
+            .checked_sub(offset)
+            .filter(|&index| index < names.len());
+        let labels: Vec<_> = names.iter().map(|s| s.to_string()).collect();
+        let (strip, mut node) = self.motion.strip(
+            (id, offset),
+            &self.paint,
+            [x, y, w, h],
+            &labels,
+            selected,
+            |i| self.cues.values((id, offset + i)).0,
+        );
+        for (i, title) in names.iter().enumerate() {
+            let [a, b, c, h] = strip.cell(i);
+            node = node.child(
+                self.hit(
+                    place(a, b - strip.inset, c, h + 2. * strip.inset),
+                    (id, offset + i),
+                    (*title).to_owned(),
+                    move |s, _| change(s, offset + i),
+                    cx,
+                )
+                .aria_selected(selected == Some(i)),
+            );
+        }
+        node
+    }
+    /// A bounded, editable line for filter and parameter values.
+    pub(super) fn input(
+        &self,
+        r: Rect,
+        field: Entity<TextField>,
+        valid: bool,
+        suffix: Option<gpui::AnyElement>,
+        win: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let focus = f32::from(field.read(cx).focus_handle(cx).is_focused(win));
+        widgets::Input {
+            field,
+            valid,
+            focus,
+            prefix: None,
+            suffix,
+        }
+        .paint(&self.paint, self.d, r, cx)
+        .text_color(rgb(self.colors.ink))
+    }
+    /// Keep resizable panels on the vector path so changes in width or height
+    /// never require an image of the entire interior.
+    pub(super) fn card(&self, r: Rect) -> Div {
+        self.framed(r, Rim::Plain, Rim::Plain)
+    }
+}

@@ -1,0 +1,189 @@
+{
+  "context": 32768,
+  "max_zoom": 8.0,
+  "fonts": [
+    "Menlo",
+    "SF Mono",
+    "Consolas",
+    "DejaVu Sans Mono",
+    "Liberation Mono"
+  ],
+  "sessions": [
+    {
+      "session": 84,
+      "tokens": 15826,
+      "shared_with_next": 10400,
+      "busy": true,
+      "place": "memory",
+      "bytes": 1503238554,
+      "snapshots": [
+        {
+          "position": 10762,
+          "kind": "prompt_end"
+        },
+        {
+          "position": 15826,
+          "kind": "generation_end"
+        }
+      ]
+    },
+    {
+      "session": 83,
+      "tokens": 13680,
+      "shared_with_next": 6300,
+      "busy": false,
+      "place": "memory",
+      "bytes": 1073741824,
+      "snapshots": [
+        {
+          "position": 9302,
+          "kind": "prompt_end"
+        },
+        {
+          "position": 13680,
+          "kind": "generation_end"
+        }
+      ]
+    },
+    {
+      "session": 82,
+      "tokens": 11220,
+      "shared_with_next": 2900,
+      "busy": false,
+      "place": "memory",
+      "bytes": 858993459,
+      "snapshots": [
+        {
+          "position": 7630,
+          "kind": "prompt_end"
+        },
+        {
+          "position": 11220,
+          "kind": "generation_end"
+        }
+      ]
+    },
+    {
+      "session": 81,
+      "tokens": 14520,
+      "shared_with_next": 8700,
+      "busy": false,
+      "place": "memory",
+      "bytes": 751619277,
+      "snapshots": [
+        {
+          "position": 9874,
+          "kind": "prompt_end"
+        },
+        {
+          "position": 14520,
+          "kind": "generation_end"
+        }
+      ]
+    },
+    {
+      "session": 80,
+      "tokens": 11960,
+      "shared_with_next": 5100,
+      "busy": false,
+      "place": "memory",
+      "bytes": 536870912,
+      "snapshots": [
+        {
+          "position": 8133,
+          "kind": "prompt_end"
+        },
+        {
+          "position": 11960,
+          "kind": "generation_end"
+        }
+      ]
+    },
+    {
+      "session": 79,
+      "tokens": 9350,
+      "shared_with_next": 0,
+      "busy": false,
+      "place": "ssd",
+      "bytes": 429496730,
+      "snapshots": [
+        {
+          "position": 6358,
+          "kind": "prompt_end"
+        },
+        {
+          "position": 9350,
+          "kind": "generation_end"
+        }
+      ]
+    }
+  ],
+  "conversation": [
+    [
+      "user",
+      "I have three local models on the same machine. What should I look at first when a request gets slow?"
+    ],
+    [
+      "assistant",
+      "Start with the time spent waiting. A request can be queued before the model sees its first token. Separate that delay from prefill and decoding time."
+    ],
+    [
+      "user",
+      "The queue is empty. One long conversation slows down, but a new session starts quickly."
+    ],
+    [
+      "assistant",
+      "Compare how many tokens each request has to read. A short follow-up can still require a long prefill if the earlier state is no longer in memory."
+    ],
+    [
+      "user",
+      "How can I tell whether two replies share any cached work?"
+    ],
+    [
+      "assistant",
+      "Find the point where the two sessions branch. Up to that position, both follow the same prompt. After the split, each branch stores its own continuation."
+    ],
+    [
+      "user",
+      "Give me a reproducible comparison with two follow-ups."
+    ],
+    [
+      "assistant",
+      "Start with one document and ask for a summary. Keep the summary and start two branches from that point. Ask for a rewrite on one branch and a critique on the other."
+    ],
+    [
+      "user",
+      "What should I record for each run?"
+    ],
+    [
+      "assistant",
+      "Record the shared prefix length, the model name, and the time until the first token. Keep the output length the same. Repeat the experiment after unloading an idle state and compare the results."
+    ]
+  ],
+  "endings": [
+    [
+      "How would you summarize the findings?",
+      "Both requests reuse the first 10,400 tokens. The rewrite diverges after that point. Keep the common prefix in memory while you compare the two replies."
+    ],
+    [
+      "Can I continue the second branch from disk?",
+      "Yes. Save the idle state before unloading it. When you resume, include the time it takes to restore the state in your first-token measurement."
+    ],
+    [
+      "What does the branch point mean?",
+      "The prompt and its saved state match up to the fork. Later tokens belong to this session alone."
+    ],
+    [
+      "How should I compare expert activity?",
+      "Pause the route view at one token. Step through a few more and watch which layers request different experts."
+    ],
+    [
+      "Which entries can I unload?",
+      "Start with inactive sessions whose prefixes you will not use again soon. Keep any shared prefix that is still being used."
+    ],
+    [
+      "What does a dotted connection represent?",
+      "The saved state is on disk. Resuming this conversation requires restoring it before decoding can continue."
+    ]
+  ]
+}

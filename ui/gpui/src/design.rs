@@ -166,6 +166,10 @@ pub struct Style {
     values: [f32; Param::ALL.len()],
     /// Target shape of selectable controls.
     pub shape: Shape,
+    /// Optional button-specific radius as a fraction of button height.
+    button_corner: Option<f32>,
+    /// Optional gap on each side of a selected tab, relative to the strip height.
+    tab_inset: Option<f32>,
     /// Tangent length relative to the corner radius.
     pub(crate) tangent_span: f32,
     /// Normalized check-mark strokes.
@@ -236,6 +240,8 @@ impl Style {
         let style = Self {
             values,
             shape: p.read("geometry.shape", base.map(|s| s.shape))?,
+            button_corner: p.read("geometry.button_corner", base.map(|s| s.button_corner))?,
+            tab_inset: p.read("geometry.tab_inset", base.map(|s| s.tab_inset))?,
             tangent_span: p.number(
                 "geometry.tangent_span",
                 base.map(|s| s.tangent_span),
@@ -247,7 +253,32 @@ impl Style {
             lighting: Lighting::read(&mut p, base.map(|s| s.lighting))?,
         };
         p.finish()?;
-        Ok(style)
+        style.validate_geometry()
+    }
+    /// Rust setters and documents share the same geometric limits.
+    fn validate_geometry(self) -> Result<Self, ConfigError> {
+        if let Some(corner) = self.button_corner {
+            bounded("geometry.button_corner", corner, 0., 0.5)?;
+        }
+        if let Some(inset) = self.tab_inset
+            && !(0.0..0.5).contains(&inset)
+        {
+            return Err(ConfigError::new(
+                "geometry.tab_inset",
+                "expected a nonnegative fraction below half the strip height",
+            ));
+        }
+        Ok(self)
+    }
+    /// Override the button corner fraction. Pass None to follow the general shape.
+    pub fn with_button_corner(mut self, fraction: Option<f32>) -> Result<Self, ConfigError> {
+        self.button_corner = fraction;
+        self.validate_geometry()
+    }
+    /// Set a per-side gap relative to strip height. None follows normal clearance.
+    pub fn with_tab_inset(mut self, fraction: Option<f32>) -> Result<Self, ConfigError> {
+        self.tab_inset = fraction;
+        self.validate_geometry()
     }
     /// Set a scalar in native units, rejecting out-of-range and non-finite values.
     pub fn with(mut self, key: Param, value: f32) -> Result<Self, ConfigError> {
@@ -275,6 +306,8 @@ impl Style {
 pub struct Design {
     /// Visual measures used by this view.
     style: Style,
+    /// Optional common reference height for rounded controls in one view.
+    corner_reference: Option<f32>,
     /// Colors for this view's light and dark appearances.
     pub theme: Theme,
     /// Displayed progress from light to dark.
@@ -297,6 +330,7 @@ impl Default for Design {
         let rounded = style.shape == Shape::Rounded;
         Self {
             style,
+            corner_reference: None,
             theme: Theme::default(),
             dark_mix: 0.,
             shape_mix: f32::from(rounded),
@@ -397,20 +431,50 @@ impl Design {
         }
         self
     }
+    /// Resolve the configured corner fraction against one reference height in
+    /// points. None restores per-control sizing. Pill mode keeps its round ends.
+    pub fn with_corner_reference(mut self, height: Option<f32>) -> Result<Self, ConfigError> {
+        self.corner_reference = height
+            .map(|v| bounded("corner reference", v, 0., f32::MAX))
+            .transpose()?;
+        Ok(self)
+    }
+    /// Whether plain fields and rows use the common face instead of a nested profile.
+    pub(crate) fn uniform_corners(self) -> bool {
+        self.corner_reference.is_some()
+    }
     /// Selection row height with additional line clearance.
     pub fn list_row(self) -> f32 {
         self.row() + self.inset() * self[LinePad]
     }
     /// Corner extent for a list selection.
     pub fn list_radius(self) -> f32 {
+        if self.uniform_corners() {
+            return self.radius(self.list_row());
+        }
         self.list_row()
             * self
                 .ratio(ListCurve)
                 .min(self.radius(self.list_row()) / self.list_row())
     }
+    /// Corner extent for push buttons, latching buttons and selected segments.
+    pub fn button_radius(self, height: f32) -> f32 {
+        self.style
+            .button_corner
+            .map_or_else(|| self.radius(height), |fraction| height * fraction)
+    }
+    /// Resolve the gap without changing the outer size, type metrics or field insets.
+    pub fn tab_inset(self, height: f32) -> f32 {
+        self.style
+            .tab_inset
+            .map_or_else(|| self.inset(), |fraction| height * fraction)
+            .min(height / 2.)
+    }
     /// Current corner extent for the shorter side.
     pub fn radius(self, h: f32) -> f32 {
-        h * (0.5 + (self.ratio(Corner) - 0.5) * self.shape_mix)
+        let half = h / 2.;
+        let radius = (self.corner_reference.unwrap_or(h) * self.ratio(Corner)).min(half);
+        half + (radius - half) * self.shape_mix
     }
     /// Label weight in GPUI units.
     pub fn weight(self) -> FontWeight {
@@ -469,6 +533,10 @@ impl Design {
     /// Mark drawn on the selected accent.
     pub fn on_accent(self) -> u32 {
         renderer::packed(renderer::theme(self).on_accent)
+    }
+    /// Width of the switch track at the current content size.
+    pub fn switch_width(self) -> f32 {
+        self.content() * self[Toggle]
     }
     /// Diameter of the resting switch handle.
     pub fn switch_thumb(self) -> f32 {

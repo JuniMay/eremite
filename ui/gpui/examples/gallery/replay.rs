@@ -907,13 +907,13 @@ pub(super) fn exercise(
             click(ax, l.details + h / 2., w, cx)
         }
         62 => {
-            if g.cards[0] || g.folds[0].value > 0.1 {
+            if g.cards[0] || g.folds[0].fraction > 0.1 {
                 fail("card collapse")
             }
             click(ax, l.details + h * 1.5 + 2. * d.inset(), w, cx)
         }
         63 => {
-            if !g.cards[1] || g.folds[1].value < 0.9 {
+            if !g.cards[1] || g.folds[1].fraction < 0.9 {
                 fail("card opening")
             }
             frame("cards", w);

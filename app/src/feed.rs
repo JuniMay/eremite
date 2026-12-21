@@ -12,7 +12,7 @@ use eremite_core::view::status::{Activity, ModelStatus};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde::Deserialize;
 
-use crate::settings::ServerSettings;
+use crate::connection::ServerSettings;
 
 /// What a served model does, as the server's status names it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

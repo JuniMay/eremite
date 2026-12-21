@@ -18,6 +18,8 @@ pub struct Wheel {
     hide_at: Option<Instant>,
     /// Time of the first discrete step.
     start: Option<Instant>,
+    /// An automatic selection reveal follows the control's settling time.
+    revealing: bool,
     /// Pointer offset inside the captured grip.
     pub drag: Option<f32>,
 }
@@ -29,15 +31,26 @@ impl Wheel {
     /// Scroll toward an absolute position.
     pub fn seek(&mut self, pos: f32) {
         self.start = Some(Instant::now());
+        self.revealing = false;
         self.axis.goal = pos
     }
-    /// Cancel an in-progress gesture.
+    /// Bring a selection into view in time with its highlight.
+    pub fn reveal(&mut self, position: f32) {
+        self.seek(position);
+        self.revealing = true;
+    }
+    /// Stop scrolling at the current offset and dismiss the grip and its timer.
     pub fn cancel(&mut self) {
         self.drag = None;
-        self.axis = Spring::at(self.position())
+        self.axis = Spring::at(self.position());
+        self.start = None;
+        self.revealing = false;
+        self.hide_at = None;
+        self.thumb = Spring::default();
     }
     /// Scroll by a signed amount, applying trackpad deltas directly.
     pub fn bump(&mut self, amount: f32, continuous: bool, d: Design) {
+        self.revealing = false;
         if continuous {
             self.start = None;
         } else if !self.axis.moving() {
@@ -64,10 +77,13 @@ impl Wheel {
         self.axis.goal = self.axis.goal.clamp(self.min, self.max);
         if d.reduced || d[Glide] == 0. || self.drag.is_some() {
             self.axis = Spring::at(self.axis.goal)
+        } else if self.revealing {
+            self.axis.step(dt, d.settling_rate(), 1.)
         } else {
             self.axis.step(dt, 5833.922 / d[Glide], 1.)
         }
         self.axis.value = self.axis.value.clamp(self.min, self.max);
+        self.revealing &= self.axis.moving();
         let show = self.drag.is_some() || self.hide_at.is_some_and(|t| t > now);
         d.response(&mut self.thumb, if show { 1. } else { 0. }, dt);
         if !show {

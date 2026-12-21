@@ -134,7 +134,7 @@ impl Composer {
                 s.choose(goal)
             }
             s.start = 0.;
-            s.step = d.content() * d[Toggle] - d.switch_thumb() - d.inset();
+            s.step = d.switch_width() - d.switch_thumb() - d.inset();
             s.update(now);
             run |= s.moving();
         }
@@ -504,7 +504,7 @@ impl<V: 'static> View<'_, V> {
                     );
             } else {
                 let t = &c.switches[i];
-                let sw = d.content() * d[Toggle];
+                let sw = d.switch_width();
                 let offset = gwidth - pad - (sw + t.step) / 2.;
                 content = content.child(place(offset, 0., sw, row).child(widgets::switch(
                     self.paint,

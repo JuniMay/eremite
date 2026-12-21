@@ -27,7 +27,7 @@ impl Strip {
     /// Divide an inset rectangle into equal hit regions.
     pub fn new(rect: Rect, d: Design, count: usize) -> Self {
         let [x, _, width, h] = rect;
-        let inset = d.inset().min(h / 2.).min(width / 2.);
+        let inset = d.tab_inset(h).min(width / 2.);
         let step = (width - 2. * inset) / count.max(1) as f32;
         Self {
             rect,
@@ -36,8 +36,20 @@ impl Strip {
             inset,
         }
     }
+    /// Translate labels, handle and hit boxes while keeping the track stationary.
+    pub fn scrolled(mut self, offset: f32) -> Self {
+        self.start -= offset;
+        self
+    }
+    /// Horizontal limits that keep a whole tab visible in the viewport.
+    pub fn reveal(self, index: usize, offset: f32) -> f32 {
+        let view = self.rect[2] - 2. * self.inset;
+        let left = index as f32 * self.step;
+        offset.clamp((left + self.step - view).max(0.).min(left), left)
+    }
     /// Apply this strip’s metrics to the supplied track.
     pub fn attach(self, t: &mut Track, d: Design) {
+        t.tab_height = Some(self.rect[3] - 2. * self.inset);
         t.start = self.start;
         t.step = self.step;
         t.design = d;
@@ -69,8 +81,12 @@ impl Strip {
             layer = layer.child(paint.bed(self.rect, t, 0.))
         }
         let heat = (0..names.len()).map(hover).collect();
+        // A selection scrolling past an end must leave the outer gutter clear.
+        let local = t.center() - self.rect[0];
+        let visible = local.min(self.rect[2] - local) + self.step / 2. - self.inset;
+        let fade = (visible / self.inset.max(f32::EPSILON)).clamp(0., 1.);
         layer
-            .child(paint.handle(t, cy, 0.).opacity(active.clamp(0., 1.)))
+            .child(paint.handle(t, cy, 0.).opacity(active.clamp(0., 1.) * fade))
             .child(track::labels(names, t, cy, heat))
     }
 }
@@ -99,7 +115,7 @@ pub fn slider(paint: &Paint, t: &Track, y: f32, hover: f32) -> gpui::Div {
 pub fn switch(paint: &Paint, t: &Track, y: f32, hover: f32) -> gpui::Div {
     let d = t.design;
     let h = d.content() + d.inset();
-    let w = d.content() * d[Toggle];
+    let w = d.switch_width();
     let x = t.start + t.step / 2. - w / 2.;
     group()
         .child(paint.bed([x, y - h / 2., w, h], t, hover))
@@ -172,15 +188,18 @@ pub fn action<T: 'static>(
         }));
     motion::feedback(v, key, cues, cx)
 }
-/// Draw a close glyph and button face.
+/// Match the other buttons when the view supplies a common corner reference.
 pub fn close(paint: &Paint, rect: Rect, d: Design, fx: impl Into<motion::Feel>) -> gpui::Div {
     let size = rect[3];
-    paint
-        .face(rect, size / 2., Finish::Close, 1., fx)
-        .child(cross(
-            size,
-            surface::blend(d.control_ink(), d.paper(), d.ratio(Hover)),
-        ))
+    let radius = if d.uniform_corners() {
+        d.button_radius(size)
+    } else {
+        size / 2.
+    };
+    paint.face(rect, radius, Finish::Close, 1., fx).child(cross(
+        size,
+        surface::blend(d.control_ink(), d.paper(), d.ratio(Hover)),
+    ))
 }
 /// A text-only action with press travel.
 pub fn text_action(rect: Rect, name: &'static str, d: Design, fx: (f32, f32)) -> gpui::Div {
@@ -281,209 +300,8 @@ mod lifted_tests {
     }
 }
 
-/// Portable outline icons drawn on a shared 24 unit grid. All vertices and
-/// pen widths scale together, including in a growing popover.
-#[derive(Copy, Clone)]
-pub enum Symbol {
-    /// Inbox outline.
-    Inbox,
-    /// Star outline.
-    Star,
-    /// Clock outline.
-    Clock,
-    /// Edit outline.
-    Edit,
-    /// People outline.
-    People,
-    /// Folder outline.
-    Folder,
-    /// Page outline.
-    Page,
-    /// Download outline.
-    Download,
-    /// Archive outline.
-    Archive,
-    /// Trash outline.
-    Trash,
-    /// Bubble outline.
-    Bubble,
-    /// Plan outline.
-    Plan,
-    /// Pointer outline.
-    Pointer,
-    /// Check outline.
-    Check,
-}
-
-/// Draw an outline symbol in a square icon box.
-pub fn symbol(icon: Symbol, x: f32, y: f32, side: f32, ink: u32) -> impl IntoElement {
-    use Symbol::*;
-    let paths: &[&[(i8, i8)]] = match icon {
-        Inbox => &[&[
-            (2, 13),
-            (6, 4),
-            (18, 4),
-            (22, 13),
-            (22, 20),
-            (2, 20),
-            (2, 13),
-            (8, 13),
-            (10, 16),
-            (14, 16),
-            (16, 13),
-            (22, 13),
-        ]],
-        Star => &[&[
-            (12, 2),
-            (15, 9),
-            (22, 10),
-            (17, 15),
-            (18, 22),
-            (12, 18),
-            (6, 22),
-            (7, 15),
-            (2, 10),
-            (9, 9),
-            (12, 2),
-        ]],
-        Clock => &[&[(12, 6), (12, 12), (16, 14)]],
-        Edit => &[
-            &[(14, 4), (4, 4), (4, 21), (20, 21), (20, 12)],
-            &[(9, 15), (10, 12), (19, 3), (22, 6), (13, 15), (9, 15)],
-            &[(17, 5), (20, 8)],
-        ],
-        People => &[
-            &[
-                (3, 21),
-                (3, 18),
-                (5, 15),
-                (8, 14),
-                (11, 14),
-                (14, 15),
-                (16, 18),
-                (16, 21),
-            ],
-            &[(16, 14), (19, 15), (21, 18), (21, 21)],
-        ],
-        Folder => &[&[
-            (2, 6),
-            (2, 19),
-            (22, 19),
-            (22, 7),
-            (12, 7),
-            (10, 4),
-            (2, 4),
-            (2, 7),
-        ]],
-        Page => &[
-            &[(5, 2), (14, 2), (20, 8), (20, 22), (5, 22), (5, 2)],
-            &[(14, 2), (14, 8), (20, 8)],
-            &[(8, 12), (16, 12)],
-            &[(8, 16), (15, 16)],
-        ],
-        Download => &[
-            &[(12, 2), (12, 16)],
-            &[(6, 10), (12, 16), (18, 10)],
-            &[(3, 15), (3, 21), (21, 21), (21, 15)],
-        ],
-        Archive => &[
-            &[(2, 4), (22, 4), (22, 9), (2, 9), (2, 4)],
-            &[(4, 9), (4, 21), (20, 21), (20, 9)],
-            &[(9, 13), (15, 13)],
-        ],
-        Trash => &[
-            &[(2, 6), (22, 6)],
-            &[(5, 6), (6, 21), (18, 21), (19, 6)],
-            &[(9, 6), (9, 3), (15, 3), (15, 6)],
-            &[(10, 10), (10, 17)],
-            &[(14, 10), (14, 17)],
-        ],
-        Bubble => &[
-            &[
-                (4, 4),
-                (20, 4),
-                (22, 6),
-                (22, 16),
-                (20, 18),
-                (11, 18),
-                (6, 22),
-                (6, 18),
-                (4, 18),
-                (2, 16),
-                (2, 6),
-                (4, 4),
-            ],
-            &[(6, 9), (18, 9)],
-            &[(6, 13), (13, 13)],
-        ],
-        Plan => &[
-            &[(3, 5), (5, 7), (8, 3)],
-            &[(11, 5), (22, 5)],
-            &[(3, 12), (5, 14), (8, 10)],
-            &[(11, 12), (22, 12)],
-            &[(3, 19), (5, 21), (8, 17)],
-            &[(11, 19), (22, 19)],
-        ],
-        Pointer => &[&[
-            (4, 3),
-            (21, 11),
-            (14, 13),
-            (19, 20),
-            (16, 22),
-            (11, 15),
-            (7, 21),
-            (4, 3),
-        ]],
-        Check => &[&[(2, 12), (9, 19), (22, 5)]],
-    };
-    gpui::canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let unit = side / 24.;
-            let at = |i: i8, j: i8| {
-                gpui::point(
-                    bounds.left() + px(i as f32 * unit),
-                    bounds.top() + px(j as f32 * unit),
-                )
-            };
-            let mut line = gpui::PathBuilder::stroke(px(2. * unit));
-            for points in paths {
-                let (i, j) = points[0];
-                line.move_to(at(i, j));
-                for &(x, y) in &points[1..] {
-                    line.line_to(at(x, y))
-                }
-                if points.first() == points.last() {
-                    line.close()
-                }
-            }
-            let mut circle = |i: i8, j: i8, r: i8| {
-                line.move_to(at(i - r, j));
-                line.curve_to(at(i, j - r), at(i - r, j - r));
-                line.curve_to(at(i + r, j), at(i + r, j - r));
-                line.curve_to(at(i, j + r), at(i + r, j + r));
-                line.curve_to(at(i - r, j), at(i - r, j + r));
-                line.close()
-            };
-            match icon {
-                Clock => circle(12, 12, 10),
-                People => {
-                    circle(9, 7, 4);
-                    circle(18, 8, 3)
-                }
-                _ => (),
-            }
-            if let Ok(path) = line.build() {
-                window.paint_path(path, rgb(ink))
-            }
-        },
-    )
-    .absolute()
-    .left(px(x - side / 2.))
-    .top(px(y - side / 2.))
-    .size(px(side))
-}
-
+/// Rounded symbols and the shared icon renderer.
+pub use crate::icons::{Symbol, symbol};
 /// Vector paths share a square box, so labels never move on rotation.
 pub fn mark<const N: usize>(
     x: f32,
@@ -521,14 +339,7 @@ pub fn mark<const N: usize>(
 }
 /// Two crossing strokes for a close button.
 pub fn cross(extent: f32, ink: u32) -> impl IntoElement {
-    mark(
-        extent / 2.,
-        extent / 2.,
-        extent * 0.62,
-        0.,
-        ink,
-        &[[-0.25, -0.25, 0.25, 0.25], [-0.25, 0.25, 0.25, -0.25]],
-    )
+    symbol(Symbol::Close, extent / 2., extent / 2., extent * 0.62, ink)
 }
 /// Length-weighted center of the two strokes.
 fn check_center(path: &[[f32; 4]]) -> (f32, f32) {
@@ -556,30 +367,8 @@ pub fn check_mark(x: f32, y: f32, s: f32, ink: u32, d: Design) -> impl IntoEleme
 }
 /// Rotate a disclosure chevron around its fixed center.
 pub fn arrow_icon(x: f32, y: f32, s: f32, angle: f32, ink: u32) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |b, _, w, _| {
-            let (sin, cos) = angle.sin_cos();
-            let at = |dx: f32, dy: f32| {
-                point(
-                    b.center().x + px((cos * dx - sin * dy) * s),
-                    b.center().y + px((sin * dx + cos * dy) * s),
-                )
-            };
-            let mut path = PathBuilder::stroke(px(s / 9.));
-            path.move_to(at(-0.125, -0.25));
-            path.line_to(at(0.125, 0.));
-            path.line_to(at(-0.125, 0.25));
-            if let Ok(path) = path.build() {
-                w.paint_path(path, rgb(ink));
-            }
-        },
-    )
-    .absolute()
-    .left(px(x - s / 2.))
-    .top(px(y - s / 2.))
-    .w(px(s))
-    .h(px(s))
+    symbol(Symbol::Chevron, x, y, s, ink)
+        .with_transformation(gpui::Transformation::rotate(gpui::radians(angle)))
 }
 /// Measure the chosen font on this display. Give text and icons the same
 /// baseline box, with symmetric leading above the ascent and below descent.
@@ -708,7 +497,7 @@ pub fn button(
         Finish::Action
     };
     paint
-        .face(rect, d.radius(height), finish, 1., feel)
+        .face(rect, d.button_radius(height), finish, 1., feel)
         .flex()
         .items_center()
         .justify_center()
@@ -723,6 +512,26 @@ pub fn button(
                 .relative()
                 .top(px(d.press_offset(height, feel.pressure)))
                 .child(title.into()),
+        )
+}
+/// A latching button. Bind the same selected state to the animation and the accessible toggle.
+pub fn toggle(
+    paint: &Paint,
+    d: Design,
+    rect: Rect,
+    label: impl Into<SharedString>,
+    progress: f32,
+    feel: motion::Feel,
+) -> gpui::Div {
+    let [_, _, width, height] = rect;
+    let amount = progress.clamp(0., 1.);
+    let y = height / 2. + d.press_offset(height, feel.pressure);
+    paint
+        .face(rect, d.button_radius(height), Finish::Toggle, amount, feel)
+        .child(
+            center(width / 2., y, width, height, label)
+                .font_weight(d.weight())
+                .text_color(rgb(surface::blend(d.control_ink(), d.key_ink(), amount))),
         )
 }
 /// A latching pin button. Selection persists after release and drives
@@ -741,7 +550,7 @@ pub fn pin(
     let pin_y = h / 2. + d.press_offset(h, feel.pressure);
     let pin_tone = d.key_ink();
     paint
-        .face(rect, d.radius(h), Finish::Toggle, p, feel)
+        .face(rect, d.button_radius(h), Finish::Toggle, p, feel)
         .child(mark(
             pin_w * 0.25,
             pin_y,

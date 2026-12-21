@@ -21,7 +21,7 @@ use hf_hub::repository::{BlobLfsInfo, RepoTreeEntry};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::library::{
+use crate::catalog::{
     Fetch, MODELS_ARGUMENT, Part, find_models_argument, format_disk_bytes, read_catalog,
 };
 use crate::text::format_duration;

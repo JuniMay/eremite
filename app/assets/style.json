@@ -1,0 +1,23 @@
+{
+  "geometry": {
+    "shape": "rounded",
+    "corner": 0.2,
+    "tab_inset": 0.07142857142857142,
+    "clearance": 0.25
+  },
+  "lighting": {
+    "bevel": 0.82,
+    "shadow": 0.68,
+    "depth": 0.035,
+    "stroke": 0.75,
+    "hover": 0.075
+  },
+  "typography": {
+    "size": 13,
+    "weight": 500
+  },
+  "motion": {
+    "settling_ms": 205,
+    "overshoot": 0.0
+  }
+}

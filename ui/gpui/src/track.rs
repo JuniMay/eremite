@@ -27,6 +27,8 @@ pub struct Track {
     pub start: f32,
     /// Distance between consecutive values.
     pub step: f32,
+    /// Actual face height after fitting the selected tab to a strip.
+    pub(crate) tab_height: Option<f32>,
     /// Animated position of the handle.
     pub position: Spring,
     /// Feedback for a press or hold.
@@ -51,6 +53,7 @@ impl Track {
             end,
             start,
             step,
+            tab_height: None,
             position: Spring::at(value),
             lift: Lift::default(),
             tap_until: None,
@@ -215,7 +218,11 @@ impl Track {
         let d = self.design;
         let c = d.content();
         match self.kind {
-            Kind::Tab => (self.step, d.row()),
+            Kind::Tab => (
+                self.step,
+                self.tab_height
+                    .unwrap_or_else(|| d.outer() - 2. * d.tab_inset(d.outer())),
+            ),
             Kind::Switch => (d.switch_thumb(), c),
             Kind::Slider => (c * d[ThumbW], c * d[ThumbH]),
         }
@@ -233,6 +240,10 @@ pub fn labels(names: &[String], track: &Track, cy: f32, hot: Vec<f32>) -> impl I
         move |bounds, _, w, cx| {
             let style = w.text_style();
             for (i, label) in names.into_iter().enumerate() {
+                let center = start + i as f32 * step;
+                if center + step / 2. < 0. || center - step / 2. > bounds.size.width.as_f32() {
+                    continue;
+                }
                 let active = (1. - (selected - i as f32).abs()).max(0.);
                 let mut font = style.font();
                 font.weight = FontWeight(400. + (d[Weight] - 400.) * active);
@@ -264,7 +275,7 @@ pub fn labels(names: &[String], track: &Track, cy: f32, hot: Vec<f32>) -> impl I
                     line = shape(d[Font] * available / line.width.as_f32())
                 }
                 let h = (line.ascent + line.descent).as_f32().ceil();
-                let x = bounds.left() + px(start + i as f32 * step) - line.width * 0.5;
+                let x = bounds.left() + px(center) - line.width * 0.5;
                 let y = bounds.top() + px(cy - h * 0.5 + travel * active);
                 let _ = line.paint(point(x, y), px(h), TextAlign::Left, None, w, cx);
             }

@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::library::{Catalog, CatalogModel, PATH_KEYS, PartState, find_files, read_part_disk};
-use crate::settings::expand_home;
-use crate::settings_window::{read_settings_file, write_settings_file};
+use crate::catalog::{Catalog, CatalogModel, PATH_KEYS, PartState, find_files, read_part_disk};
+use crate::config::{read_settings_file, write_settings_file};
+use crate::connection::expand_home;
 
 /// A model of the catalog whose parts lie on disk, so that the server can
 /// serve it.
@@ -173,7 +173,7 @@ pub fn remove_entry(path: &Path, folder: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::read_catalog;
+    use crate::catalog::read_catalog;
 
     /// A model whose parts lie on disk can be served: its entry joins the
     /// models file, which its first entry makes, and leaves it again; an

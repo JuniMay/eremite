@@ -1,0 +1,38 @@
+{
+  "deepseek_v41": [
+    "Chat",
+    5
+  ],
+  "lfm3_vl": [
+    "Decision",
+    0
+  ],
+  "MiniMaxH3ImagePipeline": [
+    "Image",
+    0
+  ],
+  "minimax_h3_image": [
+    "Image",
+    0
+  ],
+  "MiniMaxH3ModularPipeline": [
+    "Video",
+    0
+  ],
+  "MiniMaxH3Pipeline": [
+    "Video",
+    0
+  ],
+  "nemo_speechlm": [
+    "Audio",
+    8
+  ],
+  "nemotron_h": [
+    "Audio",
+    8
+  ],
+  "qwen4_moe": [
+    "Chat",
+    8
+  ]
+}

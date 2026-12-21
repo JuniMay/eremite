@@ -191,6 +191,115 @@ impl Shape {
         result
     }
 }
+/// A single continuous corner and its outward distance from a reference contour.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Corner {
+    /// Horizontal and vertical distances to the tangencies.
+    span: [f32; 2],
+    /// Powers of the reference superellipse.
+    powers: [f32; 2],
+    /// Signed distance along the outward normal in logical points.
+    offset: f32,
+}
+impl Corner {
+    /// Match the outline of a face with the given dimensions and corner extent.
+    pub fn new([w, h]: [f32; 2], extent: f32, d: Design) -> Self {
+        let shape = Shape::new(w, h, extent, d);
+        Self {
+            span: shape.span,
+            powers: shape.exponents,
+            offset: 0.,
+        }
+    }
+    /// Match the outer curve of a strip containing a selected segment.
+    pub fn tab([width, height]: [f32; 2], count: usize, d: Design) -> Self {
+        let strip = widgets::Strip::new([0., 0., width, height], d, count);
+        let [_, _, w, h] = strip.cell(0);
+        Self::new([w, h], d.button_radius(w.min(h)), d).outset(strip.inset)
+    }
+    /// A well already includes its own boundary around the inner row.
+    pub fn well([w, h]: [f32; 2], d: Design) -> Self {
+        if d.uniform_corners() {
+            return Self::new([w, h], d.radius(w.min(h)), d);
+        }
+        let gap = d.inset().min(w.min(h) / 2.);
+        let inner = [w - 2. * gap, h - 2. * gap];
+        Self::new(inner, d.radius(inner[1]), d).outset(gap)
+    }
+    /// Keep this distance everywhere along the curve, including its diagonal.
+    pub fn outset(mut self, gap: f32) -> Self {
+        self.offset += gap;
+        self
+    }
+    /// Return coordinates measured inward from the nominal rectangular corner.
+    /// The normalized gradient is the outward normal of the original curve.
+    fn point(self, t: f32, inset: f32) -> [f32; 2] {
+        let [a, b] = self.span;
+        let [p, q] = self.powers;
+        if a <= 0. || b <= 0. {
+            return [inset; 2];
+        }
+        if t <= 0. {
+            return [a + self.offset, inset];
+        }
+        if t >= 1. {
+            return [inset, b + self.offset];
+        }
+        let (s, c) = (t * std::f32::consts::FRAC_PI_2).sin_cos();
+        let (x, y) = (s.powf(2. / p), c.powf(2. / q));
+        let nx = p * power(x, p - 1.) / a;
+        let ny = q * power(y, q - 1.) / b;
+        let step = (self.offset - inset) / nx.hypot(ny);
+        [
+            a * (1. - x) + self.offset - step * nx,
+            b * (1. - y) + self.offset - step * ny,
+        ]
+    }
+    /// Draw the same contour for solid washes and panel borders. Fit adjoining
+    /// corners to the available size when the containing rectangle contracts.
+    fn path(
+        [w, h]: [f32; 2],
+        edges: gpui::Corners<Self>,
+        scale: f32,
+        inset: f32,
+    ) -> gpui::PathBuilder {
+        let mut path = gpui::PathBuilder::fill();
+        for (index, curve) in [
+            edges.top_right,
+            edges.bottom_right,
+            edges.bottom_left,
+            edges.top_left,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let [a, b] = curve.span;
+            let reach = (a.max(b) + curve.offset).max(0.);
+            // Bound the length of a chord by the display-pixel size. Straight
+            // edges require only their endpoints.
+            let n = (std::f32::consts::FRAC_PI_2 * (reach * scale).sqrt())
+                .ceil()
+                .max(1.) as usize;
+            for i in 0..=n {
+                let t = if index % 2 == 0 { i } else { n - i } as f32 / n as f32;
+                let [x, y] = curve.point(t, inset);
+                let x = x.clamp(inset, w / 2.);
+                let y = y.clamp(inset, h / 2.);
+                let pt = gpui::point(
+                    px(if index < 2 { w - x } else { x }),
+                    px(if index == 1 || index == 2 { h - y } else { y }),
+                );
+                if index == 0 && i == 0 {
+                    path.move_to(pt)
+                } else {
+                    path.line_to(pt)
+                }
+            }
+        }
+        path.close();
+        path
+    }
+}
 /// Role of a surface in the shared theme.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Finish {
@@ -324,7 +433,7 @@ impl Key {
         };
         let (w, h) = (w + grow, h + grow);
         let extent = if a.kind == track::Kind::Tab {
-            d.radius(w.min(h))
+            d.button_radius(w.min(h))
         } else {
             w.min(h) / 2.
         };
@@ -500,7 +609,14 @@ impl Paint {
     /// Draw a field with a focus perimeter.
     pub fn well(&self, rect: [f32; 4], row: f32, focus: f32) -> gpui::Div {
         let d = self.0.borrow().last.unwrap();
-        self.draw(Key::well(rect, d, row, focus))
+        let mut key = Key::well(rect, d, row, focus);
+        if d.uniform_corners() {
+            // An editor has no inset moving face. Its visible perimeter is the reference.
+            key.extent = d.radius(rect[2].min(rect[3]));
+            key.gap = 0.;
+            key.cell = [0.; 2];
+        }
+        self.draw(key)
     }
     /// Fit the panel to the actual size and radius of its first and last rows.
     pub fn row_group(&self, rect: [f32; 4], d: Design) -> gpui::Div {
@@ -511,8 +627,80 @@ impl Paint {
     }
     /// Draw a solid translucent overlay.
     pub fn wash(&self, rect: [f32; 4], extent: f32, c: u32, amount: f32) -> gpui::Div {
-        self.layer(rect, extent, Finish::Wash(c))
-            .opacity(amount.clamp(0., 1.))
+        self.wash_corners(
+            rect,
+            extent,
+            c,
+            amount,
+            gpui::Corners {
+                top_left: true,
+                top_right: true,
+                bottom_left: true,
+                bottom_right: true,
+            },
+        )
+    }
+    /// Paint one solid region. The enabled corners use the design's continuous
+    /// curve, and the other corners meet the edges of adjacent regions squarely.
+    pub fn wash_corners(
+        &self,
+        rect: [f32; 4],
+        extent: f32,
+        c: u32,
+        amount: f32,
+        corners: gpui::Corners<bool>,
+    ) -> gpui::Div {
+        let [x, y, w, h] = rect;
+        let base = place(x, y, w, h);
+        if amount <= 0. || w <= 0. || h <= 0. {
+            return base.opacity(0.);
+        }
+        if extent <= 0. || corners == gpui::Corners::default() {
+            return base.bg(rgb(c)).opacity(amount.min(1.));
+        }
+        let d = self.0.borrow().last.expect("paint pass");
+        let curve = Corner::new([w, h], extent, d);
+        let edges = corners.map(|&enabled| if enabled { curve } else { Corner::default() });
+        self.panel(rect, edges, c, c, 0.).opacity(amount.min(1.))
+    }
+    /// A vector panel whose four corners can follow different adjacent controls.
+    /// The border and face are parallel offsets of the same path.
+    pub fn panel(
+        &self,
+        [x, y, w, h]: Rect,
+        edges: gpui::Corners<Corner>,
+        fill: u32,
+        rule: u32,
+        stroke: f32,
+    ) -> gpui::Div {
+        place(x, y, w, h).child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let size = [bounds.size.width.as_f32(), bounds.size.height.as_f32()];
+                    let limit = size[0].min(size[1]) / 2.;
+                    if limit <= 0. {
+                        return;
+                    }
+                    let stroke = stroke.clamp(0., limit);
+                    let mut draw = |inset, color| {
+                        let mut path = Corner::path(size, edges, window.scale_factor(), inset);
+                        path.translate(bounds.origin);
+                        if let Ok(fill) = path.build() {
+                            window.paint_path(fill, rgb(color))
+                        }
+                    };
+                    if stroke > 0. {
+                        draw(0., rule)
+                    }
+                    if stroke < limit {
+                        draw(stroke, fill)
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
     }
     /// Position the moving handle above its track.
     pub fn handle(&self, a: &track::Track, cy: f32, hover: f32) -> gpui::Div {
@@ -596,6 +784,27 @@ mod tests {
             assert!(g.at(w / 2., 0.).0.abs() < 1e-5)
         }
     }
+    /// Changing the common radius preserves both straight-to-curve tangents.
+    #[test]
+    fn shared_corner_meets_both_axes_smoothly() {
+        let base = Design::default()
+            .with_shape(crate::Shape::Rounded)
+            .with_corner_reference(Some(28.))
+            .unwrap();
+        for percent in [12., 20., 32.] {
+            let d = base.with_style(base.style().with(crate::Param::Corner, percent).unwrap());
+            for height in [24., 28., 32., 56.] {
+                let shape = Shape::new(110., height, d.button_radius(height), d);
+                let [x, y] = shape.half;
+                let [a, b] = shape.span;
+                let eps = 0.01;
+                let (z, nx, ny) = shape.at(x - a + eps, y);
+                assert!(z.abs() < eps && nx.abs() < eps && (ny - 1.).abs() < eps);
+                let (z, nx, ny) = shape.at(x, y - b + eps);
+                assert!(z.abs() < eps && (nx - 1.).abs() < eps && ny.abs() < eps);
+            }
+        }
+    }
     /// Cap geometry responds to inputs.
     #[test]
     fn cap_geometry_responds_to_inputs() {
@@ -610,6 +819,31 @@ mod tests {
 #[cfg(test)]
 mod consistency_tests {
     use super::*;
+    /// The frame should keep its distance from the face across the entire bend.
+    #[test]
+    fn vector_panel_follows_the_face_normal() {
+        let d = Design::default();
+        for (w, h, r) in [
+            (32., 32., 16.),
+            (44., 32., 10.24),
+            (210., 24., 7.68),
+            (90., 32., 16.),
+        ] {
+            let shape = Shape::new(w, h, r, d);
+            let gap = 2. * d.inset();
+            let edge = Corner::new([w, h], r, d).outset(gap);
+            for i in 0..=32 {
+                for inset in [0., 1.] {
+                    let [x, y] = edge.point(i as f32 / 32., inset);
+                    let distance = shape.at(w / 2. + gap - x, h / 2. + gap - y).0;
+                    assert!(
+                        (distance + gap - inset).abs() < 0.02,
+                        "{distance} at {i} on {w} × {h}"
+                    );
+                }
+            }
+        }
+    }
     /// Nested corner measures the same clearance along the normal.
     #[test]
     fn nested_corner_measures_the_same_clearance_along_the_normal() {
@@ -770,6 +1004,18 @@ mod wheel_cache_regression {
         draw(d);
         assert_eq!(RASTERS.with(|v| v.get()), before + 2);
     }
+    /// A resized solid shape needs only its boundary, independent of its pixel area.
+    #[test]
+    fn resizing_washes_does_not_rasterize_images() {
+        let paint = Paint::default();
+        let d = Design::default();
+        let before = raster_count();
+        for width in [128., 152., 160.] {
+            paint.begin(d);
+            let _tile = paint.wash([0., 0., width, 100.], d.radius(32.), d.accent(), 1.);
+        }
+        assert_eq!(raster_count(), before);
+    }
     /// Moving selection never rebakes the sheet.
     #[test]
     fn moving_selection_never_rebakes_the_sheet() {
@@ -821,6 +1067,40 @@ mod press_checks {
 mod nested_controls {
     use super::*;
 
+    /// The selected strip and its parent share a constant gap along both turns.
+    #[test]
+    fn independent_tab_inset_follows_normals() {
+        let d = Design::default()
+            .with_shape(crate::Shape::Rounded)
+            .with_corner_reference(Some(28.))
+            .unwrap();
+        let d = d.with_style(
+            d.style()
+                .with(crate::Param::Corner, 20.)
+                .unwrap()
+                .with_tab_inset(Some(1. / 16.))
+                .unwrap(),
+        );
+        for count in [2, 4, 8] {
+            let rect = [0., 0., 256., 32.];
+            let strip = widgets::Strip::new(rect, d, count);
+            let mut track = track::Track::new(
+                track::Kind::Tab,
+                0.,
+                (count - 1) as f32,
+                0.,
+                0.,
+                Instant::now(),
+            );
+            strip.attach(&mut track, d);
+            let bed = Key::bed(rect, &track, 0.);
+            let face = Key::handle(&track, 0., 0.);
+            assert_eq!(bed.gap, 2.);
+            assert_eq!(face.rect[3], 28.);
+            assert!((face.extent - 5.6).abs() < 0.001);
+            assert!(error(bed, face.outline(d), strip.inset, d) < 0.05);
+        }
+    }
     /// The 45-degree region is where a copied radius tends to pinch.
     fn error(parent: Key, child: Shape, gap: f32, d: Design) -> f32 {
         let outer = parent.outline(d);

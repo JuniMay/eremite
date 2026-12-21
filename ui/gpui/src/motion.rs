@@ -72,6 +72,8 @@ impl Lift {
 pub struct Spring {
     /// Displayed value.
     pub value: f32,
+    /// Distance lost when adding a small step to a large display coordinate.
+    remainder: f32,
     /// Current speed in value units per second.
     velocity: f32,
     /// Current destination.
@@ -84,6 +86,7 @@ impl Spring {
             value,
             goal: value,
             velocity: 0.,
+            remainder: 0.,
         }
     }
     /// Whether another animation frame is needed.
@@ -118,10 +121,13 @@ impl Spring {
         let wave = rate * (1. - damping * damping).sqrt();
         let (s, c) = (wave * dt).sin_cos();
         let k = (-decay * dt).exp();
-        let x = self.value - self.goal;
+        let x = (self.value - self.goal) + self.remainder;
         let v = self.velocity;
         let sin_over_wave = if wave == 0. { dt } else { s / wave };
-        self.value = self.goal + k * (x * c + (v + decay * x) * sin_over_wave);
+        let distance = k * (x * c + (v + decay * x) * sin_over_wave);
+        self.value = self.goal + distance;
+        // Carry subpixel steps forward until they can change the displayed value.
+        self.remainder = distance - (self.value - self.goal);
         self.velocity = k * (v * c - (v * decay + x * rate * rate) * sin_over_wave);
         if (self.value - self.goal).abs() < 0.0008 && self.velocity.abs() < 0.04 {
             *self = Self::at(self.goal);
@@ -132,6 +138,17 @@ impl Spring {
 #[cfg(test)]
 mod spring_tests {
     use super::*;
+    /// A long scroll must finish even when individual steps fall below the coordinate precision.
+    #[test]
+    fn long_motion_returns_to_idle() {
+        let mut spring = Spring::at(0.);
+        spring.goal = 9984.;
+        for _ in 0..240 {
+            spring.step(1. / 120., 18., 1.);
+        }
+        assert_eq!(spring.value, spring.goal);
+        assert!(!spring.moving());
+    }
     /// Retargeting never jumps, even after a long idle frame. Reduced motion snaps.
     #[test]
     fn reveal_reverses_mid_flight_and_respects_reduced_motion() {

@@ -99,7 +99,7 @@ struct Gallery {
     /// Last render cost in microseconds.
     draw_us: f64,
     /// Progress of the expandable detail row.
-    disclosure: Spring,
+    transitions: eremite_gpui::Transitions,
 
     /// Position of the list selection.
     highlight: Spring,
@@ -126,7 +126,7 @@ struct Gallery {
     /// Open states of the sample cards.
     cards: [bool; 2],
     /// Animated height fractions of the cards.
-    folds: [Spring; 2],
+    folds: [eremite_gpui::Disclosure; 2],
     /// Shared hover and press signals.
     cues: Cues,
     /// Inspector emphasis on affected headings.
@@ -408,7 +408,7 @@ impl Gallery {
             left: 0.,
             last: now,
             draw_us: 0.,
-            disclosure: Spring::at(1.),
+            transitions: Default::default(),
 
             highlight: Spring::at(2.),
             color_menu: false,
@@ -434,7 +434,7 @@ impl Gallery {
             pan: Default::default(),
             timer: None,
             cards: [true, false],
-            folds: [Spring::at(1.), Spring::at(0.)],
+            folds: [eremite_gpui::Disclosure { fraction: 0. }; 2],
             cues: Cues::default(),
             hints: [Spring::default(); SECTIONS],
             night: Spring::at(design.dark_mix),
@@ -713,7 +713,6 @@ impl Gallery {
     /// Show adjustable tracks, checkbox and pin.
     fn controls(&self, l: Plan, cx: &Context<Self>) -> gpui::Div {
         let d = self.d;
-        let c = d.content();
         let inset = d.inset();
         let icon = d[Icon];
         let h = d.outer();
@@ -721,7 +720,7 @@ impl Gallery {
         let sw_y = y + l.step;
         let start = l.a;
         let mut group = self.strip(l, SEG, cx);
-        let sw = c * d[Toggle];
+        let sw = d.switch_width();
 
         let a = l.a + icon + d.gap();
         let b = l.a + l.col - icon - d.gap();
@@ -1105,7 +1104,8 @@ impl Gallery {
                 cx.listener(|g, _, _, _| g.split = Some(g.divider)),
             );
         let name = self.defs.rows[self.row].clone();
-        let angle = self.disclosure.value * std::f32::consts::FRAC_PI_2;
+        let disclosure = self.transitions.disclosure("list-detail", self.expanded);
+        let angle = disclosure.angle();
         let anchor = split + pad;
         let toggle = place(anchor, inset, width - split - pad, line)
             .child(arrow_icon(d[Icon] / 2., line / 2., d[Icon], angle, d.ink()))
@@ -1129,7 +1129,7 @@ impl Gallery {
             inner_x,
             inset + line,
             (width - inner_x).max(0.),
-            3. * line * self.disclosure.value.clamp(0., 1.),
+            disclosure.height(3. * line),
         )
         .overflow_hidden();
         p.child(
@@ -1156,14 +1156,15 @@ impl Gallery {
         let mut top = l.details;
         let room = (l.list_h - 2. * h - gap).max(0.);
         for i in 0..2 {
-            let t = self.folds[i].value.clamp(0., 1.);
+            let fold = self.folds[i];
+            let t = fold.fraction;
             let full = if i == 0 { room * 2. / 3. } else { room / 3. };
             let key = ("fold", i);
             let title = if i == 0 { "Morning light" } else { "Code" };
             let font = if i == 0 { d[Font] * 1.32 } else { d[Font] };
             let head =
                 widgets::disclosure(d, [0., 0., l.col, h], title, font, t, self.cues.feel(key));
-            let mut body = place(0., h, l.col, full * t).overflow_hidden().opacity(t);
+            let mut body = widgets::group().opacity(t);
             let left = d.pad() + d.inset();
             if i == 0 {
                 for (j, s) in [
@@ -1190,7 +1191,7 @@ impl Gallery {
                         .text_color(rgb(d.muted())),
                 )
             }
-            let height = h + full * t;
+            let height = h + fold.height(full);
             group = group.child(
                 self.paint
                     .layer([l.a, top, l.col, height], d.radius(h), Finish::List)
@@ -1198,7 +1199,7 @@ impl Gallery {
                         self.hit(head, key, title, Action::Card(i), cx)
                             .aria_expanded(self.cards[i]),
                     )
-                    .child(body),
+                    .child(fold.clip([0., h, l.col, full], body)),
             );
             top += height + gap;
         }
@@ -1462,9 +1463,9 @@ impl Render for Gallery {
             now,
         );
         running |= self.tree.advance(d, now, dt);
-        for (i, fold) in self.folds.iter_mut().enumerate() {
-            running |= tick(d, fold, f32::from(self.cards[i]), dt)
-        }
+        self.transitions.begin(d, now);
+        self.folds =
+            std::array::from_fn(|i| self.transitions.disclosure(("card", i), self.cards[i]));
         let wake = self
             .tree
             .wake_up()
@@ -1505,7 +1506,6 @@ impl Render for Gallery {
         running |= self.menu_hover.follow_menu(menu_index as f32, d, dt);
         let mut next = |a: &mut Spring, v: f32| running |= tick(d, a, v, dt);
         next(&mut self.highlight, self.row as f32);
-        next(&mut self.disclosure, f32::from(self.expanded));
         next(&mut self.check_anim, f32::from(self.check));
         next(&mut self.pin, f32::from(self.pinned));
         for (i, f) in self.inputs.iter().enumerate() {
@@ -1572,6 +1572,7 @@ impl Render for Gallery {
             page = page.child(self.composer_view(l).popover(cx))
         }
         self.paint.end(w);
+        self.transitions.end(w);
         let mut root = div()
             .id("sheet")
             .relative()

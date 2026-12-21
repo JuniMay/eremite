@@ -186,3 +186,59 @@ fn host_input_preferences_survive_a_visual_change() {
     assert_eq!(updated.instruments().dial.sweep, 180.);
     assert_eq!(updated[Param::Settle], 200.);
 }
+
+/// Button corners and tab insets are optional and do not resize unrelated controls.
+#[test]
+fn independent_control_geometry() {
+    let original = Design::default();
+    let style =
+        Style::from_json(r#"{"geometry":{"button_corner":0.2,"tab_inset":0.0625}}"#).unwrap();
+    let custom = original.with_style(style);
+    let strip = eremite_gpui::widgets::Strip::new([0., 0., 240., custom.outer()], custom, 3);
+    assert_eq!(strip.inset, custom.outer() / 16.);
+    assert_eq!(custom.outer(), original.outer());
+    assert_eq!(custom.inset(), original.inset());
+    assert_eq!(custom.radius(32.), original.radius(32.));
+    assert_eq!(custom.button_radius(28.), 5.6);
+    let from_rust = Style::default()
+        .with_button_corner(Some(0.2))
+        .unwrap()
+        .with_tab_inset(Some(0.0625))
+        .unwrap();
+    assert_eq!(style, from_rust);
+    assert_eq!(style.overlay("{}").unwrap(), style);
+    assert_eq!(
+        style
+            .overlay(r#"{"geometry":{"tab_inset":null,"button_corner":null}}"#)
+            .unwrap(),
+        Style::default()
+    );
+    for invalid in [-1., 0.5, f32::NAN, f32::INFINITY] {
+        assert!(style.with_tab_inset(Some(invalid)).is_err());
+    }
+    for invalid in [-0.1, 0.51, f32::NAN] {
+        assert!(style.with_button_corner(Some(invalid)).is_err());
+    }
+    assert!(Style::from_json(r#"{"geometry":{"tab_inset":0.5}}"#).is_err());
+    assert!(Style::from_json(r#"{"geometry":{"button_corner":-1}}"#).is_err());
+}
+
+/// A view can use one base radius while its neighbors keep proportional corners.
+#[test]
+fn common_radius_is_local_and_fits_short_controls() {
+    let local = Design::default()
+        .with_style(Style::from_json(r#"{"geometry":{"shape":"rounded","corner":0.2}}"#).unwrap());
+    let shared = local.with_corner_reference(Some(28.)).unwrap();
+    for height in [24., 28., 32., 80.] {
+        assert!((shared.radius(height) - 5.6).abs() < 0.001);
+        assert_eq!(shared.button_radius(height), shared.radius(height));
+    }
+    assert!((shared.list_radius() - 5.6).abs() < 0.001);
+    assert_eq!(shared.radius(6.), 3.);
+    assert_eq!(shared.with_corner_reference(None).unwrap(), local);
+    assert!(local.with_corner_reference(Some(f32::NAN)).is_err());
+    assert_eq!(
+        local.radius(32.),
+        shared.with_corner_reference(None).unwrap().radius(32.)
+    );
+}

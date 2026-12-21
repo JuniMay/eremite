@@ -11,6 +11,8 @@
     "padding": 2,
     "gap": 2,
     "corner": 0.32,
+    "button_corner": null,
+    "tab_inset": null,
     "power": 3.2,
     "cap": 1.25,
     "exponent": 3,
