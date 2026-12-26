@@ -5,7 +5,10 @@ use core::mem::{offset_of, size_of};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 
 use crate::base::{die_msg, shutdown_request_count};
 use crate::bytes::{AlignedIoBytes, IO_SECTOR_BYTES, LogicalBytes};
@@ -76,6 +79,9 @@ const CONFIG_FILE: &[u8] = b"config.json";
 
 /// Suffix matched for safetensors checkpoint files during identity hashing.
 const SAFETENSORS_SUFFIX: &[u8] = b".safetensors";
+
+/// Suffix matched for GGUF checkpoint files during identity hashing.
+const GGUF_SUFFIX: &[u8] = b".gguf";
 
 /// Domain-separation prefix hashed at the start of every state identity (includes trailing NUL).
 const IDENTITY_MAGIC: &[u8] = b"eremite saved state\0";
@@ -177,8 +183,12 @@ pub struct StateIdentity {
     pub state_version: c_int,
     /// Checkpoint directory path string.
     pub dir: *const c_char,
-    /// Optional tag replacing weights in the digest, or null.
+    /// Optional tag replacing weights and GGUF experts in the digest, or null.
     pub state_tag: *const c_char,
+    /// Non-zero when the model family accepts GGUF experts.
+    pub takes_experts: c_int,
+    /// Optional path to GGUF experts replacing the checkpoint's experts, or null.
+    pub experts: *const c_char,
     /// Pointer to `settings_count` settings affecting state layout, in fixed order.
     pub settings: *const i64,
     /// Number of entries in `settings`.
@@ -198,13 +208,15 @@ const _: () = {
     assert!(size_of::<SnapshotPart>() == 16);
     assert!(offset_of!(SnapshotPart, data) == 0);
     assert!(offset_of!(SnapshotPart, bytes) == 8);
-    assert!(size_of::<StateIdentity>() == 48);
+    assert!(size_of::<StateIdentity>() == 64);
     assert!(offset_of!(StateIdentity, family) == 0);
     assert!(offset_of!(StateIdentity, state_version) == 8);
     assert!(offset_of!(StateIdentity, dir) == 16);
     assert!(offset_of!(StateIdentity, state_tag) == 24);
-    assert!(offset_of!(StateIdentity, settings) == 32);
-    assert!(offset_of!(StateIdentity, settings_count) == 40);
+    assert!(offset_of!(StateIdentity, takes_experts) == 32);
+    assert!(offset_of!(StateIdentity, experts) == 40);
+    assert!(offset_of!(StateIdentity, settings) == 48);
+    assert!(offset_of!(StateIdentity, settings_count) == 56);
     assert!(size_of::<CcSha256Ctx>() == 104);
 };
 
@@ -1296,10 +1308,11 @@ unsafe fn identity_number(h: *mut CcSha256Ctx, value: i64) {
     }
 }
 
-/// Identifies the model configuration and safetensors weight files.
+/// Returns whether `name` is `config.json`, a `.safetensors` file, or a `.gguf` file.
 fn is_weights_file(name: &[u8]) -> bool {
     name == CONFIG_FILE
         || (name.len() > SAFETENSORS_SUFFIX.len() && name.ends_with(SAFETENSORS_SUFFIX))
+        || (name.len() > GGUF_SUFFIX.len() && name.ends_with(GGUF_SUFFIX))
 }
 
 /// Hashes `name` (with trailing NUL), file size (`u64::MAX` when unreadable), and first/last 64 KiB.
@@ -1307,29 +1320,26 @@ fn is_weights_file(name: &[u8]) -> bool {
 /// # Safety
 /// `h` must point to an initialized `CcSha256Ctx`.
 unsafe fn identity_file(h: *mut CcSha256Ctx, path: &CStr, name: &[u8]) {
-    let mut name_with_nul = Vec::with_capacity(name.len() + 1);
-    name_with_nul.extend_from_slice(name);
-    name_with_nul.push(0);
-    // SAFETY: `h` is initialized.
+    // A configured shard may not be a regular file. Avoid waiting on a pipe
+    // while computing the identity before the server validates the model.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(OsStr::from_bytes(path.to_bytes()))
+        .ok()
+        .and_then(|file| {
+            let metadata = file.metadata().ok()?;
+            metadata.is_file().then_some((file, metadata.len()))
+        });
+    let size = file.as_ref().map_or(u64::MAX, |(_, size)| *size);
+    // SAFETY: The caller supplied an initialized context.
     unsafe {
-        sha256_update(h, &name_with_nul);
-    }
-    // SAFETY: `path` is a valid NUL-terminated path string.
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize.
-    let mut st: libc::stat = unsafe { core::mem::zeroed() };
-    let size = if fd >= 0 && unsafe { libc::fstat(fd, &raw mut st) } == 0 {
-        st.st_size as u64
-    } else {
-        u64::MAX
-    };
-    // SAFETY: `h` is initialized.
-    unsafe {
+        sha256_update(h, name);
+        sha256_update(h, &[0]);
         sha256_update(h, &size.to_le_bytes());
     }
-    if fd < 0 {
-        return;
-    }
+    let Some((file, _)) = file else { return };
+    let fd = file.as_raw_fd();
     // SAFETY: `fd` is open and closed before returning.
     unsafe {
         libc::fcntl(fd, libc::F_NOCACHE, 1);
@@ -1359,10 +1369,6 @@ unsafe fn identity_file(h: *mut CcSha256Ctx, path: &CStr, name: &[u8]) {
                 sha256_update(h, &buf[..tail]);
             }
         }
-    }
-    // SAFETY: `fd` is owned locally and closed once.
-    unsafe {
-        libc::close(fd);
     }
 }
 
@@ -1431,7 +1437,7 @@ fn collect_weight_files(root: &[u8], rel: &[u8], out: &mut Vec<Vec<u8>>, depth: 
     }
 }
 
-/// Hashes configuration and weight files in deterministic path order.
+/// Hashes all non-dot `config.json`, `.safetensors`, and `.gguf` files under `dir` into `h`.
 ///
 /// # Safety
 /// `h` must point to an initialized `CcSha256Ctx` and `dir` must be a valid NUL-terminated string.
@@ -1472,7 +1478,29 @@ pub unsafe extern "C" fn identity_add_config(h: *mut CcSha256Ctx, dir: *const c_
     }
 }
 
-/// Computes the checkpoint and settings digest for a saved state.
+/// Hashes a single GGUF file or every sibling shard of a split set named by `path` into `h`.
+///
+/// # Safety
+/// `h` must point to an initialized `CcSha256Ctx` and `path` must be a valid NUL-terminated string.
+pub unsafe extern "C" fn identity_add_gguf_set(h: *mut CcSha256Ctx, path: *const c_char) {
+    // SAFETY: Caller passes a valid NUL-terminated path.
+    let c_path = unsafe { CStr::from_ptr(path) };
+    let add = |file: &CStr| {
+        let bytes = file.to_bytes();
+        let base = bytes.rsplit(|&b| b == b'/').next().unwrap_or(bytes);
+        // SAFETY: The caller initialized the context and the file path is NUL-terminated.
+        unsafe { identity_file(h, file, base) };
+    };
+    if let Some(shards) = super::gguf::split_shards(c_path) {
+        for shard in shards {
+            add(&shard);
+        }
+    } else {
+        add(c_path);
+    }
+}
+
+/// Computes the 32-byte SHA-256 saved-state identity for `input` and writes it to `out`.
 ///
 /// # Safety
 /// `input` must point to a valid `StateIdentity` whose non-null string pointers are NUL-terminated
@@ -1498,6 +1526,12 @@ pub unsafe extern "C" fn state_identity_write(input: *const StateIdentity, out: 
         }
         for i in 0..desc.settings_count as usize {
             identity_number(&raw mut ctx, *desc.settings.add(i));
+        }
+        if desc.takes_experts != 0 && desc.state_tag.is_null() {
+            identity_number(&raw mut ctx, i64::from(!desc.experts.is_null()));
+            if !desc.experts.is_null() {
+                identity_add_gguf_set(&raw mut ctx, desc.experts);
+            }
         }
         let _ = CC_SHA256_Final(out, &raw mut ctx);
     }
@@ -2084,18 +2118,41 @@ mod tests {
         out
     }
 
+    /// Computes the split-GGUF-set identity digest for `first` under `base`.
+    fn gguf_set_digest(base: &Path, first: &str) -> [u8; 32] {
+        let p = CString::new(base.join(first).to_str().unwrap()).unwrap();
+        let mut h = CcSha256Ctx::default();
+        let mut out = [0u8; 32];
+        // SAFETY: Valid context, path, and 32-byte digest buffer.
+        unsafe {
+            CC_SHA256_Init(&raw mut h);
+            identity_add_gguf_set(&raw mut h, p.as_ptr());
+            CC_SHA256_Final(out.as_mut_ptr(), &raw mut h);
+        }
+        out
+    }
+
     /// Computes a full DeepSeek-style state identity digest for `folder` under `base`.
-    fn model_digest(base: &Path, folder: &str, tag: Option<&str>, lookup: i64) -> [u8; 32] {
+    fn model_digest(
+        base: &Path,
+        folder: &str,
+        tag: Option<&str>,
+        experts: Option<&str>,
+        lookup: i64,
+    ) -> [u8; 32] {
         let dir_c = CString::new(base.join(folder).to_str().unwrap()).unwrap();
         let tag_c = tag.map(|t| CString::new(t).unwrap());
-        let settings = [0i64, lookup, 0];
+        let exp_c = experts.map(|e| CString::new(base.join(e).to_str().unwrap()).unwrap());
+        let settings = [0i64, lookup];
         let input = StateIdentity {
             family: c"DeepSeek".as_ptr(),
             state_version: 1,
             dir: dir_c.as_ptr(),
             state_tag: tag_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            takes_experts: 1,
+            experts: exp_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             settings: settings.as_ptr(),
-            settings_count: if tag.is_some() { 2 } else { 3 },
+            settings_count: settings.len() as c_int,
         };
         let mut out = [0u8; 32];
         // SAFETY: All pointers in `input` live through this call and `out` is 32 writable bytes.
@@ -2138,8 +2195,29 @@ mod tests {
         write_repeating(&dir.path, "model/config.json", br#"{"a": 2}"#, 8);
         assert_ne!(base, folder_digest(&dir.path, "model"));
 
-        let composed = model_digest(&dir.path, "model", None, 7);
+        write_repeating(&dir.path, "x-00001-of-00002.gguf", b"first", 5000);
+        write_repeating(&dir.path, "x-00002-of-00002.gguf", b"second", 5000);
+        let set_base = gguf_set_digest(&dir.path, "x-00001-of-00002.gguf");
+        assert_eq!(
+            set_base,
+            gguf_set_digest(&dir.path, "x-00002-of-00002.gguf")
+        );
+        // An out-of-range shard number refers only to the literal path.
+        let literal = "x-00003-of-00002.gguf";
+        write_repeating(&dir.path, literal, b"literal", 5000);
+        let standalone = gguf_set_digest(&dir.path, literal);
+        assert_ne!(standalone, set_base);
+        write_repeating(&dir.path, "x-00002-of-00002.gguf", b"SECOND", 5000);
+        assert_eq!(standalone, gguf_set_digest(&dir.path, literal));
+        assert_ne!(
+            set_base,
+            gguf_set_digest(&dir.path, "x-00001-of-00002.gguf")
+        );
+
+        let experts = "x-00001-of-00002.gguf";
+        let composed = model_digest(&dir.path, "model", None, Some(experts), 7);
         let dir_c = CString::new(dir.path.join("model").to_str().unwrap()).unwrap();
+        let exp_c = CString::new(dir.path.join(experts).to_str().unwrap()).unwrap();
         let mut laid_out = [0u8; 32];
         // SAFETY: Valid SHA-256 context, paths, and output buffer.
         unsafe {
@@ -2151,26 +2229,40 @@ mod tests {
             identity_add_folder(&raw mut h, dir_c.as_ptr());
             identity_number(&raw mut h, 0);
             identity_number(&raw mut h, 7);
-            identity_number(&raw mut h, 0);
+            identity_number(&raw mut h, 1);
+            identity_add_gguf_set(&raw mut h, exp_c.as_ptr());
             CC_SHA256_Final(laid_out.as_mut_ptr(), &raw mut h);
         }
         assert_eq!(composed, laid_out);
 
-        let tagged = model_digest(&dir.path, "model", Some("tag"), 7);
+        let tagged = model_digest(&dir.path, "model", Some("tag"), Some(experts), 7);
         assert_ne!(tagged, composed);
+        assert_eq!(
+            tagged,
+            model_digest(&dir.path, "model", Some("tag"), None, 7)
+        );
         write_repeating(&dir.path, "model/a.safetensors", b"weights-Z", 300_000);
-        assert_eq!(tagged, model_digest(&dir.path, "model", Some("tag"), 7));
+        assert_eq!(
+            tagged,
+            model_digest(&dir.path, "model", Some("tag"), None, 7)
+        );
 
-        let untagged = model_digest(&dir.path, "model", None, 7);
+        let untagged = model_digest(&dir.path, "model", None, None, 7);
         write_repeating(&dir.path, "model/a.safetensors", b"weights-a", 300_000);
-        assert_ne!(untagged, model_digest(&dir.path, "model", None, 7));
+        assert_ne!(untagged, model_digest(&dir.path, "model", None, None, 7));
         assert_ne!(
             tagged,
-            model_digest(&dir.path, "model", Some("another tag"), 7)
+            model_digest(&dir.path, "model", Some("another tag"), None, 7)
         );
-        assert_ne!(tagged, model_digest(&dir.path, "model", Some("tag"), 8));
+        assert_ne!(
+            tagged,
+            model_digest(&dir.path, "model", Some("tag"), None, 8)
+        );
         write_repeating(&dir.path, "model/config.json", br#"{"a": 3}"#, 8);
-        assert_ne!(tagged, model_digest(&dir.path, "model", Some("tag"), 7));
+        assert_ne!(
+            tagged,
+            model_digest(&dir.path, "model", Some("tag"), None, 7)
+        );
     }
 
     #[test]
@@ -2622,5 +2714,15 @@ mod tests {
             .output()
             .expect("spawn stop-request child test");
         assert!(output.status.success(), "child failed: {output:?}");
+    }
+
+    /// A non-file shard has the same identity as an unreadable shard.
+    #[test]
+    fn gguf_identity_ignores_non_files() {
+        let dir = make_temp_dir("non-file");
+        let name = "part.gguf";
+        let missing = gguf_set_digest(&dir.path, name);
+        std::fs::create_dir(dir.path.join(name)).unwrap();
+        assert_eq!(gguf_set_digest(&dir.path, name), missing);
     }
 }

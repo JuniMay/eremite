@@ -3,6 +3,7 @@
 //! the passes that ran them and the drafts that the passes kept.
 //!
 //! Set EREMITE_CHECKPOINT to the DeepSeek checkpoint directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! EREMITE_SERVER picks the server
 //! binary (default build/eremite-server):
 //!
@@ -28,7 +29,7 @@ fn start_server(checkpoint: &str, model: Value) -> Server {
         .expect("a free port")
         .port();
     let key = format!("drafts-test-{}-{port}-key", std::process::id());
-    let mut settings = json!({"ctx": 32768});
+    let mut settings = common::deepseek_model(json!({"ctx": 32768}));
     add_keys(&mut settings, model);
     let config = build_config(
         port,

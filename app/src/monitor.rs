@@ -183,6 +183,7 @@ impl Desktop {
                     name: model.id.clone(),
                     dir: path.display().to_string(),
                     kind: kind(model.kind).into(),
+                    model_type: None,
                     supported: true,
                     drafts: model.max_drafts,
                     state: Presence::Unverified,

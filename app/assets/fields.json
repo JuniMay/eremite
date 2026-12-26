@@ -15,6 +15,7 @@
   ["server","Waits","Maximum queued requests","max_waiting_requests","16","","positive"],
   ["models","Model","Serve on restart","serve","off","","switch"],
   ["models","Model","Name in requests","id","","","text"],
+  ["text","Model","Experts file","experts","Checkpoint","","file"],
   ["models","Memory","Dedicated memory","memory","0","GiB","decimal"],
   ["text","Memory","Maximum cached states","max_cached_states","256","","positive"],
   ["text","Memory","Snapshot every prefill","snapshot_prefill","off","","switch"],

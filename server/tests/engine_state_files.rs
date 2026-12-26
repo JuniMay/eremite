@@ -2,11 +2,14 @@
 //! parts and with the rolling rows' snapshot, continue as the original does.
 //! The identity of the saved states stays the same. Set EREMITE_CHECKPOINT to
 //! a DeepSeek V4.1 checkpoint's directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! Without EREMITE_CHECKPOINT, the test is skipped.
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 
 use eremite_server::engine::{self, Logits, Model, Sampler, StateHandle, Stream};
+
+mod common;
 
 /// The tokens that each state decodes after the prompt.
 const DECODED_TOKENS: usize = 8;
@@ -79,11 +82,7 @@ fn a_state_read_from_files_continues_as_the_original() {
                 None,
                 None
             ));
-            let options = engine::Options {
-                model: checkpoint,
-                ctx: 4096,
-                ..Default::default()
-            };
+            let options = common::deepseek_options(checkpoint, 4096);
             let model = Model::open(&options).expect("the checkpoint opens");
             let identity = model.state_identity();
             assert_ne!(identity, [0; 32]);

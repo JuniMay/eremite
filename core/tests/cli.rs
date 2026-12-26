@@ -21,25 +21,24 @@ fn help_and_usage() {
             "--temperature",
             "--features-fd",
             "--ced",
+            "--experts",
             "--lookup",
             "--gpu-memory-limit-margin",
         ] {
             assert!(help.contains(option), "{option} missing from help");
         }
     }
-    for args in [&[][..], &["-m", "unused"], &["-p", "hi"], &["--unknown"]] {
+    for args in [
+        &[][..],
+        &["-m", "unused"],
+        &["-p", "hi"],
+        &["--unknown"],
+        &["-m", "unused", "-p", "hello", "--experts"],
+    ] {
         let out = cli(args);
         assert_eq!(out.status.code(), Some(2));
         assert!(!out.stderr.is_empty());
     }
-}
-
-/// Supplying an external expert path must fail before the CLI opens the model.
-#[test]
-fn rejects_external_expert_paths() {
-    let output = cli(&["-m", "unused", "--experts", "unused", "-p", "test"]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--experts"));
 }
 
 /// Invalid option values report the actual limits before opening a checkpoint.

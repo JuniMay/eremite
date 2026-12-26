@@ -233,6 +233,9 @@ struct DeepSeekArgs {
         )
     )]
     ced: i32,
+    /// Read routed experts from a GGUF file or one shard of a set.
+    #[arg(long, value_name = "GGUF", value_parser = bytes())]
+    experts: Option<CString>,
     /// Test approximate substitution of nonresident experts within a score gap.
     ///
     /// Try the lowest-ranked missing experts first. Keep the two highest scores.
@@ -367,21 +370,24 @@ impl Arguments {
         Ok(())
     }
 
-    /// Builds the runtime settings for the selected model.
+    /// Builds family-specific options. The arguments own the expert path for the entire run.
     pub fn options(&self, ops: &ModelOps) -> Result<Options, String> {
         let ds = &self.deepseek;
         let fp8_kv = i32::from(self.fp8_kv);
         if self.fp8_kv && !ops.supports_fp8_kv {
             return Err("this model does not support --fp8-kv".into());
         }
-        let uses_deepseek = ds.ced != 0
+        let uses_deepseek = ds.experts.is_some()
+            || ds.ced != 0
             || ds.substitute != 0.0
             || ds.prefill_prune
             || ds.no_prefill_prune
             || ds.packed_state_rows
             || ds.unpacked_state_rows;
         if uses_deepseek && !ptr::eq(ops, &deepseek::deepseek_ops) {
-            return Err("ced, substitution, pruning and state row packing require DeepSeek".into());
+            return Err(
+                "experts, ced, substitution, pruning and state row packing require DeepSeek".into(),
+            );
         }
         if self.draft > ops.max_drafts {
             return Err(format!(
@@ -393,6 +399,7 @@ impl Arguments {
             FamilyOptions {
                 deepseek: DeepSeekOptions {
                     substitute: ds.substitute as f32,
+                    experts: ds.experts.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                     ced: ds.ced,
                     prefill_prune: i32::from(ds.ced == 0 && !ds.no_prefill_prune),
                     packed_state_rows: i32::from(!ds.unpacked_state_rows),
@@ -445,6 +452,7 @@ mod tests {
         assert_eq!((options.dump_fd, options.routes_fd), (-1, -1));
         // SAFETY: The options were constructed for DeepSeek.
         let ds = unsafe { options.family.deepseek };
+        assert!(ds.experts.is_null());
         assert_eq!((ds.ced, ds.prefill_prune, ds.packed_state_rows), (0, 1, 1));
         let options = parse(&["--draft", "6"]);
         assert!(options.options(&deepseek::deepseek_ops).is_err());
@@ -470,6 +478,8 @@ mod tests {
             OsStr::from_bytes(b"i\xfe"),
             OsStr::new("--image"),
             OsStr::new("second"),
+            OsStr::new("--experts"),
+            OsStr::from_bytes(b"weights-\xff.gguf"),
         ])
         .unwrap();
         assert_eq!(args.model.as_bytes(), b"m\xfa");
@@ -478,6 +488,12 @@ mod tests {
         assert_eq!(args.image.len(), 2);
         assert_eq!(args.image[0].as_bytes(), b"i\xfe");
         assert_eq!(args.image[1].as_bytes(), b"second");
+        let path = args.deepseek.experts.as_ref().unwrap();
+        assert_eq!(path.as_bytes(), b"weights-\xff.gguf");
+        let options = args.options(&deepseek::deepseek_ops).unwrap();
+        // SAFETY: The arguments own the path and these are DeepSeek options.
+        assert_eq!(unsafe { options.family.deepseek.experts }, path.as_ptr());
+        assert!(args.options(&qwen4_ops).is_err());
         let images = ["--image", "i"].repeat(MAX_MEDIA_INPUTS);
         assert!(parse(&images).validate().is_ok());
         assert!(

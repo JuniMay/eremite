@@ -1295,6 +1295,8 @@ pub struct ExpertStore {
     phase: ExpertPhase,
     /// A single pass releases a layer before holding experts from the next one.
     sequential_layers: bool,
+    /// New prompt buffers use the current layer's span lengths.
+    layer_sized_prefill: bool,
     /// Store-wide counters separated by the phase that initiated each operation.
     traffic: [PhaseCounts; PHASE_COUNT],
     /// Total layers described by the layout.
@@ -1984,6 +1986,13 @@ unsafe fn pool_buffer(st: *mut ExpertStore, index: c_int, bytes: usize, mapped: 
     // SAFETY: Uses raw pointers across allocator callbacks.
     unsafe {
         let buffer = if !(*st).cache_backbone.is_null() {
+            // Speculative claims cannot evict. Avoid an OS query for a claim the
+            // model budget already rules out. All other claims still use the guard.
+            if (*st).layer_sized_prefill
+                && memory_room((*(*st).cache_backbone).account) < bytes as u64
+            {
+                return Buf::default();
+            }
             let mem_slot = &raw mut (*(*st).slots.add(index as usize)).memory;
             sys::try_alloc_buf((*st).gpu, mem_slot, bytes, MemoryAdmission::Speculative)
         } else {
@@ -2143,6 +2152,18 @@ pub(crate) unsafe fn enable_streamed_decode(st: *mut ExpertStore, recent_weight:
         assert!((*st).slots.is_null());
         (*st).recent_weight = recent_weight;
         (*st).recent_selection = recent_weight * short_decay / (long_decay * NEAR_CREDIT);
+    }
+}
+
+/// Uses layer sizes for prompt allocation while reserving space for the largest layer.
+///
+/// # Safety
+/// The engine thread must exclusively own the unstarted store.
+pub(crate) unsafe fn use_layer_sized_prefill(st: *mut ExpertStore) {
+    // SAFETY: Only the owning engine thread configures the store before startup.
+    unsafe {
+        assert!((*st).slots.is_null());
+        (*st).layer_sized_prefill = true;
     }
 }
 
@@ -2738,7 +2759,8 @@ unsafe fn take(st: *mut ExpertStore, layer: ScoredLayer, expert: c_int, optional
     // SAFETY: Uses raw pointers throughout; no `&mut ExpertStore` crosses callbacks or waits.
     unsafe {
         let need = slot_need_scored(st, layer);
-        let size = if (*st).pass_layer >= 0 {
+        // A later, larger layer can convert an undersized slot just as it does during decode.
+        let size = if (*st).pass_layer >= 0 && !(*st).layer_sized_prefill {
             (*st).slot_size
         } else {
             need
@@ -6578,6 +6600,33 @@ mod tests {
         assert!(!read_ahead_ready(0, true, busy - 1, 0));
         assert!(read_ahead_ready(0, false, busy, 1));
         assert!(read_ahead_ready(0, false, 0, 0));
+    }
+
+    /// A prompt can keep more small experts without reducing the worst-case reservation.
+    #[test]
+    fn prompt_slots_follow_the_layer_size() {
+        let mut h = TestHarness::new(false);
+        let layout = OwnedLayout::single_span(h.zero_fd, 2, 4, 1, 0, &[IO_PIECE, 2 * IO_PIECE]);
+        // SAFETY: This test owns both layers and the store. No readers are running.
+        unsafe {
+            let st = h.track_store(expert_store_new(ptr::null_mut(), &raw const layout.layout));
+            use_layer_sized_prefill(st);
+            expert_store_set_pass_rows(st, 1);
+            expert_store_start(st, 0, 2);
+            expert_store_set_prompt_layer(st, 0);
+            for e in 0..3 {
+                take(st, ScoredLayer(0), e, false);
+            }
+            assert_eq!(expert_store_bytes(st), 3 * io_region(IO_PIECE));
+            assert_eq!((*st).slot_size, io_region(2 * IO_PIECE));
+            expert_store_set_prompt_layer(st, 1);
+            let i = take(st, ScoredLayer(1), 0, false);
+            assert_eq!(
+                (*(*st).slots.add(i as usize)).b.size as u64,
+                (*st).slot_size
+            );
+        }
+        drop(h);
     }
 
     /// Another pass can need the same layer, so shared scores keep their original priority.

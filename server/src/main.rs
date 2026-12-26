@@ -1908,7 +1908,16 @@ fn main() {
         worker::log_model_line(
             served_models.len(),
             &format!(
-                "serving {id} at http://{host}:{port}/v1 (context {ctx} tokens{}{extra})",
+                "serving {id} at http://{host}:{port}/v1 (context {ctx} tokens{}{}{extra})",
+                if settings
+                    .options
+                    .deepseek()
+                    .is_some_and(|deepseek| deepseek.experts.is_some())
+                {
+                    ", GGUF experts"
+                } else {
+                    ""
+                },
                 if settings.options.draft > 0 {
                     ", drafts"
                 } else {

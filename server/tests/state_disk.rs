@@ -8,6 +8,7 @@
 //! runs without them.
 //!
 //! Set EREMITE_CHECKPOINT to the DeepSeek checkpoint directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! The tests run one model process at a time and remove their temporary folders.
 //!
 //!     EREMITE_CHECKPOINT=DIR cargo test --release \
@@ -100,7 +101,7 @@ fn start_server_with(setup: &Setup, dir: Option<&Folder>, server: Value, model: 
         None => json!({"memory": 56, "state_disk": 0}),
     };
     add_keys(&mut settings, server);
-    let mut model_settings = json!({"ctx": 32768});
+    let mut model_settings = common::deepseek_model(json!({"ctx": 32768}));
     add_keys(&mut model_settings, model);
     let config = build_config(port, settings, &setup.checkpoint, model_settings);
     Server::start(&setup.server, &config, &key, port)

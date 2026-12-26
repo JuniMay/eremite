@@ -18,7 +18,7 @@ const EVERY_MODEL_KEYS: [&str; 4] = ["id", "ctx", "memory", "idle_unload"];
 
 /// The settings of a model's entry that the page can edit, in their groups'
 /// order. A model's row shows only when its entry takes the key.
-pub static MODEL_SETTINGS: [SettingSpec; 23] = [
+pub static MODEL_SETTINGS: [SettingSpec; 24] = [
     SettingSpec {
         group: "Model",
         key: "id",
@@ -26,6 +26,14 @@ pub static MODEL_SETTINGS: [SettingSpec; 23] = [
         unit: "",
         default: "",
         kind: SettingKind::Text,
+    },
+    SettingSpec {
+        group: "Model",
+        key: "experts",
+        label: "Experts file",
+        unit: "",
+        default: "Checkpoint",
+        kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
         group: "Memory",
@@ -460,7 +468,7 @@ mod tests {
     #[test]
     fn an_entry_shows_the_keys_that_its_model_takes() {
         let settings = json!({"models": [
-            {"model": "/m/first/", "ced": 256},
+            {"model": "/m/first/", "experts": "/m/experts.gguf", "ced": 256},
             {"model": "/m/second", "id": "named"}
         ]});
         let settings = settings.as_object().unwrap();
@@ -483,6 +491,7 @@ mod tests {
         // a model that is not served shows every model's keys and its own
         let shown = list_shown_keys(entry, None);
         assert!(shown.contains(&"memory".to_string()));
+        assert!(shown.contains(&"experts".to_string()));
         assert!(shown.contains(&"ced".to_string()));
         assert!(!shown.contains(&"draft".to_string()));
     }
@@ -496,6 +505,7 @@ mod tests {
             "ctx",
             "memory",
             "idle_unload",
+            "experts",
             "ced",
             "draft",
             "lookup",

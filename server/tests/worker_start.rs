@@ -1,28 +1,24 @@
 //! The worker's engine thread. It starts the engine and registers the
 //! configured models without loading their weights. A stop request ends it.
 //! Set EREMITE_CHECKPOINT to a DeepSeek V4.1 checkpoint's directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! Without EREMITE_CHECKPOINT, the worker starts without models.
 use eremite_server::{config, engine, worker};
+
+mod common;
 
 #[test]
 fn the_worker_registers_its_models_and_stops() {
     let models: Vec<worker::ModelSettings> = std::env::var("EREMITE_CHECKPOINT")
         .ok()
-        .map(|checkpoint| {
-            let options = engine::Options {
-                model: checkpoint,
-                ctx: 4096,
-                ..Default::default()
-            };
-            worker::ModelSettings {
-                id: "deepseek".into(),
-                options,
-                idle_unload: 0.0,
-                max_cached_states: 256,
-                snapshot_prefill: false,
-                snapshot_interval: Some(8192),
-                default_size: None,
-            }
+        .map(|checkpoint| worker::ModelSettings {
+            id: "deepseek".into(),
+            options: common::deepseek_options(checkpoint, 4096),
+            idle_unload: 0.0,
+            max_cached_states: 256,
+            snapshot_prefill: false,
+            snapshot_interval: Some(8192),
+            default_size: None,
         })
         .into_iter()
         .collect();

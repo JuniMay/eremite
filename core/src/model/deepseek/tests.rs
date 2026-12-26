@@ -48,23 +48,23 @@ use super::state::{
     deepseek_set_state_in_use, deepseek_snapshot_free, deepseek_snapshot_restore,
     deepseek_snapshot_take, deepseek_state_bytes, deepseek_state_copy, deepseek_state_copy_bytes,
     deepseek_state_free, deepseek_state_new, ds_kv_backend, ds_kv_layout, end_token, event,
-    experts_store, forward_info, head, held, held_layers, held_release, history, key_row_bytes,
-    kv_page_bytes, last_committed, layer_addr_gen, layer_ptr, logits, model_commit, model_sync,
-    model_wait_signal, ngram, nrows, opt, other_passes, outer_work_demand, parked, pass_own_vars,
-    pass_request_buffer_ptrs, pass_work_demand_cap, pass_work_demand_count, pass_work_demands,
-    pass_work_rows, pending_rows, phase_s, prefill_chunk, prefill_layer, prefill_n,
-    prefill_prune_active, prefill_prune_end, prefill_rows, prefill_stats, prefix_capture,
-    prompt_pass, read_wait_per_read, remember_state_layout, replay_first, replay_keep,
-    replay_margin, replaying, request_capacity, request_rows, ring_rows, route_steps, row_pos,
-    row_state, saved_bytes, sc_rows, state_compressors, state_drafts, state_prepare_write,
+    experts_store, forward_info, gk, head, head_q6, held, held_layers, held_release, history,
+    key_row_bytes, kv_page_bytes, last_committed, layer_addr_gen, layer_ptr, logits, model_commit,
+    model_sync, model_wait_signal, ngram, nrows, opt, other_passes, outer_work_demand, parked,
+    pass_own_vars, pass_request_buffer_ptrs, pass_work_demand_cap, pass_work_demand_count,
+    pass_work_demands, pass_work_rows, pending_rows, phase_s, prefill_chunk, prefill_layer,
+    prefill_n, prefill_prune_active, prefill_prune_end, prefill_rows, prefill_stats,
+    prefix_capture, prompt_pass, read_wait_per_read, remember_state_layout, replay_first,
+    replay_keep, replay_margin, replaying, request_capacity, request_rows, ring_rows, route_steps,
+    row_pos, row_state, saved_bytes, sc_rows, state_compressors, state_drafts, state_prepare_write,
     state_rings, state_slot, step_layer_fast, taken, verify_history, verifying, work_buffer_ptrs,
     work_capacity, work_rows, work_slot,
 };
 use super::types::{
     AHEAD, AttTarget, BATCH_ROWS, BLOCK, CACHE_LAYERS, CHUNK, DIM, DRAFTS, DS_KV_PAGE_TOKENS,
-    DeepSeekForwardInfo, EMPTY_BUF, ENGRAM_ROWS, ETAB_STRIDE, EXPERTS, FEW, HC, HEAD_DIM, HEADS,
-    HeldExperts, IDX_DIM, INFLIGHT, INTER, KERNEL_ROWS, KvWinTarget, LAYERS, Layer,
-    LayerExpertAddr, Lin, MB, OGROUPS, ORANK, PREDICT, PrefixCapture, Prod, QRANK, REWIND,
+    DeepSeekForwardInfo, EMPTY_BUF, ENGRAM_ROWS, ETAB_STRIDE, EXPERTS, FEW, GgKernels, HC,
+    HEAD_DIM, HEADS, HeldExperts, IDX_DIM, INFLIGHT, INTER, KERNEL_ROWS, KvWinTarget, LAYERS,
+    Layer, LayerExpertAddr, Lin, MB, OGROUPS, ORANK, PREDICT, PrefixCapture, Prod, QRANK, REWIND,
     STREAM_BYTES, State, TOPK, VERIFY_DRAFTS, VOCAB, WINDOW, empty_cmd, empty_memory_slot,
     empty_options,
 };
@@ -145,6 +145,7 @@ unsafe fn reset_model_globals() {
         state_slot = empty_memory_slot();
         ngram = Engram::zeroed();
         head = Lin::zeroed();
+        head_q6 = EMPTY_BUF;
         decode_stats = ExpertStoreCounts::ZERO;
         prefill_stats = ExpertStoreCounts::ZERO;
         decode_rows = 0;
@@ -156,6 +157,7 @@ unsafe fn reset_model_globals() {
         phase_s = [0.0; 7];
         L = [Layer::zeroed(); LAYERS as usize];
         D = [Layer::zeroed(); DRAFTS as usize];
+        gk = [GgKernels::zeroed(); LAYERS as usize];
         for b in pass_request_buffer_ptrs() {
             *b = EMPTY_BUF;
         }
@@ -2138,8 +2140,8 @@ fn projection_storage_covers_padding_and_reuses_attention_memory() {
     for rows in 1..=MB as usize {
         let (q, o, staging) = shared_projection_bytes(rows);
         assert_eq!((q, o), (rows * attention, rows * attention));
-        // The final tile may read past its live pairs.
-        let padded_pairs = rows * TOPK as usize + super::types::MOE_TILE_ROWS;
+        // The wider GGUF kernel can fetch a full 64-pair tile past the live rows.
+        let padded_pairs = rows * TOPK as usize + super::types::MOE_TILE_GGUF as usize;
         assert!(o.max(staging) >= padded_pairs * DIM as usize * size_of::<u16>());
     }
 }

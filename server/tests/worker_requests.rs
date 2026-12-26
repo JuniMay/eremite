@@ -6,12 +6,15 @@
 //! its place in the prompt, and the model reads the image. The log shows each
 //! request's note when it is queued, and its counts at its end. Set
 //! EREMITE_CHECKPOINT to a DeepSeek V4.1 checkpoint's directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! Without EREMITE_CHECKPOINT, the test is skipped.
 use std::ffi::{CStr, c_char};
 use std::sync::Mutex;
 
-use eremite_server::{config, engine, worker};
+use eremite_server::{config, worker};
 use tokio::sync::mpsc::UnboundedReceiver;
+
+mod common;
 
 /// The tokens in the test model's context.
 const CTX: usize = 4096;
@@ -129,11 +132,7 @@ fn requests_run_to_their_end_and_report_their_events() {
         eprintln!("skipped: set EREMITE_CHECKPOINT");
         return;
     };
-    let options = engine::Options {
-        model: checkpoint,
-        ctx: CTX as i32,
-        ..Default::default()
-    };
+    let options = common::deepseek_options(checkpoint, CTX as i32);
     let settings = worker::ModelSettings {
         id: "deepseek".into(),
         options,

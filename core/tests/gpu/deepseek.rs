@@ -1,10 +1,16 @@
-//! DeepSeek V4.1 Flash Metal integration tests.
+//! DeepSeek V4.1 Flash and GGUF Metal integration tests.
 
 use core::f32::consts::TAU;
 use core::ffi::{c_char, c_int, c_void};
+use core::fmt::Write as _;
 use core::mem::size_of;
 use core::ptr;
+use std::ffi::CString;
 
+use eremite_core::engine::gguf::{
+    GG_IQ1_M, GG_IQ1_S, GG_IQ2_S, GG_IQ2_XS, GG_IQ2_XXS, GG_IQ3_S, GG_IQ3_XXS, GG_MXFP4, GG_Q2_K,
+    GG_Q6_K, GgufFiles,
+};
 use eremite_core::gpu::{
     Buf, Gpu, gpu_alloc, gpu_begin, gpu_bind_buffer, gpu_commit, gpu_commit_residency,
     gpu_copy_bytes, gpu_find_kernel, gpu_free, gpu_new, gpu_run_kernel, gpu_run_kernel_indirect,
@@ -12,6 +18,12 @@ use eremite_core::gpu::{
 };
 use eremite_core::kernels::kernel_library_source;
 use eremite_core::memory::{MemorySlot, memory_free, memory_new, memory_shared};
+
+/// Optional environment variable pointing to a GGUF file checked by `gpu_gguf_decode`.
+const GGUF_PATH_ENV: &str = "EREMITE_GPU_GGUF_PATH";
+
+/// Embedded GGUF codebook grid definitions parsed for CPU reference dequantization.
+const GGUF_GRIDS_METAL: &str = include_str!("../../kernels/gguf_grids.metal");
 
 /// Positive E2M1 FP4 magnitude table indexed by low 3 code bits.
 const E2M1_VALUES: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -173,15 +185,50 @@ fn decode_e4m3(code: u8) -> f32 {
     }
 }
 
+/// Decodes a raw IEEE-754 binary16 bit pattern to `f32`.
+fn f16_bits_to_f32(u: u16) -> f32 {
+    let sign = u32::from(u & 0x8000) << 16;
+    let exp = u32::from((u >> 10) & 0x1f);
+    let mant = u32::from(u & 0x03ff);
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e = 113u32;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        f32::from_bits(sign | (e << 23) | ((m & 0x03ff) << 13))
+    } else if exp == 31 {
+        if mant == 0 {
+            f32::from_bits(sign | 0x7f80_0000)
+        } else {
+            f32::from_bits(sign | 0x7fc0_0000 | (mant << 13))
+        }
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+/// Reads a little-endian `u16` from the start of `bytes`.
+fn read_u16_le(bytes: &[u8]) -> u16 {
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
+
+/// Reads a little-endian `u32` from the start of `bytes`.
+fn read_u32_le(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
 /// One routed expert entry matching `Expert` in `kernels.metal`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 struct ExpertEntry {
     /// Device addresses of the expert weight parts.
-    p: [u64; 2],
-    /// Alignment padding in the Metal descriptor.
-    reserved: u64,
+    p: [u64; 3],
     /// Routing weight for this expert.
     weight: f32,
     /// Alignment padding.
@@ -194,9 +241,7 @@ struct ExpertEntry {
 #[allow(dead_code)]
 struct MoeTile {
     /// Device addresses of the expert weight parts.
-    p: [u64; 2],
-    /// Alignment padding in the Metal descriptor.
-    reserved: u64,
+    p: [u64; 3],
     /// First pair index in the tile.
     start: u32,
     /// Number of pairs in the tile.
@@ -319,9 +364,7 @@ struct MvmParams {
 #[allow(dead_code)]
 struct ExpertGroup {
     /// Device addresses of the expert weight parts.
-    p: [u64; 2],
-    /// Alignment padding in the Metal descriptor.
-    reserved: u64,
+    p: [u64; 3],
     /// Active pair count in this group.
     count: u32,
     /// Alignment padding.
@@ -340,9 +383,7 @@ struct ExpertGroup {
 #[allow(dead_code)]
 struct LayerExpertAddr {
     /// Device addresses of the expert weight parts.
-    p: [u64; 2],
-    /// Alignment padding in the Metal descriptor.
-    reserved: u64,
+    p: [u64; 3],
     /// Alignment padding.
     pad: u64,
 }
@@ -476,14 +517,12 @@ fn gpu_mxfp4_activation() {
         ptr::write_bytes(weights.ptr, 0x22, EXPERT_W);
         ptr::write_bytes(weights.ptr.add(EXPERT_W), 127, EXPERT_S);
         *entry.ptr.cast::<ExpertEntry>() = ExpertEntry {
-            p: [weights.address, weights.address + EXPERT_W as u64],
-            reserved: 0,
+            p: [weights.address, weights.address + EXPERT_W as u64, 0],
             weight: 1.0,
             pad: 0.0,
         };
         *tiles.ptr.cast::<MoeTile>() = MoeTile {
-            p: [weights.address, weights.address + EXPERT_W as u64],
-            reserved: 0,
+            p: [weights.address, weights.address + EXPERT_W as u64, 0],
             start: 0,
             count: M as u32,
         };
@@ -1685,6 +1724,525 @@ fn gpu_index_selection() {
     }
 }
 
+/// Parsed codebook grid tables loaded directly from `core/kernels/gguf_grids.metal`.
+struct GgufGrids {
+    /// 128-entry sign byte table (`ksigns_iq2xs`).
+    ksigns: Vec<u8>,
+    /// 256-entry `IQ2_XXS` grid (`iq2xxs_grid`).
+    iq2xxs: Vec<u64>,
+    /// 512-entry `IQ2_XS` grid (`iq2xs_grid`).
+    iq2xs: Vec<u64>,
+    /// 1024-entry `IQ2_S` grid (`iq2s_grid`).
+    iq2s: Vec<u64>,
+    /// 256-entry `IQ3_XXS` grid (`iq3xxs_grid`).
+    iq3xxs: Vec<u32>,
+    /// 512-entry `IQ3_S` grid (`iq3s_grid`).
+    iq3s: Vec<u32>,
+    /// 2048-entry `IQ1_S`/`IQ1_M` packed nibble grid (`iq1s_grid_gpu`).
+    iq1s: Vec<u32>,
+}
+
+/// Parses one named `constant <type> <name>[<expected>] = { 0x..., ... };` array from `src`.
+fn parse_hex_array(src: &str, name: &str, expected: usize) -> Vec<u64> {
+    let marker = format!("{name}[{expected}]");
+    let start = src
+        .find(&marker)
+        .unwrap_or_else(|| panic!("missing GGUF grid array {marker}"));
+    let after = &src[start..];
+    let brace_open = after.find('{').expect("missing '{' in GGUF grid array");
+    let brace_close = after[brace_open..]
+        .find('}')
+        .expect("missing '}' in GGUF grid array");
+    let body = &after[brace_open + 1..brace_open + brace_close];
+    let values: Vec<u64> = body
+        .split(',')
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| {
+            let hex = tok
+                .strip_prefix("0x")
+                .or_else(|| tok.strip_prefix("0X"))
+                .unwrap_or_else(|| panic!("expected hex literal in {name}, got {tok:?}"));
+            u64::from_str_radix(hex, 16)
+                .unwrap_or_else(|e| panic!("invalid hex literal {tok:?} in {name}: {e}"))
+        })
+        .collect();
+    assert_eq!(
+        values.len(),
+        expected,
+        "unexpected entry count for {name}: got {}, want {expected}",
+        values.len()
+    );
+    values
+}
+
+impl GgufGrids {
+    /// Parses the sign table and six grids shared by the GPU and CPU reference.
+    fn load() -> Self {
+        Self {
+            ksigns: parse_hex_array(GGUF_GRIDS_METAL, "ksigns_iq2xs", 128)
+                .into_iter()
+                .map(|v| v as u8)
+                .collect(),
+            iq2xxs: parse_hex_array(GGUF_GRIDS_METAL, "iq2xxs_grid", 256),
+            iq2xs: parse_hex_array(GGUF_GRIDS_METAL, "iq2xs_grid", 512),
+            iq2s: parse_hex_array(GGUF_GRIDS_METAL, "iq2s_grid", 1024),
+            iq3xxs: parse_hex_array(GGUF_GRIDS_METAL, "iq3xxs_grid", 256)
+                .into_iter()
+                .map(|v| v as u32)
+                .collect(),
+            iq3s: parse_hex_array(GGUF_GRIDS_METAL, "iq3s_grid", 512)
+                .into_iter()
+                .map(|v| v as u32)
+                .collect(),
+            iq1s: parse_hex_array(GGUF_GRIDS_METAL, "iq1s_grid_gpu", 2048)
+                .into_iter()
+                .map(|v| v as u32)
+                .collect(),
+        }
+    }
+
+    /// Returns ternary value `j` (`-1`, `0`, or `1`) from `iq1s_grid_gpu[i]`.
+    fn grid8(&self, i: usize, j: usize) -> i32 {
+        let shift = 8 * (j & 3) + 4 * (j >> 2);
+        ((self.iq1s[i] >> shift) & 15) as i32 - 1
+    }
+}
+
+/// Tracking descriptor for one GGUF quantization format checked by `gpu_gguf_decode`.
+struct GgufFormat {
+    /// ggml quantization type code.
+    ggml_type: c_int,
+    /// Block struct suffix in `gguf.metal`.
+    name: &'static str,
+    /// Encoded byte length of one 256-value block.
+    bytes: usize,
+    /// Compiled GPU decode kernel id.
+    kernel: c_int,
+    /// Entry-point kernel name (`decode_<name>`).
+    entry: String,
+    /// Total scalar outputs checked.
+    values: usize,
+    /// Total mismatched outputs observed.
+    failures: usize,
+    /// Count of optional file tensors checked.
+    tensors: usize,
+}
+
+/// Reference CPU dequantization for `IQ1_M` blocks matching `llama.cpp`.
+fn reference_iq1_m(grids: &GgufGrids, src: &[u8], dst: &mut [f32], nb: usize) {
+    let mut out_idx = 0usize;
+    for i in 0..nb {
+        let block = &src[i * 56..(i + 1) * 56];
+        let mut sc = [0u16; 4];
+        for (k, slot) in sc.iter_mut().enumerate() {
+            *slot = read_u16_le(&block[48 + 2 * k..]);
+        }
+        let u =
+            (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+        let d = f16_bits_to_f32(u);
+        for ib in 0..8usize {
+            let qs = &block[ib * 4..];
+            let qh = &block[32 + ib * 2..];
+            let dl1 = d * f32::from(2 * ((sc[ib / 2] >> (6 * (ib % 2))) & 0x7) + 1);
+            let dl2 = d * f32::from(2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 0x7) + 1);
+            let idx = [
+                usize::from(qs[0]) | ((usize::from(qh[0]) << 8) & 0x700),
+                usize::from(qs[1]) | ((usize::from(qh[0]) << 4) & 0x700),
+                usize::from(qs[2]) | ((usize::from(qh[1]) << 8) & 0x700),
+                usize::from(qs[3]) | ((usize::from(qh[1]) << 4) & 0x700),
+            ];
+            let delta = [
+                if (qh[0] & 0x08) != 0 { -0.125 } else { 0.125 },
+                if (qh[0] & 0x80) != 0 { -0.125 } else { 0.125 },
+                if (qh[1] & 0x08) != 0 { -0.125 } else { 0.125 },
+                if (qh[1] & 0x80) != 0 { -0.125 } else { 0.125 },
+            ];
+            for l in 0..4usize {
+                let dl = if l < 2 { dl1 } else { dl2 };
+                for j in 0..8usize {
+                    dst[out_idx] = dl * ((grids.grid8(idx[l], j) as f32) + delta[l]);
+                    out_idx += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Reference CPU dequantization for all supported GGUF expert and head formats.
+fn reference_gguf(grids: &GgufGrids, format: &GgufFormat, src: &[u8], dst: &mut [f32], nb: usize) {
+    if format.ggml_type == GG_IQ1_M {
+        reference_iq1_m(grids, src, dst, nb);
+        return;
+    }
+    let mut out_idx = 0usize;
+    for b in 0..nb {
+        let block = &src[b * format.bytes..(b + 1) * format.bytes];
+        if format.ggml_type == GG_Q6_K {
+            let d = f16_bits_to_f32(read_u16_le(&block[208..]));
+            let y = &mut dst[out_idx..out_idx + 256];
+            for n in 0..2usize {
+                let low = &block[64 * n..];
+                let high = &block[128 + 32 * n..];
+                for l in 0..32usize {
+                    let q1 = (i32::from(low[l] & 15) | (i32::from(high[l] & 3) << 4)) - 32;
+                    let q2 =
+                        (i32::from(low[l + 32] & 15) | (i32::from((high[l] >> 2) & 3) << 4)) - 32;
+                    let q3 = (i32::from(low[l] >> 4) | (i32::from((high[l] >> 4) & 3) << 4)) - 32;
+                    let q4 =
+                        (i32::from(low[l + 32] >> 4) | (i32::from((high[l] >> 6) & 3) << 4)) - 32;
+                    let at = 8 * n + l / 16;
+                    y[128 * n + l] = d * f32::from(block[192 + at] as i8) * (q1 as f32);
+                    y[128 * n + l + 32] = d * f32::from(block[192 + at + 2] as i8) * (q2 as f32);
+                    y[128 * n + l + 64] = d * f32::from(block[192 + at + 4] as i8) * (q3 as f32);
+                    y[128 * n + l + 96] = d * f32::from(block[192 + at + 6] as i8) * (q4 as f32);
+                }
+            }
+            out_idx += 256;
+            continue;
+        }
+        if format.ggml_type == GG_IQ3_S {
+            let d = f16_bits_to_f32(read_u16_le(block));
+            for ib in 0..8usize {
+                let sc = block[106 + ib / 2];
+                let nibble = if ib & 1 == 0 { sc & 15 } else { sc >> 4 };
+                let db = d * (1.0 + 2.0 * f32::from(nibble));
+                let qh = u32::from(block[66 + ib]);
+                let qs = &block[2 + 8 * ib..];
+                let signs = &block[74 + 4 * ib..];
+                for l in 0..4usize {
+                    let i1 = (u32::from(qs[2 * l]) | ((qh << (8 - 2 * l)) & 256)) as usize;
+                    let i2 = (u32::from(qs[2 * l + 1]) | ((qh << (7 - 2 * l)) & 256)) as usize;
+                    let sign = signs[l];
+                    for j in 0..4usize {
+                        let v = (((grids.iq3s[i1] >> (8 * j)) & 255) as f32) * db;
+                        dst[out_idx] = if sign & (1 << j) != 0 { -v } else { v };
+                        out_idx += 1;
+                    }
+                    for j in 0..4usize {
+                        let v = (((grids.iq3s[i2] >> (8 * j)) & 255) as f32) * db;
+                        dst[out_idx] = if sign & (1 << (j + 4)) != 0 { -v } else { v };
+                        out_idx += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        if format.ggml_type == GG_MXFP4 {
+            const VALUES: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0];
+            for ib in 0..8usize {
+                let sub = &block[17 * ib..17 * (ib + 1)];
+                let e = sub[0];
+                let bits = if e < 2 {
+                    0x00200000u32 << e
+                } else {
+                    u32::from(e - 1) << 23
+                };
+                let d = f32::from_bits(bits);
+                for j in 0..16usize {
+                    let byte = sub[1 + j];
+                    let lo = usize::from(byte & 15);
+                    let hi = usize::from(byte >> 4);
+                    let mag = |code: usize| {
+                        let v = VALUES[code & 7] * d;
+                        if code & 8 != 0 { -v } else { v }
+                    };
+                    dst[out_idx + j] = mag(lo);
+                    dst[out_idx + j + 16] = mag(hi);
+                }
+                out_idx += 32;
+            }
+            continue;
+        }
+        let d = f16_bits_to_f32(read_u16_le(block));
+        for ib in 0..8usize {
+            if format.ggml_type == GG_Q2_K {
+                for h in 0..2usize {
+                    let scale = block[2 * ib + h];
+                    let dl = f16_bits_to_f32(read_u16_le(&block[80..])) * f32::from(scale & 15);
+                    let ml = f16_bits_to_f32(read_u16_le(&block[82..])) * f32::from(scale >> 4);
+                    let base = 16 + 32 * (ib / 4) + 16 * h;
+                    let shift = 2 * (ib % 4);
+                    for &qb in &block[base..base + 16] {
+                        let q = (qb >> shift) & 3;
+                        dst[out_idx] = dl * f32::from(q) - ml;
+                        out_idx += 1;
+                    }
+                }
+                continue;
+            }
+            for l in 0..4usize {
+                if format.ggml_type == GG_IQ1_S {
+                    let high = read_u16_le(&block[34 + 2 * ib..]);
+                    let dl = d * f32::from(2 * ((high >> 12) & 7) + 1);
+                    let delta = if (high & 0x8000) != 0 { -0.125 } else { 0.125 };
+                    let index = usize::from(block[2 + 4 * ib + l])
+                        | (usize::from((high >> (3 * l)) & 7) << 8);
+                    for j in 0..8usize {
+                        dst[out_idx] = dl * ((grids.grid8(index, j) as f32) + delta);
+                        out_idx += 1;
+                    }
+                    continue;
+                }
+                let (scale, signs, grid) = if format.ggml_type == GG_IQ2_XXS {
+                    let high = read_u32_le(&block[2 + 8 * ib + 4..]);
+                    (
+                        d * (0.5 + ((high >> 28) as f32)) * 0.25,
+                        grids.ksigns[((high >> (7 * l)) & 127) as usize],
+                        grids.iq2xxs[usize::from(block[2 + 8 * ib + l])],
+                    )
+                } else if format.ggml_type == GG_IQ2_XS {
+                    let q = read_u16_le(&block[2 + 2 * (4 * ib + l)..]);
+                    (
+                        d * (0.5 + f32::from((block[66 + ib] >> (4 * (l / 2))) & 15)) * 0.25,
+                        grids.ksigns[usize::from(q >> 9)],
+                        grids.iq2xs[usize::from(q & 511)],
+                    )
+                } else if format.ggml_type == GG_IQ2_S {
+                    let idx = usize::from(block[2 + 4 * ib + l])
+                        | ((usize::from(block[66 + ib]) << (8 - 2 * l)) & 0x300);
+                    (
+                        d * (0.5 + f32::from((block[74 + ib] >> (4 * (l / 2))) & 15)) * 0.25,
+                        block[34 + 4 * ib + l],
+                        grids.iq2s[idx],
+                    )
+                } else {
+                    let high = read_u32_le(&block[66 + 4 * ib..]);
+                    let lo = u64::from(grids.iq3xxs[usize::from(block[2 + 8 * ib + 2 * l])]);
+                    let hi = u64::from(grids.iq3xxs[usize::from(block[3 + 8 * ib + 2 * l])]);
+                    (
+                        d * (0.5 + ((high >> 28) as f32)) * 0.5,
+                        grids.ksigns[((high >> (7 * l)) & 127) as usize],
+                        lo | (hi << 32),
+                    )
+                };
+                for j in 0..8usize {
+                    let sign = if (signs & (1u8 << j)) != 0 { -1.0 } else { 1.0 };
+                    dst[out_idx] = scale * (((grid >> (8 * j)) & 255) as f32) * sign;
+                    out_idx += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Compares 11 GPU decode paths for 10 GGUF formats with scalar dequantization.
+/// `IQ2_S` uses separate lookup tables for decode and prefill.
+#[test]
+#[ignore = "requires Metal GPU"]
+fn gpu_gguf_decode() {
+    /// Random finite-scale blocks tested per format.
+    const NR: usize = 8192;
+    /// Blocks sampled at start, middle, and end when `EREMITE_GPU_GGUF_PATH` is provided.
+    const PER: usize = 256;
+
+    /// Runs GPU decode on `blocks` (`nb` blocks) and counts any values failing `got == want`.
+    unsafe fn compare(
+        gpu: *mut Gpu,
+        slot: *mut MemorySlot,
+        grids: &GgufGrids,
+        format: &mut GgufFormat,
+        what: &str,
+        blocks: &[u8],
+        nb: usize,
+    ) {
+        // SAFETY: `in_buf` and `out_buf` stay live across the command buffer and are freed before return.
+        unsafe {
+            let mut in_buf = gpu_alloc(gpu, slot, nb * format.bytes);
+            let mut out_buf = gpu_alloc(gpu, slot, nb * 256 * 4);
+            ptr::copy_nonoverlapping(blocks.as_ptr(), in_buf.ptr, nb * format.bytes);
+            let mut cmd = gpu_begin(gpu);
+            gpu_select_kernel(&raw mut cmd, format.kernel);
+            gpu_bind_buffer(&raw mut cmd, 0, &raw const in_buf, 0);
+            gpu_bind_buffer(&raw mut cmd, 1, &raw const out_buf, 0);
+            gpu_run_kernel(&raw mut cmd, (nb * 8 / 256) as u32, 1, 1, 256, 1, 1);
+            gpu_commit(&raw mut cmd);
+            gpu_sync(gpu);
+
+            let mut want = vec![0.0_f32; nb * 256];
+            reference_gguf(grids, format, blocks, &mut want, nb);
+            let got = core::slice::from_raw_parts(out_buf.ptr.cast::<f32>(), nb * 256);
+            let mut bad = 0usize;
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                if g != w {
+                    if bad < 3 {
+                        eprintln!(
+                            "{} {what}: block {} value {}: GPU {g:e} ({:#010x}), llama.cpp {w:e} ({:#010x})",
+                            format.name,
+                            i / 256,
+                            i % 256,
+                            g.to_bits(),
+                            w.to_bits(),
+                        );
+                    }
+                    bad += 1;
+                }
+            }
+            format.values += nb * 256;
+            format.failures += bad;
+            gpu_free(&raw mut in_buf);
+            gpu_free(&raw mut out_buf);
+        }
+    }
+
+    let grids = GgufGrids::load();
+    let specs: [(c_int, &str, usize); 11] = [
+        (GG_Q2_K, "q2_K", 84),
+        (GG_IQ2_XXS, "iq2_xxs", 66),
+        (GG_IQ2_XS, "iq2_xs", 74),
+        (GG_IQ2_S, "iq2_s", 82),
+        (GG_IQ2_S, "iq2_s_b", 82),
+        (GG_IQ3_XXS, "iq3_xxs", 98),
+        (GG_IQ3_S, "iq3_s", 110),
+        (GG_IQ1_S, "iq1_s", 50),
+        (GG_IQ1_M, "iq1_m", 56),
+        (GG_MXFP4, "mxfp4", 136),
+        (GG_Q6_K, "q6_K", 210),
+    ];
+    let mut formats: Vec<GgufFormat> = specs
+        .iter()
+        .map(|&(ggml_type, name, bytes)| GgufFormat {
+            ggml_type,
+            name,
+            bytes,
+            kernel: 0,
+            entry: format!("decode_{name}"),
+            values: 0,
+            failures: 0,
+            tensors: 0,
+        })
+        .collect();
+
+    let mut extra = String::from(
+        "template <> void tables<block_q6_K>(threadgroup uint4 *tab, uint t, uint nt) {}\n",
+    );
+    for f in &formats {
+        let _ = write!(
+            extra,
+            "kernel void {entry}(device const block_{name} *b [[buffer(0)]], device float4 *y [[buffer(1)]],\n  uint i [[thread_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {{\n  threadgroup uint4 tab[Code<block_{name}>::tab];\n  tables<block_{name}>(tab, t, 256);\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n  float4 v[8]; dq32(b + i / 8, i % 8, tab, v);\n  for (uint k = 0; k < 8; k++) y[8 * i + k] = v[k];\n}}\n",
+            entry = f.entry,
+            name = f.name,
+        );
+    }
+
+    // SAFETY: Each read targets a live buffer while the owning GGUF files remain open.
+    unsafe {
+        let memory = memory_new();
+        let slot = memory_shared(memory);
+        let gpu = compile_library(Some(&extra));
+
+        let mut rng = Lcg::new(1);
+        for f in &mut formats {
+            let entry_c = CString::new(f.entry.as_str()).expect("valid kernel entry name");
+            f.kernel = gpu_find_kernel(gpu, entry_c.as_ptr());
+            let mut random_blocks = vec![0u8; NR * f.bytes];
+            rng.fill_bytes(&mut random_blocks);
+            for block in random_blocks.chunks_exact_mut(f.bytes) {
+                if f.ggml_type == GG_IQ1_M {
+                    let sc = &mut block[48..56];
+                    if (sc[5] >> 6) == 3 && (sc[7] & 0x70) == 0x70 {
+                        sc[7] &= 0xbf;
+                    }
+                } else if f.ggml_type == GG_MXFP4 {
+                    // Use exponents 2 through 254 to avoid subnormal and reserved scales.
+                    for sub in 0..8usize {
+                        block[17 * sub] = block[17 * sub] % 253 + 2;
+                    }
+                } else {
+                    let q_count = if f.ggml_type == GG_Q2_K { 2 } else { 1 };
+                    for q in 0..q_count {
+                        let off = if f.ggml_type == GG_Q2_K {
+                            80 + 2 * q
+                        } else if f.ggml_type == GG_Q6_K {
+                            208
+                        } else {
+                            0
+                        };
+                        let mut bits = read_u16_le(&block[off..]);
+                        if (bits & 0x7c00) == 0x7c00 {
+                            bits &= !0x0400;
+                        }
+                        block[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+                    }
+                }
+            }
+            compare(gpu, slot, &grids, f, "random", &random_blocks, NR);
+        }
+
+        if let Ok(path) = std::env::var(GGUF_PATH_ENV)
+            && !path.is_empty()
+        {
+            let c_path = CString::new(path.as_str()).expect("valid GGUF path");
+            let files = GgufFiles::open(&c_path).unwrap_or_else(|err| panic!("{path}: {err}"));
+            let experts = (0..64).flat_map(|l| {
+                ["gate", "up", "down"].map(|mat| format!("blk.{l}.ffn_{mat}_exps.weight"))
+            });
+            let mut expert_count = 0;
+            let mut head_count = 0;
+            let mut buf = vec![0u8; PER * DS_Q6_K_BLOCK as usize];
+            for name in experts.chain(std::iter::once(String::from("output.weight"))) {
+                let Some(t) = files.find(name.as_bytes()) else {
+                    continue;
+                };
+                let head = name == "output.weight";
+                if head && t.ggml_type != GG_Q6_K {
+                    continue;
+                }
+                // The test kernels consume 256 values at a time, including eight
+                // 32-value blocks per MXFP4 group. Center the middle sample.
+                let depth = if head { 1 } else { t.ne[2] };
+                let values = t.ne[0]
+                    .checked_mul(t.ne[1])
+                    .and_then(|n| n.checked_mul(depth))
+                    .unwrap_or_else(|| panic!("{name}: tensor size overflow"));
+                let last = (values / 256)
+                    .checked_sub(PER as u64)
+                    .unwrap_or_else(|| panic!("{name}: too small for {PER} blocks"));
+                let mut matched = false;
+                for f in formats.iter_mut().filter(|f| f.ggml_type == t.ggml_type) {
+                    let bytes = &mut buf[..PER * f.bytes];
+                    for first in [0, last / 2, last] {
+                        let offset = libc::off_t::try_from(t.off + first * f.bytes as u64)
+                            .expect("GGUF offset fits off_t");
+                        let got = libc::pread(
+                            t.fd,
+                            bytes.as_mut_ptr().cast::<c_void>(),
+                            bytes.len(),
+                            offset,
+                        );
+                        assert_eq!(got, bytes.len() as isize, "{name}: short read");
+                        compare(gpu, slot, &grids, f, &name, bytes, PER);
+                    }
+                    f.tensors += 1;
+                    matched = true;
+                }
+                assert!(matched, "{name}: unchecked format {}", t.ggml_type);
+                if head {
+                    head_count += 1;
+                } else {
+                    expert_count += 1;
+                }
+            }
+            assert!(expert_count > 0, "{path}: no routed expert tensor");
+            println!("checked {expert_count} routed expert tensors and {head_count} output heads");
+        }
+
+        for f in &formats {
+            assert_eq!(
+                f.failures,
+                0,
+                "{}: {} random values and {} from {} tensors compared with the CPU reference ({} failures)",
+                f.name,
+                NR * 256,
+                f.values - NR * 256,
+                f.tensors,
+                f.failures,
+            );
+        }
+        memory_free(memory);
+    }
+}
+
 /// Shared GPU buffers used by `gpu_prompt_attention` dispatches.
 struct PromptAttBufs {
     /// Compiled GPU handle.
@@ -2282,12 +2840,22 @@ const DS_RING: u32 = 128;
 const DS_ATT_CHUNK: u32 = 64;
 /// Total attention key rows (`128` window + `512` compressed).
 const DS_ATT_ROWS: u32 = 640;
+/// Output head vocabulary row stride.
+const DS_VOCAB: u32 = 129_280;
 /// Maximum batch row count tested by multi-row decode kernels.
 const DS_MAX_M: u32 = 8;
+/// Byte size of one `IQ1_M` 256-value block.
+const DS_IQ1_M_BLOCK: u32 = 56;
+/// Byte size of one `Q6_K` 256-value block.
+const DS_Q6_K_BLOCK: u32 = 210;
 /// Byte length of E2M1 codes for one MXFP4 expert (3 matrices).
 const DS_FP4_W_BYTES: usize = (3 * DS_INTER * DS_DIM / 2) as usize;
 /// Byte length of E8M0 scales for one MXFP4 expert (3 matrices).
 const DS_FP4_S_BYTES: usize = (3 * DS_INTER * DS_DIM / 32) as usize;
+/// Byte length of one `IQ1_M` gate/up expert matrix.
+const DS_IQ1_W1_BYTES: usize = (DS_INTER * (DS_DIM / 256) * DS_IQ1_M_BLOCK) as usize;
+/// Byte length of one `IQ1_M` down expert matrix.
+const DS_IQ1_W2_BYTES: usize = (DS_DIM * (DS_INTER / 256) * DS_IQ1_M_BLOCK) as usize;
 
 /// Tests `mvm_fp8`, `mvm_fp8_8`, 3-way fused variants, and `mvm_bf16` against one-row kernels.
 unsafe fn check_ds_mvm(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &mut Lcg) {
@@ -2622,8 +3190,7 @@ fn sort_expert_entries(
         }
     }
     let mut out = [ExpertEntry {
-        p: [0; 2],
-        reserved: 0,
+        p: [0; 3],
         weight: 0.0,
         pad: 0.0,
     }; DS_TOPK as usize];
@@ -2631,7 +3198,6 @@ fn sort_expert_entries(
         let a = &addrs[id as usize];
         *dst = ExpertEntry {
             p: a.p,
-            reserved: 0,
             weight,
             pad: 0.0,
         };
@@ -2639,7 +3205,7 @@ fn sort_expert_entries(
     out
 }
 
-/// Tests GPU expert group resolution and grouped MXFP4 kernels against single-row kernels.
+/// Tests grouped and split expert projections against the single-row kernels.
 unsafe fn check_ds_grouped_experts(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &mut Lcg) {
     /// Batch row count producing group sizes 1, 2, 3, 4, and split 4+1.
     const M: u32 = 6;
@@ -2659,19 +3225,78 @@ unsafe fn check_ds_grouped_experts(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &m
         let k_moe_down = gpu_find_kernel(gpu, c"moe_down".as_ptr());
         let k_moe_up_g = gpu_find_kernel(gpu, c"moe_up_g".as_ptr());
         let k_moe_down_g = gpu_find_kernel(gpu, c"moe_down_g".as_ptr());
+        let k_gg_up = gpu_find_kernel(gpu, c"gg_up_iq1_m".as_ptr());
+        let k_gg_down = gpu_find_kernel(gpu, c"gg_down_iq1_m".as_ptr());
+        let k_gg_up_g = gpu_find_kernel(gpu, c"gg_up_g_iq1_m".as_ptr());
+        let k_gg_down_g = gpu_find_kernel(gpu, c"gg_down_g_iq1_m".as_ptr());
+        let k_up_iq3 = gpu_find_kernel(gpu, c"gg_up_iq3_s".as_ptr());
+        let k_down_iq3 = gpu_find_kernel(gpu, c"gg_down_iq3_s".as_ptr());
+        let k_up_g_iq3 = gpu_find_kernel(gpu, c"gg_up_g_iq3_s".as_ptr());
+        let k_down_g_iq3 = gpu_find_kernel(gpu, c"gg_down_g_iq3_s".as_ptr());
+        let k_up_g4 = gpu_find_kernel(gpu, c"gg_up_mxfp4".as_ptr());
+        let k_down_g4 = gpu_find_kernel(gpu, c"gg_down_mxfp4".as_ptr());
+        let k_up_g_g4 = gpu_find_kernel(gpu, c"gg_up_g_mxfp4".as_ptr());
+        let k_down_g_g4 = gpu_find_kernel(gpu, c"gg_down_g_mxfp4".as_ptr());
         let k_parts_m = gpu_find_kernel(gpu, c"moe_parts_m".as_ptr());
         let k_res_row = gpu_find_kernel(gpu, c"resolve_experts_row".as_ptr());
         let k_res_grp = gpu_find_kernel(gpu, c"resolve_expert_groups".as_ptr());
 
+        let iq1_sz = DS_IQ1_W1_BYTES * 2 + DS_IQ1_W2_BYTES;
+        let iq3_mat = (DS_INTER * (DS_DIM / 256) * 110) as usize;
+        let iq3_sz = iq3_mat * 3;
+        let g4_mat = (DS_INTER * (DS_DIM / 256) * 136) as usize;
+        let g4_sz = g4_mat * 3;
         let mut fp4_ex = [Buf::default(); 2];
-        for expert in &mut fp4_ex {
-            *expert = gpu_alloc(gpu, slot, DS_FP4_W_BYTES + DS_FP4_S_BYTES);
-            gpu_set_resident(&raw const *expert, 1);
-            rng.fill_bytes(core::slice::from_raw_parts_mut(expert.ptr, DS_FP4_W_BYTES));
+        let mut iq1_ex = [Buf::default(); 2];
+        let mut iq3_ex = [Buf::default(); 2];
+        let mut g4_ex = [Buf::default(); 2];
+        for i in 0..2 {
+            fp4_ex[i] = gpu_alloc(gpu, slot, DS_FP4_W_BYTES + DS_FP4_S_BYTES);
+            gpu_set_resident(&raw const fp4_ex[i], 1);
+            rng.fill_bytes(core::slice::from_raw_parts_mut(
+                fp4_ex[i].ptr,
+                DS_FP4_W_BYTES,
+            ));
             let sp =
-                core::slice::from_raw_parts_mut(expert.ptr.add(DS_FP4_W_BYTES), DS_FP4_S_BYTES);
+                core::slice::from_raw_parts_mut(fp4_ex[i].ptr.add(DS_FP4_W_BYTES), DS_FP4_S_BYTES);
             for byte in sp {
                 *byte = (122 + rng.next_u32() % 5) as u8;
+            }
+
+            iq1_ex[i] = gpu_alloc(gpu, slot, iq1_sz);
+            gpu_set_resident(&raw const iq1_ex[i], 1);
+            let p = core::slice::from_raw_parts_mut(iq1_ex[i].ptr, iq1_sz);
+            rng.fill_bytes(p);
+            let d: u16 = 0x2c00;
+            for block in p.as_chunks_mut::<{ DS_IQ1_M_BLOCK as usize }>().0 {
+                let nibs = [
+                    (d & 0x000f) << 12,
+                    (d & 0x00f0) << 8,
+                    (d & 0x0f00) << 4,
+                    d & 0xf000,
+                ];
+                for (k, &nib) in nibs.iter().enumerate() {
+                    let off = 48 + 2 * k;
+                    let cur = (read_u16_le(&block[off..]) & 0x0fff) | nib;
+                    block[off..off + 2].copy_from_slice(&cur.to_le_bytes());
+                }
+            }
+
+            iq3_ex[i] = gpu_alloc(gpu, slot, iq3_sz);
+            gpu_set_resident(&raw const iq3_ex[i], 1);
+            let p = core::slice::from_raw_parts_mut(iq3_ex[i].ptr, iq3_sz);
+            rng.fill_bytes(p);
+            for block in p.as_chunks_mut::<110>().0 {
+                block[0] = 0x00;
+                block[1] = 0x2c;
+            }
+
+            g4_ex[i] = gpu_alloc(gpu, slot, g4_sz);
+            gpu_set_resident(&raw const g4_ex[i], 1);
+            let p = core::slice::from_raw_parts_mut(g4_ex[i].ptr, g4_sz);
+            rng.fill_bytes(p);
+            for at in (0..g4_sz).step_by(17) {
+                p[at] = (122 + rng.next_u32() % 5) as u8;
             }
         }
         gpu_commit_residency(gpu);
@@ -2681,16 +3306,70 @@ unsafe fn check_ds_grouped_experts(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &m
             slot,
             (DS_NUM_EXPERTS as usize) * size_of::<LayerExpertAddr>(),
         );
+        let addrs_iq1 = gpu_alloc(
+            gpu,
+            slot,
+            (DS_NUM_EXPERTS as usize) * size_of::<LayerExpertAddr>(),
+        );
+        let addrs_iq3 = gpu_alloc(
+            gpu,
+            slot,
+            (DS_NUM_EXPERTS as usize) * size_of::<LayerExpertAddr>(),
+        );
+        let addrs_g4 = gpu_alloc(
+            gpu,
+            slot,
+            (DS_NUM_EXPERTS as usize) * size_of::<LayerExpertAddr>(),
+        );
         {
             let fp4_tab = core::slice::from_raw_parts_mut(
                 addrs_fp4.ptr.cast::<LayerExpertAddr>(),
                 DS_NUM_EXPERTS as usize,
             );
-            for (e, addr) in fp4_tab.iter_mut().enumerate() {
+            let iq1_tab = core::slice::from_raw_parts_mut(
+                addrs_iq1.ptr.cast::<LayerExpertAddr>(),
+                DS_NUM_EXPERTS as usize,
+            );
+            let iq3_tab = core::slice::from_raw_parts_mut(
+                addrs_iq3.ptr.cast::<LayerExpertAddr>(),
+                DS_NUM_EXPERTS as usize,
+            );
+            let g4_tab = core::slice::from_raw_parts_mut(
+                addrs_g4.ptr.cast::<LayerExpertAddr>(),
+                DS_NUM_EXPERTS as usize,
+            );
+            for e in 0..(DS_NUM_EXPERTS as usize) {
                 let k = e & 1;
-                *addr = LayerExpertAddr {
-                    p: [fp4_ex[k].address, fp4_ex[k].address + DS_FP4_W_BYTES as u64],
-                    reserved: 0,
+                fp4_tab[e] = LayerExpertAddr {
+                    p: [
+                        fp4_ex[k].address,
+                        fp4_ex[k].address + DS_FP4_W_BYTES as u64,
+                        0,
+                    ],
+                    pad: 0,
+                };
+                iq1_tab[e] = LayerExpertAddr {
+                    p: [
+                        iq1_ex[k].address,
+                        iq1_ex[k].address + DS_IQ1_W1_BYTES as u64,
+                        iq1_ex[k].address + (2 * DS_IQ1_W1_BYTES) as u64,
+                    ],
+                    pad: 0,
+                };
+                iq3_tab[e] = LayerExpertAddr {
+                    p: [
+                        iq3_ex[k].address,
+                        iq3_ex[k].address + iq3_mat as u64,
+                        iq3_ex[k].address + (2 * iq3_mat) as u64,
+                    ],
+                    pad: 0,
+                };
+                g4_tab[e] = LayerExpertAddr {
+                    p: [
+                        g4_ex[k].address,
+                        g4_ex[k].address + g4_mat as u64,
+                        g4_ex[k].address + (2 * g4_mat) as u64,
+                    ],
                     pad: 0,
                 };
             }
@@ -2721,6 +3400,7 @@ unsafe fn check_ds_grouped_experts(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &m
         let mh_ref = gpu_alloc(gpu, slot, m_us * topk_us * inter_us * size_of::<f32>());
         let mh_got = gpu_alloc(gpu, slot, m_us * topk_us * inter_us * size_of::<f32>());
         let parts = gpu_alloc(gpu, slot, m_us * dim_us * 8 * size_of::<f32>());
+        let parts_ref = gpu_alloc(gpu, slot, parts.size);
         let etab_ref = gpu_alloc(gpu, slot, m_us * topk_us * size_of::<ExpertEntry>());
         let etab_grp = gpu_alloc(gpu, slot, 64 * size_of::<ExpertGroup>());
         let indirect = gpu_alloc(gpu, slot, 6 * size_of::<u32>());
@@ -2741,174 +3421,349 @@ unsafe fn check_ds_grouped_experts(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &m
             *slot_h = bf16_trunc(rng.uniform() * 0.25);
         }
 
-        let addrs = core::slice::from_raw_parts(
-            addrs_fp4.ptr.cast::<LayerExpertAddr>(),
-            DS_NUM_EXPERTS as usize,
-        );
-        {
-            let dst_all =
-                core::slice::from_raw_parts_mut(etab_ref.ptr.cast::<ExpertEntry>(), m_us * topk_us);
-            for r in 0..m_us {
-                let mut ids = [0i32; DS_TOPK as usize];
-                let mut wts = [0.0_f32; DS_TOPK as usize];
-                for k in 0..topk_us {
-                    ids[k] = *rt.ptr.cast::<i32>().add(r * 16 + k);
-                    wts[k] = *rt.ptr.cast::<f32>().add(r * 16 + 8 + k);
+        let run_case = |name: &str,
+                        addr_buf: &Buf,
+                        k_up: c_int,
+                        k_down: c_int,
+                        k_up_g: c_int,
+                        k_down_g: c_int,
+                        down_div: u32,
+                        down_threads: u32| {
+            // SAFETY: The buffers live for the test and are synchronized before assertions.
+            let addrs = core::slice::from_raw_parts(
+                addr_buf.ptr.cast::<LayerExpertAddr>(),
+                DS_NUM_EXPERTS as usize,
+            );
+            {
+                let dst_all = core::slice::from_raw_parts_mut(
+                    etab_ref.ptr.cast::<ExpertEntry>(),
+                    m_us * topk_us,
+                );
+                for r in 0..m_us {
+                    let mut ids = [0i32; DS_TOPK as usize];
+                    let mut wts = [0.0_f32; DS_TOPK as usize];
+                    for k in 0..topk_us {
+                        ids[k] = *rt.ptr.cast::<i32>().add(r * 16 + k);
+                        wts[k] = *rt.ptr.cast::<f32>().add(r * 16 + 8 + k);
+                    }
+                    let sorted = sort_expert_entries(&ids, &wts, addrs);
+                    dst_all[r * topk_us..(r + 1) * topk_us].copy_from_slice(&sorted);
                 }
-                let sorted = sort_expert_entries(&ids, &wts, addrs);
-                dst_all[r * topk_us..(r + 1) * topk_us].copy_from_slice(&sorted);
             }
-        }
 
-        ptr::write_bytes(hs_ref.ptr, 0, hs_ref.size);
-        ptr::write_bytes(hs_got.ptr, 0, hs_got.size);
-        ptr::write_bytes(parts.ptr, 0, parts.size);
-        let mut cmd = gpu_begin(gpu);
-        let topk = DS_TOPK;
-        let pm: u32 = 0;
-        for r in 0..m_us {
-            gpu_select_kernel(&raw mut cmd, k_moe_up);
-            gpu_bind_buffer(
-                &raw mut cmd,
-                0,
-                &raw const etab_ref,
-                r * topk_us * size_of::<ExpertEntry>(),
-            );
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const x, r * dim_us * size_of::<f32>());
-            gpu_bind_buffer(
-                &raw mut cmd,
-                2,
-                &raw const mh_ref,
-                r * topk_us * inter_us * size_of::<f32>(),
-            );
-            gpu_run_kernel(&raw mut cmd, DS_INTER / 32, DS_TOPK, 1, 256, 1, 1);
+            ptr::write_bytes(hs_ref.ptr, 0, hs_ref.size);
+            ptr::write_bytes(hs_got.ptr, 0, hs_got.size);
+            ptr::write_bytes(parts.ptr, 0, parts.size);
+            ptr::write_bytes(parts_ref.ptr, 0, parts_ref.size);
+            let mut cmd = gpu_begin(gpu);
+            let topk = DS_TOPK;
+            for r in 0..m_us {
+                gpu_select_kernel(&raw mut cmd, k_up);
+                gpu_bind_buffer(
+                    &raw mut cmd,
+                    0,
+                    &raw const etab_ref,
+                    r * topk_us * size_of::<ExpertEntry>(),
+                );
+                gpu_bind_buffer(&raw mut cmd, 1, &raw const x, r * dim_us * size_of::<f32>());
+                gpu_bind_buffer(
+                    &raw mut cmd,
+                    2,
+                    &raw const mh_ref,
+                    r * topk_us * inter_us * size_of::<f32>(),
+                );
+                gpu_run_kernel(&raw mut cmd, DS_INTER / 32, DS_TOPK, 1, 256, 1, 1);
 
-            gpu_select_kernel(&raw mut cmd, k_moe_down);
-            gpu_bind_buffer(
-                &raw mut cmd,
-                0,
-                &raw const etab_ref,
-                r * topk_us * size_of::<ExpertEntry>(),
-            );
-            gpu_bind_buffer(
-                &raw mut cmd,
-                1,
-                &raw const mh_ref,
-                r * topk_us * inter_us * size_of::<f32>(),
-            );
-            gpu_bind_buffer(
-                &raw mut cmd,
-                2,
-                &raw const sho,
-                r * dim_us * size_of::<f32>(),
-            );
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const mf, r * 24 * size_of::<f32>());
-            gpu_bind_buffer(
-                &raw mut cmd,
-                4,
-                &raw const h1,
-                r * hc_us * dim_us * size_of::<u16>(),
-            );
-            gpu_bind_buffer(
-                &raw mut cmd,
-                5,
-                &raw const hs_ref,
-                r * hc_us * dim_us * size_of::<u16>(),
-            );
+                gpu_select_kernel(&raw mut cmd, k_down);
+                gpu_bind_buffer(
+                    &raw mut cmd,
+                    0,
+                    &raw const etab_ref,
+                    r * topk_us * size_of::<ExpertEntry>(),
+                );
+                gpu_bind_buffer(
+                    &raw mut cmd,
+                    1,
+                    &raw const mh_ref,
+                    r * topk_us * inter_us * size_of::<f32>(),
+                );
+                gpu_bind_buffer(
+                    &raw mut cmd,
+                    2,
+                    &raw const sho,
+                    r * dim_us * size_of::<f32>(),
+                );
+                gpu_bind_buffer(&raw mut cmd, 3, &raw const mf, r * 24 * size_of::<f32>());
+                gpu_bind_buffer(
+                    &raw mut cmd,
+                    4,
+                    &raw const h1,
+                    r * hc_us * dim_us * size_of::<u16>(),
+                );
+                gpu_bind_buffer(
+                    &raw mut cmd,
+                    5,
+                    &raw const hs_ref,
+                    r * hc_us * dim_us * size_of::<u16>(),
+                );
+                gpu_copy_bytes(
+                    &raw mut cmd,
+                    6,
+                    (&raw const topk).cast::<c_void>(),
+                    size_of::<u32>(),
+                );
+                // Check the fused residual and each expert's contribution before summation.
+                gpu_bind_buffer(
+                    &raw mut cmd,
+                    8,
+                    &parts_ref,
+                    r * dim_us * 8 * size_of::<f32>(),
+                );
+                for pm in [0_u32, 1] {
+                    gpu_copy_bytes(&raw mut cmd, 7, (&raw const pm).cast(), size_of::<u32>());
+                    gpu_run_kernel(&raw mut cmd, DS_DIM / down_div, 1, 1, down_threads, 1, 1);
+                }
+            }
+
+            let rp = ResolveParams {
+                m: M,
+                topk: DS_TOPK,
+                num_experts: DS_NUM_EXPERTS,
+                up_x: DS_INTER / 32,
+                down_x: DS_DIM / 32,
+                copy_rt: 1,
+                grp_div: 1,
+            };
+            gpu_select_kernel(&raw mut cmd, k_res_grp);
+            gpu_bind_buffer(&raw mut cmd, 0, &raw const rt, 0);
+            gpu_bind_buffer(&raw mut cmd, 1, addr_buf, 0);
+            gpu_bind_buffer(&raw mut cmd, 2, &raw const etab_grp, 0);
+            gpu_bind_buffer(&raw mut cmd, 3, &raw const indirect, 0);
+            gpu_bind_buffer(&raw mut cmd, 4, &raw const fast_rt, 0);
             gpu_copy_bytes(
                 &raw mut cmd,
-                6,
+                5,
+                (&raw const rp).cast::<c_void>(),
+                size_of::<ResolveParams>(),
+            );
+            gpu_run_kernel(&raw mut cmd, 1, 1, 1, 32, 1, 1);
+
+            gpu_select_kernel(&raw mut cmd, k_up_g);
+            gpu_bind_buffer(&raw mut cmd, 0, &raw const etab_grp, 0);
+            gpu_bind_buffer(&raw mut cmd, 1, &raw const x, 0);
+            gpu_bind_buffer(&raw mut cmd, 2, &raw const mh_got, 0);
+            gpu_copy_bytes(
+                &raw mut cmd,
+                3,
                 (&raw const topk).cast::<c_void>(),
                 size_of::<u32>(),
             );
+            gpu_run_kernel_indirect(&raw mut cmd, &raw const indirect, 0, 256, 1, 1);
+
+            gpu_select_kernel(&raw mut cmd, k_down_g);
+            gpu_bind_buffer(&raw mut cmd, 0, &raw const etab_grp, 0);
+            gpu_bind_buffer(&raw mut cmd, 1, &raw const mh_got, 0);
+            gpu_bind_buffer(&raw mut cmd, 2, &raw const parts, 0);
             gpu_copy_bytes(
                 &raw mut cmd,
-                7,
-                (&raw const pm).cast::<c_void>(),
+                3,
+                (&raw const topk).cast::<c_void>(),
                 size_of::<u32>(),
             );
-            gpu_bind_buffer(&raw mut cmd, 8, &raw const parts, 0);
-            gpu_run_kernel(&raw mut cmd, DS_DIM / 4, 1, 1, 32 * DS_TOPK, 1, 1);
-        }
+            gpu_run_kernel_indirect(
+                &raw mut cmd,
+                &raw const indirect,
+                3 * size_of::<u32>(),
+                256,
+                1,
+                1,
+            );
 
-        let rp = ResolveParams {
-            m: M,
-            topk: DS_TOPK,
-            num_experts: DS_NUM_EXPERTS,
-            up_x: DS_INTER / 32,
-            down_x: DS_DIM / 32,
-            copy_rt: 1,
-            grp_div: 1,
+            gpu_select_kernel(&raw mut cmd, k_parts_m);
+            gpu_bind_buffer(&raw mut cmd, 0, &raw const parts, 0);
+            gpu_bind_buffer(&raw mut cmd, 1, &raw const sho, 0);
+            gpu_bind_buffer(&raw mut cmd, 2, &raw const mf, 0);
+            gpu_bind_buffer(&raw mut cmd, 3, &raw const h1, 0);
+            gpu_bind_buffer(&raw mut cmd, 4, &raw const hs_got, 0);
+            gpu_copy_bytes(
+                &raw mut cmd,
+                5,
+                (&raw const topk).cast::<c_void>(),
+                size_of::<u32>(),
+            );
+            gpu_run_kernel(&raw mut cmd, DS_DIM / 256, M, 1, 256, 1, 1);
+            gpu_commit(&raw mut cmd);
+            gpu_sync(gpu);
+
+            assert!(
+                bufs_equal(&hs_ref, &hs_got, hs_ref.size),
+                "resolve_expert_groups + grouped {name} kernels match single-row bit-for-bit"
+            );
+            assert!(
+                bufs_equal(&rt, &fast_rt, m_us * 16 * size_of::<i32>()),
+                "resolve_expert_groups copies routing table ({name})",
+            );
         };
-        gpu_select_kernel(&raw mut cmd, k_res_grp);
-        gpu_bind_buffer(&raw mut cmd, 0, &raw const rt, 0);
-        gpu_bind_buffer(&raw mut cmd, 1, &raw const addrs_fp4, 0);
-        gpu_bind_buffer(&raw mut cmd, 2, &raw const etab_grp, 0);
-        gpu_bind_buffer(&raw mut cmd, 3, &raw const indirect, 0);
-        gpu_bind_buffer(&raw mut cmd, 4, &raw const fast_rt, 0);
-        gpu_copy_bytes(
-            &raw mut cmd,
-            5,
-            (&raw const rp).cast::<c_void>(),
-            size_of::<ResolveParams>(),
+        run_case(
+            "MXFP4",
+            &addrs_fp4,
+            k_moe_up,
+            k_moe_down,
+            k_moe_up_g,
+            k_moe_down_g,
+            4,
+            32 * DS_TOPK,
         );
-        gpu_run_kernel(&raw mut cmd, 1, 1, 1, 32, 1, 1);
-
-        gpu_select_kernel(&raw mut cmd, k_moe_up_g);
-        gpu_bind_buffer(&raw mut cmd, 0, &raw const etab_grp, 0);
-        gpu_bind_buffer(&raw mut cmd, 1, &raw const x, 0);
-        gpu_bind_buffer(&raw mut cmd, 2, &raw const mh_got, 0);
-        gpu_copy_bytes(
-            &raw mut cmd,
-            3,
-            (&raw const topk).cast::<c_void>(),
-            size_of::<u32>(),
+        run_case(
+            "IQ1_M",
+            &addrs_iq1,
+            k_gg_up,
+            k_gg_down,
+            k_gg_up_g,
+            k_gg_down_g,
+            8,
+            32 * DS_TOPK * 2,
         );
-        gpu_run_kernel_indirect(&raw mut cmd, &raw const indirect, 0, 256, 1, 1);
-
-        gpu_select_kernel(&raw mut cmd, k_moe_down_g);
-        gpu_bind_buffer(&raw mut cmd, 0, &raw const etab_grp, 0);
-        gpu_bind_buffer(&raw mut cmd, 1, &raw const mh_got, 0);
-        gpu_bind_buffer(&raw mut cmd, 2, &raw const parts, 0);
-        gpu_copy_bytes(
-            &raw mut cmd,
-            3,
-            (&raw const topk).cast::<c_void>(),
-            size_of::<u32>(),
+        run_case(
+            "IQ3_S",
+            &addrs_iq3,
+            k_up_iq3,
+            k_down_iq3,
+            k_up_g_iq3,
+            k_down_g_iq3,
+            8,
+            32 * DS_TOPK * 2,
         );
-        gpu_run_kernel_indirect(
-            &raw mut cmd,
-            &raw const indirect,
-            3 * size_of::<u32>(),
-            256,
-            1,
-            1,
+        run_case(
+            "MXFP4-GGUF",
+            &addrs_g4,
+            k_up_g4,
+            k_down_g4,
+            k_up_g_g4,
+            k_down_g_g4,
+            8,
+            32 * DS_TOPK * 2,
         );
 
-        gpu_select_kernel(&raw mut cmd, k_parts_m);
-        gpu_bind_buffer(&raw mut cmd, 0, &raw const parts, 0);
-        gpu_bind_buffer(&raw mut cmd, 1, &raw const sho, 0);
-        gpu_bind_buffer(&raw mut cmd, 2, &raw const mf, 0);
-        gpu_bind_buffer(&raw mut cmd, 3, &raw const h1, 0);
-        gpu_bind_buffer(&raw mut cmd, 4, &raw const hs_got, 0);
-        gpu_copy_bytes(
-            &raw mut cmd,
-            5,
-            (&raw const topk).cast::<c_void>(),
-            size_of::<u32>(),
-        );
-        gpu_run_kernel(&raw mut cmd, DS_DIM / 256, M, 1, 256, 1, 1);
-        gpu_commit(&raw mut cmd);
-        gpu_sync(gpu);
+        // Common gate/up and down combinations in the IQ1_M and Q2_K_XL files.
+        // Each matrix holds the same number of 256-value blocks.
+        let blocks = (DS_INTER * (DS_DIM / 256)) as usize;
+        let mut mixed_rng = Lcg::new(0x6d69_7865);
+        for (up, down, up_bytes, down_bytes) in [
+            ("iq1_s", "iq2_xxs", 50, 66),
+            ("iq2_xxs", "iq3_xxs", 66, 98),
+            ("iq1_s", "iq1_s", 50, 50),
+            ("iq2_xxs", "iq2_s", 66, 82),
+            ("iq2_xxs", "iq2_xs", 66, 74),
+            ("iq2_xs", "iq2_xs", 74, 74),
+        ] {
+            let kernel = |projection: &str, code: &str| {
+                let name =
+                    CString::new(format!("gg_{projection}_{code}")).expect("valid kernel name");
+                gpu_find_kernel(gpu, name.as_ptr())
+            };
+            let mut mixed = [Buf::default(); 2];
+            let up_size = blocks * up_bytes;
+            let bytes = 2 * up_size + blocks * down_bytes;
+            for buf in &mut mixed {
+                *buf = gpu_alloc(gpu, slot, bytes);
+                gpu_set_resident(buf, 1);
+                let w = core::slice::from_raw_parts_mut(buf.ptr, bytes);
+                mixed_rng.fill_bytes(w);
+                let (inputs, outputs) = w.split_at_mut(2 * up_size);
+                for block in inputs
+                    .chunks_exact_mut(up_bytes)
+                    .chain(outputs.chunks_exact_mut(down_bytes))
+                {
+                    // These formats start each block with an FP16 scale.
+                    block[..2].copy_from_slice(&0x1800_u16.to_le_bytes());
+                }
+            }
+            let table = gpu_alloc(
+                gpu,
+                slot,
+                DS_NUM_EXPERTS as usize * size_of::<LayerExpertAddr>(),
+            );
+            let addrs = core::slice::from_raw_parts_mut(
+                table.ptr.cast::<LayerExpertAddr>(),
+                DS_NUM_EXPERTS as usize,
+            );
+            for (i, addr) in addrs.iter_mut().enumerate() {
+                let base = mixed[i & 1].address;
+                *addr = LayerExpertAddr {
+                    p: [base, base + up_size as u64, base + (2 * up_size) as u64],
+                    pad: 0,
+                };
+            }
+            gpu_commit_residency(gpu);
+            let name = format!("{up}/{down}");
+            let up_g = kernel("up_g", up);
+            let down_g = kernel("down_g", down);
+            run_case(
+                &name,
+                &table,
+                kernel("up", up),
+                kernel("down", down),
+                up_g,
+                down_g,
+                8,
+                32 * DS_TOPK * 2,
+            );
 
-        assert!(
-            bufs_equal(&hs_ref, &hs_got, hs_ref.size),
-            "grouped MXFP4 projections must match single-row projections bit-for-bit"
-        );
-        assert!(
-            bufs_equal(&rt, &fast_rt, m_us * 16 * size_of::<i32>()),
-            "resolve_expert_groups copies the routing table"
-        );
+            let check = |mode: &str| {
+                assert!(
+                    bufs_equal(&mh_ref, &mh_got, mh_ref.size),
+                    "{mode} {name} activations differ from single rows"
+                );
+                assert!(
+                    bufs_equal(&parts_ref, &parts, parts.size),
+                    "{mode} {name} expert contributions differ from single rows"
+                );
+            };
+            check("grouped");
+
+            // Split the resolved groups so row zero's slots 1 and 4 arrive first.
+            // Keep all other rows and the original groups of one to four tokens intact.
+            let n = *indirect.ptr.cast::<u32>().add(1) as usize;
+            assert!(n <= etab_grp.size / size_of::<ExpertGroup>());
+            let groups = core::slice::from_raw_parts_mut(etab_grp.ptr.cast::<ExpertGroup>(), n);
+            for count in 1..=4 {
+                assert!(
+                    groups.iter().any(|g| g.count == count),
+                    "missing group of {count}"
+                );
+            }
+            groups.sort_unstable_by_key(|g| !(g.row[0] == 0 && matches!(g.slot[0], 1 | 4)));
+            ptr::write_bytes(parts.ptr, 0, parts.size);
+            ptr::write_bytes(mh_got.ptr, 0, mh_got.size);
+            let mut cmd = gpu_begin(gpu);
+            let topk = DS_TOPK;
+            let mut offset = 0;
+            for wave in [&groups[..2], &groups[2..]] {
+                for (k, input, output, cols) in [
+                    (up_g, &x, &mh_got, DS_INTER),
+                    (down_g, &mh_got, &parts, DS_DIM),
+                ] {
+                    gpu_select_kernel(&raw mut cmd, k);
+                    gpu_bind_buffer(&raw mut cmd, 0, &raw const etab_grp, offset);
+                    gpu_bind_buffer(&raw mut cmd, 1, input, 0);
+                    gpu_bind_buffer(&raw mut cmd, 2, output, 0);
+                    gpu_copy_bytes(
+                        &raw mut cmd,
+                        3,
+                        (&raw const topk).cast::<c_void>(),
+                        size_of::<u32>(),
+                    );
+                    gpu_run_kernel(&raw mut cmd, cols / 32, wave.len() as u32, 1, 256, 1, 1);
+                }
+                offset += core::mem::size_of_val(wave);
+            }
+            gpu_commit(&raw mut cmd);
+            gpu_sync(gpu);
+            check("split");
+            free_all(&mut mixed);
+            free_all(&mut [table]);
+        }
 
         let etab_one = gpu_alloc(gpu, slot, topk_us * size_of::<ExpertEntry>());
         let mut cmd = gpu_begin(gpu);
@@ -2951,11 +3806,119 @@ unsafe fn check_ds_grouped_experts(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &m
         );
 
         free_all(&mut fp4_ex);
+        free_all(&mut iq1_ex);
+        free_all(&mut iq3_ex);
+        free_all(&mut g4_ex);
         free_all(&mut [
-            addrs_fp4, rt, fast_rt, x, sho, mf, h1, hs_ref, hs_got, mh_ref, mh_got, parts,
-            etab_ref, etab_grp, indirect, etab_one,
+            addrs_fp4, addrs_iq1, addrs_iq3, addrs_g4, rt, fast_rt, x, sho, mf, h1, hs_ref, hs_got,
+            mh_ref, mh_got, parts, parts_ref, etab_ref, etab_grp, indirect, etab_one,
         ]);
         gpu_commit_residency(gpu);
+    }
+}
+
+/// Tests `gg_head4` and `gg_head8` against `gg_head1` on a 256-row subset of `Q6_K` output weights.
+unsafe fn check_ds_gg_head(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &mut Lcg) {
+    /// Vocabulary row subset evaluated in the test.
+    const ROWS: u32 = 256;
+    /// `Q6_K` blocks per row (`DIM / 256`).
+    const NB: u32 = DS_DIM / 256;
+
+    // SAFETY: All GPU buffers are freed before returning.
+    unsafe {
+        let k_head1 = gpu_find_kernel(gpu, c"gg_head1".as_ptr());
+        let k_head4 = gpu_find_kernel(gpu, c"gg_head4".as_ptr());
+        let k_head8 = gpu_find_kernel(gpu, c"gg_head8".as_ptr());
+
+        let w = gpu_alloc(
+            gpu,
+            slot,
+            (ROWS as usize) * (NB as usize) * (DS_Q6_K_BLOCK as usize),
+        );
+        let w_bytes = core::slice::from_raw_parts_mut(w.ptr, w.size);
+        rng.fill_bytes(w_bytes);
+        let d_bytes = 0x2c00u16.to_le_bytes();
+        for block in w_bytes.as_chunks_mut::<{ DS_Q6_K_BLOCK as usize }>().0 {
+            block[208..210].copy_from_slice(&d_bytes);
+        }
+        let x = gpu_alloc(
+            gpu,
+            slot,
+            (DS_MAX_M as usize) * (DS_DIM as usize) * size_of::<f32>(),
+        );
+        rng.fill_floats(
+            core::slice::from_raw_parts_mut(
+                x.ptr.cast::<f32>(),
+                (DS_MAX_M as usize) * (DS_DIM as usize),
+            ),
+            0.25,
+        );
+        let y_ref = gpu_alloc(
+            gpu,
+            slot,
+            (DS_MAX_M as usize) * (DS_VOCAB as usize) * size_of::<f32>(),
+        );
+        let y_got = gpu_alloc(
+            gpu,
+            slot,
+            (DS_MAX_M as usize) * (DS_VOCAB as usize) * size_of::<f32>(),
+        );
+
+        let one: u32 = 1;
+        for m in 2u32..=8 {
+            ptr::write_bytes(y_ref.ptr, 0, y_ref.size);
+            ptr::write_bytes(y_got.ptr, 0, y_got.size);
+            let mut cmd = gpu_begin(gpu);
+            for r in 0..m {
+                gpu_select_kernel(&raw mut cmd, k_head1);
+                gpu_bind_buffer(&raw mut cmd, 0, &raw const w, 0);
+                gpu_bind_buffer(
+                    &raw mut cmd,
+                    1,
+                    &raw const x,
+                    (r as usize) * (DS_DIM as usize) * size_of::<f32>(),
+                );
+                gpu_bind_buffer(
+                    &raw mut cmd,
+                    2,
+                    &raw const y_ref,
+                    (r as usize) * (DS_VOCAB as usize) * size_of::<f32>(),
+                );
+                gpu_copy_bytes(
+                    &raw mut cmd,
+                    3,
+                    (&raw const one).cast::<c_void>(),
+                    size_of::<u32>(),
+                );
+                gpu_run_kernel(&raw mut cmd, ROWS / 32, 1, 1, 256, 1, 1);
+            }
+            gpu_select_kernel(&raw mut cmd, if m <= 4 { k_head4 } else { k_head8 });
+            gpu_bind_buffer(&raw mut cmd, 0, &raw const w, 0);
+            gpu_bind_buffer(&raw mut cmd, 1, &raw const x, 0);
+            gpu_bind_buffer(&raw mut cmd, 2, &raw const y_got, 0);
+            gpu_copy_bytes(
+                &raw mut cmd,
+                3,
+                (&raw const m).cast::<c_void>(),
+                size_of::<u32>(),
+            );
+            gpu_run_kernel(&raw mut cmd, ROWS / 32, 1, 1, 256, 1, 1);
+            gpu_commit(&raw mut cmd);
+            gpu_sync(gpu);
+
+            let row_bytes = (ROWS as usize) * size_of::<f32>();
+            let mut eq = true;
+            for r in 0..(m as usize) {
+                let off = r * (DS_VOCAB as usize) * size_of::<f32>();
+                let a = core::slice::from_raw_parts(y_ref.ptr.add(off), row_bytes);
+                let b = core::slice::from_raw_parts(y_got.ptr.add(off), row_bytes);
+                eq &= a == b;
+            }
+            let variant = if m <= 4 { 4 } else { 8 };
+            assert!(eq, "gg_head{variant} (m={m}) matches gg_head1 bit-for-bit");
+        }
+
+        free_all(&mut [w, x, y_ref, y_got]);
     }
 }
 
@@ -3315,8 +4278,7 @@ unsafe fn check_ds_prefill_kernels(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &m
 
         let tile = gpu_alloc(gpu, slot, size_of::<MoeTile>());
         *tile.ptr.cast::<MoeTile>() = MoeTile {
-            p: [w.address, w.address + DS_FP4_W_BYTES as u64],
-            reserved: 0,
+            p: [w.address, w.address + DS_FP4_W_BYTES as u64, 0],
             start: 0,
             count: M,
         };
@@ -3720,7 +4682,7 @@ kernel void check_ds_weight_codes(device uint *failed [[buffer(0)]],
     }
 }
 
-/// Tests DeepSeek multi-row matrix-vector products, grouped MXFP4 experts, batched attention, prefill kernels, and fused `hc_post`.
+/// Tests DeepSeek multi-row matrix-vector products, grouped MXFP4/`IQ1_M` experts, batched `Q6_K` heads, batched attention, prefill kernels, and fused `hc_post`.
 #[test]
 #[ignore = "requires Metal GPU"]
 fn gpu_deepseek_decode() {
@@ -3733,6 +4695,7 @@ fn gpu_deepseek_decode() {
 
         check_ds_mvm(gpu, slot, &mut rng);
         check_ds_grouped_experts(gpu, slot, &mut rng);
+        check_ds_gg_head(gpu, slot, &mut rng);
         check_ds_batched_attention(gpu, slot, &mut rng);
         check_ds_prefill_kernels(gpu, slot, &mut rng);
         check_ds_mv_fp8_hc_post(gpu, slot, &mut rng);

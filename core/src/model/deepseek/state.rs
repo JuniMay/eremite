@@ -2,7 +2,7 @@
 //! snapshots, and cooperative pass lifecycle for DeepSeek V4.1 Flash.
 
 use core::f64::consts::PI;
-use core::ffi::{c_char, c_double, c_int, c_void};
+use core::ffi::{CStr, c_char, c_double, c_int, c_void};
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::AtomicU8;
@@ -15,6 +15,7 @@ use crate::engine::expert_store::{
     expert_store_pass_minimum_bytes, expert_store_set_backbone, expert_store_set_pass_rows,
     expert_store_set_request_running, expert_store_write_pass_variables,
 };
+use crate::engine::gguf::{GG_Q6_K, GgufFiles, GgufTensor, matrix_bytes};
 use crate::engine::io::io_read_rows_memory;
 use crate::engine::kv_pages::{
     KvPageBackend, KvPageLayout, kv_page_layout_init_packed, kv_page_table_bytes,
@@ -32,9 +33,9 @@ use crate::engine::safetensors::{
 use crate::engine::state_file::{SnapshotPart, StateRegion};
 use crate::engine::state_growth::StateGrowthPolicy;
 use crate::engine::weights::{
-    WeightGroup, weight_group_add_alias, weight_group_add_product, weight_group_add_tensor,
-    weight_group_add_vector, weight_group_new, weight_group_required_bytes,
-    weight_group_resident_bytes, weight_group_slot,
+    Tensor as WeightTensor, WeightGroup, weight_group_add_alias, weight_group_add_product,
+    weight_group_add_tensor, weight_group_add_vector, weight_group_new, weight_group_remove,
+    weight_group_required_bytes, weight_group_resident_bytes, weight_group_slot,
 };
 use crate::gpu::{
     Buf, Gpu, GpuClockKeeper, GpuCommandBuffer, GpuEvent, gpu_clock_keeper_new,
@@ -55,15 +56,15 @@ use super::types::{
     ATT_CHUNKS, ATT_ROWS, AttTarget, BATCH_ROWS, BLOCK, CACHE_LAYERS, CED_TOKENS, CHUNK, DIM,
     DRAFT_EXPERTS, DRAFTS, DS_KV_PAGE_TOKENS, DeepSeekForwardInfo, EMPTY_BUF, EMPTY_FILE_SPAN,
     EMPTY_TENSOR, ENGRAM_DIM, ENGRAM_ROWS, ETAB_STRIDE, EXPERT_S, EXPERT_SPANS, EXPERT_W, EXPERTS,
-    FEW, HC, HEAD_DIM, HEADS, HISTORY_LEN, HeldExperts, IDX_DIM, IDX_HEADS, IDX_TOPK,
-    IMAGE_MARKER_COUNT, INDEX_SOURCES, INDIRECT_WORDS_PER_LAYER, INTER, KERNEL_ROWS, KV_SOURCES,
-    KV_TABLE_ALIGN_PAGES, KV_TABLE_MAX_GROW_PAGES, KV_TABLE_START_PAGES, KvWinTarget, LAYER_RATIOS,
-    LAYERS, Layer, LayerExpertAddr, Lin, MB, MIX, MOE_TILE_ROWS, MXFP4_STAGE_LIMIT,
-    MXFP4_STAGE_MARGIN, NOISE, OGROUPS, ORANK, PACKED_COMP_ROW_BYTES, PACKED_KEY_ROW_BYTES,
-    PASS_STACK_BYTES, PHASE_BUCKETS, PREDICT, PassWorkDemand, PrefixCapture, QB_ROWS, QRANK,
-    REWIND, RT_ROW_INTS, SCORE_BUF_TARGET_BYTES, STREAM_BYTES, SignalWait, Snapshot, State, TOPK,
-    VERIFY_DRAFTS, VOCAB, VitState, WINDOW, XB_K, empty_memory_slot, empty_options,
-    from_store_pass_var, to_weight_tensor,
+    FEW, GG_CODE_SPECS, GgKernels, HC, HEAD_DIM, HEADS, HISTORY_LEN, HeldExperts, IDX_DIM,
+    IDX_HEADS, IDX_TOPK, IMAGE_MARKER_COUNT, INDEX_SOURCES, INDIRECT_WORDS_PER_LAYER, INTER,
+    KERNEL_ROWS, KV_SOURCES, KV_TABLE_ALIGN_PAGES, KV_TABLE_MAX_GROW_PAGES, KV_TABLE_START_PAGES,
+    KvWinTarget, LAYER_RATIOS, LAYERS, Layer, LayerExpertAddr, Lin, MB, MIX, MOE_PAIR_PAD,
+    MXFP4_STAGE_LIMIT, MXFP4_STAGE_MARGIN, NOISE, OGROUPS, ORANK, PACKED_COMP_ROW_BYTES,
+    PACKED_KEY_ROW_BYTES, PASS_STACK_BYTES, PHASE_BUCKETS, PREDICT, PassWorkDemand, PrefixCapture,
+    QB_ROWS, QRANK, REWIND, RT_ROW_INTS, SCORE_BUF_TARGET_BYTES, STREAM_BYTES, SignalWait,
+    Snapshot, State, TOPK, VERIFY_DRAFTS, VOCAB, VitState, WINDOW, XB_K, empty_memory_slot,
+    empty_options, from_store_pass_var, to_weight_tensor,
 };
 
 /// Initial allocation capacity for the active-pass shared workspace demand array.
@@ -110,7 +111,7 @@ const LAYER_ROW_HOST_SCRATCH: u64 = 64;
 pub static mut expert_span: [[[FileSpan; EXPERT_SPANS]; EXPERTS as usize]; CACHE_LAYERS as usize] =
     [[[EMPTY_FILE_SPAN; EXPERT_SPANS]; EXPERTS as usize]; CACHE_LAYERS as usize];
 
-/// File spans to read per expert. Packed scales need only the codes.
+/// Exported per-layer span count (`2` for native MXFP4, `3` for GGUF, `0` unset).
 #[allow(non_upper_case_globals)]
 pub static mut expert_spans: [c_int; CACHE_LAYERS as usize] = [0; CACHE_LAYERS as usize];
 
@@ -504,6 +505,9 @@ pub(super) static mut K_moe_up_m_q: c_int = 0;
 /// Pipeline ID for `moe_down_m`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut K_moe_down_m: c_int = 0;
+/// Pipeline ID for `gg_gather`.
+#[allow(non_upper_case_globals)]
+pub(super) static mut K_gg_gather: c_int = 0;
 /// Pipeline ID for `gather_mxfp4`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut K_gather_mxfp4: c_int = 0;
@@ -677,9 +681,24 @@ pub(super) static mut prefix_taps: Buf = EMPTY_BUF;
 #[allow(non_upper_case_globals)]
 pub(super) static mut prefix_drings: [Buf; DRAFTS as usize] = [EMPTY_BUF; DRAFTS as usize];
 
+/// Per-layer GGUF expert kernel indices (`up == 0` means native MXFP4).
+#[allow(non_upper_case_globals)]
+pub(super) static mut gk: [GgKernels; LAYERS as usize] = [GgKernels::zeroed(); LAYERS as usize];
 /// Routed expert cache handle.
 #[allow(non_upper_case_globals)]
 pub(super) static mut experts_store: *mut ExpertStore = ptr::null_mut();
+/// Optional GGUF `Q6_K` output head replacing `head.w`.
+#[allow(non_upper_case_globals)]
+pub(super) static mut head_q6: Buf = EMPTY_BUF;
+/// Pipeline ID for 1-row `Q6_K` head (`gg_head1`).
+#[allow(non_upper_case_globals)]
+pub(super) static mut K_gg_head1: c_int = 0;
+/// Pipeline ID for up-to-4-row `Q6_K` head (`gg_head4`).
+#[allow(non_upper_case_globals)]
+pub(super) static mut K_gg_head4: c_int = 0;
+/// Pipeline ID for up-to-8-row `Q6_K` head (`gg_head8`).
+#[allow(non_upper_case_globals)]
+pub(super) static mut K_gg_head8: c_int = 0;
 
 /// Allocated row capacity of the current pass's private work buffers.
 #[allow(non_upper_case_globals)]
@@ -813,6 +832,13 @@ pub(super) fn layer_ptr(l: c_int) -> *mut Layer {
 pub(super) fn draft_ptr(d: c_int) -> *mut Layer {
     // SAFETY: Caller passes `0 <= d < DRAFTS`.
     unsafe { (&raw mut D).cast::<Layer>().add(d as usize) }
+}
+
+/// Returns a raw pointer to `gk[l]`.
+#[inline(always)]
+pub(super) fn gk_ptr(l: c_int) -> *mut GgKernels {
+    // SAFETY: Caller passes `0 <= l < LAYERS`.
+    unsafe { (&raw mut gk).cast::<GgKernels>().add(l as usize) }
 }
 
 /// Returns a copy of the active [`DeepSeekOptions`] union variant.
@@ -1342,7 +1368,7 @@ pub(super) unsafe fn load_lin(line: *mut Lin, stem: &str) {
     }
 }
 
-/// Populates native checkpoint MXFP4 spans for every layer.
+/// Populates native checkpoint MXFP4 spans for every layer without GGUF overrides.
 pub(super) unsafe fn deepseek_mxfp4_spans(index: *const TensorIndex) {
     // SAFETY: Writes into `expert_span` and `expert_spans` within `CACHE_LAYERS x EXPERTS`.
     unsafe {
@@ -1351,6 +1377,9 @@ pub(super) unsafe fn deepseek_mxfp4_spans(index: *const TensorIndex) {
             (&raw mut expert_span).cast::<[[FileSpan; EXPERT_SPANS]; EXPERTS as usize]>();
         for l in 0..CACHE_LAYERS {
             let lu = l as usize;
+            if *spans_ptr.add(lu) != 0 {
+                continue;
+            }
             let count = if l < LAYERS { EXPERTS } else { DRAFT_EXPERTS };
             for e in 0..count {
                 let (w_name, s_name) = if l < LAYERS {
@@ -1378,8 +1407,10 @@ pub(super) unsafe fn deepseek_mxfp4_spans(index: *const TensorIndex) {
                     off: s.off,
                     len: u64::from(EXPERT_S),
                 };
+                if e == count - 1 {
+                    *spans_ptr.add(lu) = 2;
+                }
             }
-            *spans_ptr.add(lu) = EXPERT_SPANS as c_int;
         }
     }
 }
@@ -1407,9 +1438,12 @@ pub(super) unsafe fn deepseek_expert_store_new(model_gpu: *mut Gpu) -> *mut Expe
         let store = expert_store_new(model_gpu, &raw const layout);
         let exact = ds_opt().substitute <= 0.0;
         // Three times the recent credit follows changes in expert demand while retaining older hits.
-        const NATIVE_RECENT_WEIGHT: f64 = 3.0;
-        let recent_weight = if exact { NATIVE_RECENT_WEIGHT } else { 1.0 };
+        const EXACT_RECENT_WEIGHT: f64 = 3.0;
+        let recent_weight = if exact { EXACT_RECENT_WEIGHT } else { 1.0 };
         crate::engine::expert_store::enable_streamed_decode(store, recent_weight);
+        if exact && !ds_opt().experts.is_null() {
+            crate::engine::expert_store::use_layer_sized_prefill(store);
+        }
         if exact && opt.draft != 0 {
             crate::engine::expert_store::pin_stages_on_use(store);
         }
@@ -1417,9 +1451,161 @@ pub(super) unsafe fn deepseek_expert_store_new(model_gpu: *mut Gpu) -> *mut Expe
     }
 }
 
+/// A matrix's first expert and the quantization used for each subsequent expert.
+struct GgufMatrix {
+    /// The first expert's bytes. Every expert in this matrix has this length.
+    first: FileSpan,
+    /// Index of the kernels for this matrix's ggml format.
+    code: usize,
+}
+
+/// A checked GGUF directory with its descriptors open until validation or installation ends.
+struct GgufExperts {
+    /// Owns the descriptors referenced by the matrix and output spans.
+    files: GgufFiles,
+    /// Gate, up and down projections in each backbone layer.
+    layers: Vec<[GgufMatrix; EXPERT_SPANS]>,
+    /// Optional quantized output projection.
+    output: Option<FileSpan>,
+}
+
+/// Checks all routed projections and the optional output head without touching the GPU.
+fn read_gguf_experts(path: &CStr) -> Result<GgufExperts, String> {
+    let files = GgufFiles::open(path)?;
+    let path = path.to_string_lossy();
+    // The store needs the size of one matrix and a checked extent for all copies.
+    let matrix_span = |t: GgufTensor, name: &str, count: u64| -> Result<FileSpan, String> {
+        let len = matrix_bytes(t.ggml_type, t.ne[0], t.ne[1])
+            .ok_or_else(|| format!("{path}: invalid matrix size for {name}"))?;
+        if count.checked_mul(len).is_none_or(|total| !t.fits(total)) {
+            return Err(format!("{path}: {name} extends past end of file"));
+        }
+        Ok(FileSpan {
+            fd: t.fd,
+            off: t.off,
+            len,
+        })
+    };
+    let mut layers = Vec::with_capacity(LAYERS as usize);
+    for l in 0..LAYERS {
+        let matrix = |mat: &str, input: c_int, output: c_int| {
+            let name = format!("blk.{l}.ffn_{mat}_exps.weight");
+            let t = files
+                .find(name.as_bytes())
+                .ok_or_else(|| format!("{path}: no tensor {name}"))?;
+            let Some(code) = GG_CODE_SPECS
+                .iter()
+                .position(|g| g.ggml_type == t.ggml_type)
+            else {
+                return Err(format!(
+                    "{path}: {name} is in ggml type {}, which this engine does not decode",
+                    t.ggml_type
+                ));
+            };
+            if t.ne != [input as u64, output as u64, EXPERTS as u64, 0] {
+                return Err(format!(
+                    "{path}: {name} is not [{input}, {output}, {EXPERTS}]"
+                ));
+            }
+            Ok(GgufMatrix {
+                first: matrix_span(t, &name, EXPERTS as u64)?,
+                code,
+            })
+        };
+        let gate = matrix("gate", DIM, INTER)?;
+        let up = matrix("up", DIM, INTER)?;
+        if gate.code != up.code {
+            return Err(format!(
+                "{path}: layer {l}'s gate and up projections use different formats"
+            ));
+        }
+        layers.push([gate, up, matrix("down", INTER, DIM)?]);
+    }
+
+    let output = if let Some(t) = files.find(b"output.weight")
+        && t.ggml_type == GG_Q6_K
+        && t.ne == [DIM as u64, VOCAB as u64, 0, 0]
+    {
+        Some(matrix_span(t, "output.weight", 1)?)
+    } else {
+        None
+    };
+    Ok(GgufExperts {
+        files,
+        layers,
+        output,
+    })
+}
+
+/// Validates a GGUF expert override for the server and closes all temporary files.
+pub fn validate_gguf_experts(path: &CStr) -> Result<(), String> {
+    read_gguf_experts(path).map(drop)
+}
+
+/// Installs the GGUF backbone and optional Q6_K head. Draft stages keep their native weights.
+unsafe fn gguf_experts(path: *const c_char) {
+    // SAFETY: The caller supplies a valid NUL-terminated path and initialized GPU and weights.
+    unsafe {
+        let GgufExperts {
+            files,
+            layers,
+            output,
+        } = read_gguf_experts(CStr::from_ptr(path)).unwrap_or_else(|error| die_msg(&error));
+        K_gg_gather = gpu_find_kernel(gpu, c"gg_gather".as_ptr());
+        let spans_ptr = (&raw mut expert_spans).cast::<c_int>();
+        let table_ptr =
+            (&raw mut expert_span).cast::<[[FileSpan; EXPERT_SPANS]; EXPERTS as usize]>();
+        for (l, matrices) in layers.iter().enumerate() {
+            for (k, mat) in matrices.iter().enumerate() {
+                for e in 0..EXPERTS as usize {
+                    let entry = (*table_ptr.add(l)).as_mut_ptr().add(e);
+                    (*entry)[k] = FileSpan {
+                        off: mat.first.off + (e as u64) * mat.first.len,
+                        ..mat.first
+                    };
+                }
+            }
+            *spans_ptr.add(l) = matrices.len() as c_int;
+            let g = gk_ptr(l as c_int);
+            let [up, _, up_g, _, up_m, _] = GG_CODE_SPECS[matrices[0].code].kernels;
+            let [_, down, _, down_g, _, down_m] = GG_CODE_SPECS[matrices[2].code].kernels;
+            (*g).up = gpu_find_kernel(gpu, up.as_ptr());
+            (*g).down = gpu_find_kernel(gpu, down.as_ptr());
+            (*g).up_g = gpu_find_kernel(gpu, up_g.as_ptr());
+            (*g).down_g = gpu_find_kernel(gpu, down_g.as_ptr());
+            (*g).up_m = gpu_find_kernel(gpu, up_m.as_ptr());
+            (*g).down_m = gpu_find_kernel(gpu, down_m.as_ptr());
+        }
+
+        if let Some(h) = output {
+            weight_group_remove(core_weights, &raw mut head.w);
+            weight_group_add_tensor(
+                core_weights,
+                &raw mut head_q6,
+                WeightTensor {
+                    fd: h.fd,
+                    off: h.off,
+                    size: h.len,
+                    dtype: 0,
+                    shape: [0; 5],
+                    ndim: 0,
+                },
+                1,
+            );
+            K_gg_head1 = gpu_find_kernel(gpu, c"gg_head1".as_ptr());
+            K_gg_head4 = gpu_find_kernel(gpu, c"gg_head4".as_ptr());
+            K_gg_head8 = gpu_find_kernel(gpu, c"gg_head8".as_ptr());
+        }
+        // The process keeps one registered DeepSeek checkpoint across idle unloads.
+        files.keep_descriptors(|fd| {
+            output.is_some_and(|h| h.fd == fd) || layers.iter().flatten().any(|m| m.first.fd == fd)
+        });
+    }
+}
+
 /// Bytes of padded expert inputs for a grouped projection.
 pub(super) const fn gathered_bytes(rows: usize) -> usize {
-    (rows * TOPK as usize + MOE_TILE_ROWS) * DIM as usize * size_of::<u16>()
+    (rows * TOPK as usize + MOE_PAIR_PAD) * DIM as usize * size_of::<u16>()
 }
 
 /// Sizes the buffers reused by sequential Engram, attention and expert dispatches.
@@ -1523,7 +1709,7 @@ pub(super) unsafe fn work_plan(rows: c_int, allocate: bool, pass_part: bool) -> 
         plan_buf(&raw mut TILES, (p / 32 + (EXPERTS as usize)) * 32, true);
         plan_buf(
             &raw mut MHH,
-            (p + MOE_TILE_ROWS) * (INTER as usize) * 2,
+            (p + MOE_PAIR_PAD) * (INTER as usize) * 2,
             false,
         );
 
@@ -2158,6 +2344,9 @@ pub(super) unsafe fn prepare_weights(dir: *const c_char, options: *const Options
                 load_buf(marker_base.add(i), get_tensor(checkpoint, marker));
             }
         }
+        if !d_opt.experts.is_null() {
+            gguf_experts(d_opt.experts);
+        }
         deepseek_mxfp4_spans(checkpoint);
         cand_words = (opt.ctx / 8 + 31) / 32 + 1;
         expert_store_set_pass_rows(experts_store, 1);
@@ -2201,6 +2390,9 @@ pub(super) unsafe fn ensure_prepared(
 pub(super) unsafe fn validate_mxfp4_ffn_norms() {
     // SAFETY: Reads resident FP32 `ffn_norm` buffers across all layers.
     unsafe {
+        if !ds_opt().experts.is_null() {
+            return;
+        }
         let sqrt_dim = (DIM as f32).sqrt();
         for l in 0..LAYERS {
             let y = layer_ptr(l);

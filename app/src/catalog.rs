@@ -12,7 +12,14 @@ const DEFAULT_MODELS_FOLDER: &str = ".eremite/models";
 pub const MODELS_ARGUMENT: &str = "--models";
 /// The keys of a model's entry in the models file that name a part's
 /// folder or file.
-pub const PATH_KEYS: [&str; 5] = ["model", "text_encoder", "dit", "vae", "audio_vae"];
+pub const PATH_KEYS: [&str; 6] = [
+    "model",
+    "experts",
+    "text_encoder",
+    "dit",
+    "vae",
+    "audio_vae",
+];
 /// The end of the name of a checkpoint's index, which names its shards.
 const INDEX_SUFFIX: &str = ".safetensors.index.json";
 /// The bytes in a kilobyte, as disks count them.

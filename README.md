@@ -92,6 +92,16 @@ For the standalone CLI, run `make cli` and then `build/eremite --help`.
 Use `build/eremite -m "$MODEL" -p "Hello"` with `MODEL` set to a local
 checkpoint directory.
 
+For DeepSeek V4.1 Flash-1214 you can use local Unsloth `UD-IQ1_M` or
+`UD-Q2_K_XL` [GGUF experts](docs/server.md#deepseek-gguf-experts).
+Keep the native checkpoint and set `GGUF` to the first shard. See the
+[64 GiB and 80 GiB comparison](docs/performance/deepseek-v4.1-flash.md#gguf-at-64-gib-versus-80-gib)
+for speed, expert reads and verification.
+
+```sh
+build/eremite -m "$MODEL" --experts "$GGUF" -p "Hello"
+```
+
 ## Supported models
 
 | Model | Input | Output |
@@ -122,7 +132,10 @@ components by [DeepSeek](https://huggingface.co/deepseek-ai),
 [Qwen](https://huggingface.co/Qwen), [Liquid AI](https://www.liquid.ai)
 (including its reranking prompt), [MiniMax](https://huggingface.co/MiniMaxAI),
 [Comfy-Org](https://huggingface.co/Comfy-Org),
-and [NVIDIA](https://huggingface.co/nvidia).
+[NVIDIA](https://huggingface.co/nvidia) and [Unsloth](https://huggingface.co/unsloth).
 
 Eremite uses [deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe)
-for chat formatting and [SearXNG](https://github.com/searxng/searxng) for search.
+for chat formatting, [SearXNG](https://github.com/searxng/searxng) for
+search, and the GGUF format and quantization codebooks from
+[llama.cpp](https://github.com/ggml-org/llama.cpp)
+([MIT notice](core/kernels/gguf_grids.metal)).

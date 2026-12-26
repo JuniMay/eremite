@@ -23,8 +23,8 @@ use super::state::{
     core_weights, expert_span, expert_spans, experts_store, gpu, layer_addr_gen, opt, work_slot,
 };
 use super::types::{
-    CACHE_LAYERS, DRAFT_EXPERTS, DRAFTS, EMPTY_BUF, EXPERT_S, EXPERT_W, EXPERTS, LAYERS,
-    empty_memory_slot,
+    CACHE_LAYERS, DRAFT_EXPERTS, DRAFTS, EMPTY_BUF, EXPERT_S, EXPERT_SPANS, EXPERT_W, EXPERTS,
+    LAYERS, empty_memory_slot,
 };
 
 /// Storage for expert scales over the lifetime of a model.
@@ -43,7 +43,10 @@ static mut LAYOUT: Layout = Layout::Separate;
 
 /// Selects the initial layout before reader startup.
 fn plan(options: DeepSeekOptions, minimum: u64, scales: u64, limit: u64) -> Layout {
-    if options.substitute <= 0.0 && minimum.checked_add(scales).is_some_and(|n| n <= limit) {
+    if options.experts.is_null()
+        && options.substitute <= 0.0
+        && minimum.checked_add(scales).is_some_and(|n| n <= limit)
+    {
         Layout::Planned
     } else {
         Layout::Separate
@@ -197,7 +200,7 @@ pub(super) fn read_planes(span: FileSpan, temp: &mut [u8]) -> (&[u8], u64) {
 
 /// Populates the immutable scale bank before any command uses it.
 fn prepare_scales(
-    spans: &[[[FileSpan; super::types::EXPERT_SPANS]; EXPERTS as usize]],
+    spans: &[[[FileSpan; EXPERT_SPANS]; EXPERTS as usize]],
     bank: &mut [u32],
     scratch: &mut [u8],
     stages: &mut [u8],
@@ -436,8 +439,7 @@ pub(super) unsafe fn load_with_scales(load: impl FnOnce() -> bool) -> bool {
             return load();
         };
         let spans = core::slice::from_raw_parts(
-            (&raw const expert_span)
-                .cast::<[[FileSpan; super::types::EXPERT_SPANS]; EXPERTS as usize]>(),
+            (&raw const expert_span).cast::<[[FileSpan; EXPERT_SPANS]; EXPERTS as usize]>(),
             CACHE_LAYERS as usize,
         );
         let bank = storage.bank.as_typed_slice_mut::<u32>();
@@ -588,6 +590,7 @@ fn exact_scale_tile() {
 #[test]
 fn scale_layout_eligibility() {
     let mut options = DeepSeekOptions {
+        experts: ptr::null(),
         substitute: 0.,
         ced: 0,
         prefill_prune: 0,
@@ -605,6 +608,9 @@ fn scale_layout_eligibility() {
         plan(options, u64::MAX, reservation, u64::MAX),
         Layout::Separate
     );
+    options.experts = c"override.gguf".as_ptr();
+    assert_eq!(plan(options, minimum, reservation, total), Layout::Separate);
+    options.experts = ptr::null();
     options.substitute = 0.1;
     assert_eq!(plan(options, minimum, reservation, total), Layout::Separate);
 }

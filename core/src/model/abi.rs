@@ -31,6 +31,8 @@ pub const VIDEO_ERROR_BYTES: usize = 256;
 pub struct DeepSeekOptions {
     /// Max router-score gap when substituting a missing expert with a resident one (`<= 0` disables).
     pub substitute: c_float,
+    /// Optional GGUF file path overriding routed checkpoint experts, or null.
+    pub experts: *const c_char,
     /// Approximate decoder replay token window (`0` disables CED).
     pub ced: c_int,
     /// Non-zero skips decoder prefill batches unneeded by the last row or saved prefix.
@@ -1066,7 +1068,7 @@ pub unsafe fn regions_copy(dst: &[StateRegion], src: &[StateRegion], positions: 
 }
 
 const _: () = {
-    assert!(size_of::<DeepSeekOptions>() == 16);
+    assert!(size_of::<DeepSeekOptions>() == 32);
     assert!(size_of::<MinimaxH3ImageOptions>() == 24);
     assert!(size_of::<MinimaxH3VideoOptions>() == 72);
     assert!(size_of::<Options>() == 104);

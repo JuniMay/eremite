@@ -2,6 +2,7 @@
 //! served model's object, its kind and its live status, the control's status,
 //! and the windows of the app's figures and charts. The test asks a server of
 //! the checkpoint over HTTP, and is skipped without EREMITE_CHECKPOINT.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! EREMITE_SERVER selects the server binary.
 //!
 //!     EREMITE_CHECKPOINT=DIR cargo test --release \
@@ -33,7 +34,7 @@ fn the_status_route_answers_over_http() {
         port,
         json!({"memory": 56, "state_disk": 0, "tui_history_window": 90}),
         &checkpoint,
-        json!({}),
+        common::deepseek_model(json!({})),
     );
     let _server = Server::start(&program, &config, &key, port);
     let (code, answer) = http(port, &key, "GET", "/v1/status", None);

@@ -8,6 +8,7 @@ use core::ptr;
 
 use crate::base::{die_msg, monotonic_seconds};
 use crate::engine::expert_store::{FileSpan, expert_store_read_and_wait};
+use crate::engine::gguf::{GG_Q6_K, matrix_bytes};
 use crate::engine::media::{Media, media_span_length};
 use crate::engine::weights::{
     weight_group_add_padded, weight_group_load, weight_group_new, weight_group_required_bytes,
@@ -27,14 +28,14 @@ use super::state::{
     AO, CAND, HS, K_cand_topk, K_index_topk, K_vit_add, K_vit_attn, K_vit_bias, K_vit_heads,
     K_vit_norm, K_vit_rope, K_vit_swiglu, K_vit_unfold, MA, MF, O, OA, Q, QRQ, RT, SC, SEL, SHH, X,
     XQ, active, checkpoint, core_weights, cs_comp, ds_opt, event, expert_span, expert_spans,
-    experts_store, get_tensor, gpu, held_release, image_markers, imgs, keep_clock, layer_ptr,
-    load_lin, load_vec, logits, model_commit, model_sync, model_wait_signal, nimgs, opt,
+    experts_store, get_tensor, gpu, head_q6, held_release, image_markers, imgs, keep_clock,
+    layer_ptr, load_lin, load_vec, logits, model_commit, model_sync, model_wait_signal, nimgs, opt,
     resident_alloc, ring_rows, state_prepare_write, vision_weights, vit, weight_group,
     work_buffer_ptrs, work_bytes, work_capacity, work_slot,
 };
 use super::types::{
-    AHEAD, Att, Batch, CAND_TOP, DIM, EXPERTS, INFLIGHT, IndexParams, LAYERS, Layer, Lin, MB, TOPK,
-    VIT_K, VIT_LAYERS, VOCAB, VitBlock, Win, to_weight_tensor,
+    AHEAD, Att, Batch, CAND_TOP, DIM, EXPERT_SPANS, EXPERTS, INFLIGHT, IndexParams, LAYERS, Layer,
+    Lin, MB, TOPK, VIT_K, VIT_LAYERS, VOCAB, VitBlock, Win, to_weight_tensor,
 };
 
 /// ViT hidden channel width per patch token.
@@ -1046,11 +1047,18 @@ pub unsafe extern "C" fn deepseek_run_bench() {
         }
 
         let head_t = timed(BENCH_VERIFY_ROWS, |c, _r| head_out(c, 1, &raw const logits));
-        let head_name = format!("head  {VOCAB}x{DIM} bf16");
+        let (format, head_bytes) = if head_q6.obj.is_null() {
+            ("bf16", VOCAB as u64 * DIM as u64 * BF16_BYTES as u64)
+        } else {
+            let bytes = matrix_bytes(GG_Q6_K, DIM as u64, VOCAB as u64)
+                .expect("the validated Q6_K head has a whole number of blocks");
+            ("q6_k", bytes)
+        };
+        let head_name = format!("head  {VOCAB}x{DIM} {format}");
         eprintln!(
             "{head_name:<24} {:8.1} us {:7.1} GB/s",
             head_t * 1e6,
-            f64::from(VOCAB) * f64::from(DIM) * BF16_BYTES as f64 / head_t / 1e9
+            head_bytes as f64 / head_t / 1e9
         );
 
         let idx: [c_int; TOPK as usize] = [0, 1, 2, 3, 4, 5];
@@ -1086,8 +1094,8 @@ pub unsafe extern "C" fn deepseek_run_bench() {
             );
         });
         let mut ebytes = 0.0f64;
-        let spans_ptr = (&raw const expert_span)
-            .cast::<[[FileSpan; super::types::EXPERT_SPANS]; EXPERTS as usize]>();
+        let spans_ptr =
+            (&raw const expert_span).cast::<[[FileSpan; EXPERT_SPANS]; EXPERTS as usize]>();
         let counts_ptr = (&raw const expert_spans).cast::<c_int>();
         for l in 0..BENCH_EXPERT_LAYERS as usize {
             let count = *counts_ptr.add(l) as usize;

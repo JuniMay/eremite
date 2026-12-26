@@ -3,8 +3,11 @@
 //! memory can be given back, and a wake makes run_streams return before its
 //! call finishes. Set EREMITE_CHECKPOINT to a DeepSeek V4.1 checkpoint's
 //! directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! Without EREMITE_CHECKPOINT, the test is skipped.
 use eremite_server::engine::{self, Model, Sampler, Stream};
+
+mod common;
 
 /// The tokens decoded after the prompt.
 const DECODED_TOKENS: usize = 4;
@@ -26,11 +29,7 @@ fn counters_and_memory_follow_the_model() {
                 None,
                 None
             ));
-            let options = engine::Options {
-                model: checkpoint,
-                ctx: 4096,
-                ..Default::default()
-            };
+            let options = common::deepseek_options(checkpoint, 4096);
             let model = Model::open(&options).expect("the checkpoint opens");
             model.load().expect("the model loads");
             engine::refresh_stats();

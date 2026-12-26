@@ -6,7 +6,7 @@
 //! functions and its streams run on the engine's thread only; the tokenizer's
 //! run on any thread.
 
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::{self, NonNull};
 
 use deepseek_recipe::stream::StreamTokenizer;
@@ -376,6 +376,8 @@ impl MinimaxH3Options {
 /// DeepSeek's own settings.
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct DeepSeekOptions {
+    /// A GGUF file or shard whose routed experts replace the checkpoint's.
+    pub experts: Option<String>,
     /// The decoder replay tokens of an approximate prefill, or 0 for none.
     pub ced: i32,
 }
@@ -653,6 +655,8 @@ pub struct Model {
     /// Optional auxiliary safetensors file to validate alongside a
     /// directory-indexed checkpoint for the Nemotron draft head.
     extra_weight_file: Option<String>,
+    /// DeepSeek's optional GGUF expert file or shard.
+    experts: Option<CString>,
     /// Whether the weight files passed validation.
     validated: std::cell::Cell<bool>,
 }
@@ -716,8 +720,11 @@ fn validate_safetensors_file(
 
 /// Checks that every weight of the checkpoint in `directory` lies inside its
 /// safetensors file: the files of model.safetensors.index.json's weight_map,
-/// or model.safetensors alone. Returns what is missing or damaged.
-fn validate_weight_files(directory: &str) -> Result<(), String> {
+/// or model.safetensors alone. Also checks a configured DeepSeek GGUF override.
+fn validate_weight_files(directory: &str, experts: Option<&CStr>) -> Result<(), String> {
+    if let Some(experts) = experts {
+        eremite_core::model::deepseek::validate_gguf_experts(experts)?;
+    }
     let root = std::path::Path::new(directory);
     let index = root.join("model.safetensors.index.json");
     let bytes = if index.exists() {
@@ -771,6 +778,7 @@ impl Model {
         let minimax_h3 = o.minimax_h3().cloned().unwrap_or_default();
         let model = c_string(&o.model);
         let state_tag = o.state_tag.as_deref().map(c_string);
+        let experts = deepseek.experts.as_deref().map(c_string);
         let text_encoder = minimax_h3.text_encoder.as_deref().map(c_string);
         let dit = minimax_h3.dit.as_deref().map(c_string);
         let vae = minimax_h3.vae.as_deref().map(c_string);
@@ -786,6 +794,7 @@ impl Model {
             memory_gb: o.memory_gb,
             state_tag: state_tag.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
             deepseek: RawDeepSeekConfig {
+                experts: experts.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                 // The engine's approximate substitution stays off: it is for
                 // the engine's tests only.
                 substitute: 0.0,
@@ -865,6 +874,7 @@ impl Model {
             directory: o.model.clone(),
             weight_files,
             extra_weight_file,
+            experts,
             validated: std::cell::Cell::new(false),
         })
     }
@@ -875,7 +885,7 @@ impl Model {
     pub fn load(&self) -> Result<(), String> {
         if !self.validated.get() {
             if self.weight_files.is_empty() {
-                validate_weight_files(&self.directory)?;
+                validate_weight_files(&self.directory, self.experts.as_deref())?;
             } else {
                 for path in &self.weight_files {
                     validate_safetensors_file(std::path::Path::new(path), path, &[])?;
@@ -2495,32 +2505,54 @@ mod tests {
         std::fs::write(dir.0.join(name), bytes).unwrap();
     }
 
+    /// A missing or broken override must fail before inference enters the raw loader.
+    #[test]
+    fn reject_invalid_gguf_before_loading_the_model() {
+        let dir = TestDir::new("gguf-weights");
+        let header = r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        write_safetensors(&dir, "model.safetensors", header, 4);
+        let shard = dir.0.join("experts.gguf");
+        let path = c_string(shard.to_str().unwrap());
+        let check = || validate_weight_files(dir.path(), Some(&path));
+        assert!(check().unwrap_err().contains("experts.gguf"));
+        std::fs::write(&shard, b"GGUF").unwrap();
+        assert!(check().unwrap_err().contains("truncated"));
+        // A valid, empty GGUF header has no routed matrices.
+        let mut empty = b"GGUF".to_vec();
+        empty.extend(3u32.to_le_bytes());
+        empty.extend(0u64.to_le_bytes());
+        empty.extend(0u64.to_le_bytes());
+        std::fs::write(&shard, empty).unwrap();
+        assert!(check().unwrap_err().contains("blk.0.ffn_gate_exps.weight"));
+        assert_eq!(validate_weight_files(dir.path(), None), Ok(()));
+    }
+
     #[test]
     fn every_weight_must_lie_inside_its_file() {
         let dir = TestDir::new("weights");
-        let error = validate_weight_files(dir.path()).unwrap_err();
+        let error = validate_weight_files(dir.path(), None).unwrap_err();
         assert!(
             error.contains("model.safetensors is unavailable"),
             "{error}"
         );
         let header = r#"{"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}"#;
         write_safetensors(&dir, "model.safetensors", header, 8);
-        assert_eq!(validate_weight_files(dir.path()), Ok(()));
+        assert_eq!(validate_weight_files(dir.path(), None), Ok(()));
         write_safetensors(&dir, "model.safetensors", header, 4);
-        let error = validate_weight_files(dir.path()).unwrap_err();
+        let error = validate_weight_files(dir.path(), None).unwrap_err();
         assert_eq!(error, "weight w extends past model.safetensors");
         std::fs::write(dir.0.join("model.safetensors"), 1u64.to_le_bytes()).unwrap();
-        let error = validate_weight_files(dir.path()).unwrap_err();
+        let error = validate_weight_files(dir.path(), None).unwrap_err();
         assert_eq!(error, "invalid weight header in model.safetensors");
         // With an index, each shard holds the weights the index names.
         write_safetensors(&dir, "part.safetensors", header, 8);
         let index = r#"{"weight_map": {"w": "part.safetensors", "v": "part.safetensors"}}"#;
         std::fs::write(dir.0.join("model.safetensors.index.json"), index).unwrap();
-        let error = validate_weight_files(dir.path()).unwrap_err();
+        let error = validate_weight_files(dir.path(), None).unwrap_err();
         assert_eq!(error, "missing weight v in part.safetensors");
         let index = r#"{"weight_map": {"w": "part.safetensors"}}"#;
         std::fs::write(dir.0.join("model.safetensors.index.json"), index).unwrap();
-        assert_eq!(validate_weight_files(dir.path()), Ok(()));
+        assert_eq!(validate_weight_files(dir.path(), None), Ok(()));
     }
 
     /// The test reads the tokenizer of the checkpoint that EREMITE_CHECKPOINT

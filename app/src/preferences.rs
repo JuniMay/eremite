@@ -39,7 +39,10 @@ fn parse(spec: &SettingSpec, value: &str, limit: usize) -> Result<Option<Value>,
             .ok_or("select a listed value".into()),
         _ if matches!(
             (spec.key, v),
-            ("api_key_file", "EREMITE_API_KEY") | ("state_tag", "none") | ("lora", "None")
+            ("api_key_file", "EREMITE_API_KEY")
+                | ("state_tag", "none")
+                | ("experts", "Checkpoint")
+                | ("lora", "None")
         ) =>
         {
             Ok(None)
@@ -71,7 +74,7 @@ impl settings::Forms {
         prefix: &str,
         specs: &[SettingSpec],
         out: &mut Object,
-        limit: usize,
+        model: Option<&library::Model>,
     ) -> Result<(), String> {
         for spec in specs {
             let key = format!("{prefix}{}", spec.key);
@@ -84,10 +87,15 @@ impl settings::Forms {
                 continue;
             }
             let field = current.map_or("", String::as_str);
-            match parse(spec, field, limit)
+            match parse(spec, field, model.map_or(0, |m| m.drafts))
                 .map_err(|reason| format!("{} · {reason}", spec.label))?
             {
                 Some(value) => {
+                    if let Some(m) = model
+                        && !m.supports_setting(spec.key)
+                    {
+                        return Err(format!("{} does not support {}", m.name, spec.label));
+                    }
                     out.insert(spec.key.into(), value);
                 }
                 None => {
@@ -103,8 +111,8 @@ impl settings::Forms {
             .loaded
             .clone()
             .ok_or("Settings could not be read. Fix the files and reopen.")?;
-        self.patch("server/", &SERVER_SETTINGS, &mut result, 0)?;
-        self.patch("tools/", &TOOL_SETTINGS, &mut result, 0)?;
+        self.patch("server/", &SERVER_SETTINGS, &mut result, None)?;
+        self.patch("tools/", &TOOL_SETTINGS, &mut result, None)?;
         let mut removed = false;
         for (_, m) in library.installed() {
             let prefix = format!("models/{}/", m.dir);
@@ -133,7 +141,7 @@ impl settings::Forms {
                 list.push(Value::Object(template(m, &library.root)?));
                 list.last_mut().unwrap().as_object_mut().unwrap()
             };
-            self.patch(&prefix, &MODEL_SETTINGS, entry, m.drafts)?;
+            self.patch(&prefix, &MODEL_SETTINGS, entry, Some(m))?;
         }
         Ok((result, removed))
     }
@@ -439,6 +447,7 @@ mod tests {
             name: "Sample".into(),
             dir: "local".into(),
             kind: "Chat".into(),
+            model_type: Some("deepseek_v41".into()),
             drafts: 3,
             supported: true,
             state: Presence::Present,
@@ -461,13 +470,39 @@ mod tests {
         form.values.insert("models/local/draft".into(), "2".into());
         form.values
             .insert("models/local/fp8_kv".into(), "on".into());
+        let mut qwen = lib.entries[0].clone();
+        qwen.model_type = Some("qwen4_moe".into());
+        let qwen_lib = Library {
+            root: lib.root.clone(),
+            entries: vec![qwen],
+            error: None,
+        };
+        let (out, _) = form.merged(&qwen_lib).unwrap();
+        assert_eq!(out["models"][0]["fp8_kv"], true);
+        assert!(form.merged(&lib).is_err());
+        form.values
+            .insert("models/local/experts".into(), "/tmp/q2.gguf".into());
+        assert!(form.merged(&qwen_lib).is_err());
+        assert!(
+            form.merged(&lib).is_err(),
+            "a model cannot take both FP8 KV and GGUF experts"
+        );
+        form.values.remove("models/local/fp8_kv");
         let (out, remove) = form.merged(&lib).unwrap();
         assert!(!remove);
         assert_eq!(
             out["models"][0],
-            json!({"model":lib.root.join("local"),"draft":2,"fp8_kv":true})
+            json!({"model":lib.root.join("local"),"draft":2,
+                   "experts":"/tmp/q2.gguf"})
         );
         form.loaded = Some(out);
+        form.baseline
+            .insert("models/local/experts".into(), "/tmp/q2.gguf".into());
+        form.values
+            .insert("models/local/experts".into(), "Checkpoint".into());
+        let (out, _) = form.merged(&lib).unwrap();
+        assert!(out["models"][0].get("experts").is_none());
+        form.loaded = Some(out.clone());
         form.values
             .insert("models/local/serve".into(), "off".into());
         let (out, remove) = form.merged(&lib).unwrap();

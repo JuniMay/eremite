@@ -5,6 +5,7 @@
 //! server loads no weights, since no chat request runs.
 //!
 //! Set EREMITE_CHECKPOINT to the DeepSeek checkpoint directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! EREMITE_SERVER picks the server
 //! binary (default build/eremite-server). The tests run one model process at
 //! a time (they share a lock):
@@ -34,7 +35,7 @@ fn start_server(checkpoint: &str) -> Server {
         port,
         json!({"memory": 56, "state_disk": 0}),
         checkpoint,
-        json!({"ctx": CTX}),
+        common::deepseek_model(json!({"ctx": CTX})),
     );
     Server::start(&program, &config, &key, port)
 }

@@ -62,6 +62,8 @@ pub struct Model {
     pub dir: String,
     /// Recognized engine type or unknown metadata.
     pub kind: String,
+    /// Family declared by the checkpoint, independent of the folder name.
+    pub model_type: Option<String>,
     /// Recognition by family, never a claim of successful loading.
     pub supported: bool,
     /// Proposal limit from the engine snapshot.
@@ -76,6 +78,15 @@ pub struct Model {
     pub entry: Value,
 }
 impl Model {
+    /// Family limits on settings shared by the text model editor.
+    pub fn supports_setting(&self, key: &str) -> bool {
+        match key {
+            "fp8_kv" => self.model_type.as_deref() == Some("qwen4_moe"),
+            "experts" | "ced" => self.model_type.as_deref() == Some("deepseek_v41"),
+            "draft" => self.drafts != 0,
+            _ => true,
+        }
+    }
     /// A served model requires a known family and a complete local file set.
     pub fn ready(&self) -> bool {
         self.supported && self.state == Presence::Present
@@ -250,9 +261,9 @@ impl Disk {
         } else {
             Presence::Absent
         };
-        let known = self.model_type(&dir).and_then(|t| reg.get(t));
-        let supported = listed
-            && (known.is_some() || self.model_type(&dir).is_none() && state != Presence::Present);
+        let typ = self.model_type(&dir);
+        let known = typ.and_then(|t| reg.get(t));
+        let supported = listed && (known.is_some() || typ.is_none() && state != Presence::Present);
         let (kind, drafts) = known
             .cloned()
             .unwrap_or((if listed { "Catalog" } else { "Download only" }.into(), 0));
@@ -265,6 +276,7 @@ impl Disk {
             name,
             dir,
             kind,
+            model_type: typ.map(str::to_owned),
             drafts,
             supported,
             state,
@@ -314,6 +326,7 @@ impl Disk {
         Model {
             name: dir.rsplit('/').next().unwrap_or(dir).into(),
             dir: dir.to_owned(),
+            model_type: typ.map(str::to_owned),
             kind,
             drafts,
             supported: info.is_some(),
@@ -505,6 +518,26 @@ mod tests {
             if step == 4 {
                 assert_eq!(m.bytes, 52)
             }
+        }
+    }
+    /// Renaming a directory must not change the family's optional controls.
+    #[test]
+    fn offline_settings_follow_checkpoint_metadata() {
+        for (dir, family, deepseek) in [
+            ("vendor/renamed", "deepseek_v41", true),
+            ("vendor/deepseek", "qwen4_moe", false),
+        ] {
+            let mut disk = Disk::default();
+            let config = format!("{dir}/config.json");
+            disk.meta
+                .insert(config.clone(), json!({"model_type":family}));
+            disk.sizes.insert(config, 1);
+            let models = scan(disk);
+            let model = models.iter().find(|m| m.dir == dir).unwrap();
+            assert_eq!(model.supports_setting("fp8_kv"), !deepseek);
+            assert_eq!(model.supports_setting("experts"), deepseek);
+            assert_eq!(model.supports_setting("ced"), deepseek);
+            assert!(model.supports_setting("draft"));
         }
     }
     /// An unlisted revision is a separate row. Nested components remain in their parent.

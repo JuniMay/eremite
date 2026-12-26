@@ -234,8 +234,10 @@ mod tests {
         let set = folder.join("maker/set");
         std::fs::create_dir_all(&set).unwrap();
         std::fs::write(set.join("set-00001-of-00002.safetensors"), "").unwrap();
+        std::fs::write(set.join("set-00001-of-00002.gguf"), "").unwrap();
         let template = serde_json::json!({
             "model": "maker/model",
+            "experts": "maker/set/*-00001-of-*.gguf",
             "dit": "maker/set/*-00001-of-*.safetensors",
             "variant": "fl2va/a"
         });
@@ -246,6 +248,7 @@ mod tests {
         let entry = entry.unwrap();
         let path = |rest: &str| folder.join(rest).to_string_lossy().into_owned();
         assert_eq!(entry["model"], path("maker/model"));
+        assert_eq!(entry["experts"], path("maker/set/set-00001-of-00002.gguf"));
         assert_eq!(
             entry["dit"],
             path("maker/set/set-00001-of-00002.safetensors")

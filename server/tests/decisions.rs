@@ -8,6 +8,7 @@
 //!
 //! Set EREMITE_D1_CHECKPOINT to the d1 checkpoint directory, and for the test
 //! beside DeepSeek also EREMITE_CHECKPOINT to DeepSeek V4.1's directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts for DeepSeek.
 //! EREMITE_SERVER picks the server binary
 //! (default build/eremite-server). The tests run one model process at a time
 //! (they share a lock):
@@ -316,7 +317,7 @@ fn requests_require_a_served_model_id_and_run_concurrently_by_endpoint() {
         .expect("a free port")
         .port();
     let key = format!("decisions-test-{}-{port}-key", std::process::id());
-    let generating = json!({"model": deepseek, "ctx": 4096});
+    let generating = common::deepseek_model(json!({"model": deepseek, "ctx": 4096}));
     let mut config = build_config(port, json!({"memory": 64, "state_disk": 0}), &d1, json!({}));
     config["models"] = json!([generating, {"model": d1}]);
     let server = Server::start(&program, &config, &key, port);

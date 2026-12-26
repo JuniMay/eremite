@@ -70,7 +70,7 @@ pub use state::{
     deepseek_snapshot_take, deepseek_state_bytes, deepseek_state_copy, deepseek_state_copy_bytes,
     deepseek_state_free, deepseek_state_new, deepseek_workspace_bytes, deepseek_zero_state,
     expert_span, expert_spans, prefill_layer, prefill_n, prefill_rows, prefill_stats,
-    startup_kernel_names,
+    startup_kernel_names, validate_gguf_experts,
 };
 pub use traits_impl::{
     DeepSeekModel, DeepSeekModelOptions, DeepSeekSnapshot, DeepSeekState, DeepSeekStore,
@@ -365,7 +365,7 @@ unsafe extern "C" fn ds_rows(
     }
 }
 
-/// Native, exact expert routing supports estimating acceptance from DSpark logits.
+/// Exact expert routing supports estimating acceptance from DSpark logits.
 ///
 /// # Safety
 /// The active options must belong to this DeepSeek registration.

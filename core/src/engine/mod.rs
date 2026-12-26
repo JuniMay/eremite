@@ -6,6 +6,8 @@
 pub mod draft_choice;
 /// Demand-paged MoE expert cache, priority read-ahead queues, and residency sizing.
 pub mod expert_store;
+/// GGUF quantized shard discovery and bounds validation.
+pub mod gguf;
 /// Sector-aligned uncached direct disk I/O and 64-lane row reads.
 pub mod io;
 /// Copy-on-write paged KV-cache layout and table management.

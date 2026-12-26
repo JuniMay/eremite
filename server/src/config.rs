@@ -24,7 +24,7 @@ const MAX_COUNT: f64 = 65536.0;
 /// unknown.
 const MAX_SECONDS: f64 = 1e6;
 /// Keys of a model entry that belong only to DeepSeek models.
-const DEEPSEEK_ONLY_KEYS: [&str; 1] = ["ced"];
+const DEEPSEEK_ONLY_KEYS: [&str; 2] = ["experts", "ced"];
 
 /// One model's settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,7 +52,8 @@ pub struct ModelConfig {
 }
 
 /// The keys of a model's entry that only a model that generates text takes.
-const GENERATING_KEYS: [&str; 8] = [
+const GENERATING_KEYS: [&str; 9] = [
+    "experts",
     "ced",
     "fp8_kv",
     "draft",
@@ -302,6 +303,7 @@ impl ModelConfig {
         match name {
             "model" => options.model = text()?,
             "id" => self.id = Some(text()?),
+            "experts" => options.deepseek_mut()?.experts = Some(text()?),
             "state_tag" => options.state_tag = Some(text()?),
             "text_encoder" => options.minimax_h3_mut()?.text_encoder = Some(text()?),
             "dit" => options.minimax_h3_mut()?.dit = Some(text()?),
@@ -1317,11 +1319,15 @@ mod tests {
     #[test]
     fn prefill_prune_is_on_unless_ced_is_on() {
         let models = parse(&json!({"models": [
-            {"model": "/m/a", "ced": "off"},
+            {"model": "/m/a", "ced": "off", "experts": "/m/a.gguf"},
             {"model": "/m/b", "ced": 128}
         ]}))
         .unwrap()
         .models;
+        assert_eq!(
+            models[0].engine.deepseek().unwrap().experts.as_deref(),
+            Some("/m/a.gguf")
+        );
         let prunes: Vec<bool> = models
             .iter()
             .map(|model| model.engine.deepseek().unwrap().prunes_prefill())
@@ -1448,8 +1454,7 @@ mod tests {
     #[test]
     fn unknown_or_invalid_options_are_refused() {
         assert!(parse(&json!({"models": []})).is_err());
-        // A weight override must fail explicitly rather than silently changing models.
-        let error = parse(&json!({"models": [{"model": "/m", "experts": "/other"}]})).unwrap_err();
+        let error = parse(&json!({"models": [{"model": "/m", "experts": ""}]})).unwrap_err();
         assert!(error.contains("experts"), "{error}");
         assert!(parse(&json!({"models": [{"cache": 1}]})).is_err());
         assert!(
@@ -1542,7 +1547,7 @@ mod tests {
         // A value that each key of a model's entry takes, but model.
         let values = json!({
             "id": "a", "ctx": 4096, "memory": 1, "idle_unload": 10,
-            "ced": 4096, "fp8_kv": true, "draft": 1,
+            "experts": "/m/experts.gguf", "ced": 4096, "fp8_kv": true, "draft": 1,
             "lookup": 4, "max_cached_states": 8, "snapshot_prefill": true,
             "snapshot_interval": 4096, "text_encoder": "/m/encoder",
             "dit": "/m/dit", "vae": "/m/vae", "default_size": "512x512",
@@ -1610,6 +1615,7 @@ mod tests {
         );
         for key in GENERATING_KEYS {
             let value = match key {
+                "experts" => json!("/m/experts.gguf"),
                 "state_tag" => json!("deepseek-v4.1-flash"),
                 "fp8_kv" | "snapshot_prefill" => json!(false),
                 "ced" | "lookup" | "snapshot_interval" => json!("off"),
@@ -1809,6 +1815,7 @@ mod tests {
         assert_eq!(custom.idle_unload, Some(30.0));
         for bad in [
             json!({"model": "/m/nemotron", "ced": 512}),
+            json!({"model": "/m/nemotron", "experts": "/m/e.gguf"}),
             json!({"model": "/m/nemotron", "fp8_kv": true}),
             json!({"model": "/m/nemotron", "dit": "/m/dit.safetensors"}),
             json!({"model": "/m/nemotron", "audio_vae": "/m/avae.safetensors"}),

@@ -4,6 +4,7 @@
 //! the yield. No yield starts while the server stops. The first test runs the
 //! worker without a model. The second asks a server of the checkpoint over
 //! HTTP, and is skipped without EREMITE_CHECKPOINT.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! EREMITE_SERVER picks the server binary (default
 //! build/eremite-server):
 //!
@@ -137,7 +138,7 @@ fn the_control_routes_answer_over_http() {
         port,
         json!({"memory": 56, "state_disk": 0}),
         &checkpoint,
-        json!({}),
+        common::deepseek_model(json!({})),
     );
     let server = Server::start(&program, &config, &key, port);
     let ask = |method: &str, path: &str, body: Option<&Value>| {

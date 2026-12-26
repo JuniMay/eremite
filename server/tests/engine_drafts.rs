@@ -2,8 +2,11 @@
 //! sampling, the tokens that the draft head's drafts and the context-copy
 //! proposals let through are the tokens of one decoding call per token. Set
 //! EREMITE_CHECKPOINT to a DeepSeek V4.1 checkpoint's directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! Without EREMITE_CHECKPOINT, the test is skipped.
 use eremite_server::engine::{self, Lookup, Model, Sampler, StateHandle, Stream};
+
+mod common;
 
 /// The tokens that each way of decoding gives after the prompt.
 const DECODED_TOKENS: usize = 24;
@@ -105,11 +108,9 @@ fn verify_calls_keep_the_tokens_of_plain_decoding() {
                 None
             ));
             let options = engine::Options {
-                model: checkpoint,
-                ctx: CTX as i32,
                 draft: DRAFTS,
                 lookup: PROPOSALS,
-                ..Default::default()
+                ..common::deepseek_options(checkpoint, CTX as i32)
             };
             let model = Model::open(&options).expect("the checkpoint opens");
             model.load().expect("the model loads");

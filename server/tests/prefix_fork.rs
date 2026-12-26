@@ -19,7 +19,8 @@
 //!
 //! The 8 GiB Qwen4 snapshot test uses EREMITE_QWEN4_MODEL and runs with
 //! both draft and lookup enabled. For DeepSeek, set EREMITE_CHECKPOINT
-//! to the native checkpoint directory. The tests run one model process at a time.
+//! to the native checkpoint directory. EREMITE_EXPERTS optionally selects
+//! GGUF experts for DeepSeek. The tests run one model process at a time.
 //!
 //!     EREMITE_CHECKPOINT=DIR cargo test --release \
 //!       --manifest-path server/Cargo.toml --test prefix_fork -- --nocapture
@@ -69,10 +70,12 @@ fn bounded_rows(k: usize) -> usize {
     k.min(RING_POSITIONS)
 }
 
-/// Checkpoint directory and executables used by the fork tests.
+/// Checkpoint, model settings and executables used by the fork tests.
 struct Setup {
     /// The checkpoint's directory.
     checkpoint: String,
+    /// Model-specific defaults before each test applies its overrides.
+    model: Value,
     /// The server's program.
     server: PathBuf,
     /// The CLI's program, for its tokenizer.
@@ -85,6 +88,7 @@ fn setup() -> Option<Setup> {
     let checkpoint = std::env::var("EREMITE_CHECKPOINT").ok()?;
     Some(Setup {
         checkpoint,
+        model: common::deepseek_model(json!({"ctx": 32768})),
         server: common::server_binary(),
         cli: common::cli_binary(),
     })
@@ -154,7 +158,7 @@ fn start_server_with(setup: &Setup, server: Value, model: Value) -> Server {
     // SSD.
     let mut settings = json!({"memory": 56, "state_disk": 0});
     add_keys(&mut settings, server);
-    let mut model_settings = json!({"ctx": 32768});
+    let mut model_settings = setup.model.clone();
     add_keys(&mut model_settings, model);
     let config = build_config(port, settings, &setup.checkpoint, model_settings);
     Server::start(&setup.server, &config, &key, port)
@@ -286,6 +290,7 @@ fn qwen4_draft_snapshot_fits_after_prefill() {
     let _guard = one_model();
     let setup = Setup {
         checkpoint: std::env::var("EREMITE_QWEN4_MODEL").expect("Qwen4 checkpoint"),
+        model: json!({"ctx": 32768}),
         server: common::server_binary(),
         cli: common::cli_binary(),
     };

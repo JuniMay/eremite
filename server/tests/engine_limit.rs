@@ -2,10 +2,13 @@
 //! cache included, and its statistics report the limit, what the model holds
 //! and what a full prompt pass needs. Set EREMITE_CHECKPOINT to a DeepSeek V4.1
 //! checkpoint's directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! Without EREMITE_CHECKPOINT, the test is skipped.
 use eremite_server::engine::{self, Model, Sampler, Stream};
 
-/// Per-model budget covering the native weights, workspace, expert cache and states.
+mod common;
+
+/// Per-model budget covering weights, workspace, expert cache and states.
 const LIMIT_GIB: f64 = 32.0;
 /// The bytes in one GiB.
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -30,10 +33,8 @@ fn a_model_runs_within_its_own_memory_limit() {
                 None
             ));
             let options = engine::Options {
-                model: checkpoint,
-                ctx: 4096,
                 memory_gb: LIMIT_GIB,
-                ..Default::default()
+                ..common::deepseek_options(checkpoint, 4096)
             };
             let model = Model::open(&options).expect("the checkpoint opens");
             model.load().expect("the model loads within its limit");

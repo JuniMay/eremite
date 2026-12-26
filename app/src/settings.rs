@@ -217,7 +217,7 @@ impl Desktop {
         self.forms.values.retain(|k, _| reset(k));
         self.message = Some("Defaults restored in the preview".into());
     }
-    /// Model types select compatible groups. No status endpoint is involved.
+    /// Use the server's settings list when available and checkpoint metadata otherwise.
     pub(super) fn visible(&self, page: usize, scope: &str, key: &str) -> bool {
         if page != 6 {
             return scope == ["server", "models", "tools", "clients"][page - SETTINGS];
@@ -236,7 +236,7 @@ impl Desktop {
         }
         match scope {
             "models" => true,
-            "text" => model.kind == "Chat" && (key != "draft" || model.drafts != 0),
+            "text" => model.kind == "Chat" && model.supports_setting(key),
             "media" => matches!(model.kind.as_str(), "Image" | "Video"),
             "video" => model.kind == "Video",
             _ => false,

@@ -101,8 +101,12 @@ transaction.
   saved states, timeouts and queue limit.
 - **Models** edits installed checkpoints. Enabling a model resolves the
   paths in its catalog recipe. Non-catalog checkpoints use their local
-  path. Review model-specific options including context length, draft
-  proposals, cache policies and media files. Saving a removal asks you
+  path. Review context length, draft proposals, cache policies and media
+  files. For DeepSeek, keep **Checkpoint** in **Experts file** for native
+  weights or choose the first [GGUF shard](server.md#deepseek-gguf-experts).
+  Clear the field to restore native weights. The app reads the family from the
+  checkpoint configuration even while the server is offline. FP8 KV
+  compression is a Qwen4 option. Saving a removal asks you
   to confirm by saving again. Entries outside the selected inventory stay
   in the models file.
 - **Tools** edits search timeouts, SearXNG paths and result ranking. Choose

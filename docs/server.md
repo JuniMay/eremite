@@ -150,6 +150,7 @@ stores attention data for earlier tokens so the model can reuse it.
 | --- | --- | --- |
 | `draft` | 0 | Maximum tokens the model’s draft head can propose in one step. Zero disables it. |
 | `lookup` | [Family default](#model-specific-defaults) | Maximum tokens proposed by copying earlier context, 1–15 or `"off"`. |
+| `experts` | Native | DeepSeek only. Path to a [GGUF file or its first shard](#deepseek-gguf-experts). Keep the native checkpoint. |
 | `ced` | `"off"` | DeepSeek only. Approximate prefill with 128–1,048,576 replay tokens plus rewind margin. |
 | `fp8_kv` | `false` | Approximate KV storage using about half the BF16 space. Currently supported by Qwen4. |
 | `max_cached_states` | 256 | Maximum states retained in RAM for this model. |
@@ -465,7 +466,37 @@ and restores the original scale bytes before use. Flash-1214 needs about
 additional active pass. The workspace counts against the budget.
 If packing cannot fit, the engine reads scales with the weights.
 The [scale format](../core/src/model/deepseek/scales.rs) leaves the
-checkpoint unchanged.
+checkpoint unchanged. GGUF experts use their own formats.
+
+### DeepSeek GGUF experts
+
+Use a matching Flash-1214 GGUF set with the native checkpoint. Supply
+the checkpoint directory as `model` and the GGUF file as `experts`.
+The CLI equivalent is `-m "$MODEL" --experts "$GGUF"`. Omit the override
+to restore native MXFP4 routing weights.
+
+Applications that call the engine directly must rebuild against ABI 22.
+The DeepSeek configuration now carries the optional `experts` path.
+
+For a split set, keep the numbered files together. Eremite recognizes
+the `-00001-of-00005.gguf` naming pattern and opens readable siblings.
+It needs all gate, up and down matrices for all 40 backbone layers.
+Each layer's gate and up matrices must use the same format. The down
+matrix may use another. A compatible Q6_K `output.weight` also replaces
+the output head. Other weights, including Engram and the draft stages,
+come from the native checkpoint. A shard with only unused tensors is
+optional. A missing head leaves the native head in use.
+
+The server checks the directory, matrix formats and shapes before it
+loads the model. It cannot verify that two weight sets came from the
+same revision. Keep all files in place and unchanged while the server
+is running. Validation and loading open them separately.
+
+The Unsloth `UD-IQ1_M` and `UD-Q2_K_XL` names describe mixtures of formats.
+The loader supports Q2_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS, IQ3_S and MXFP4 expert matrices. Quantization can change the
+generated text. Leave `state_tag` unset to distinguish the local weight
+sets automatically, or use a distinct tag for each set.
 
 ## Sessions
 

@@ -1,8 +1,11 @@
 # DeepSeek V4.1 Flash performance
 
-Measured December 18, 2026 on DeepSeek V4.1 Flash-1214 with native
-MXFP4 experts and **reasoning effort 75**. See the [setup](#setup) and
-[measurement method](#method).
+For quantized weights, see [GGUF expert overrides](#gguf-expert-overrides-at-80-gib)
+and [the 64 GiB and 80 GiB comparison](#gguf-at-64-gib-versus-80-gib).
+
+The native server measurements below used DeepSeek V4.1 Flash-1214
+with MXFP4 experts and **reasoning effort 75** on December 18, 2026.
+See the [setup](#setup) and [measurement method](#method).
 
 Each row covers one request. Plain disables drafting and lookup.
 Draft allows up to five proposed tokens with lookup off.
@@ -110,6 +113,162 @@ lines in a quantization module. Only the ICQ question produced answer text.
 |  | Draft + lookup | 75.2% (191 of 254 offered tokens) | 43.8% (7 of 16 offered tokens) |
 | Python completion | Draft | 87.0% (2,445 of 2,810 offered tokens) | Off |
 |  | Draft + lookup | 85.2% (1,840 of 2,160 offered tokens) | 74.4% (582 of 782 offered tokens) |
+
+## GGUF expert overrides at 80 GiB
+
+This separate CLI comparison used Flash-1214 on an M5 Max with 128 GiB
+of unified memory. [GGUF overrides](../server.md#deepseek-gguf-experts)
+replace the routed experts and, in both sets tested here, the output head.
+The checkpoint still supplies the draft stages. UD-IQ1_M mixes IQ1_S
+and IQ2 variants. UD-Q2_K_XL mixes IQ2, IQ3 and MXFP4. The names do
+not specify the encoding of every tensor.
+
+Each run started a new release process with an empty expert cache.
+The model budget was 80 GiB, with 2 GiB reserved for other apps. Inputs
+were the [Rust and ICQ prompts](#prompt-selection) with effort 75,
+temperature 1, top-p 1, seed 42, up to five drafts and 15 lookup tokens.
+Rust processed 9,670 prompt tokens and generated 512. ICQ processed 642
+and generated 256. These runs include reasoning and stop at a fixed
+length. They do not measure answer quality or reuse a server session.
+
+| Request | Weights | Prefill tokens/s | Decode tokens/s | Expert MB per output token |
+| --- | --- | ---: | ---: | ---: |
+| Rust | Native MXFP4 | 576.22 | 16.90 | 474.5 |
+| Rust | UD-Q2_K_XL | 712.26 | 25.76 | 237.9 |
+| Rust | UD-IQ1_M | 777.75 | 31.05 | 82.6 |
+| ICQ | Native MXFP4 | 48.81 | 16.65 | 624.0 |
+| ICQ | UD-Q2_K_XL | 69.57 | 27.23 | 256.5 |
+| ICQ | UD-IQ1_M | 97.98 | 40.41 | 81.7 |
+
+Native is one reference run per input. Each GGUF rate is the mean of
+two requests. The comparison used both execution orders. The original
+cache allocated the largest layer's buffer size for each new prompt
+expert. Exact GGUF routing now allocates the size the layer needs and
+keeps the largest-layer reservation for admission. The cache also skips
+speculative allocations that exceed the remaining budget.
+
+| Request | Weights | Original decode tokens/s | Mean prefill change | Mean decode change | Expert bytes/token change |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Rust | UD-Q2_K_XL | 25.14 | +1.8% | +2.5% | −7.6% |
+| Rust | UD-IQ1_M | 30.97 | −0.6% | +0.3% | −25.4% |
+| ICQ | UD-Q2_K_XL | 25.57 | −0.2% | +6.5% | −11.8% |
+| ICQ | UD-IQ1_M | 34.96 | +0.2% | +15.6% | −28.2% |
+
+Across the eight pairs, dividing total tokens by total time in each
+phase gave 0.4% higher prefill throughput and 4.2% higher decode
+throughput. Total process time including startup changed by less than
+0.1%. The worst pair was IQ1_M on Rust. Prefill throughput fell 8.4%
+and decode fell 2.2%. GPU time varied between runs. The reduction in
+expert traffic was more consistent than the speed change.
+
+Each pair produced identical output bytes within its weight format.
+Separate checks compared logit fingerprints on the first 96 Rust and
+128 ICQ tokens. Both sets also passed serial versus speculative checks
+through 16 rows, including rejection and continuation. Set
+`EREMITE_EXPERTS` to the matching GGUF shard alongside
+`EREMITE_CHECKPOINT` for the [verification test](../../.agents/skills/eremite-checks/SKILL.md#checkpoints).
+
+### GGUF at 64 GiB versus 80 GiB
+
+The 64 GiB budget left about 55.45 GiB for the expert cache, down from
+71.45 GiB at 80 GiB. Decode averaged about 30.5 tokens/s with UD-IQ1_M
+and 22–23 tokens/s with UD-Q2_K_XL at 64 GiB.
+
+Both budgets used the same Flash-1214 checkpoint, GGUF sets, hardware,
+[inputs and sampling settings](#gguf-expert-overrides-at-80-gib).
+The 2 GiB system reserve was separate from the model budget. The eight
+64 GiB requests ran in two opposite orders. Each cell is the mean of
+two fresh CLI processes. The 80 GiB measurements came from earlier
+sessions with the same inference code. The IQ1_M references are the
+controls from the later kernel study, so their timings differ from
+the original cache comparison above.
+
+| Weights | Request | Budget | Prefill tokens/s | Decode tokens/s | Decode expert hits | Expert MB per output token |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| UD-IQ1_M | Rust | 64 GiB | 794.82 | 30.46 | 96.4% | 135.8 |
+| UD-IQ1_M | Rust | 80 GiB | 758.21 | 29.91 | 98.0% | 82.8 |
+| UD-IQ1_M | ICQ | 64 GiB | 97.67 | 30.56 | 95.7% | 159.5 |
+| UD-IQ1_M | ICQ | 80 GiB | 97.86 | 37.77 | 97.5% | 82.1 |
+| UD-Q2_K_XL | Rust | 64 GiB | 706.49 | 22.34 | 93.6% | 341.6 |
+| UD-Q2_K_XL | Rust | 80 GiB | 712.26 | 25.76 | 95.5% | 237.9 |
+| UD-Q2_K_XL | ICQ | 64 GiB | 69.51 | 23.05 | 92.3% | 407.8 |
+| UD-Q2_K_XL | ICQ | 80 GiB | 69.57 | 27.23 | 95.0% | 256.5 |
+
+Reducing the budget removed about a quarter of the cached backbone
+experts. IQ1_M ended with 6,032–6,057 slots at 64 GiB and 7,989–8,070
+at 80 GiB. Q2_K_XL ended with 4,127–4,133 and 5,502–5,505 respectively.
+Even a small drop in hit rate increased disk reads per token by 44–94%.
+
+At 64 GiB, Q2_K_XL decoded 13.3% more slowly on Rust and 15.4% more
+slowly on ICQ. IQ1_M lost 19.1% on ICQ. Its Rust rates ranged from
+27.74 to 33.17 tokens/s at 64 GiB and 28.06 to 31.75 at 80 GiB.
+That variation exceeds the 1.8% difference between the means. The
+data does not establish a Rust speedup from reducing memory.
+
+Every 64 GiB output matched its 80 GiB reference byte for byte within
+the same quantization, including reasoning. No 64 GiB run released
+expert slots during decode or recorded swap-outs or memory compression.
+
+### IQ1_M cache hits and decode speed
+
+The CLI counts a prefetch as a hit even if the read is still in flight.
+Each computed row selects six experts in each of 40 layers. A verification
+pass can compute several rows, including rejected drafts. Experts shared
+by rows can use the same buffer. The hit rate therefore does not give
+the number of reads per output token.
+
+With the same 80 GiB setup, a 768-token Rust run reported 98.2% hits
+while reading about 70 MB per output token. Each emitted token required
+about four demand reads and four speculative reads. About 1.7 of the
+prefetched experts arrived late. The CPU waited for reads for about
+three seconds during the entire decode. Some of that time overlapped
+GPU work.
+
+**One row at a time.** Counting each large matrix once gives a useful
+bandwidth estimate for this particular set of weights.
+
+| Target operation | Approximate GB per row |
+| --- | ---: |
+| Attention projections | 5.070 |
+| Shared feed-forward experts | 1.417 |
+| Six routed experts in each layer | 2.066 |
+| Q6_K output projection | 0.543 |
+| Total before other work | 9.095 |
+
+The median of three device copy measurements was 443 GB/s, counting
+reads and writes. At that rate the listed weights alone would take
+20.5 ms per row, or about 49 rows/s. This is a bandwidth estimate.
+Actual kernel bandwidth can differ from copy bandwidth. The estimate
+excludes the KV cache, intermediate data, other weights, computation,
+drafting and synchronization.
+
+**Warm replay.** A separate test captured the routes for 16 fixed target
+rows after a 32-token prefix. It held the 1,482 required experts in
+memory and confirmed zero expert reads in the timed windows. The host
+and GPU routing paths produced identical routes and logits. At one row
+per step, the original implementation reached 38.9 rows/s with host
+routing and 40.9 with GPU routing. At four rows per step it reached
+78.5 and 80.1 rows/s. The GPU replay knew the required experts in
+advance. Both paths excluded sampling and draft generation. Multiple
+rows share weights, and a verified row need not become an emitted token.
+
+**Kernel experiments.** Reusing input pairs for grouped projections,
+reading the IQ1_S grid directly during decode and specializing the Q6_K
+head reduced GPU time per emitted token by 3.0–4.3% when interleaved
+with the original kernels. This test switched at pass boundaries in
+16-token intervals and reversed the assignment on the second run.
+
+| Input and output length | Original tokens/s | Trial tokens/s | Change |
+| --- | ---: | ---: | ---: |
+| Rust, 512 | 35.94 | 36.49 | +1.5% |
+| Rust, 768 | 30.03 | 31.04 | +3.4% |
+| ICQ, 256 | 39.53 | 40.61 | +2.7% |
+
+Separate CLI launches in both orders did not show a consistent gain.
+The trial changed mean decode throughput by −1.8%, −6.2% and +1.6%
+on those three workloads, respectively. The worst paired prefill rate
+fell 11.5% and the worst decode rate fell 12.6%. A grouped-only trial
+also gave mixed results. The default kernels remain unchanged.
 
 ## Setup
 

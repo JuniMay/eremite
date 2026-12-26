@@ -2,8 +2,11 @@
 //! in the prompt, and the prefill reads the encoded image. The model then
 //! names the image's color. Set EREMITE_CHECKPOINT to a DeepSeek V4.1
 //! checkpoint's directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! Without EREMITE_CHECKPOINT, the test is skipped.
 use eremite_server::engine::{self, ExpandError, Model, Sampler, Stream};
+
+mod common;
 
 /// A 64 by 64 PNG image of one red color.
 const RED_PNG: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x40\x00\x00\x00\x40\x08\x02\x00\x00\x00\x25\x0b\xe6\x89\x00\x00\x00\x4f\x49\x44\x41\x54\x78\xda\xed\xcf\x41\x09\x00\x00\x08\x04\xb0\x8b\x72\xfd\xd3\x18\xc9\x08\xbe\x85\xc1\x0a\x2c\xd3\xbe\x16\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x81\xcb\x02\x3a\x2d\x01\x00\xc3\x21\xbe\xb0\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
@@ -36,11 +39,7 @@ fn the_model_reads_an_image_in_its_prompt() {
                 None,
                 None
             ));
-            let options = engine::Options {
-                model: checkpoint,
-                ctx: CTX as i32,
-                ..Default::default()
-            };
+            let options = common::deepseek_options(checkpoint, CTX as i32);
             let model = Model::open(&options).expect("the checkpoint opens");
             model.load().expect("the model loads");
             let error = model.open_media(&[b"not an image".to_vec()]).err();

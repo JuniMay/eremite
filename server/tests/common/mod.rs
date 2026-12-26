@@ -140,6 +140,34 @@ pub struct Server {
     log: Arc<(Mutex<Log>, Condvar)>,
 }
 
+/// An empty or unset override keeps the checkpoint's native experts.
+fn deepseek_experts() -> Option<String> {
+    std::env::var("EREMITE_EXPERTS")
+        .ok()
+        .filter(|path| !path.is_empty())
+}
+
+/// DeepSeek's server settings with the optional GGUF expert path.
+pub fn deepseek_model(mut model: Value) -> Value {
+    if let Some(path) = deepseek_experts() {
+        model["experts"] = path.into();
+    }
+    model
+}
+
+/// DeepSeek's engine settings for a local checkpoint and context length.
+pub fn deepseek_options(model: String, ctx: i32) -> eremite_server::engine::Options {
+    let mut options = eremite_server::engine::Options {
+        model,
+        ctx,
+        ..Default::default()
+    };
+    if let Some(path) = deepseek_experts() {
+        options.deepseek_mut().unwrap().experts = Some(path);
+    }
+    options
+}
+
 /// Returns the configuration of a test server with one model, in one object:
 /// the settings file's keys, with the models file's list under `models`. It
 /// holds port `port` and the server-wide settings `server`, then the

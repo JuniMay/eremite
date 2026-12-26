@@ -3,6 +3,7 @@
 //! its usage counts the input tokens.
 //!
 //! Set EREMITE_CHECKPOINT to the DeepSeek checkpoint directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! EREMITE_SERVER picks the server
 //! binary (default build/eremite-server):
 //!
@@ -28,7 +29,7 @@ fn start_server(checkpoint: &str) -> Server {
         port,
         json!({"memory": 56, "state_disk": 0}),
         checkpoint,
-        json!({"ctx": 32768}),
+        common::deepseek_model(json!({"ctx": 32768})),
     );
     Server::start(&program, &config, &key, port)
 }

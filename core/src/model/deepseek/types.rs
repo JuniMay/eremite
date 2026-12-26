@@ -1,11 +1,14 @@
 //! Constants, ABI-compatible structures, and Metal parameter layouts for DeepSeek V4.1 Flash.
 
-use core::ffi::{c_char, c_int};
+use core::ffi::{CStr, c_char, c_int};
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::AtomicI32;
 
 use crate::engine::expert_store::{FileSpan, PassVariable as StorePassVariable};
+use crate::engine::gguf::{
+    GG_IQ1_M, GG_IQ1_S, GG_IQ2_S, GG_IQ2_XS, GG_IQ2_XXS, GG_IQ3_S, GG_IQ3_XXS, GG_MXFP4, GG_Q2_K,
+};
 use crate::engine::kv_pages::{KvPageBackend, KvPageLayout, KvPageTable};
 use crate::engine::pass::{Pass, PassVariable, ThreadsGroup};
 use crate::engine::safetensors::Tensor as SafetensorsTensor;
@@ -93,10 +96,16 @@ pub const NORM_EPS: f32 = 1e-20;
 /// Hyper-connection normalization epsilon constant.
 pub const HC_EPS: f32 = 1e-6;
 
-/// A native expert has one span of codes and one span of scales.
-pub const EXPERT_SPANS: usize = 2;
-/// Grouped MXFP4 kernels read a full tile even when the final tile is partial.
-pub const MOE_TILE_ROWS: usize = 32;
+/// Expert table stride. GGUF uses one span per gate, up and down projection.
+/// Native MXFP4 uses the first two for the combined codes and scales.
+pub const EXPERT_SPANS: usize = 3;
+/// Token/expert pairs per native MXFP4 prefill tile.
+pub const MOE_TILE_MXFP4: c_int = 32;
+/// Token/expert pairs per GGUF prefill tile.
+pub const MOE_TILE_GGUF: c_int = 64;
+/// Padding for the larger of the two prefill kernels.
+pub const MOE_PAIR_PAD: usize = MOE_TILE_GGUF as usize;
+const _: () = assert!(MOE_TILE_GGUF >= MOE_TILE_MXFP4);
 /// Stored MXFP4 weight-code byte length of one expert (`w1`, `w2`, `w3` concatenated).
 pub const EXPERT_W: u32 = 3 * 5_898_240;
 /// Stored MXFP4 scale byte length of one expert (`w1`, `w2`, `w3` concatenated).
@@ -210,14 +219,88 @@ pub const LAYER_RATIOS: [u8; LAYERS as usize] = [
     1, 1, 1, 1, 1, 1, 1, 1,
 ];
 
+/// Descriptor for one supported GGUF expert quantization type and its six Metal kernels.
+#[derive(Clone, Copy)]
+pub struct GgCodeSpec {
+    /// ggml tensor type discriminant.
+    pub ggml_type: c_int,
+    /// Kernel names `[up, down, up_g, down_g, up_m, down_m]`.
+    pub kernels: [&'static CStr; 6],
+}
+
+/// Builds the six entry points declared by GG_KERNELS in the Metal source.
+macro_rules! gguf_code {
+    ($ty:ident, $format:literal) => {{
+        const fn name(bytes: &'static [u8]) -> &'static CStr {
+            match CStr::from_bytes_with_nul(bytes) {
+                Ok(s) => s,
+                Err(_) => panic!("invalid GGUF kernel name"),
+            }
+        }
+        GgCodeSpec {
+            ggml_type: $ty,
+            kernels: [
+                name(concat!("gg_up_", $format, "\0").as_bytes()),
+                name(concat!("gg_down_", $format, "\0").as_bytes()),
+                name(concat!("gg_up_g_", $format, "\0").as_bytes()),
+                name(concat!("gg_down_g_", $format, "\0").as_bytes()),
+                name(concat!("gg_up_m_", $format, "\0").as_bytes()),
+                name(concat!("gg_down_m_", $format, "\0").as_bytes()),
+            ],
+        }
+    }};
+}
+
+/// Metal kernels supported by the GGUF expert loader.
+pub const GG_CODE_SPECS: [GgCodeSpec; 9] = [
+    gguf_code!(GG_Q2_K, "q2_k"),
+    gguf_code!(GG_IQ2_XXS, "iq2_xxs"),
+    gguf_code!(GG_IQ2_XS, "iq2_xs"),
+    gguf_code!(GG_IQ2_S, "iq2_s"),
+    gguf_code!(GG_IQ3_XXS, "iq3_xxs"),
+    gguf_code!(GG_IQ1_S, "iq1_s"),
+    gguf_code!(GG_IQ3_S, "iq3_s"),
+    gguf_code!(GG_IQ1_M, "iq1_m"),
+    gguf_code!(GG_MXFP4, "mxfp4"),
+];
+
+/// Compiled GGUF expert kernel IDs for one backbone layer (`up == 0` selects native MXFP4).
+#[derive(Clone, Copy)]
+pub struct GgKernels {
+    /// Single-row gate/up kernel ID.
+    pub up: c_int,
+    /// Single-row down kernel ID.
+    pub down: c_int,
+    /// Grouped small-batch gate/up kernel ID.
+    pub up_g: c_int,
+    /// Grouped small-batch down kernel ID.
+    pub down_g: c_int,
+    /// Tiled prefill gate/up kernel ID.
+    pub up_m: c_int,
+    /// Tiled prefill down kernel ID.
+    pub down_m: c_int,
+}
+
+impl GgKernels {
+    /// Returns zeroed kernel indices selecting native MXFP4.
+    pub const fn zeroed() -> Self {
+        Self {
+            up: 0,
+            down: 0,
+            up_g: 0,
+            down_g: 0,
+            up_m: 0,
+            down_m: 0,
+        }
+    }
+}
+
 /// Routed expert entry read by single-row Metal MoE kernels.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExpertRef {
-    /// GPU addresses of codes and scales, or zero when skipped.
-    pub p: [u64; 2],
-    /// Padding keeps the Metal descriptor stride and field offsets stable.
-    pub reserved: u64,
+    /// GPU virtual addresses of the expert's three matrices, or `0` when skipped.
+    pub p: [u64; EXPERT_SPANS],
     /// Scalar routing weight for this expert.
     pub weight: f32,
     /// Alignment padding to 32 bytes.
@@ -575,10 +658,8 @@ pub struct Att {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExpertGroup {
-    /// GPU addresses of MXFP4 codes and scales.
-    pub p: [u64; 2],
-    /// Padding keeps the Metal descriptor stride and field offsets stable.
-    pub reserved: u64,
+    /// GPU virtual addresses of the expert's three matrices.
+    pub p: [u64; EXPERT_SPANS],
     /// Active pairs in this tile (`1..=4`).
     pub count: u32,
     /// Alignment padding.
@@ -595,10 +676,8 @@ pub struct ExpertGroup {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LayerExpertAddr {
-    /// GPU addresses of MXFP4 codes and scales.
-    pub p: [u64; 2],
-    /// Padding keeps the Metal descriptor stride and field offsets stable.
-    pub reserved: u64,
+    /// GPU virtual addresses of the expert's three matrices.
+    pub p: [u64; EXPERT_SPANS],
     /// Alignment padding to 32 bytes.
     pub pad: u64,
 }
@@ -841,13 +920,11 @@ pub struct RouteParams {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoeTile {
-    /// GPU addresses of MXFP4 codes and scales.
-    pub p: [u64; 2],
-    /// Padding keeps the Metal descriptor stride and field offsets stable.
-    pub reserved: u64,
+    /// GPU virtual addresses of the expert's three matrices.
+    pub p: [u64; EXPERT_SPANS],
     /// Starting index in the sorted pairs and their input, hidden and output rows.
     pub start: u32,
-    /// Number of live pairs in this tile.
+    /// Pair count covered by this tile (`<= 32` for MXFP4, `<= 64` for GGUF).
     pub count: u32,
 }
 
@@ -1082,6 +1159,7 @@ pub const fn empty_options() -> Options {
         family: FamilyOptions {
             deepseek: DeepSeekOptions {
                 substitute: 0.0,
+                experts: ptr::null(),
                 ced: 0,
                 prefill_prune: 0,
                 packed_state_rows: 0,

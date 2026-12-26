@@ -2,8 +2,11 @@
 //! then each decoding call gives one token, for one state alone and for two
 //! states in one call. Set EREMITE_CHECKPOINT to a DeepSeek V4.1 checkpoint's
 //! directory.
+//! EREMITE_EXPERTS optionally selects GGUF experts.
 //! Without EREMITE_CHECKPOINT, the test is skipped.
 use eremite_server::engine::{self, Model, Sampler, StateHandle, Stream};
+
+mod common;
 
 /// The tokens that each test decodes after the prompt.
 const DECODED_TOKENS: usize = 8;
@@ -63,11 +66,7 @@ fn a_loaded_model_continues_a_prompt() {
                 None,
                 None
             ));
-            let options = engine::Options {
-                model: checkpoint.clone(),
-                ctx: 4096,
-                ..Default::default()
-            };
+            let options = common::deepseek_options(checkpoint.clone(), 4096);
             let model = Model::open(&options).expect("the checkpoint opens");
             assert!(!model.is_loaded());
             model.load().expect("the model loads");
