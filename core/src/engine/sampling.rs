@@ -154,26 +154,39 @@ impl DraftPreview {
         }))
     }
 
-    /// Counts consecutive proposals supported by both the draw and prefix probability.
-    pub(crate) fn prefix(mut self, rows: &[f32], tokens: &[c_int], min_probability: f64) -> usize {
-        if tokens.is_empty() {
+    /// Count consecutive proposals that match the copied draws and meet the probability floor.
+    pub(crate) fn prefix(self, rows: &[f32], tokens: &[c_int], min_probability: f64) -> usize {
+        self.prefix_while(rows, tokens.len(), min_probability, |i, draw, _| {
+            draw == tokens[i]
+        })
+    }
+
+    /// Stop at the first unsupported draw. The model sees the row, token and
+    /// probability only while the joint probability covers the cost of verification.
+    pub(crate) fn prefix_while(
+        mut self,
+        rows: &[f32],
+        count: usize,
+        min_probability: f64,
+        mut keep: impl FnMut(usize, c_int, f64) -> bool,
+    ) -> usize {
+        if count == 0 {
             return 0;
         }
-        let vocab = rows.len() / tokens.len();
-        assert!(vocab > 0 && vocab * tokens.len() == rows.len());
+        let vocab = rows.len() / count;
+        assert!(vocab > 0 && vocab * count == rows.len());
         WORKSPACE.with_borrow_mut(|ws| {
-            let mut probability = 1.0;
-            for (index, (row, &token)) in rows.chunks_exact(vocab).zip(tokens).enumerate() {
+            let mut joint = 1.0;
+            for (i, row) in rows.chunks_exact(vocab).enumerate() {
                 let dist = ws.distribution(row, &self.0);
-                if ws.draw(dist, &mut self.0) != token {
-                    return index;
-                }
-                probability *= ws.probability[token as usize] / dist.sum;
-                if !probability.is_finite() || probability < min_probability {
-                    return index;
+                let draw = ws.draw(dist, &mut self.0);
+                let probability = ws.probability[draw as usize] / dist.sum;
+                joint *= probability;
+                if !joint.is_finite() || joint < min_probability || !keep(i, draw, probability) {
+                    return i;
                 }
             }
-            tokens.len()
+            count
         })
     }
 }

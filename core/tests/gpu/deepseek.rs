@@ -3,7 +3,7 @@
 use core::f32::consts::TAU;
 use core::ffi::{c_char, c_int, c_void};
 use core::fmt::Write as _;
-use core::mem::size_of;
+use core::mem::{size_of, size_of_val};
 use core::ptr;
 use std::ffi::CString;
 
@@ -12,9 +12,9 @@ use eremite_core::engine::gguf::{
     GG_Q6_K, GgufFiles,
 };
 use eremite_core::gpu::{
-    Buf, Gpu, gpu_alloc, gpu_begin, gpu_bind_buffer, gpu_commit, gpu_commit_residency,
-    gpu_copy_bytes, gpu_find_kernel, gpu_free, gpu_new, gpu_run_kernel, gpu_run_kernel_indirect,
-    gpu_select_kernel, gpu_set_resident, gpu_sync, gpu_times,
+    Buf, Gpu, GpuCommandBuffer, gpu_alloc, gpu_begin, gpu_bind_buffer, gpu_commit,
+    gpu_commit_residency, gpu_copy_bytes, gpu_find_kernel, gpu_free, gpu_new, gpu_run_kernel,
+    gpu_run_kernel_indirect, gpu_select_kernel, gpu_set_resident, gpu_sync, gpu_times,
 };
 use eremite_core::kernels::kernel_library_source;
 use eremite_core::memory::{MemorySlot, memory_free, memory_new, memory_shared};
@@ -2717,14 +2717,7 @@ kernel void attend_m_reference(
                 FORMS[form as usize],
             );
 
-            for mode in 0..2 {
-                let da = if mode == 0 { flat } else { paged };
-                let cbuf = if mode == 0 {
-                    if form != 0 { &packed } else { &keys }
-                } else {
-                    &page_addrs
-                };
-                let dst = if mode == 0 { &out0 } else { &out1 };
+            let decode = |da: AttParams, cbuf: &Buf, dst: &Buf| {
                 let mut cmd = gpu_begin(gpu);
                 gpu_select_kernel(&raw mut cmd, k_scores);
                 gpu_bind_buffer(&raw mut cmd, 0, &raw const q_f32, 0);
@@ -2772,12 +2765,35 @@ kernel void attend_m_reference(
                 gpu_run_kernel(&raw mut cmd, 64, 2, 1, 128, 1, 1);
                 gpu_commit(&raw mut cmd);
                 gpu_sync(gpu);
-            }
+            };
+            decode(flat, if form == 0 { &keys } else { &packed }, &out0);
+            decode(paged, &page_addrs, &out1);
             assert!(
                 bufs_equal(&out0, &out1, 32_768 * 4),
                 "paged {} decode attention matches flat bit-for-bit across {NPAGES} pages",
                 FORMS[form as usize],
             );
+
+            // An odd window puts one BF16 row and one selected row in a
+            // single score pair. Compare against the decoded CPU values.
+            for window in [1, 63, 127] {
+                let first = pos + 1 - window;
+                decode(
+                    AttParams {
+                        first,
+                        packed: 0,
+                        ..flat
+                    },
+                    &keys,
+                    &out0,
+                );
+                decode(AttParams { first, ..paged }, &page_addrs, &out1);
+                assert!(
+                    bufs_equal(&out0, &out1, 32_768 * 4),
+                    "paged {} and BF16 differ after {window} window rows",
+                    FORMS[form as usize],
+                );
+            }
         }
 
         let at = AttParams {
@@ -2857,7 +2873,7 @@ const DS_IQ1_W1_BYTES: usize = (DS_INTER * (DS_DIM / 256) * DS_IQ1_M_BLOCK) as u
 /// Byte length of one `IQ1_M` down expert matrix.
 const DS_IQ1_W2_BYTES: usize = (DS_DIM * (DS_INTER / 256) * DS_IQ1_M_BLOCK) as usize;
 
-/// Tests `mvm_fp8`, `mvm_fp8_8`, 3-way fused variants, and `mvm_bf16` against one-row kernels.
+/// Compares single and fused FP8 and BF16 projections against one-row kernels.
 unsafe fn check_ds_mvm(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &mut Lcg) {
     /// Output row count for matrix-vector parity checks.
     const N: u32 = 512;
@@ -2920,188 +2936,98 @@ unsafe fn check_ds_mvm(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &mut Lcg) {
             );
         }
 
-        let ms: [u32; 7] = [2, 3, 4, 5, 6, 7, 8];
-        let splits: [u32; 2] = [1, 2];
-        for (si, &split) in splits.iter().enumerate() {
-            let group_rows = if si != 0 { 128 } else { N };
-            let group_k = if si != 0 { 256 } else { 0 };
-            let eff_k = if si != 0 { 256 } else { K };
-            for &m in &ms {
-                ptr::write_bytes(y_ref[0].ptr, 0, y_ref[0].size);
-                ptr::write_bytes(y_got[0].ptr, 0, y_got[0].size);
-                let mut cmd = gpu_begin(gpu);
-                let mv = MvParams {
-                    n: N,
-                    k: eff_k,
-                    group_rows,
-                    group_k,
-                    round: 1,
-                    split,
-                };
-                let rpt = 32 / split;
-                for r in 0..m {
-                    gpu_select_kernel(&raw mut cmd, k_mv_fp8);
-                    gpu_bind_buffer(&raw mut cmd, 0, &raw const w[0], 0);
-                    gpu_bind_buffer(&raw mut cmd, 1, &raw const s[0], 0);
-                    gpu_bind_buffer(
-                        &raw mut cmd,
-                        2,
-                        &raw const x,
-                        (r as usize) * (K as usize) * 4,
-                    );
-                    gpu_bind_buffer(
-                        &raw mut cmd,
-                        3,
-                        &raw const y_ref[0],
-                        (r as usize) * (N as usize) * 4,
-                    );
-                    gpu_copy_bytes(
-                        &raw mut cmd,
-                        4,
-                        (&raw const mv).cast::<c_void>(),
-                        size_of::<MvParams>(),
-                    );
-                    gpu_run_kernel(&raw mut cmd, N.div_ceil(rpt), 1, 1, 256, 1, 1);
-                }
-                let mvm = MvmParams {
-                    mv,
-                    m,
-                    lda: K,
-                    ldy: N,
-                };
-                let km = if m <= 4 { k_mvm_fp8 } else { k_mvm_fp8_8 };
-                let rpt_m = (if m <= 4 { 32 } else { 16 }) / split;
-                gpu_select_kernel(&raw mut cmd, km);
-                gpu_bind_buffer(&raw mut cmd, 0, &raw const w[0], 0);
-                gpu_bind_buffer(&raw mut cmd, 1, &raw const s[0], 0);
-                gpu_bind_buffer(&raw mut cmd, 2, &raw const x, 0);
-                gpu_bind_buffer(&raw mut cmd, 3, &raw const y_got[0], 0);
-                gpu_copy_bytes(
-                    &raw mut cmd,
-                    4,
-                    (&raw const mvm).cast::<c_void>(),
-                    size_of::<MvmParams>(),
-                );
-                gpu_run_kernel(&raw mut cmd, N.div_ceil(rpt_m), 1, 1, 256, 1, 1);
-                gpu_commit(&raw mut cmd);
-                gpu_sync(gpu);
-                assert!(
-                    bufs_equal(&y_ref[0], &y_got[0], (m as usize) * (N as usize) * 4),
-                    "fp8 mvm (m={m}, split={split}, grouped={si}) matches mv_fp8 bit-for-bit"
-                );
-            }
-        }
-
-        let rows3: [[u32; 2]; 3] = [[N, N], [N / 2, N], [N, N]];
-        for m in [4u32, 8u32] {
-            for i in 0..3 {
-                ptr::write_bytes(y_ref[i].ptr, 0, y_ref[i].size);
-                ptr::write_bytes(y_got[i].ptr, 0, y_got[i].size);
-            }
-            let mut cmd = gpu_begin(gpu);
+        // Exercise both references for each width: one launch per row,
+        // then the variable-width and fixed-width kernels on the whole batch.
+        let shapes = [[N, N], [N / 2, N], [N, N]];
+        for (outputs, split) in [(1usize, 1), (1, 2), (3, 1)] {
+            let fused = outputs == 3;
+            let (reference, narrow, wide) = if fused {
+                (k_mv_fp8_3, k_mvm_fp8_3, k_mvm_fp8_8_3)
+            } else {
+                (k_mv_fp8, k_mvm_fp8, k_mvm_fp8_8)
+            };
             let mv = MvParams {
                 n: N,
-                k: K,
-                group_rows: N,
-                group_k: 0,
+                k: if split == 1 { K } else { 256 },
+                group_rows: if split == 1 { N } else { 128 },
+                group_k: if split == 1 { 0 } else { 256 },
                 round: 1,
-                split: 1,
+                split,
             };
-            for r in 0..m {
-                gpu_select_kernel(&raw mut cmd, k_mv_fp8_3);
-                gpu_bind_buffer(&raw mut cmd, 0, &raw const w[0], 0);
-                gpu_bind_buffer(&raw mut cmd, 1, &raw const s[0], 0);
-                gpu_bind_buffer(
-                    &raw mut cmd,
-                    2,
-                    &raw const x,
-                    (r as usize) * (K as usize) * 4,
-                );
-                gpu_bind_buffer(
-                    &raw mut cmd,
-                    3,
-                    &raw const y_ref[0],
-                    (r as usize) * (N as usize) * 4,
-                );
-                gpu_copy_bytes(
-                    &raw mut cmd,
-                    4,
-                    (&raw const mv).cast::<c_void>(),
-                    size_of::<MvParams>(),
-                );
-                gpu_bind_buffer(&raw mut cmd, 5, &raw const w[1], 0);
-                gpu_bind_buffer(&raw mut cmd, 6, &raw const s[1], 0);
-                gpu_bind_buffer(
-                    &raw mut cmd,
-                    7,
-                    &raw const y_ref[1],
-                    (r as usize) * (N as usize) * 4,
-                );
-                gpu_bind_buffer(&raw mut cmd, 8, &raw const w[2], 0);
-                gpu_bind_buffer(&raw mut cmd, 9, &raw const s[2], 0);
-                gpu_bind_buffer(
-                    &raw mut cmd,
-                    10,
-                    &raw const y_ref[2],
-                    (r as usize) * (N as usize) * 4,
-                );
-                gpu_copy_bytes(
-                    &raw mut cmd,
-                    11,
-                    (&raw const rows3).cast::<c_void>(),
-                    size_of::<[[u32; 2]; 3]>(),
-                );
-                gpu_run_kernel(&raw mut cmd, N / 32, 3, 1, 256, 1, 1);
-            }
-            let mvm = MvmParams {
-                mv,
-                m,
-                lda: K,
-                ldy: N,
+            // The first projection shares its binding range with the input
+            // and parameters. Further projections occupy slots 5–7 and 8–10.
+            let bind = |cmd: &mut GpuCommandBuffer, kernel, dest: &[Buf], row: u32| {
+                gpu_select_kernel(cmd, kernel);
+                let offset = row as usize * size_of::<f32>();
+                gpu_bind_buffer(cmd, 2, &x, offset * K as usize);
+                for (i, &(weight, scale, out)) in [(0, 1, 3), (5, 6, 7), (8, 9, 10)]
+                    .iter()
+                    .take(outputs)
+                    .enumerate()
+                {
+                    gpu_bind_buffer(cmd, weight, &w[i], 0);
+                    gpu_bind_buffer(cmd, scale, &s[i], 0);
+                    gpu_bind_buffer(cmd, out, &dest[i], offset * N as usize);
+                }
+                if fused {
+                    gpu_copy_bytes(cmd, 11, shapes.as_ptr().cast(), size_of_val(&shapes));
+                }
             };
-            gpu_select_kernel(
-                &raw mut cmd,
-                if m <= 4 { k_mvm_fp8_3 } else { k_mvm_fp8_8_3 },
-            );
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const w[0], 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const s[0], 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const x, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const y_got[0], 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                4,
-                (&raw const mvm).cast::<c_void>(),
-                size_of::<MvmParams>(),
-            );
-            gpu_bind_buffer(&raw mut cmd, 5, &raw const w[1], 0);
-            gpu_bind_buffer(&raw mut cmd, 6, &raw const s[1], 0);
-            gpu_bind_buffer(&raw mut cmd, 7, &raw const y_got[1], 0);
-            gpu_bind_buffer(&raw mut cmd, 8, &raw const w[2], 0);
-            gpu_bind_buffer(&raw mut cmd, 9, &raw const s[2], 0);
-            gpu_bind_buffer(&raw mut cmd, 10, &raw const y_got[2], 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                11,
-                (&raw const rows3).cast::<c_void>(),
-                size_of::<[[u32; 2]; 3]>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                N / if m <= 4 { 32 } else { 16 },
-                3,
-                1,
-                256,
-                1,
-                1,
-            );
-            gpu_commit(&raw mut cmd);
-            gpu_sync(gpu);
-            let bytes = (m as usize) * (N as usize) * 4;
-            let mut eq = true;
-            for i in 0..3 {
-                eq &= bufs_equal(&y_ref[i], &y_got[i], bytes);
+            for m in 2..=DS_MAX_M {
+                let variable = if m <= 4 { narrow } else { wide };
+                let fixed = (m >= 3).then(|| {
+                    let suffix = if fused { "_3" } else { "" };
+                    let name = CString::new(format!("mvm_fp8_w{m}{suffix}")).unwrap();
+                    gpu_find_kernel(gpu, name.as_ptr())
+                });
+                for kernel in core::iter::once(variable).chain(fixed) {
+                    for buf in y_ref[..outputs].iter().chain(&y_got[..outputs]) {
+                        ptr::write_bytes(buf.ptr, 0, buf.size);
+                    }
+                    let mut cmd = gpu_begin(gpu);
+                    for row in 0..m {
+                        bind(&mut cmd, reference, &y_ref, row);
+                        gpu_copy_bytes(&raw mut cmd, 4, (&raw const mv).cast(), size_of_val(&mv));
+                        gpu_run_kernel(
+                            &raw mut cmd,
+                            N.div_ceil(32 / split),
+                            outputs as u32,
+                            1,
+                            256,
+                            1,
+                            1,
+                        );
+                    }
+                    let mvm = MvmParams {
+                        mv,
+                        m,
+                        lda: K,
+                        ldy: N,
+                    };
+                    let rows = if kernel == narrow { 32 } else { 16 };
+                    bind(&mut cmd, kernel, &y_got, 0);
+                    gpu_copy_bytes(&raw mut cmd, 4, (&raw const mvm).cast(), size_of_val(&mvm));
+                    gpu_run_kernel(
+                        &raw mut cmd,
+                        N.div_ceil(rows / split),
+                        outputs as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                    );
+                    gpu_commit(&raw mut cmd);
+                    gpu_sync(gpu);
+
+                    let bytes = (m * N) as usize * size_of::<f32>();
+                    for i in 0..outputs {
+                        assert!(
+                            bufs_equal(&y_ref[i], &y_got[i], bytes),
+                            "FP8 kernel {kernel} differs at output {i} of {outputs}, m={m}, split={split}"
+                        );
+                    }
+                }
             }
-            assert!(eq, "3-way fp8 mvm (m={m}) matches mv_fp8_3 bit-for-bit");
         }
 
         for m in [2u32, 4u32, 8u32] {
@@ -3654,6 +3580,7 @@ unsafe fn check_ds_grouped_experts(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &m
             ("iq2_xxs", "iq3_xxs", 66, 98),
             ("iq1_s", "iq1_s", 50, 50),
             ("iq2_xxs", "iq2_s", 66, 82),
+            ("iq2_s", "iq2_s", 82, 82),
             ("iq2_xxs", "iq2_xs", 66, 74),
             ("iq2_xs", "iq2_xs", 74, 74),
         ] {
@@ -3817,7 +3744,84 @@ unsafe fn check_ds_grouped_experts(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &m
     }
 }
 
-/// Tests `gg_head4` and `gg_head8` against `gg_head1` on a 256-row subset of `Q6_K` output weights.
+/// Direct Q6_K decode with the original GGUF byte order and dot-product sequence.
+const Q6_REFERENCE: &str = r#"
+inline float dq32_dot(device const block_q6_K *b, uint ib, thread const float4 *xc) {
+  uint n = ib / 4, j = ib % 4, shl = 4 * (j / 2), shh = 2 * j;
+  device const uchar *ql = b->ql + 64 * n + 32 * (j & 1), *qh = b->qh + 32 * n;
+  float d = float(b->d), acc = 0;
+  float s0 = d * float(b->scales[8 * n + 2 * j]);
+  float s1 = d * float(b->scales[8 * n + 2 * j + 1]);
+#pragma unroll
+  for (uint i = 0; i < 8; i++) {
+    uint4 lo = uint4(*(device const packed_uchar4 *)(ql + 4 * i)), hi = uint4(*(device const packed_uchar4 *)(qh + 4 * i));
+    uint4 q = ((lo >> shl) & 15u) | (((hi >> shh) & 3u) << 4);
+    acc += dot((float4(q) - 32.0f) * (i < 4 ? s0 : s1), xc[i]);
+  }
+  return acc;
+}
+
+kernel void reference_q6(device const block_q6_K *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint blocks = 5120 / 256;
+  uint base = (tg * 8 + sg) * 4;
+  float acc[4] = {};
+  for (uint c = lane; c < blocks * 8; c += 32) {
+    float4 xv[8];
+    for (uint i = 0; i < 8; i++) xv[i] = ((device const float4 *)x)[8 * c + i];
+    for (uint r = 0; r < 4; r++)
+      acc[r] += dq32_dot(w + (base + r) * blocks + c / 8, c % 8, xv);
+  }
+  for (uint r = 0; r < 4; r++) {
+    float v = simd_sum(acc[r]);
+    if (lane == 0) y[base + r] = v;
+  }
+}
+"#;
+
+/// Reconstruct all 256 six-bit codes and scales in each original Q6_K block.
+fn check_q6_layout(original: &[u8], packed: &[u8]) {
+    const TILE: usize = 4 * DS_Q6_K_BLOCK as usize;
+    assert_eq!(original.len(), packed.len());
+    assert!(original.len().is_multiple_of(TILE));
+    for (raw, tile) in original
+        .as_chunks::<TILE>()
+        .0
+        .iter()
+        .zip(packed.as_chunks::<TILE>().0)
+    {
+        for (block, b) in raw
+            .as_chunks::<{ DS_Q6_K_BLOCK as usize }>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let scales = 768 + block * 16;
+            let factor = 832 + block * 2;
+            assert_eq!(&tile[scales..scales + 16], &b[192..208]);
+            assert_eq!(&tile[factor..factor + 2], &b[208..210]);
+            for i in 0..256 {
+                let sub = i / 32;
+                let j = sub % 4;
+                let lo = b[64 * (sub / 4) + 32 * (j % 2) + i % 32] >> (4 * (j / 2));
+                let hi = b[128 + 32 * (sub / 4) + i % 32] >> (2 * j);
+                let code = (lo & 15) | ((hi & 3) << 4);
+                let lane = 8 * block + sub;
+                let at = 384 * ((i / 16) % 2) + 4 * lane + i % 4;
+                let word = (i / 4) % 4;
+                let signed = if word < 3 {
+                    tile[at + word * 128] >> 2
+                } else {
+                    (tile[at] & 3) | ((tile[at + 128] & 3) << 2) | ((tile[at + 256] & 3) << 4)
+                };
+                assert_eq!(signed ^ 32, code, "block {block}, value {i}");
+            }
+        }
+    }
+}
+
+/// Check every packed width against single-token decode on the raw weights.
 unsafe fn check_ds_gg_head(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &mut Lcg) {
     /// Vocabulary row subset evaluated in the test.
     const ROWS: u32 = 256;
@@ -3826,9 +3830,8 @@ unsafe fn check_ds_gg_head(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &mut Lcg) 
 
     // SAFETY: All GPU buffers are freed before returning.
     unsafe {
-        let k_head1 = gpu_find_kernel(gpu, c"gg_head1".as_ptr());
-        let k_head4 = gpu_find_kernel(gpu, c"gg_head4".as_ptr());
-        let k_head8 = gpu_find_kernel(gpu, c"gg_head8".as_ptr());
+        let reference = gpu_find_kernel(gpu, c"reference_q6".as_ptr());
+        let pack = gpu_find_kernel(gpu, c"gg_pack_head".as_ptr());
 
         let w = gpu_alloc(
             gpu,
@@ -3837,10 +3840,20 @@ unsafe fn check_ds_gg_head(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &mut Lcg) 
         );
         let w_bytes = core::slice::from_raw_parts_mut(w.ptr, w.size);
         rng.fill_bytes(w_bytes);
-        let d_bytes = 0x2c00u16.to_le_bytes();
         for block in w_bytes.as_chunks_mut::<{ DS_Q6_K_BLOCK as usize }>().0 {
-            block[208..210].copy_from_slice(&d_bytes);
+            let scale = 0x1800_u16 + (rng.next_u32() % 0x1800) as u16;
+            block[208..210].copy_from_slice(&scale.to_le_bytes());
         }
+        let packed = gpu_alloc(gpu, slot, w.size);
+        ptr::copy_nonoverlapping(w.ptr, packed.ptr, w.size);
+        let mut command = gpu_begin(gpu);
+        gpu_select_kernel(&raw mut command, pack);
+        gpu_bind_buffer(&raw mut command, 0, &raw const packed, 0);
+        gpu_run_kernel(&raw mut command, ROWS * (NB / 4) / 8, 1, 1, 256, 1, 1);
+        gpu_commit(&raw mut command);
+        gpu_sync(gpu);
+        // Check each code and its metadata independently of both dot products.
+        check_q6_layout(w.as_bytes(), packed.as_bytes());
         let x = gpu_alloc(
             gpu,
             slot,
@@ -3864,13 +3877,15 @@ unsafe fn check_ds_gg_head(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &mut Lcg) 
             (DS_MAX_M as usize) * (DS_VOCAB as usize) * size_of::<f32>(),
         );
 
-        let one: u32 = 1;
-        for m in 2u32..=8 {
+        for m in 1..=DS_MAX_M {
+            let name = CString::new(format!("gg_head{m}")).unwrap();
+            let kernel = gpu_find_kernel(gpu, name.as_ptr());
+            let rows = if (3..=6).contains(&m) { 16 } else { 8 };
             ptr::write_bytes(y_ref.ptr, 0, y_ref.size);
             ptr::write_bytes(y_got.ptr, 0, y_got.size);
             let mut cmd = gpu_begin(gpu);
             for r in 0..m {
-                gpu_select_kernel(&raw mut cmd, k_head1);
+                gpu_select_kernel(&raw mut cmd, reference);
                 gpu_bind_buffer(&raw mut cmd, 0, &raw const w, 0);
                 gpu_bind_buffer(
                     &raw mut cmd,
@@ -3884,25 +3899,13 @@ unsafe fn check_ds_gg_head(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &mut Lcg) 
                     &raw const y_ref,
                     (r as usize) * (DS_VOCAB as usize) * size_of::<f32>(),
                 );
-                gpu_copy_bytes(
-                    &raw mut cmd,
-                    3,
-                    (&raw const one).cast::<c_void>(),
-                    size_of::<u32>(),
-                );
                 gpu_run_kernel(&raw mut cmd, ROWS / 32, 1, 1, 256, 1, 1);
             }
-            gpu_select_kernel(&raw mut cmd, if m <= 4 { k_head4 } else { k_head8 });
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const w, 0);
+            gpu_select_kernel(&raw mut cmd, kernel);
+            gpu_bind_buffer(&raw mut cmd, 0, &raw const packed, 0);
             gpu_bind_buffer(&raw mut cmd, 1, &raw const x, 0);
             gpu_bind_buffer(&raw mut cmd, 2, &raw const y_got, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                3,
-                (&raw const m).cast::<c_void>(),
-                size_of::<u32>(),
-            );
-            gpu_run_kernel(&raw mut cmd, ROWS / 32, 1, 1, 256, 1, 1);
+            gpu_run_kernel(&raw mut cmd, ROWS / rows, 1, 1, 256, 1, 1);
             gpu_commit(&raw mut cmd);
             gpu_sync(gpu);
 
@@ -3914,11 +3917,13 @@ unsafe fn check_ds_gg_head(gpu: *mut Gpu, slot: *mut MemorySlot, rng: &mut Lcg) 
                 let b = core::slice::from_raw_parts(y_got.ptr.add(off), row_bytes);
                 eq &= a == b;
             }
-            let variant = if m <= 4 { 4 } else { 8 };
-            assert!(eq, "gg_head{variant} (m={m}) matches gg_head1 bit-for-bit");
+            assert!(
+                eq,
+                "packed Q6_K head with {m} inputs differs from the raw head"
+            );
         }
 
-        free_all(&mut [w, x, y_ref, y_got]);
+        free_all(&mut [w, packed, x, y_ref, y_got]);
     }
 }
 
@@ -4690,7 +4695,7 @@ fn gpu_deepseek_decode() {
     unsafe {
         let memory = memory_new();
         let slot = memory_shared(memory);
-        let gpu = compile_library(None);
+        let gpu = compile_library(Some(Q6_REFERENCE));
         let mut rng = Lcg::new(0x1357_9bdf);
 
         check_ds_mvm(gpu, slot, &mut rng);

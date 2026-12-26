@@ -16,7 +16,7 @@ use crate::engine::expert_store::{
 };
 use crate::engine::media::Media;
 use crate::engine::pass::PassWait;
-use crate::engine::sampling::Sampler;
+use crate::engine::sampling::{DraftPreview, Sampler};
 use crate::engine::state_file::{SnapshotPart, StateRegion};
 use crate::engine::tokenizer::MEDIA_MARK_BYTE;
 use crate::engine::weights::{weight_group_resident_bytes, weight_group_slot};
@@ -382,13 +382,15 @@ unsafe fn allows_draft_preview(options: &crate::model::abi::Options) -> bool {
 unsafe fn select_draft_prefix(
     count: c_int,
     choice: &crate::engine::draft_choice::DraftChoice,
-    draws: Option<crate::engine::sampling::DraftPreview>,
+    draws: Option<DraftPreview>,
 ) -> c_int {
     // SAFETY: Both selectors read only the active pass's completed proposal.
     unsafe {
-        match draws {
-            Some(preview) => kernels::preview_prefix(count, preview),
-            None => kernels::draft_prefix(count, choice),
+        let selected = ptr::replace(&raw mut state::prepared_width, None);
+        match (draws, selected) {
+            (Some(_), Some(width)) => width.min(count),
+            (Some(preview), None) => kernels::preview_prefix(count, preview, None),
+            (None, _) => kernels::draft_prefix(count, choice),
         }
     }
 }
@@ -400,12 +402,26 @@ unsafe extern "C" fn ds_draft(
     pos: c_int,
     drafts: *mut c_int,
     n: c_int,
-    _sampler: *mut Sampler,
+    sampler: *mut Sampler,
 ) -> *const c_double {
-    // SAFETY: Delegates to `deepseek_propose_drafts`.
+    // SAFETY: The registered caller provides a live state, n writable token
+    // IDs and a sampler valid for this call. Proposal finishes all GPU reads
+    // before the host selects a prefix from the same pass's buffers.
     unsafe {
         use_state(s);
         deepseek_propose_drafts(token, pos, drafts, n);
+        // An alternative must be written before returning the caller's buffer.
+        // Keep only the chosen width until the verification policy consumes it.
+        if !state::head_q6.obj.is_null()
+            && !state::confidence_head.obj.is_null()
+            && opt.routes_fd < 0
+            && opt.draft > 0
+            && state::ds_opt().substitute <= 0.0
+            && let Some(draws) = sampler.as_ref().and_then(DraftPreview::new)
+        {
+            let candidates = core::slice::from_raw_parts_mut(drafts, n as usize);
+            state::prepared_width = Some(kernels::preview_prefix(n, draws, Some(candidates)));
+        }
         ptr::null()
     }
 }

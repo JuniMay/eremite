@@ -800,6 +800,14 @@ inline void gg_up_g_cnt(device const B *w1, device const B *w3, Tab tab, ExpertG
   }
 }
 
+// These codes benefit from processing one routed row at a time. All rows
+// share the staged codebook, with just one row's accumulators live per lane.
+template <typename B> struct SerialRows { enum { enabled = 0 }; };
+template <> struct SerialRows<block_iq1_s> { enum { enabled = 1 }; };
+template <> struct SerialRows<block_iq2_xxs> { enum { enabled = 1 }; };
+template <> struct SerialRows<block_iq2_xs> { enum { enabled = 1 }; };
+template <> struct SerialRows<block_iq2_s> { enum { enabled = 1 }; };
+
 // Expert-grouped GGUF up projection for m >= 2 small batches, bit-exact with gg_up.
 // One threadgroup per ExpertGroup balances variable group sizes across GPU cores.
 template <typename B>
@@ -809,7 +817,7 @@ kernel void gg_up_g(device const ExpertGroup *groups [[buffer(0)]], device const
                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup uint4 tab[Code<B>::tab];
   threadgroup float block[4][32];
-  ExpertGroup eg = groups[tg.y];
+  device const ExpertGroup &eg = groups[tg.y];
   uint cnt = eg.count;
   if (!cnt || !eg.p[0]) return;
   if (Code<B>::tab > 1) {
@@ -819,8 +827,18 @@ kernel void gg_up_g(device const ExpertGroup *groups [[buffer(0)]], device const
   uint row = (tg.x * 8 + sg) * 4;
   constexpr uint NB = 5120 / 256;
   device const B *w1 = (device const B *)eg.p[0] + row * NB, *w3 = (device const B *)eg.p[1] + row * NB;
-  if (cnt == 1u) {
-    device const float4 *x0 = (device const float4 *)(x + (ulong)eg.row[0] * 5120);
+  if (!SerialRows<B>::enabled && cnt > 1u) {
+    if (cnt == 2u) {
+      gg_up_g_cnt<B, 2u>(w1, w3, tab, eg, x, h, topk, tg.x, sg, lane, block);
+    } else if (cnt == 3u) {
+      gg_up_g_cnt<B, 3u>(w1, w3, tab, eg, x, h, topk, tg.x, sg, lane, block);
+    } else {
+      gg_up_g_cnt<B, 4u>(w1, w3, tab, eg, x, h, topk, tg.x, sg, lane, block);
+    }
+    return;
+  }
+  for (uint j = 0; j < cnt; j++) {
+    device const float4 *x0 = (device const float4 *)(x + (ulong)eg.row[j] * 5120);
     float4 a0 = 0, b0 = 0;
     for (uint c = lane; c < NB * 8; c += 32) {
       float4 xc[8];
@@ -834,19 +852,13 @@ kernel void gg_up_g(device const ExpertGroup *groups [[buffer(0)]], device const
     b0 = float4(simd_sum(b0.x), simd_sum(b0.y), simd_sum(b0.z), simd_sum(b0.w));
     if (lane < 4u) {
       float g = min(bf(a0[lane]), 10.0f), u = clamp(bf(b0[lane]), -10.0f, 10.0f);
-      block[0][sg * 4 + lane] = bf(g / (1.0f + exp(-g)) * u * eg.weight[0]);
+      block[j][sg * 4 + lane] = bf(g / (1.0f + exp(-g)) * u * eg.weight[j]);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-      ulong pair = (ulong)eg.row[0] * topk + eg.slot[0];
-      h[pair * 2304 + tg.x * 32 + lane] = fp8_act(block[0][lane]);
-    }
-  } else if (cnt == 2u) {
-    gg_up_g_cnt<B, 2u>(w1, w3, tab, eg, x, h, topk, tg.x, sg, lane, block);
-  } else if (cnt == 3u) {
-    gg_up_g_cnt<B, 3u>(w1, w3, tab, eg, x, h, topk, tg.x, sg, lane, block);
-  } else {
-    gg_up_g_cnt<B, 4u>(w1, w3, tab, eg, x, h, topk, tg.x, sg, lane, block);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < cnt) {
+    ulong pair = (ulong)eg.row[sg] * topk + eg.slot[sg];
+    h[pair * 2304 + tg.x * 32 + lane] = fp8_act(block[sg][lane]);
   }
 }
 
@@ -912,7 +924,7 @@ kernel void gg_down_g(device const ExpertGroup *groups [[buffer(0)]], device con
                       uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup uint4 tab[Code<B>::tab];
-  ExpertGroup eg = groups[tg.y];
+  device const ExpertGroup &eg = groups[tg.y];
   uint cnt = eg.count;
   if (!cnt || !eg.p[0]) return;
   if (Code<B>::tab > 1) {
@@ -922,8 +934,18 @@ kernel void gg_down_g(device const ExpertGroup *groups [[buffer(0)]], device con
   uint d = (tg.x * 8 + sg) * 4;
   constexpr uint NB = 2304 / 256;
   device const B *w2 = (device const B *)eg.p[2] + d * NB;
-  if (cnt == 1u) {
-    device const float4 *h0 = (device const float4 *)(h + ((ulong)eg.row[0] * topk + eg.slot[0]) * 2304);
+  if (!SerialRows<B>::enabled && cnt > 1u) {
+    if (cnt == 2u) {
+      gg_down_g_cnt<B, 2u>(w2, tab, eg, h, parts, topk, d, lane);
+    } else if (cnt == 3u) {
+      gg_down_g_cnt<B, 3u>(w2, tab, eg, h, parts, topk, d, lane);
+    } else {
+      gg_down_g_cnt<B, 4u>(w2, tab, eg, h, parts, topk, d, lane);
+    }
+    return;
+  }
+  for (uint j = 0; j < cnt; j++) {
+    device const float4 *h0 = (device const float4 *)(h + ((ulong)eg.row[j] * topk + eg.slot[j]) * 2304);
     float4 a0 = 0, hc[8];
     for (uint c = lane; c < 64u; c += 32u) {
       for (uint i = 0; i < 8; i++) hc[i] = h0[8u * c + i];
@@ -940,15 +962,9 @@ kernel void gg_down_g(device const ExpertGroup *groups [[buffer(0)]], device con
     }
     float4 ar = float4(bf(simd_sum(a0.x)), bf(simd_sum(a0.y)), bf(simd_sum(a0.z)), bf(simd_sum(a0.w)));
     if (lane == 0u) {
-      ulong base_p = ((ulong)eg.row[0] * 5120 + d) * 8 + eg.slot[0];
+      ulong base_p = ((ulong)eg.row[j] * 5120 + d) * 8 + eg.slot[j];
       for (uint r = 0; r < 4; r++) parts[base_p + r * 8] = ar[r];
     }
-  } else if (cnt == 2u) {
-    gg_down_g_cnt<B, 2u>(w2, tab, eg, h, parts, topk, d, lane);
-  } else if (cnt == 3u) {
-    gg_down_g_cnt<B, 3u>(w2, tab, eg, h, parts, topk, d, lane);
-  } else {
-    gg_down_g_cnt<B, 4u>(w2, tab, eg, h, parts, topk, d, lane);
   }
 }
 
@@ -958,9 +974,7 @@ typedef decltype(gg_up_g<block_q2_K>) gg_up_g_t;
 typedef decltype(gg_down_g<block_q2_K>) gg_down_g_t;
 typedef decltype(gg_up_m<block_q2_K>) gg_up_m_t;
 typedef decltype(gg_down_m<block_q2_K>) gg_down_m_t;
-// The output head in Q6_K (--experts, when the GGUF file has one): the
-// logits of m rows of x (up to MAXM: a verify pass's or the draft's), each
-// summed as for one row. A simdgroup takes 4 rows of the head.
+// Original Q6_K blocks used by GGUF decoding and the load-time conversion.
 struct block_q6_K { uchar ql[128]; uchar qh[64]; char scales[16]; half d; };
 inline void dq32(device const block_q6_K *b, uint ib, Tab tab, thread float4 *v) {
   (void)tab;
@@ -971,69 +985,114 @@ inline void dq32(device const block_q6_K *b, uint ib, Tab tab, thread float4 *v)
   float s1 = d * float(b->scales[8 * n + 2 * j + 1]);
 #pragma unroll
   for (uint i = 0; i < 8; i++) {
-    uint4 lo = uint4(*(device const packed_uchar4 *)(ql + 4 * i)), hi = uint4(*(device const packed_uchar4 *)(qh + 4 * i));
-    uint4 q = ((lo >> shl) & 15u) | (((hi >> shh) & 3u) << 4);
-    v[i] = (float4(q) - 32.0f) * (i < 4 ? s0 : s1);
+    uint lo = as_type<uint>(uchar4(*(device const packed_uchar4 *)(ql + 4 * i)));
+    uint hi = as_type<uint>(uchar4(*(device const packed_uchar4 *)(qh + 4 * i)));
+    uint q = ((lo >> shl) & 0x0f0f0f0fu) | (((hi >> shh) & 0x03030303u) << 4);
+    // Each code is 0..63. Add 96 without byte carries, then flip the sign bit
+    // to subtract 32 in all four bytes before converting to floats.
+    float4 centered = float4(as_type<char4>((q + 0x60606060u) ^ 0x80808080u));
+    v[i] = centered * (i < 4 ? s0 : s1);
   }
 }
-inline float dq32_dot(device const block_q6_K *b, uint ib, thread const float4 *xc) {
-  uint n = ib / 4, j = ib % 4, shl = 4 * (j / 2), shh = 2 * j;
-  device const uchar *ql = b->ql + 64 * n + 32 * (j & 1), *qh = b->qh + 32 * n;
-  float d = float(b->d), acc = 0;
-  float s0 = d * float(b->scales[8 * n + 2 * j]);
-  float s1 = d * float(b->scales[8 * n + 2 * j + 1]);
+// The Q6_K vocabulary head is shared by the target and the draft. Each
+// 5120-column row spans five tiles. One SIMD group handles four Q6_K blocks
+// per tile, with 32 successive values per lane.
+constant uint Q6_TILE_BYTES = 4 * sizeof(block_q6_K);
+constant uint Q6_SCALES = 6 * 32 * sizeof(uint);    // After the six code planes.
+constant uint Q6_FACTORS = Q6_SCALES + 32 * sizeof(char2);  // After the signed scale pairs.
+constant uint Q6_BYTE_LO = 0x03030303u;  // Two spare bits per byte.
+constant uint Q6_BYTE_HI = ~Q6_BYTE_LO;  // Six signed code bits per byte.
+
+// Change only the in-memory order, once per load. Each lane packs its 32
+// codes into six words. Three words hold sixteen values, the first twelve
+// as signed six-bit bytes shifted left by two. Their unused bit pairs hold
+// the final four codes. The original scales and factors are copied verbatim.
+kernel void gg_pack_head(device uchar *weights [[buffer(0)]], uint t [[thread_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+  device uchar *tile = weights + (t / 32) * Q6_TILE_BYTES;
+  device const block_q6_K *block = (device const block_q6_K *)tile + lane / 8;
+  uint sub = lane % 8, j = sub % 4;
+  device const uchar *lo = block->ql + 64 * (sub / 4) + 32 * (j % 2);
+  device const uchar *hi = block->qh + 32 * (sub / 4);
+  ushort scales = ((device const ushort *)block->scales)[sub];
+  ushort factor = as_type<ushort>(block->d);
+  uint codes[8];
 #pragma unroll
   for (uint i = 0; i < 8; i++) {
-    uint4 lo = uint4(*(device const packed_uchar4 *)(ql + 4 * i)), hi = uint4(*(device const packed_uchar4 *)(qh + 4 * i));
-    uint4 q = ((lo >> shl) & 15u) | (((hi >> shh) & 3u) << 4);
-    acc += dot((float4(q) - 32.0f) * (i < 4 ? s0 : s1), xc[i]);
+    uint l = as_type<uint>(uchar4(*(device const packed_uchar4 *)(lo + 4 * i)));
+    uint h = as_type<uint>(uchar4(*(device const packed_uchar4 *)(hi + 4 * i)));
+    uint q = ((l >> (4 * (j / 2))) & 0x0f0f0f0fu) | (((h >> (2 * j)) & Q6_BYTE_LO) << 4);
+    codes[i] = q ^ 0x20202020u;
   }
-  return acc;
+  // Stores overlap other lanes' source bytes. Every tile is independent.
+  simdgroup_barrier(mem_flags::mem_device);
+  for (uint g = 0; g < 2; g++) {
+    for (uint i = 0; i < 3; i++) {
+      uint tail = (codes[4 * g + 3] >> (2 * i)) & Q6_BYTE_LO;
+      ((device uint *)tile)[32 * (3 * g + i) + lane] = (codes[4 * g + i] << 2) | tail;
+    }
+  }
+  ((device ushort *)(tile + Q6_SCALES))[lane] = scales;
+  if (sub == 0) ((device ushort *)(tile + Q6_FACTORS))[lane / 8] = factor;
 }
-template <uint MAXM>
-kernel void gg_head(device const block_q6_K *w [[buffer(0)]], device const float *x [[buffer(1)]], device float *y [[buffer(2)]],
-                    constant uint &m [[buffer(3)]], uint tg [[threadgroup_position_in_grid]],
+
+// M is the number of input tokens and R the number of vocabulary rows per
+// SIMD group. Keep the same eight dot products per 32-element partial sum
+// and the same order of five partial sums as in single-token decode.
+template <uint M, uint R>
+kernel void gg_head(device const uchar *weights [[buffer(0)]], device const float *x [[buffer(1)]],
+                    device float *y [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],
                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint NB = 5120 / 256, V = 129280;
-  uint row = (tg * 8 + sg) * 4;
-  float acc[MAXM][4] = {};
-  for (uint c = lane; c < NB * 8; c += 32) {
-    if (MAXM == 1) {
-      float4 xv0[8];
-      device const float4 *xp = (device const float4 *)x + 8 * c;
+  constexpr uint dim = 5120, vocab = 129280;
+  // One tile holds four blocks of 256 weights. Input vectors use float4.
+  constexpr uint tiles = dim / 1024, stride = dim / 4;
+  uint row = (tg * 8 + sg) * R;
+  float acc[M][R] = {};
+  for (uint c = 0; c < tiles; c++) {
+    for (uint r = 0; r < R; r++) {
+      device const uchar *tile = weights + ((row + r) * tiles + c) * Q6_TILE_BYTES;
+      float sums[M] = {};
+      float d = float(((device const half *)(tile + Q6_FACTORS))[lane / 8]);
+      char2 s = ((device const char2 *)(tile + Q6_SCALES))[lane];
+      float scale[2] = {d * float(s.x) * 0.25f, d * float(s.y) * 0.25f};
 #pragma unroll
-      for (uint i = 0; i < 8; i++) xv0[i] = xp[i];
+      for (uint g = 0; g < 2; g++) {
+        device const uint *u = (device const uint *)tile + lane + g * 96;
+        uint q[4] = {u[0], u[32], u[64], 0};
+        q[3] = ((q[0] & Q6_BYTE_LO) << 2) | ((q[1] & Q6_BYTE_LO) << 4) | ((q[2] & Q6_BYTE_LO) << 6);
 #pragma unroll
-      for (uint r = 0; r < 4; r++)
-        acc[0][r] += dq32_dot(w + (row + r) * NB + c / 8, c % 8, xv0);
-    } else {
-      for (uint r = 0; r < 4; r++) {
-        float4 v[8];
-        dq32(w + (row + r) * NB + c / 8, c % 8, nullptr, v);
+        for (uint i = 0; i < 4; i++) {
+          float4 v = float4(as_type<char4>(q[i] & Q6_BYTE_HI)) * scale[g];
 #pragma unroll
-        for (uint j = 0; j < MAXM; j++)
-          if (j < m) {
-            device const float4 *xv = (device const float4 *)(x + j * 5120) + 8 * c;
-            float s = 0;
-#pragma unroll
-            for (uint i = 0; i < 8; i++) s += dot(v[i], xv[i]);
-            acc[j][r] += s;
-          }
+          for (uint j = 0; j < M; j++)
+            sums[j] += dot(v, ((device const float4 *)x)[stride * j + 256 * c + 8 * lane + g * 4 + i]);
+        }
       }
+#pragma unroll
+      for (uint j = 0; j < M; j++) acc[j][r] += sums[j];
     }
   }
 #pragma unroll
-  for (uint j = 0; j < MAXM; j++)
+  for (uint j = 0; j < M; j++) {
 #pragma unroll
-    for (uint r = 0; r < 4; r++) {
+    for (uint r = 0; r < R; r++) {
       float t = simd_sum(acc[j][r]);
-      if (j < m && lane == 0) y[j * V + row + r] = t;
+      if (lane == 0) y[j * vocab + row + r] = t;
     }
+  }
 }
-typedef decltype(gg_head<1>) gg_head_t;
-template [[host_name("gg_head1")]] kernel gg_head_t gg_head<1>;
-template [[host_name("gg_head4")]] kernel gg_head_t gg_head<4>;
-template [[host_name("gg_head8")]] kernel gg_head_t gg_head<8>;
+typedef decltype(gg_head<1, 1>) gg_head_t;
+// Middle widths fit two vocabulary rows per SIMD group.
+#define GG_HEAD(m, rows) template [[host_name("gg_head" #m)]] kernel gg_head_t gg_head<m, rows>;
+GG_HEAD(1, 1)
+GG_HEAD(2, 1)
+GG_HEAD(3, 2)
+GG_HEAD(4, 2)
+GG_HEAD(5, 2)
+GG_HEAD(6, 2)
+GG_HEAD(7, 1)
+GG_HEAD(8, 1)
+#undef GG_HEAD
 
 #define GG_KERNELS(B, name)                                                                \
   template [[host_name("gg_up_" name)]] kernel gg_up_t gg_up<B>;                           \

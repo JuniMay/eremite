@@ -7,6 +7,7 @@ use core::cell::RefCell;
 use core::ffi::c_int;
 
 use crate::engine::expert_store::{ExpertPlace, ExpertStoreCounts};
+use crate::engine::sampling::DraftPreview;
 
 use super::types::{
     AHEAD, DS_KV_PAGE_TOKENS, EXPERTS, FEW, KEEP, LAYERS, PREDICT, ROUTER_SOFTPLUS_CUTOFF,
@@ -26,6 +27,44 @@ pub(super) fn router_score(x: f32) -> f32 {
         v.ln() * u / (v - 1.0)
     };
     base.sqrt()
+}
+
+/// Predicted survival needed to justify another row of Q6_K verification.
+/// In long-context trials a marginal row cost about 40% of an emitted token.
+const PREVIEW_SURVIVAL: f64 = 0.40;
+/// Joint mass floor for a final non-greedy draw. A 15% floor let more
+/// than half the extra candidates survive in an IQ1_M replay.
+const ALTERNATIVE_MASS: f64 = 0.15;
+
+/// Shorten unlikely continuations. Only the last proposal may differ from
+/// the greedy block, since the next Markov bias would use the wrong token.
+pub(super) fn select_preview(
+    draws: DraftPreview,
+    rows: &[f32],
+    tokens: &mut [c_int],
+    scores: &[f32],
+    wait: f64,
+) -> usize {
+    assert_eq!(tokens.len(), scores.len());
+    if wait >= PREVIEW_SURVIVAL || scores.iter().any(|x| !x.is_finite()) {
+        return draws.prefix(rows, tokens, wait);
+    }
+    let mut survival = 1.0;
+    let mut last = None;
+    let width = draws.prefix_while(rows, tokens.len(), wait, |i, draw, mass| {
+        if draw != tokens[i] {
+            last = (survival * mass >= ALTERNATIVE_MASS).then_some(draw);
+            return false;
+        }
+        survival /= 1.0 + (-f64::from(scores[i])).exp();
+        survival >= PREVIEW_SURVIVAL
+    });
+    if let Some(draw) = last {
+        tokens[width] = draw;
+        width + 1
+    } else {
+        width
+    }
 }
 
 /// Linearized expert IDs selected by one complete backbone pass.
@@ -100,11 +139,19 @@ impl RouteNeighbors {
         }
         self.matches.sort_unstable();
         self.credit.resize(present.len(), 0);
-        // Each of the nearest matches contributes one vote per later selection.
+        // Count overlapping continuations once per step. Each match votes
+        // for the next `ahead` sets, excluding the matching set itself.
+        let mut changes = [0i32; DS_KV_PAGE_TOKENS as usize + 1];
         for &(_, index) in self.matches.iter().take(ahead) {
-            for step in 1..=ahead {
-                for &id in &self.previous[index + step] {
-                    self.credit[id as usize] += 1;
+            changes[index + 1] += 1;
+            changes[index + ahead + 1] -= 1;
+        }
+        let mut votes = 0;
+        for (row, delta) in self.previous.iter().zip(changes) {
+            votes += delta;
+            if votes > 0 {
+                for &id in row {
+                    self.credit[id as usize] += votes as u16;
                 }
             }
         }
@@ -871,6 +918,31 @@ mod tests {
         out[1..size].sort_unstable();
         assert_eq!(&out[1..size], &[2, 5]);
         assert_eq!(protected, [3]);
+    }
+
+    /// Match the literal sum even when windows overlap or wrap the history.
+    #[test]
+    fn overlapping_route_votes_match_individual_windows() {
+        let mut recent = RouteNeighbors::default();
+        let page = DS_KV_PAGE_TOKENS as usize;
+        for step in 0..(page + 7) {
+            let set =
+                core::array::from_fn(|i| ((step * 37 + i) % (LAYERS * EXPERTS) as usize) as u16);
+            recent.push(set);
+        }
+        for ahead in [1, 2, 7, 34, page / 2] {
+            let set = recent.previous[ahead];
+            recent.update(set, ahead * set.len());
+            let mut want = vec![0; (LAYERS * EXPERTS) as usize];
+            for &(_, start) in recent.matches.iter().take(ahead) {
+                for row in recent.previous.range(start + 1..=start + ahead) {
+                    for &id in row {
+                        want[id as usize] += 1u16;
+                    }
+                }
+            }
+            assert_eq!(recent.credit, want);
+        }
     }
 
     /// Only an earlier complete match may supply an expected continuation.

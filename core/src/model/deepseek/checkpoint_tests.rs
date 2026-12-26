@@ -4561,7 +4561,7 @@ fn model_deepseek_scale_bytes() {
     }
 }
 
-/// Runs a short prompt from the same empty state under each scale layout.
+/// Runs the same short prompt from an empty state for each weight layout.
 ///
 /// # Safety
 /// This test owns the loaded model, active writable state and GPU.
@@ -4611,65 +4611,90 @@ fn model_deepseek_scale_fallback() {
     }
 }
 
-/// Idle unload releases the native scale cache and the next request recovers the same logits.
-#[test]
-#[ignore = "requires a native MXFP4 checkpoint and Metal"]
-fn model_deepseek_scale_reload() {
+/// A resident load preserves the in-memory representation. Eviction must release it,
+/// and a fresh load must rebuild it from the original checkpoint bytes.
+fn check_weight_reload(checkpoint: &str, experts: Option<&CStr>) {
     use super::scales::{SCALE_BANK, SCALE_LAYER, SCALE_STAGE};
-    use super::state::core_weights;
+    use super::state::{core_weights, head_q6};
     use crate::engine::expert_store::expert_store_wait_for_all_reads;
     use crate::engine::weights::weight_group_resident_bytes;
     use crate::memory::memory_unload;
     use crate::model::{model_load, model_set_request_running};
 
-    let Some(checkpoint) = env_nonempty("EREMITE_CHECKPOINT") else {
-        eprintln!("skip: set EREMITE_CHECKPOINT to run model_deepseek_scale_reload");
-        return;
-    };
     let _lock = CHECKPOINT_TEST_LOCK
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let dir = to_c_string(&checkpoint, "EREMITE_CHECKPOINT");
-    let options = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0, None);
-    // SAFETY: This process owns the model. All work finishes before the idle transition.
+    let dir = to_c_string(checkpoint, "EREMITE_CHECKPOINT");
+    let options = deepseek_options(DSPARK_STATE_CTX, 1, 0, 0, experts);
+    // SAFETY: This process owns the model exclusively and drains all GPU
+    // commands and expert transfers before the idle unload.
     unsafe {
         let memory = memory_new();
         expert_store_set_memory(
             memory,
             MemorySettings {
-                model_gib: DSPARK_STATE_MEMORY_GIB,
-                reserve_gib: DEFAULT_RESERVE_GIB,
+                model_gib: checkpoint_memory_gib(DSPARK_STATE_MEMORY_GIB),
+                reserve_gib: env_f64("EREMITE_RESERVE_GIB", DEFAULT_RESERVE_GIB),
                 ..MemorySettings::default()
             },
         );
         let model_gpu = open_gpu(memory);
         let model = model_open(memory, model_gpu, dir.as_ptr(), &raw const options);
         assert!(!model.is_null());
-        let account = &raw mut (*model).memory;
         let run = || {
-            assert!(super::scales::packed() && super::scales::ready());
-            assert!(!SCALE_BANK.obj.is_null() && !SCALE_STAGE.obj.is_null());
+            if experts.is_some() {
+                assert!(!head_q6.obj.is_null(), "expected a Q6_K output head");
+            } else {
+                assert!(super::scales::packed() && super::scales::ready());
+                assert!(!SCALE_BANK.obj.is_null() && !SCALE_STAGE.obj.is_null());
+            }
             scale_test_logits()
         };
         let before = run();
+        assert_ne!(model_load(model, &raw const options), 0);
+        assert!(run() == before, "resident load changed the logits");
+
         gpu_sync(model_gpu);
         expert_store_wait_for_all_reads();
         model_set_request_running(model, 0);
-        let released = memory_unload(account);
+        memory_unload(&raw mut (*model).memory);
         assert_eq!(weight_group_resident_bytes(core_weights), 0);
-        assert!(!super::scales::ready());
-        eprintln!(
-            "idle release {released} bytes, scale bank {} bytes, draft scales {} bytes",
-            SCALE_BANK.allocated as u64, SCALE_STAGE.allocated as u64
-        );
-        assert!(
-            SCALE_BANK.obj.is_null() && SCALE_STAGE.obj.is_null() && SCALE_LAYER.obj.is_null(),
-            "idle unload kept the expert scales resident after releasing the backbone"
-        );
+        assert!(head_q6.obj.is_null());
+        if experts.is_none() {
+            assert!(!super::scales::ready());
+            assert!(
+                SCALE_BANK.obj.is_null() && SCALE_STAGE.obj.is_null() && SCALE_LAYER.obj.is_null(),
+                "idle unload kept the expert scales resident after releasing the backbone"
+            );
+        }
+
         assert_ne!(model_load(model, &raw const options), 0);
-        let after = run();
-        assert!(before == after, "reloading changed the logits");
+        assert!(run() == before, "reloading changed the logits");
     }
+}
+
+/// Check the native scale cache across loaded and evicted states.
+#[test]
+#[ignore = "requires a native MXFP4 checkpoint and Metal"]
+fn model_deepseek_scale_reload() {
+    let Some(checkpoint) = env_nonempty("EREMITE_CHECKPOINT") else {
+        eprintln!("skip: set EREMITE_CHECKPOINT to run model_deepseek_scale_reload");
+        return;
+    };
+    check_weight_reload(&checkpoint, None);
+}
+
+/// Check that each fresh Q6_K head is packed exactly once.
+#[test]
+#[ignore = "requires a DeepSeek checkpoint, Q6_K GGUF head and Metal"]
+fn model_deepseek_gguf_head_reload() {
+    let (Some(checkpoint), Some(experts)) =
+        (env_nonempty("EREMITE_CHECKPOINT"), checkpoint_experts())
+    else {
+        eprintln!("skip: set EREMITE_CHECKPOINT and EREMITE_EXPERTS for the Q6_K head");
+        return;
+    };
+    check_weight_reload(&checkpoint, Some(&experts));
 }
 
 /// Checks verification and rejection against the same serial continuation.

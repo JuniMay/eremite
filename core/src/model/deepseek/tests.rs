@@ -40,10 +40,10 @@ use super::state::{
     ATGT, CAND, D, EC, ES, ETAB, FAST_RT, GPR, H1, HS, INDIRECT, K_attend_scores,
     K_attend_scores_batch, K_attn_out, K_attn_out_batch, K_copy_rows, K_hc_post, K_index_score,
     K_index_topk, K_kv_window, K_kv_window_batch, K_mm_bf16, K_mv_fp8, K_mv_fp8_3,
-    K_mv_fp8_hc_post, K_mvm_bf16, K_mvm_fp8, K_mvm_fp8_8, K_mvm_fp8_hc_post, KWTGT, L, LAYER_ADDRS,
-    MA, MF, O, OA, PARTS, PC, PT, Q, RT, SHG, SHU, XB, XQ, active, all_logits, base_state,
-    begin_ds_cmd, bind, bound, bounded, bounded_first, cand_words, ced_active, ced_compact,
-    ced_first, comp_row_bytes, decode_gpu_s, decode_rows, decode_s, decode_stats,
+    K_mv_fp8_hc_post, K_mvm_bf16, K_mvm_fp8, K_mvm_fp8_hc_post, KWTGT, L, LAYER_ADDRS, MA, MF, O,
+    OA, PARTS, PC, PT, Q, RT, SHG, SHU, WIDE_COUNT, WIDE_FP8, XB, XQ, active, all_logits,
+    base_state, begin_ds_cmd, bind, bound, bounded, bounded_first, cand_words, ced_active,
+    ced_compact, ced_first, comp_row_bytes, decode_gpu_s, decode_rows, decode_s, decode_stats,
     deepseek_pass_begin, deepseek_pass_end, deepseek_pass_new, deepseek_pass_release,
     deepseek_set_state_in_use, deepseek_snapshot_free, deepseek_snapshot_restore,
     deepseek_snapshot_take, deepseek_state_bytes, deepseek_state_copy, deepseek_state_copy_bytes,
@@ -146,6 +146,7 @@ unsafe fn reset_model_globals() {
         ngram = Engram::zeroed();
         head = Lin::zeroed();
         head_q6 = EMPTY_BUF;
+        super::state::prepared_width = None;
         decode_stats = ExpertStoreCounts::ZERO;
         prefill_stats = ExpertStoreCounts::ZERO;
         decode_rows = 0;
@@ -186,7 +187,7 @@ unsafe fn reset_model_globals() {
         K_copy_rows = 0;
         K_hc_post = 0;
         K_mvm_fp8 = 0;
-        K_mvm_fp8_8 = 0;
+        WIDE_FP8 = [[0; 2]; WIDE_COUNT];
         K_mvm_bf16 = 0;
         K_mm_bf16 = 0;
         K_mv_fp8_hc_post = 0;
@@ -957,6 +958,8 @@ fn deepseek_decode_path() {
         K_mvm_fp8 = 11;
         K_mv_fp8_hc_post = 12;
         K_mvm_fp8_hc_post = 13;
+        WIDE_FP8[0][0] = 14;
+        WIDE_FP8[1][0] = 15;
         let l0 = layer_ptr(0);
         (*l0).wo_b.s = DEC.dummy_buf;
 
@@ -971,20 +974,18 @@ fn deepseek_decode_path() {
             res_off: 0,
             out: &raw const H1,
         };
-        DEC.kernel_hits = [0; 16];
-        linear_hc_post(&raw mut cmd, hc_args(1));
-        check_eq(DEC.kernel_hits[K_mv_fp8_hc_post as usize], 1);
-        check_eq(DEC.kernel_hits[K_hc_post as usize], 0);
-
-        DEC.kernel_hits = [0; 16];
-        linear_hc_post(&raw mut cmd, hc_args(2));
-        check_eq(DEC.kernel_hits[K_mvm_fp8_hc_post as usize], 1);
-        check_eq(DEC.kernel_hits[K_hc_post as usize], 0);
-
-        DEC.kernel_hits = [0; 16];
-        linear_hc_post(&raw mut cmd, hc_args(3));
-        check_eq(DEC.kernel_hits[K_mvm_fp8 as usize], 1);
-        check_eq(DEC.kernel_hits[K_hc_post as usize], 1);
+        for (m, expected) in [
+            (1, K_mv_fp8_hc_post),
+            (2, K_mvm_fp8_hc_post),
+            (3, WIDE_FP8[0][0]),
+            (4, WIDE_FP8[1][0]),
+        ] {
+            DEC.kernel_hits = [0; 16];
+            linear_hc_post(&raw mut cmd, hc_args(m));
+            check_eq(DEC.kernel_hits[expected as usize], 1);
+            check_eq(DEC.kernel_hits[K_mvm_fp8 as usize], 0);
+            check_eq(DEC.kernel_hits[K_hc_post as usize], c_int::from(m > 2));
+        }
 
         // Ready-expert early commit order in routed_rows.
         let mut rt_buf = ptr::read(&raw const RT);
@@ -2018,7 +2019,7 @@ unsafe fn ver_spy_buffer(_c: *mut GpuCommandBuffer, index: c_int, _b: *const Buf
 unsafe fn ver_spy_bytes(_c: *mut GpuCommandBuffer, index: c_int, bytes: *const c_void, _n: usize) {
     // SAFETY: Protected by `MODEL_TEST_LOCK`.
     unsafe {
-        if index == 4 && matches!(VER_KERNEL, 101 | 103 | 104) {
+        if index == 4 && matches!(VER_KERNEL, 101 | 103..=105) {
             VER_ROWS[VER_DISPATCHES] = *bytes.cast::<u32>().add(6);
         }
     }
@@ -2078,7 +2079,8 @@ fn verification_schedule() {
         K_mvm_bf16 = 101;
         K_mm_bf16 = 102;
         K_mvm_fp8 = 103;
-        K_mvm_fp8_8 = 104;
+        WIDE_FP8[WIDE_COUNT - 1][0] = 104;
+        WIDE_FP8[0][0] = 105;
         let mut weights = Lin {
             n: EXPERTS,
             k: DIM,
@@ -2114,6 +2116,12 @@ fn verification_schedule() {
         check_eq(VER_ROWS[0], 8);
         check_eq(VER_ROWS[1], 3);
         check_eq(VER_KERNELS[0], 104);
+        check_eq(VER_KERNELS[1], 105);
+
+        VER_DISPATCHES = 0;
+        products(&raw mut c, &p, 10, &raw const input, 64, DIM as u32, 1);
+        check_eq(VER_DISPATCHES, 2);
+        check_eq(VER_ROWS[1], 2);
         check_eq(VER_KERNELS[1], 103);
 
         (*w_ptr).s.obj = ptr::null_mut();
@@ -2336,7 +2344,9 @@ unsafe extern "C" fn pass_prefill_yield_body(argument: *mut c_void) {
             kind: PASS_WAIT_OTHER,
             notify: None,
         };
+        super::state::prepared_width = Some(3);
         pass_wait(&raw const wait);
+        assert_eq!({ super::state::prepared_width }, Some(3));
         check_eq(work_rows, 64);
         deepseek_pass_release();
         check_eq(work_rows, ctx.small);
@@ -2351,6 +2361,7 @@ unsafe extern "C" fn pass_decode_during_prefill_body(_argument: *mut c_void) {
     // SAFETY: Runs on the test thread with `MODEL_TEST_LOCK` held.
     unsafe {
         deepseek_pass_begin();
+        super::state::prepared_width = Some(4);
         request_capacity(1);
         check_eq(work_rows, 64);
         deepseek_pass_end();
@@ -3009,4 +3020,107 @@ fn pass_new_parks_active_state_before_resume() {
         assert_eq!(live_after, 0);
         assert!(!damaged);
     }
+}
+
+/// Selection may use one sampled candidate. Later rows assume the original greedy token.
+#[test]
+fn sampled_candidate_ends_the_prefix_and_does_not_consume_target_draws() {
+    use super::prediction::select_preview;
+    use crate::engine::sampling::{DraftPreview, Sampler, sample_from_logits};
+    let mut sampler = Sampler {
+        temperature: 1.0,
+        top_p: 1.0,
+        ..Sampler::default()
+    };
+    sampler.set_seed(42);
+    let initial = sampler;
+    let preview_rows = [0.0; 12];
+    let mut plain = sampler;
+    let correct: [i32; 3] =
+        core::array::from_fn(|_| sample_from_logits(&preview_rows[..4], &mut plain));
+    let scores = [10.0; 3];
+    let mut proposed = correct;
+    // A second disagreement must be left alone after replacing the first.
+    proposed[1] = (correct[1] + 1) % 4;
+    proposed[2] = (correct[2] + 1) % 4;
+    let original = proposed;
+    let check = |values: &mut [i32], wait| {
+        select_preview(
+            DraftPreview::new(&sampler).unwrap(),
+            &preview_rows,
+            values,
+            &scores,
+            wait,
+        )
+    };
+    assert_eq!(check(&mut proposed, 0.01), 2);
+    assert_eq!(proposed, [correct[0], correct[1], original[2]]);
+    assert_eq!(sampler, initial);
+    let mut limited = original;
+    assert_eq!(check(&mut limited, 0.1), 1);
+    assert_eq!(limited, original);
+    assert_eq!(check(&mut limited, 0.5), 0);
+    assert_eq!(limited, original);
+    let mut weak = correct;
+    assert_eq!(
+        select_preview(
+            DraftPreview::new(&sampler).unwrap(),
+            &preview_rows,
+            &mut weak,
+            &[10.0, -10.0, 10.0],
+            0.0
+        ),
+        1
+    );
+    assert_eq!(weak, correct);
+
+    // A different target distribution rejects the last candidate. The
+    // same two draws and only those two draws must be consumed.
+    let mut target = preview_rows;
+    let different = (correct[1] + 1) % 4;
+    target[4 + different as usize] = 100.0;
+    let mut serial = initial;
+    assert_eq!(sample_from_logits(&target[..4], &mut serial), correct[0]);
+    let next = sample_from_logits(&target[4..8], &mut serial);
+    assert_eq!(next, different);
+    let mut accepted = 0;
+    // SAFETY: Two proposals and their bonus row cover four tokens each.
+    let emitted = unsafe {
+        crate::engine::sampling::sample_verify_drafts(
+            target.as_ptr(),
+            4,
+            proposed.as_ptr(),
+            2,
+            None,
+            &raw mut sampler,
+            &raw mut accepted,
+        )
+    };
+    assert_eq!((accepted, emitted), (1, next));
+    assert_eq!(sampler, serial);
+}
+
+/// Ineligible alternatives and invalid auxiliary scores keep the original candidates.
+#[test]
+fn draft_screening_declines_low_mass_alternatives() {
+    use super::prediction::select_preview;
+    use crate::engine::sampling::{DraftPreview, Sampler, sample_from_logits};
+    let mut sampler = Sampler {
+        temperature: 1.0,
+        top_p: 1.0,
+        ..Sampler::default()
+    };
+    sampler.set_seed(42);
+    let row = [0.0; 16];
+    let mut plain = sampler;
+    let chosen = sample_from_logits(&row, &mut plain);
+    let different = (chosen + 1) % 16;
+    let mut token = [different];
+    let preview = || DraftPreview::new(&sampler).unwrap();
+    assert_eq!(select_preview(preview(), &row, &mut token, &[10.0], 0.0), 0);
+    assert_eq!(token, [different]);
+    assert_eq!(
+        select_preview(preview(), &row, &mut [chosen], &[f32::NAN], 0.0),
+        1
+    );
 }

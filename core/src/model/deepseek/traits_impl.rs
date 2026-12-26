@@ -119,7 +119,18 @@ impl WeightGroupBackend for DeepSeekWeights {
         let began = monotonic_seconds();
         // SAFETY: `self.raw` points to the live global `core_weights` group.
         let ok = unsafe {
-            super::scales::load_with_scales(|| weight_group_load(self.raw.as_ptr()) != 0)
+            super::scales::load_with_scales(|| {
+                // A cache hit returns the already packed head. Unloading clears
+                // the descriptor, so a subsequent file read needs a new pack.
+                let absent = super::state::head_q6.obj.is_null();
+                if weight_group_load(self.raw.as_ptr()) == 0 {
+                    return false;
+                }
+                if absent && !super::state::head_q6.obj.is_null() {
+                    super::state::pack_q6_head();
+                }
+                true
+            })
         };
         self.last_load_seconds = monotonic_seconds() - began;
         ok

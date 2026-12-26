@@ -35,28 +35,28 @@ use super::state::{
     K_attend_combine, K_attend_combine_batch, K_attend_m, K_attend_scores, K_attend_scores_batch,
     K_attend_values, K_attend_values_batch, K_attn_out, K_attn_out_batch, K_cand_topk, K_compress,
     K_copy_keys, K_copy_rows, K_embed, K_engram_gate, K_engram_rows, K_gather_mxfp4, K_gg_gather,
-    K_gg_head1, K_gg_head4, K_gg_head8, K_hc_mean, K_hc_mix, K_hc_post, K_hc_pre_norm, K_index_key,
-    K_index_score, K_index_topk, K_kv_window, K_kv_window_batch, K_markov, K_mm_bf16, K_mm_fp8,
-    K_moe_combine, K_moe_down, K_moe_down_g, K_moe_down_m, K_moe_parts, K_moe_parts_m, K_moe_up,
-    K_moe_up_g, K_moe_up_m_q, K_mv_bf16, K_mv_bf16_3, K_mv_fp8, K_mv_fp8_3, K_mv_fp8_hc_post,
-    K_mvm_bf16, K_mvm_bf16_3, K_mvm_fp8, K_mvm_fp8_3, K_mvm_fp8_8, K_mvm_fp8_8_3,
-    K_mvm_fp8_hc_post, K_q_rope, K_resolve_expert_groups, K_resolve_experts_row, K_rmsnorm,
-    K_route, K_swiglu, K_x_bf16, KV, KWTGT, LAT, LAYER_ADDRS, MA, MAINH, MF, MH, MHH, MXA, MXN,
-    MXQ, O, OA, PART, PARTS, PC, PR, PT, PTOK, PW, Q, QA, QI, QR, QRQ, RT, SC, SEL, SHG, SHH, SHO,
-    SHU, SUB_READ, TILES, TP, WIN, X, XB, XP, XQ, active, all_logits, begin_ds_cmd,
-    begin_ds_detached, bind, bound, bounded, bounded_first, cand_words, ced_active, ced_compact,
-    ced_first, cs_base, cs_comp, decode_gpu_s, decode_rows, decode_s, decode_stats,
-    deepseek_continue_at, deepseek_snapshot_free, draft_norm, draft_ptr, ds_opt, embed_t, event,
-    expert_stats, experts_store, final_norm, forward_info, gk_ptr, gpu, head, head_q6, held,
-    held_layers, held_release, history, keep_clock, layer_addr_gen, layer_ptr, logits, main_norm,
-    main_proj, markov_embed, markov_head, model_commit, model_sync, model_wait_signal, ngram,
-    nrows, opt, other_passes, pending_rows, phase_s, prefill_chunk, prefill_layer, prefill_n,
-    prefill_prune_active, prefill_prune_end, prefill_rows, prefill_stats, prefix_capture,
-    prefix_drings, prefix_taps, prompt_pass, read_wait_per_read, replay_first, replay_keep,
-    replay_margin, replaying, request_capacity, ring_rows, route_from, route_id, route_step,
-    route_steps, row_pos, row_scratch, row_state, saved_bytes, sc_rows, small_rows,
-    state_prepare_write, state_slot, step_layer_fast, stream_floats, sub_count, sub_layer,
-    sub_pass, sub_row, verify_history, verifying, work_capacity, work_slot, zeros,
+    K_hc_mean, K_hc_mix, K_hc_post, K_hc_pre_norm, K_index_key, K_index_score, K_index_topk,
+    K_kv_window, K_kv_window_batch, K_markov, K_mm_bf16, K_mm_fp8, K_moe_combine, K_moe_down,
+    K_moe_down_g, K_moe_down_m, K_moe_parts, K_moe_parts_m, K_moe_up, K_moe_up_g, K_moe_up_m_q,
+    K_mv_bf16, K_mv_bf16_3, K_mv_fp8, K_mv_fp8_3, K_mv_fp8_hc_post, K_mvm_bf16, K_mvm_bf16_3,
+    K_mvm_fp8, K_mvm_fp8_3, K_mvm_fp8_hc_post, K_q_rope, K_resolve_expert_groups,
+    K_resolve_experts_row, K_rmsnorm, K_route, K_swiglu, K_x_bf16, KV, KWTGT, LAT, LAYER_ADDRS, MA,
+    MAINH, MF, MH, MHH, MXA, MXN, MXQ, O, OA, PART, PARTS, PC, PR, PT, PTOK, PW, Q, Q6_HEAD, QA,
+    QI, QR, QRQ, RT, SC, SEL, SHG, SHH, SHO, SHU, SUB_READ, TILES, TP, WIDE_FIRST, WIDE_FP8, WIN,
+    X, XB, XP, XQ, active, all_logits, begin_ds_cmd, begin_ds_detached, bind, bound, bounded,
+    bounded_first, cand_words, ced_active, ced_compact, ced_first, cs_base, cs_comp, decode_gpu_s,
+    decode_rows, decode_s, decode_stats, deepseek_continue_at, deepseek_snapshot_free, draft_norm,
+    draft_ptr, ds_opt, embed_t, event, expert_stats, experts_store, final_norm, forward_info,
+    gk_ptr, gpu, head, head_q6, held, held_layers, held_release, history, keep_clock,
+    layer_addr_gen, layer_ptr, logits, main_norm, main_proj, markov_embed, markov_head,
+    model_commit, model_sync, model_wait_signal, ngram, nrows, opt, other_passes, pending_rows,
+    phase_s, prefill_chunk, prefill_layer, prefill_n, prefill_prune_active, prefill_prune_end,
+    prefill_rows, prefill_stats, prefix_capture, prefix_drings, prefix_taps, prompt_pass,
+    read_wait_per_read, replay_first, replay_keep, replay_margin, replaying, request_capacity,
+    ring_rows, route_from, route_id, route_step, route_steps, row_pos, row_scratch, row_state,
+    saved_bytes, sc_rows, small_rows, state_prepare_write, state_slot, step_layer_fast,
+    stream_floats, sub_count, sub_layer, sub_pass, sub_row, verify_history, verifying,
+    work_capacity, work_slot, zeros,
 };
 // Engram finishes before attention. The routed experts run after attention
 // has consumed both buffers. These aliases follow shared workspace resizes.
@@ -93,8 +93,6 @@ const MM_BF16_TILE_M: u32 = 64;
 const MAX_PRODUCTS: usize = 3;
 /// FP8 block scale tile size (rows and columns per scale entry).
 const FP8_SCALE_BLOCK: usize = 32;
-/// Small-batch threshold above which FP8 multi-row uses 8-row wide kernels.
-const FP8_WIDE_MIN_ROWS: c_int = 4;
 /// Scale-row byte width per Engram entry (8 bytes).
 const ENGRAM_SCALE_BYTES: u32 = 8;
 /// Second Engram layer index inside the backbone.
@@ -485,7 +483,7 @@ pub(super) unsafe fn products(
         let mut width = 0u32;
         let fp8 = !(*p[0].w).s.obj.is_null();
         let one = count == 1;
-        let fp8_wide = fp8 && m > FP8_WIDE_MIN_ROWS;
+        let fp8_wide = fp8 && m >= WIDE_FIRST;
         let kernel = if m == 1 {
             match (fp8, one) {
                 (true, true) => K_mv_fp8,
@@ -494,7 +492,7 @@ pub(super) unsafe fn products(
                 (false, false) => K_mv_bf16_3,
             }
         } else if fp8_wide {
-            if one { K_mvm_fp8_8 } else { K_mvm_fp8_8_3 }
+            WIDE_FP8[(m - WIDE_FIRST) as usize][usize::from(!one)]
         } else if fp8 {
             if one { K_mvm_fp8 } else { K_mvm_fp8_3 }
         } else if one {
@@ -656,6 +654,8 @@ pub(super) unsafe fn linear(c: *mut GpuCommandBuffer, args: LinearArgs) {
 
 /// Projects `m` normalized rows in `X` into vocabulary logits in `y`.
 pub(super) unsafe fn head_out(c: *mut GpuCommandBuffer, m: c_int, y: *const Buf) {
+    use super::state::HEAD_SIMD_GROUPS;
+
     // SAFETY: Single engine thread encodes onto active command buffer `c`.
     unsafe {
         if head_q6.obj.is_null() {
@@ -679,13 +679,10 @@ pub(super) unsafe fn head_out(c: *mut GpuCommandBuffer, m: c_int, y: *const Buf)
             let mut first = 0;
             while first < m {
                 let n = (m - first).min(KERNEL_ROWS) as u32;
-                let kernel = if n == 1 {
-                    K_gg_head1
-                } else if n <= 4 {
-                    K_gg_head4
-                } else {
-                    K_gg_head8
-                };
+                // Each SIMD group produces two vocabulary rows at the
+                // middle widths, and one at either end of the range.
+                let rows = HEAD_SIMD_GROUPS * if (3..=6).contains(&n) { 2 } else { 1 };
+                let kernel = Q6_HEAD[n as usize - 1];
                 ops::gpu_select_kernel(pc, kernel);
                 ops::gpu_bind_buffer(pc, 0, &raw const head_q6, 0);
                 ops::gpu_bind_buffer(
@@ -695,8 +692,11 @@ pub(super) unsafe fn head_out(c: *mut GpuCommandBuffer, m: c_int, y: *const Buf)
                     (first as usize) * (DIM as usize) * F32_BYTES,
                 );
                 ops::gpu_bind_buffer(pc, 2, y, (first as usize) * (VOCAB as usize) * F32_BYTES);
-                ops::gpu_copy_bytes(pc, 3, (&raw const n).cast::<c_void>(), size_of::<u32>());
-                ops::gpu_run_kernel(pc, [(VOCAB as u32) / MV_ROWS_PER_TG, 1, 1], [256, 1, 1]);
+                ops::gpu_run_kernel(
+                    pc,
+                    [(VOCAB as u32) / rows, 1, 1],
+                    [HEAD_SIMD_GROUPS * 32, 1, 1],
+                );
                 first += KERNEL_ROWS;
             }
         });
@@ -6205,6 +6205,7 @@ pub unsafe extern "C" fn deepseek_propose_drafts(
                 "deepseek_propose_drafts needs 1 to {BLOCK} draft rows"
             ));
         }
+        super::state::prepared_width = None;
         work_capacity(BLOCK);
         let t0 = monotonic_seconds();
         let t = i64::from(token);
@@ -6314,28 +6315,36 @@ pub unsafe extern "C" fn deepseek_propose_drafts(
     }
 }
 
-/// Stops before a draft that disagrees with the copied draw or risks too much read time.
+/// Screen a synchronized proposal using a private copy of the target draws.
+/// Only the Q6_K preview has a writable destination for a final alternative.
 ///
 /// # Safety
-/// This pass owns the synchronized DSpark IDs and logit rows until target verification.
-pub(crate) unsafe fn preview_prefix(
+/// This pass owns the completed draft IDs and logits through row n.
+/// A writable proposal requires confidence scores and must be disjoint
+/// from the model buffers.
+pub(super) unsafe fn preview_prefix(
     n: c_int,
     draws: crate::engine::sampling::DraftPreview,
+    proposal: Option<&mut [c_int]>,
 ) -> c_int {
     assert!((1..=BLOCK).contains(&n));
-    // SAFETY: The draft block covers all n proposals. Both buffers belong to this pass.
+    let n = n as usize;
+    // SAFETY: The engine thread owns both buffers and the timing counters.
     unsafe {
         let ids = DTOK;
         let values = DLOG;
-        let tokens = &ids.as_slice::<c_int>()[1..=n as usize];
-        let rows = &values.as_slice::<f32>()[..n as usize * VOCAB as usize];
-        // Price an extra row by the fraction of target time spent waiting for expert reads.
-        let wait_fraction = if decode_s > 0.0 {
+        let rows = &values.as_slice::<f32>()[..n * VOCAB as usize];
+        let wait = if decode_s > 0.0 {
             (decode_stats.read_s / decode_s).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        draws.prefix(rows, tokens, wait_fraction) as c_int
+        let Some(tokens) = proposal else {
+            return draws.prefix(rows, &ids.as_slice::<c_int>()[1..=n], wait) as c_int;
+        };
+        let start = super::types::DRAFT_IDS;
+        let scores = &ids.as_slice::<f32>()[start..start + n];
+        super::prediction::select_preview(draws, rows, tokens, scores, wait) as c_int
     }
 }
 

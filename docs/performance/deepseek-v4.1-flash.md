@@ -1,7 +1,12 @@
 # DeepSeek V4.1 Flash performance
 
-For quantized weights, see [GGUF expert overrides](#gguf-expert-overrides-at-80-gib)
-and [the 64 GiB and 80 GiB comparison](#gguf-at-64-gib-versus-80-gib).
+Start with the [results](#regression-checks-against-the-original-engines)
+for native and GGUF weights. Earlier studies cover
+[GGUF expert overrides](#gguf-expert-overrides-at-80-gib),
+[64 GiB versus 80 GiB](#gguf-at-64-gib-versus-80-gib) and
+[sustained decode](#sustained-decode-with-long-prompts). The
+[longer verification runs](#verification-over-longer-generations) isolate
+kernel changes from variation between launches.
 
 The native server measurements below used DeepSeek V4.1 Flash-1214
 with MXFP4 experts and **reasoning effort 75** on December 18, 2026.
@@ -268,7 +273,286 @@ Separate CLI launches in both orders did not show a consistent gain.
 The trial changed mean decode throughput by −1.8%, −6.2% and +1.6%
 on those three workloads, respectively. The worst paired prefill rate
 fell 11.5% and the worst decode rate fell 12.6%. A grouped-only trial
-also gave mixed results. The default kernels remain unchanged.
+also gave mixed results. Both trials were excluded from the default path.
+
+## Regression checks against the original engines
+
+On the 69,000-token Rust prompt, mean decode rose **14.38% for IQ1_M**
+and **7.03% for Q2**. Native MXFP4 changed by **+0.12%**. Long-prompt
+prefill was more variable. It averaged 14.24% slower for native MXFP4
+and 5.21% slower for Q2. The largest paired declines were 23.16% for
+native long-prompt prefill and 2.55% for IQ1_M decode on short Rust.
+
+A is the original GGUF implementation or commit 9b75dc0 for native
+MXFP4. All 107 compiler inputs to the reconstructed GGUF CLI matched
+the original source hashes. B includes the revised projections, attention,
+expert scheduling and draft policy. Both used identical instrumentation.
+These timings precede the final code cleanup. After cleanup, all three
+formats passed a separate 64 GiB correctness check covering serial
+and speculative logits, rollback, continuation and reloading after
+idle eviction.
+
+Each build ran twice per workload on an M5 Max with 128 GiB of unified
+memory, in AB and BA order. Each CLI launch started with an empty
+expert cache. System file caches were purged between some batches.
+Only complete pairs without an intervening purge count.
+
+- **Model** — Flash-1214, 80 GiB budget, 2 GiB reserve.
+- **Sampling** — seed 42, effort 75, temperature 1, top-p 1, five
+  drafts and 15 lookup tokens.
+- **Input** — 9,670 tokens for Rust, 642 for ICQ and 69,000 for Long Rust.
+- **Rates** — arithmetic means in tokens/s. Worst is the lower of the
+  two paired changes.
+
+| Weights | Task | Output | Prefill A → B | Decode A → B | Decode change | Worst prefill | Worst decode |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Native MXFP4 | Rust | 512 | 528.5 → 538.1 | 16.91 → 16.69 | -1.32% | -0.49% | -1.36% |
+| UD-IQ1_M | Rust | 512 | 757.6 → 773.4 | 29.70 → 30.80 | +3.70% | +0.99% | -2.55% |
+| UD-Q2_K_XL | Rust | 512 | 580.4 → 629.6 | 21.92 → 23.86 | +8.83% | +6.01% | +8.25% |
+| Native MXFP4 | ICQ | 256 | 48.8 → 48.9 | 16.61 → 16.59 | -0.10% | +0.04% | -0.25% |
+| UD-IQ1_M | ICQ | 256 | 98.2 → 98.5 | 38.23 → 44.53 | +16.47% | -0.16% | +14.75% |
+| UD-Q2_K_XL | ICQ | 256 | 69.2 → 69.8 | 26.78 → 30.00 | +12.00% | +0.72% | +11.11% |
+| Native MXFP4 | Long Rust | 2,048 | 816.3 → 700.0 | 17.70 → 17.72 | +0.12% | -23.16% | -1.61% |
+| UD-IQ1_M | Long Rust | 2,048 | 875.8 → 878.1 | 27.86 → 31.86 | +14.38% | -3.95% | +13.68% |
+| UD-Q2_K_XL | Long Rust | 2,048 | 871.5 → 826.1 | 23.05 → 24.67 | +7.03% | -16.66% | +6.42% |
+
+All 18 pairs produced identical output bytes within their weight format.
+Checks covered the final prefill logits and every committed target row,
+including the next-token prediction at the generation limit. The short
+pairs and long native pairs matched 8,718 rows byte for byte. The long
+GGUF pairs matched SHA-256 digests of the full FP32 streams covering
+8,196 rows. Each format also matched serial inference at verification
+widths 1–16, including rejection, continuation and live cache contents.
+Speculative proposals can differ.
+
+### Native MXFP4 timing
+
+Native inference keeps its own experts and output head. It shares
+the FP8 and attention kernels. To isolate these kernels, two launches
+alternated them at pass boundaries every 16 output positions and
+reversed the assignments. The scheduler and cache were shared.
+The prefill check ran both attention kernels on identical query tiles.
+All tile outputs matched byte for byte.
+
+| Rust input | Output | Decode A → B (tokens/s) | Change | GPU ms/token A → B | Prefill tiles | Attention time |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9,670 | 512 | 17.35 → 17.53 | +1.06% | 30.64 → 29.59 | 116 | −18.7% |
+| 69,000 | 2,048 | 17.94 → 18.16 | +1.21% | 31.87 → 30.75 | 410 | −18.4% |
+
+The complete long prefill took 68.60 and 110.09 seconds on A, and
+89.28 and 110.01 seconds on B. Faster attention alone cannot predict
+whole-request throughput. These timings exclude the extra tile checks.
+
+### Applying the changes to another checkpoint
+
+Check the 40-layer schedule, 5,120-wide hidden state, 384 experts per
+layer, tokenizer, Engram mapping and KV layout. Use
+[GGUF overrides](../server.md#deepseek-gguf-experts) from the same
+revision as the native checkpoint. The loader checks tensor types,
+shapes and bounds but cannot verify that the revisions match.
+
+Native scale expansion matched all 17,411,604,480 source bytes across
+the backbone and draft experts. The bitmap represents exponent bytes
+120 and 121. Other bytes are stored as exact exceptions or raw tiles.
+If packing cannot fit at first load, the engine reads the original scale
+planes. Fallback and reload both passed. A new distribution can reduce
+the savings or prevent packing. Recheck throughput and draft acceptance
+when changing checkpoints.
+
+## Sustained decode with long prompts
+
+These earlier CLI runs used the same hardware, budget and sampling
+settings as the [comparison](#regression-checks-against-the-original-engines).
+The [Rust task](#long-rust-tasks) followed a prefix from the engine's
+memory, expert store and runtime source. Input token IDs matched at
+each length. Different weight formats can produce different text.
+
+**Tail** excludes the first 128-token interval. Each pass belongs to
+the interval where it started. **Hit** includes late prefetches.
+**Draft** counts the fraction of offered drafts accepted by the target.
+Rates are tokens/s. Read waits can overlap GPU work.
+
+| Prompt | Output | Weights | Prefill | Decode | Tail | Hit | Draft | Read wait ms/token |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30,000 | 512 | MXFP4 | 547.74 | 17.02 | 17.54 | 92.9% | 85.1% | 29.22 |
+| 30,000 | 512 | UD-IQ1_M | 1,099.42 | 37.36 | 37.44 | 97.9% | 77.0% | 4.49 |
+| 69,000 | 1,024 | MXFP4 | 718.53 | 17.61 | 17.98 | 93.8% | 83.5% | 26.25 |
+| 69,000 | 1,024 | UD-IQ1_M | 829.19 | 27.30 | 27.04 | 98.2% | 68.9% | 3.93 |
+| 100,000 | 768 | MXFP4 | 958.28 | 17.00 | 17.22 | 93.1% | 86.0% | 29.45 |
+| 100,000 | 768 | UD-IQ1_M | 807.34 | 30.04 | 29.78 | 97.7% | 77.7% | 4.86 |
+
+At 69,000 tokens, IQ1_M spent 33.63 of 36.62 ms/token on the GPU.
+Drafting and screening took 5.29 ms/token, including 1.78 ms/token
+on proposals discarded before verification. These times overlap.
+The 69,000-token controls ranged from 27.30 to 27.62 tokens/s, and
+the 30,000-token controls from 29.05 to 37.36. Context length alone
+does not predict speed. The first native 100,000-token run stopped
+at the reserve. The table uses its completed retry.
+
+### Expert reuse estimates
+
+Similar past selections vote for experts used in the following rows.
+The engine counts overlapping windows and visits each covered row
+once. On Long Rust, all 438 updates matched the individual vote counts.
+Counting took 12.3 ms instead of 68.5 ms across the whole decode,
+saving at most 0.055 ms/token because the loop can overlap GPU work.
+
+With only this change, IQ1_M at 30,000 tokens went from 29.33 to 28.78
+tokens/s in one order and 31.87 to 36.96 in reverse. The worst decode
+change was −1.9%. Even prefill rose at least 5.6%, though the change
+only affects decode. These runs do not establish a sustained gain.
+
+### Selection and draft experiments
+
+Compacting masked blocks cut median selection time for 512 positions
+from 101 to 23 microseconds per query at 69,000 tokens. Combined with
+the vote change, mean decode fell 0.9% at 30,000 and 0.8% at 69,000.
+The worst paired prefill and decode changes were −8.4% and −3.1%.
+Switching paths during one 2,048-token generation at 30,000 input
+tokens gave 27.89 and 27.92 tokens/s.
+
+Another trial used measured pass time to choose widths, expanded
+scratch space for five and six rows, and changed index scoring and
+selection. A switched 69,000-token test went from 28.89 to 29.82
+tokens/s. A separate 30,000-token run lost 23.4% prefill and 22.6%
+decode. Neither trial entered the default path.
+
+### Verification kernels at 69,000 tokens
+
+The first revision used fixed five- and six-row FP8 projections and
+one vocabulary row per SIMD group at those widths in the Q6_K head.
+IQ1_S, IQ2_XXS, IQ2_XS and IQ2_S processed one routed row at a time,
+sharing the lookup table to limit register use.
+
+A and B below both used the combined vote count and UD-IQ1_M. B added
+the first kernel revision. In two 1,024-token runs, alternating the
+kernels in 16-token intervals raised pooled throughput from 28.54 to
+30.49 tokens/s (+6.8%). GPU time fell from 31.75 to 29.28 ms/token.
+B won all eight matched 128-token intervals.
+
+Separate launches gave different results. **Low** is the slowest
+128-token interval. The 2,048-token B runs also counted hypothetical
+rejections without changing verification.
+
+| Output | Order | Prefill A | Prefill B | Decode A | Decode B | Tail B | Low B |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | AB | 887.06 | 792.96 | 29.01 | 27.64 | 27.35 | 25.22 |
+| 1,024 | BA | 899.38 | 1089.84 | 29.10 | 34.98 | 34.62 | 31.40 |
+| 2,048 | AB | 965.53 | 744.77 | 29.63 | 27.62 | 27.48 | 24.49 |
+| 2,048 | BA | 844.32 | 810.65 | 28.64 | 30.41 | 30.20 | 26.93 |
+
+Mean decode changed by +7.8% at 1,024 tokens and −0.4% at 2,048.
+Worst paired prefill and decode changes were −22.9% and −6.8%.
+The file cache was purged and other apps closed between the two
+1,024-token pairs. Output bytes and logit fingerprints matched at
+both lengths.
+
+A 40% confidence cutoff alone raised acceptance from 70.2% to 79.8%.
+For roughly 1,024 outputs the target evaluated 1,161 rows instead
+of 1,266, but needed 478 passes instead of 457. Pooled throughput
+rose from 29.27 to 30.10 tokens/s and fell in one order.
+
+### Verification over longer generations
+
+In the earlier 2,048-token B runs, throughput was already 28.98
+tokens/s in the first half and 29.05 in the second. The extra
+confidence counters took 0.186 ms across 933 proposals.
+
+To compare the same positions, the CLI alternated paths every 16
+output positions at pass boundaries and reversed assignments in
+the next launch. Rates pool tokens and elapsed seconds. Wins count
+faster 128-token intervals after pooling.
+
+- **First kernels** compares the same builds as the previous section.
+- **Head, FP8 and drafts** adds the changes below to the first revision.
+  The Rust runs preceded specialization of widths seven and eight.
+  Each 4,096-token run had one eight-row pass and no seven-row passes.
+- **Decode attention** isolates the subsequent cache-read change.
+- **All decode changes** compares the complete decoder to the first
+  revision. The separate gains cannot be added.
+
+| Revision | Input | Output | Before t/s | After t/s | Gain | Wins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| First kernels | Rust | 2,048 | 33.48 | 35.41 | +5.7% | 16/16 |
+| First kernels | Rust | 4,096 | 28.90 | 30.76 | +6.4% | 32/32 |
+| Head, FP8 and drafts | Rust | 2,048 | 30.55 | 32.73 | +7.1% | 16/16 |
+| Head, FP8 and drafts | Rust | 4,096 | 29.28 | 31.20 | +6.6% | 31/32 |
+| Head, FP8 and drafts | Python | 2,048 | 54.49 | 57.86 | +6.2% | 16/16 |
+| Decode attention | Rust | 4,096 | 34.18 | 34.86 | +2.0% | 29/32 |
+| All decode changes | Rust | 4,096 | 30.71 | 33.20 | +8.1% | 31/32 |
+
+The first revision gained 5.3% then 6.2% in the two halves of the
+2,048-token comparison. Over 4,096 tokens, the complete decoder gained
+8.9% then 7.5% against that revision. Target GPU time fell from 24.73
+to 22.69 ms/token, draft GPU time from 4.52 to 4.07 and expert read
+wait from 3.15 to 3.10.
+
+The first revision still slowed from 31.92 to 29.41 tokens/s between
+the first and last quarters. Tokens per pass fell from 2.23 to 1.88.
+Expert reads fell from 79.6 to 38.0 MB/token and the wait from 4.17
+to 2.39 ms/token. Of the extra 2.68 ms/token, 2.09 came from the mix
+and frequency of passes and 1.83 from GPU cost at the same widths.
+Time outside GPU execution fell by 1.24 ms/token. Each change is
+weighted by the mean of the two quarters' values for the other factor.
+A fixed Metal computation also varied. The measurements cannot isolate
+frequency, temperature, power policy or competing work.
+
+### Output head, draft selection and attention
+
+- **Q6_K.** Each fresh load rearranges four blocks into an 840-byte
+  tile in place. A SIMD lane reads 32 consecutive six-bit codes.
+  All codes and scales keep their precision. The resident head stays
+  packed until eviction. Normal operation holds one layout. Switched
+  trials charged both layouts to the same budget.
+- **FP8.** Fixed kernels cover three through eight input rows and
+  compute two output channels per SIMD group. A 16-row verification
+  uses two eight-row tiles.
+- **Drafts.** With exact routing, no route trace, a Q6_K head and
+  DSpark confidence scores, the engine previews unfiltered stochastic
+  draws on a copy of the sampler. It stops a greedy prefix below 40%
+  predicted survival. A different draw can be the last candidate if
+  its probability times the preceding prefix confidence reaches 15%.
+  Later Markov scores assume the original token. Joint probability must
+  cover the fraction of target time spent waiting on expert reads.
+  At 40% wait or above, only matching draws qualify. Only the target
+  advances the live sampler. The thresholds were selected on Rust.
+- **Attention.** Decode selects the storage format before the inner
+  loops, including pairs that span the window boundary. During prefill,
+  a GPU lane reads eight adjacent values sharing one packed scale.
+  Uniform 32-row tiles use one format. Mixed and partial tiles check
+  each row.
+
+### Standalone verification runs
+
+These separate 69,000-token launches compare the first kernel
+revision with the complete build on IQ1_M. Rust and ICQ used two
+launches per build in opposite orders. Python used four. ICQ ended
+after 376 tokens. Python copied many exact context matches.
+
+| Task and output | Budget GiB | Prefill t/s | Decode t/s | Decode change | Worst prefill | Worst decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rust 4,096 | 80 | 915.5 → 1007.2 | 30.28 → 32.93 | +8.8% | -5.3% | +2.6% |
+| Rust 2,048 | 80 | 897.2 → 916.2 | 30.68 → 32.69 | +6.5% | +2.1% | +5.0% |
+| Python 2,048 | 80 | 887.0 → 910.4 | 49.82 → 55.29 | +11.0% | -3.4% | +6.7% |
+| ICQ 376 | 80 | 854.9 → 878.2 | 27.35 → 30.71 | +12.3% | +2.2% | +10.7% |
+
+The two 4,096-token runs reached 35.13 and 30.73 tokens/s. The first
+1,024 positions averaged 36.02 and the last 1,024 averaged 29.90.
+DSpark acceptance excluding lookup rose from 69.8% to 76.2%. The
+revised hit rate was 98.55% including prefetches. GPU time fell from
+29.78 to 27.03 ms/token overall. In the last quarter GPU execution
+alone took 29.41 and 31.11 ms/token. Sustaining 35 tokens/s allows
+28.57 ms/token in total.
+
+The first two Python pairs averaged 0.7% lower prefill throughput.
+Replaying both attention kernels twice per tile in alternating order
+showed a 19.0% GPU time reduction and 200 wins over 205 real 512-query
+tiles. Tile outputs matched byte for byte. The table excludes replays.
+
+All requests matched output bytes and fingerprints of the last prefill
+and committed target logits. Before the attention change, two prefill
+audits counted 23,852 dispatches each. In the more divergent pair,
+GPU time differed by over 20 seconds before the only changed grid.
 
 ## Setup
 

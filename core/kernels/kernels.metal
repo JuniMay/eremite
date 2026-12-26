@@ -383,9 +383,10 @@ inline void mvm_emit_row2(float2 a, uint j, threadgroup float2 (*part)[8],
     y[(ulong)j * ldy + row + lane] = p.mv.round ? bf(a[lane]) : a[lane];
 }
 
-// FP8 multi-row kernel for 5..8 batch rows: 2 output rows per simdgroup keeps
-// all 8 accumulators and decoded weights inside the register budget without spilling.
-template <uint N>
+// For three to eight inputs, each SIMD group computes two output rows.
+// Each width has a fixed kernel. Zero selects the variable-width reference
+// used by the GPU equivalence checks.
+template <uint N, uint FIXED_M = 0>
 kernel void mvm_fp8_8(device const uchar *w [[buffer(0)]], device const uchar *s [[buffer(1)]],
                       device const float *x [[buffer(2)]], device float *y [[buffer(3)]],
                       constant MVM &p [[buffer(4)]], device const uchar *w1 [[buffer(5)]],
@@ -394,7 +395,8 @@ kernel void mvm_fp8_8(device const uchar *w [[buffer(0)]], device const uchar *s
                       device float *y2 [[buffer(10)]], constant uint2 *rows [[buffer(11)]],
                       uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float2 part[8][8];
+  const uint batch = FIXED_M ? FIXED_M : p.m;
+  threadgroup float2 part[FIXED_M ? FIXED_M : 8][8];
   if (N > 1 && g.y) w = g.y == 1 ? w1 : w2, s = g.y == 1 ? s1 : s2, y = g.y == 1 ? y1 : y2;
   uint tg = g.x, n = N > 1 ? rows[g.y].x : p.mv.n, ldy = N > 1 ? rows[g.y].y : p.ldy;
   uint row = (tg * (8 / p.mv.split) + sg / p.mv.split) * 2, chunks = p.mv.k / 16;
@@ -430,22 +432,22 @@ kernel void mvm_fp8_8(device const uchar *w [[buffer(0)]], device const uchar *s
       MVM_FP8_2R(xr0, a0);
       MVM_FP8_2R(xr1, a1);
       MVM_FP8_2R(xr2, a2);
-      MVM_FP8_2R(xr3, a3);
-      MVM_FP8_2R(xr4, a4);
-      if (p.m > 5u) MVM_FP8_2R(xr5, a5);
-      if (p.m > 6u) MVM_FP8_2R(xr6, a6);
-      if (p.m > 7u) MVM_FP8_2R(xr7, a7);
+      if (batch > 3u) MVM_FP8_2R(xr3, a3);
+      if (batch > 4u) MVM_FP8_2R(xr4, a4);
+      if (batch > 5u) MVM_FP8_2R(xr5, a5);
+      if (batch > 6u) MVM_FP8_2R(xr6, a6);
+      if (batch > 7u) MVM_FP8_2R(xr7, a7);
 #undef MVM_FP8_2R
     }
   }
   mvm_reduce_row2(a0, 0u, part, p.mv.split, sg, lane);
   mvm_reduce_row2(a1, 1u, part, p.mv.split, sg, lane);
   mvm_reduce_row2(a2, 2u, part, p.mv.split, sg, lane);
-  mvm_reduce_row2(a3, 3u, part, p.mv.split, sg, lane);
-  mvm_reduce_row2(a4, 4u, part, p.mv.split, sg, lane);
-  if (p.m > 5u) mvm_reduce_row2(a5, 5u, part, p.mv.split, sg, lane);
-  if (p.m > 6u) mvm_reduce_row2(a6, 6u, part, p.mv.split, sg, lane);
-  if (p.m > 7u) mvm_reduce_row2(a7, 7u, part, p.mv.split, sg, lane);
+  if (batch > 3u) mvm_reduce_row2(a3, 3u, part, p.mv.split, sg, lane);
+  if (batch > 4u) mvm_reduce_row2(a4, 4u, part, p.mv.split, sg, lane);
+  if (batch > 5u) mvm_reduce_row2(a5, 5u, part, p.mv.split, sg, lane);
+  if (batch > 6u) mvm_reduce_row2(a6, 6u, part, p.mv.split, sg, lane);
+  if (batch > 7u) mvm_reduce_row2(a7, 7u, part, p.mv.split, sg, lane);
   if (p.mv.split > 1u) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg % p.mv.split) return;
@@ -453,11 +455,11 @@ kernel void mvm_fp8_8(device const uchar *w [[buffer(0)]], device const uchar *s
   mvm_emit_row2(a0, 0u, part, y, p, n, ldy, row, sg, lane);
   mvm_emit_row2(a1, 1u, part, y, p, n, ldy, row, sg, lane);
   mvm_emit_row2(a2, 2u, part, y, p, n, ldy, row, sg, lane);
-  mvm_emit_row2(a3, 3u, part, y, p, n, ldy, row, sg, lane);
-  mvm_emit_row2(a4, 4u, part, y, p, n, ldy, row, sg, lane);
-  if (p.m > 5u) mvm_emit_row2(a5, 5u, part, y, p, n, ldy, row, sg, lane);
-  if (p.m > 6u) mvm_emit_row2(a6, 6u, part, y, p, n, ldy, row, sg, lane);
-  if (p.m > 7u) mvm_emit_row2(a7, 7u, part, y, p, n, ldy, row, sg, lane);
+  if (batch > 3u) mvm_emit_row2(a3, 3u, part, y, p, n, ldy, row, sg, lane);
+  if (batch > 4u) mvm_emit_row2(a4, 4u, part, y, p, n, ldy, row, sg, lane);
+  if (batch > 5u) mvm_emit_row2(a5, 5u, part, y, p, n, ldy, row, sg, lane);
+  if (batch > 6u) mvm_emit_row2(a6, 6u, part, y, p, n, ldy, row, sg, lane);
+  if (batch > 7u) mvm_emit_row2(a7, 7u, part, y, p, n, ldy, row, sg, lane);
 }
 
 template <uint N>
@@ -654,8 +656,21 @@ kernel void mvm_bf16(device const ushort *w [[buffer(0)]], device const float *x
 MV_KERNELS(mv_fp8)
 MV_KERNELS(mv_bf16)
 MV_KERNELS(mvm_fp8)
-MV_KERNELS(mvm_fp8_8)
 MV_KERNELS(mvm_bf16)
+MV_KERNELS(mvm_fp8_8)
+#undef MV_KERNELS
+
+// The single and fused pipelines must cover the same input widths.
+#define FIXED_FP8_WIDTH(m)                                                                      \
+  template [[host_name("mvm_fp8_w" #m)]] kernel mvm_fp8_8_t mvm_fp8_8<1, m>;                 \
+  template [[host_name("mvm_fp8_w" #m "_3")]] kernel mvm_fp8_8_t mvm_fp8_8<3, m>;
+FIXED_FP8_WIDTH(3)
+FIXED_FP8_WIDTH(4)
+FIXED_FP8_WIDTH(5)
+FIXED_FP8_WIDTH(6)
+FIXED_FP8_WIDTH(7)
+FIXED_FP8_WIDTH(8)
+#undef FIXED_FP8_WIDTH
 
 // Expands one DIM-wide projection value into four hyper-connection residual streams.
 inline void hc_post_write(float v0, uint d, device const float *mix,
@@ -1887,14 +1902,9 @@ struct Att {
   uint page_shift, pad;
 };
 
-// Decoding attention of one row over the rows it sees: the window, then the
-// selected compressed rows, up to 640, in chunks of 64 and three passes: the
-// scores and each chunk's maximum per head; the probabilities against the
-// row's maximum (summed as they are, BF16 for the values, as the reference
-// rounds them) times the values, per chunk; and the chunks' sums. The keys
-// are also the values. Loads go to registers ahead of their use (the values'
-// rows 8 at a time, the maxima and parts all at once): a load used as soon as
-// it is issued costs a whole memory latency.
+// Decode uses the window followed by selected cache rows. Single and
+// batched entry points share the score, weighted value and normalization
+// passes. Each pass works on the same 64-row chunks in the same order.
 #define ATT_CHUNK 64
 #define ATT_ROWS 640  // the window and the selected compressed rows, at most
 inline uint att_rows(constant Att &at, device const int *sel, thread uint &lo, thread uint &nwin) {
@@ -1903,141 +1913,186 @@ inline uint att_rows(constant Att &at, device const int *sel, thread uint &lo, t
   nwin = pos + 1 - lo;
   return nwin + (at.comp_rows ? uint(sel[0]) : 0);
 }
-// Row r's index in its buffer: the ring for the window, comp for the rest.
-inline uint att_index(uint r, uint lo, uint nwin, constant Att &at, device const int *sel) {
-  return r < nwin ? win_row(lo + r, at.win) : uint(sel[1 + r - nwin]);
+// The window is always BF16. Selected rows may use packed or paged storage.
+inline ulong attention_row(uint r, uint lo, uint nwin, constant Att &at, device const int *sel,
+                           device const uchar *ring, device const uchar *comp) {
+  if (r < nwin) return ulong(ring + (ulong)win_row(lo + r, at.win) * 1024ul);
+  return ulong(comp_row_ptr(comp, uint(sel[1 + r - nwin]), at.packed, at.slice_off, at.page_shift));
 }
 
-// Scores: a threadgroup takes 4 heads and two chunks; each of its 16
-// simdgroups takes two rows at a time, which share the loads of the queries.
+// A pair of KV rows can straddle the end of the window. Select the
+// two layouts once so the inner products use fixed loads throughout.
+template <uint First, uint Second>
+inline void score_pair(threadgroup const float4 (*qs)[128], device const uchar *p0, device const uchar *p1,
+                       uint lane, thread float4 &d0, thread float4 &d1) {
+  for (uint i = lane; i < 128; i += 32) {
+    float4 q0 = qs[0][i], q1 = qs[1][i], q2 = qs[2][i], q3 = qs[3][i];
+    float4 a = comp_row_values(p0, i, First);
+    float4 b = comp_row_values(p1, i, Second);
+    d0 += float4(dot(q0, a), dot(q1, a), dot(q2, a), dot(q3, a));
+    d1 += float4(dot(q0, b), dot(q1, b), dot(q2, b), dot(q3, b));
+  }
+}
+
+// Shared storage for four heads and two chunks of attention scores.
+struct ScoreTile {
+  // Four heads share each pair of cached rows.
+  float4 queries[4][128];
+  // Scores per head and one maximum per SIMD group.
+  float scores[4][2 * ATT_CHUNK], maxima[16];
+  // Resolved addresses of the window and selected rows.
+  ulong rows[2 * ATT_CHUNK];
+};
+
+// Each SIMD group scores two rows at a time, sharing the query loads.
+inline void score_chunks(device const float *q, device const uchar *ring, device const uchar *comp,
+                         device const int *sel, device const float2 *cs, device float *sc, device float *cmax,
+                         constant Att &at, uint2 gr, uint t, uint sg, uint lane, threadgroup ScoreTile &tile) {
+  uint g = gr.x, pos = at.win.pos, lo, nwin;
+  uint n = att_rows(at, sel, lo, nwin), r0 = gr.y * 2 * ATT_CHUNK, r1 = min(n, r0 + 2 * ATT_CHUNK);
+  if (r0 >= n) return;
+  if (t < r1 - r0) {
+    uint r = r0 + t;
+    tile.rows[t] = attention_row(r, lo, nwin, at, sel, ring, comp);
+  }
+  for (uint i = t; i < 2048; i += 512) {
+    uint h = i / 512, d = i % 512;
+    ((threadgroup float *)tile.queries)[i] = rope1(q[(g * 4 + h) * 512 + d], d, 512, cs + pos * 32, false);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint r = r0 + 2 * sg; r < r1; r += 32) {  // rows r and r + 1 (r again, not stored, past r1)
+    uint r2 = min(r + 1, r1 - 1);
+    device const uchar *p0 = (device const uchar *)tile.rows[r - r0];
+    device const uchar *p1 = (device const uchar *)tile.rows[r2 - r0];
+    uint pk0 = r < nwin ? 0u : at.packed;
+    uint pk1 = r2 < nwin ? 0u : at.packed;
+    float4 d0 = 0, d1 = 0;
+    if (!pk1) score_pair<0, 0>(tile.queries, p0, p1, lane, d0, d1);
+    else if (pk0) score_pair<1, 1>(tile.queries, p0, p1, lane, d0, d1);
+    else score_pair<0, 1>(tile.queries, p0, p1, lane, d0, d1);
+    d0 = float4(simd_sum(d0.x), simd_sum(d0.y), simd_sum(d0.z), simd_sum(d0.w)) * 0.044194173824159216f;
+    d1 = float4(simd_sum(d1.x), simd_sum(d1.y), simd_sum(d1.z), simd_sum(d1.w)) * 0.044194173824159216f;
+    if (lane < 4) tile.scores[lane][r - r0] = d0[lane], sc[(g * 4 + lane) * ATT_ROWS + r] = d0[lane];
+    if (lane < 4 && r + 1 < r1) tile.scores[lane][r + 1 - r0] = d1[lane], sc[(g * 4 + lane) * ATT_ROWS + r + 1] = d1[lane];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint k = t / 256, h = t / 64 % 4, r = k * ATT_CHUNK + t % 64;  // chunk k, head h: simdgroups 8k + 2h, 8k + 2h + 1
+  float v = simd_max(r0 + r < r1 ? tile.scores[h][r] : -INFINITY);
+  if (lane == 0) tile.maxima[sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t < 8 && r0 + t / 4 * ATT_CHUNK < r1) {
+    uint pair = (t / 4) * 8 + (t % 4) * 2;
+    cmax[(gr.y * 2 + t / 4) * 64 + g * 4 + t % 4] = max(tile.maxima[pair], tile.maxima[pair + 1]);
+  }
+}
+
 kernel void attend_scores(device const float *q [[buffer(0)]], device const bfloat *ring [[buffer(1)]],
                           device const uchar *comp [[buffer(2)]], device const int *sel [[buffer(3)]],
                           device const float2 *cs [[buffer(4)]], device float *sc [[buffer(5)]],
                           device float *cmax [[buffer(6)]], constant Att &at [[buffer(7)]],
                           uint2 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float4 qs[4][128];
-  threadgroup float s[4][2 * ATT_CHUNK], tmp[16];
-  threadgroup ulong row_ptrs[2 * ATT_CHUNK];
-  uint g = gr.x, pos = at.win.pos, lo, nwin;
-  uint n = att_rows(at, sel, lo, nwin), r0 = gr.y * 2 * ATT_CHUNK, r1 = min(n, r0 + 2 * ATT_CHUNK);
-  if (r0 >= n) return;
-  if (t < r1 - r0) {
-    uint r = r0 + t;
-    uint idx = att_index(r, lo, nwin, at, sel);
-    row_ptrs[t] = ulong(r < nwin ? ((device const uchar *)(ring + (ulong)idx * 512ul))
-                                 : comp_row_ptr(comp, idx, at.packed, at.slice_off, at.page_shift));
-  }
-  for (uint i = t; i < 2048; i += 512) {
-    uint h = i / 512, d = i % 512;
-    ((threadgroup float *)qs)[i] = rope1(q[(g * 4 + h) * 512 + d], d, 512, cs + pos * 32, false);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint r = r0 + 2 * sg; r < r1; r += 32) {  // rows r and r + 1 (r again, not stored, past r1)
-    uint r2 = min(r + 1, r1 - 1);
-    device const uchar *p0 = (device const uchar *)row_ptrs[r - r0];
-    device const uchar *p1 = (device const uchar *)row_ptrs[r2 - r0];
-    uint pk0 = r < nwin ? 0u : at.packed;
-    uint pk1 = r2 < nwin ? 0u : at.packed;
-    float4 d0 = 0, d1 = 0;
-    for (uint i = lane; i < 128; i += 32) {
-      float4 q0 = qs[0][i], q1 = qs[1][i], q2 = qs[2][i], q3 = qs[3][i];
-      float4 a = comp_row_values(p0, i, pk0);
-      float4 b = comp_row_values(p1, i, pk1);
-      d0 += float4(dot(q0, a), dot(q1, a), dot(q2, a), dot(q3, a));
-      d1 += float4(dot(q0, b), dot(q1, b), dot(q2, b), dot(q3, b));
-    }
-    d0 = float4(simd_sum(d0.x), simd_sum(d0.y), simd_sum(d0.z), simd_sum(d0.w)) * 0.044194173824159216f;
-    d1 = float4(simd_sum(d1.x), simd_sum(d1.y), simd_sum(d1.z), simd_sum(d1.w)) * 0.044194173824159216f;
-    if (lane < 4) s[lane][r - r0] = d0[lane], sc[(g * 4 + lane) * ATT_ROWS + r] = d0[lane];
-    if (lane < 4 && r + 1 < r1) s[lane][r + 1 - r0] = d1[lane], sc[(g * 4 + lane) * ATT_ROWS + r + 1] = d1[lane];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint k = t / 256, h = t / 64 % 4, r = k * ATT_CHUNK + t % 64;  // chunk k, head h: simdgroups 8k + 2h, 8k + 2h + 1
-  float v = simd_max(r0 + r < r1 ? s[h][r] : -INFINITY);
-  if (lane == 0) tmp[sg] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t < 8 && r0 + t / 4 * ATT_CHUNK < r1)
-    cmax[(gr.y * 2 + t / 4) * 64 + g * 4 + t % 4] = max(tmp[t / 4 * 8 + t % 4 * 2], tmp[t / 4 * 8 + t % 4 * 2 + 1]);
+  threadgroup ScoreTile tile;
+  score_chunks(q, (device const uchar *)ring, comp, sel, cs, sc, cmax, at, gr, t, sg, lane, tile);
 }
 
 // Adds rows j .. j1 - 1, of resolved row pointers `row_ptrs`, of the chunk from
 // row r0, times their probabilities p (4 heads per float4), to the sums acc of
 // 4 columns of the heads of hq, loading 8 rows at a time.
-inline void att_values(uint packed, threadgroup const ulong *row_ptrs, uint j, uint j1,
+template <uint Packed>
+inline void att_values(threadgroup const ulong *row_ptrs, uint j, uint j1,
                        uint r0, threadgroup const float4 (*p)[4], uint hq, uint col, thread float4 *acc) {
   for (; j + 8 <= j1; j += 8) {
     float4 x[8];
     for (uint u = 0; u < 8; u++)
-      x[u] = comp_row_values((device const uchar *)row_ptrs[j + u - r0], col / 4, packed);
+      x[u] = comp_row_values((device const uchar *)row_ptrs[j + u - r0], col / 4, Packed);
     for (uint u = 0; u < 8; u++) {
       float4 pv = p[j + u - r0][hq];
       acc[0] += pv.x * x[u], acc[1] += pv.y * x[u], acc[2] += pv.z * x[u], acc[3] += pv.w * x[u];
     }
   }
   for (; j < j1; j++) {
-    float4 x = comp_row_values((device const uchar *)row_ptrs[j - r0], col / 4, packed), pv = p[j - r0][hq];
+    float4 x = comp_row_values((device const uchar *)row_ptrs[j - r0], col / 4, Packed), pv = p[j - r0][hq];
     acc[0] += pv.x * x, acc[1] += pv.y * x, acc[2] += pv.z * x, acc[3] += pv.w * x;
   }
 }
 
-// A chunk's part per head: 512 sums of probability times value, then the sum
-// of its probabilities. A threadgroup takes 16 heads, two chunks and half of
-// the columns; thread t takes chunk t / 256 and 4 columns of 4 heads.
-kernel void attend_values(device const uchar *ring [[buffer(0)]], device const uchar *comp [[buffer(1)]],
-                          device const int *sel [[buffer(2)]], device const float *sc [[buffer(3)]],
-                          device const float *cmax [[buffer(4)]], device float *part [[buffer(5)]],
-                          constant Att &at [[buffer(6)]],
-                          uint2 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
-                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float4 p[2][ATT_CHUNK][4];  // [chunk][row][head / 4]
-  threadgroup float tmp[2][32], mxs[16];
-  threadgroup ulong row_ptrs[2 * ATT_CHUNK];
+// Window rows and expanded cache rows share the BF16 representation.
+// A packed suffix starts at the first selected row after the window.
+inline void att_chunk(uint packed, threadgroup const ulong *ptrs, uint r0, uint r1, uint nwin,
+                      threadgroup const float4 (*p)[4], uint hq, uint col, thread float4 *acc) {
+  if (packed) {
+    att_values<0>(ptrs, r0, min(r1, nwin), r0, p, hq, col, acc);
+    att_values<1>(ptrs, max(r0, nwin), r1, r0, p, hq, col, acc);
+  } else {
+    att_values<0>(ptrs, r0, r1, r0, p, hq, col, acc);
+  }
+}
+
+// Two chunks of 16 heads, with four rounded probabilities per vector.
+struct ValueTile {
+  // Probabilities used in the weighted sum, rounded to BF16.
+  float4 probabilities[2][ATT_CHUNK][4];
+  // Partial sums before rounding and the maximum score for each head.
+  float sums[2][32], maxima[16];
+  // Resolved addresses of the window and selected rows.
+  ulong rows[2 * ATT_CHUNK];
+};
+
+// Each chunk stores 512 weighted values and the sum of unrounded probabilities.
+// A thread handles four columns of four heads.
+inline void weight_chunks(device const uchar *ring, device const uchar *comp, device const int *sel,
+                          device const float *sc, device const float *cmax, device float *part,
+                          constant Att &at, uint2 gr, uint t, uint sg, uint lane, threadgroup ValueTile &tile) {
   uint g = gr.x / 2, lo, nwin, n = att_rows(at, sel, lo, nwin), nc = (n + ATT_CHUNK - 1) / ATT_CHUNK;
   uint rc = gr.y * 2 * ATT_CHUNK;  // the first row of the two chunks
   if (rc >= n) return;
   if (t < min(n - rc, 2u * ATT_CHUNK)) {
     uint r = rc + t;
-    uint idx = att_index(r, lo, nwin, at, sel);
-    row_ptrs[t] = ulong(r < nwin ? (ring + (ulong)idx * 1024ul)
-                                 : comp_row_ptr(comp, idx, at.packed, at.slice_off, at.page_shift));
+    tile.rows[t] = attention_row(r, lo, nwin, at, sel, ring, comp);
   }
   if (t < 16) {  // head g 16 + t's maximum over the chunks
     float m[ATT_ROWS / ATT_CHUNK], mx = -INFINITY;
     for (uint k = 0; k < ATT_ROWS / ATT_CHUNK; k++) m[k] = cmax[min(k, nc - 1) * 64 + g * 16 + t];
     for (uint k = 0; k < nc; k++) mx = max(mx, m[k]);
-    mxs[t] = mx;
+    tile.maxima[t] = mx;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = sg; i < 64; i += 16) {  // chunk i / 32, head i % 32 / 2, rows i % 2 * 32 + lane
     uint c = i / 32, h = i % 32 / 2, r = i % 2 * 32 + lane, row = rc + c * ATT_CHUNK + r;
     float e = 0;
-    if (row < n) e = exp(sc[(g * 16 + h) * ATT_ROWS + row] - mxs[h]);
-    ((threadgroup float *)p[c])[r * 16 + h] = bf(e);
+    if (row < n) e = exp(sc[(g * 16 + h) * ATT_ROWS + row] - tile.maxima[h]);
+    ((threadgroup float *)tile.probabilities[c])[r * 16 + h] = bf(e);
     float v = simd_sum(e);
-    if (lane == 0) tmp[c][i % 32] = v;
+    if (lane == 0) tile.sums[c][i % 32] = v;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint c = t / 256, hq = t % 256 / 64, col = gr.x % 2 * 256 + t % 64 * 4;
   uint r0 = rc + c * ATT_CHUNK, r1 = min(n, r0 + ATT_CHUNK);
   if (r0 >= n) return;
   float4 acc[4] = {0, 0, 0, 0};
-  att_values(0, row_ptrs + c * ATT_CHUNK, r0, min(r1, nwin), r0, p[c], hq, col, acc);
-  att_values(at.packed, row_ptrs + c * ATT_CHUNK, max(r0, nwin), r1, r0, p[c], hq, col, acc);
+  att_chunk(at.packed, tile.rows + c * ATT_CHUNK, r0, r1, nwin, tile.probabilities[c], hq, col, acc);
   device float *out = part + ((gr.y * 2 + c) * 64 + g * 16 + hq * 4) * 514 + col;
   for (uint k = 0; k < 4; k++)
     *(device float2 *)(out + k * 514) = acc[k].xy, *(device float2 *)(out + k * 514 + 2) = acc[k].zw;
   if (gr.x % 2 == 0 && t % 256 < 16)
-    part[((gr.y * 2 + c) * 64 + g * 16 + t % 256) * 514 + 512] = tmp[c][t % 256 * 2] + tmp[c][t % 256 * 2 + 1];
+    part[((gr.y * 2 + c) * 64 + g * 16 + t % 256) * 514 + 512] = tile.sums[c][t % 256 * 2] + tile.sums[c][t % 256 * 2 + 1];
 }
 
-// The chunks' sums: a threadgroup takes a head and half of the columns,
-// thread t two of them.
-kernel void attend_combine(device const float *part [[buffer(0)]], device const float *cmax [[buffer(1)]],
-                           device const float *sink [[buffer(2)]], device float *o [[buffer(3)]],
-                           device const int *sel [[buffer(4)]], constant Att &at [[buffer(5)]],
-                           uint2 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
-  threadgroup float den;
+kernel void attend_values(device const uchar *ring [[buffer(0)]], device const uchar *comp [[buffer(1)]],
+                          device const int *sel [[buffer(2)]], device const float *sc [[buffer(3)]],
+                          device const float *cmax [[buffer(4)]], device float *part [[buffer(5)]],
+                          constant Att &at [[buffer(6)]],
+                          uint2 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup ValueTile tile;
+  weight_chunks(ring, comp, sel, sc, cmax, part, at, gr, t, sg, lane, tile);
+}
+
+// Normalize half of one head per threadgroup, two columns per thread.
+inline void combine_chunks(device const float *part, device const float *cmax, device const float *sink,
+                           device float *o, device const int *sel, constant Att &at, uint2 gr, uint t,
+                           threadgroup float &den) {
   uint h = gr.x, col = gr.y * 256 + 2 * t, lo, nwin, n = att_rows(at, sel, lo, nwin);
   uint nc = (n + ATT_CHUNK - 1) / ATT_CHUNK;
   float2 v[ATT_ROWS / ATT_CHUNK], acc = 0;
@@ -2055,6 +2110,14 @@ kernel void attend_combine(device const float *part [[buffer(0)]], device const 
   for (uint k = 0; k < nc; k++) acc += v[k];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   o[h * 512 + col] = bf(acc.x / den), o[h * 512 + col + 1] = bf(acc.y / den);
+}
+
+kernel void attend_combine(device const float *part [[buffer(0)]], device const float *cmax [[buffer(1)]],
+                           device const float *sink [[buffer(2)]], device float *o [[buffer(3)]],
+                           device const int *sel [[buffer(4)]], constant Att &at [[buffer(5)]],
+                           uint2 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+  threadgroup float den;
+  combine_chunks(part, cmax, sink, o, sel, at, gr, t, den);
 }
 
 // Expand selected packed keys once per index source. Each thread writes
@@ -2096,75 +2159,17 @@ struct AttTarget {
   Att at;
 };
 
-// Helper computing window start, window row count, and total attended rows.
-inline uint att_rows_val(Att at, device const int *sel, thread uint &lo, thread uint &nwin) {
-  uint pos = at.win.pos;
-  lo = max(pos >= 127 ? pos - 127 : 0u, at.first);
-  nwin = pos + 1 - lo;
-  return nwin + (at.comp_rows ? uint(sel[0]) : 0);
-}
-
-// Helper computing the buffer row index for row r.
-inline uint att_index_val(uint r, uint lo, uint nwin, Att at, device const int *sel) {
-  return r < nwin ? (lo + r - at.win.base) % at.win.mod : uint(sel[1 + r - nwin]);
-}
-
 // Batched scores pass for m rows (grid.z = row), bit-exact with attend_scores.
 kernel void attend_scores_batch(constant AttTarget *targets [[buffer(0)]], device float *sc [[buffer(1)]],
                                 device float *cmax [[buffer(2)]], uint3 gr [[threadgroup_position_in_grid]],
                                 uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float4 qs[4][128];
-  threadgroup float s[4][2 * ATT_CHUNK], tmp[16];
-  threadgroup ulong row_ptrs[2 * ATT_CHUNK];
-  AttTarget tgt = targets[gr.z];
-  device const float *q = (device const float *)tgt.q;
-  device const bfloat *ring = (device const bfloat *)tgt.ring;
-  device const uchar *comp = (device const uchar *)tgt.comp;
-  device const int *sel = (device const int *)tgt.sel;
-  device const float2 *cs = (device const float2 *)tgt.cs;
+  threadgroup ScoreTile tile;
+  constant AttTarget &tgt = targets[gr.z];
   sc += (ulong)gr.z * 64 * ATT_ROWS;
   cmax += (ulong)gr.z * (ATT_ROWS / ATT_CHUNK) * 64;
-  uint g = gr.x, pos = tgt.at.win.pos, lo, nwin;
-  uint n = att_rows_val(tgt.at, sel, lo, nwin), r0 = gr.y * 2 * ATT_CHUNK, r1 = min(n, r0 + 2 * ATT_CHUNK);
-  if (r0 >= n) return;
-  if (t < r1 - r0) {
-    uint r = r0 + t;
-    uint idx = att_index_val(r, lo, nwin, tgt.at, sel);
-    row_ptrs[t] = ulong(r < nwin ? ((device const uchar *)(ring + (ulong)idx * 512ul))
-                                 : comp_row_ptr(comp, idx, tgt.at.packed, tgt.at.slice_off, tgt.at.page_shift));
-  }
-  for (uint i = t; i < 2048; i += 512) {
-    uint h = i / 512, d = i % 512;
-    ((threadgroup float *)qs)[i] = rope1(q[(g * 4 + h) * 512 + d], d, 512, cs + pos * 32, false);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint r = r0 + 2 * sg; r < r1; r += 32) {
-    uint r2 = min(r + 1, r1 - 1);
-    device const uchar *p0 = (device const uchar *)row_ptrs[r - r0];
-    device const uchar *p1 = (device const uchar *)row_ptrs[r2 - r0];
-    uint pk0 = r < nwin ? 0u : tgt.at.packed;
-    uint pk1 = r2 < nwin ? 0u : tgt.at.packed;
-    float4 d0 = 0, d1 = 0;
-    for (uint i = lane; i < 128; i += 32) {
-      float4 q0 = qs[0][i], q1 = qs[1][i], q2 = qs[2][i], q3 = qs[3][i];
-      float4 a = comp_row_values(p0, i, pk0);
-      float4 b = comp_row_values(p1, i, pk1);
-      d0 += float4(dot(q0, a), dot(q1, a), dot(q2, a), dot(q3, a));
-      d1 += float4(dot(q0, b), dot(q1, b), dot(q2, b), dot(q3, b));
-    }
-    d0 = float4(simd_sum(d0.x), simd_sum(d0.y), simd_sum(d0.z), simd_sum(d0.w)) * 0.044194173824159216f;
-    d1 = float4(simd_sum(d1.x), simd_sum(d1.y), simd_sum(d1.z), simd_sum(d1.w)) * 0.044194173824159216f;
-    if (lane < 4) s[lane][r - r0] = d0[lane], sc[(g * 4 + lane) * ATT_ROWS + r] = d0[lane];
-    if (lane < 4 && r + 1 < r1) s[lane][r + 1 - r0] = d1[lane], sc[(g * 4 + lane) * ATT_ROWS + r + 1] = d1[lane];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint k = t / 256, h = t / 64 % 4, r = k * ATT_CHUNK + t % 64;
-  float v = simd_max(r0 + r < r1 ? s[h][r] : -INFINITY);
-  if (lane == 0) tmp[sg] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t < 8 && r0 + t / 4 * ATT_CHUNK < r1)
-    cmax[(gr.y * 2 + t / 4) * 64 + g * 4 + t % 4] = max(tmp[t / 4 * 8 + t % 4 * 2], tmp[t / 4 * 8 + t % 4 * 2 + 1]);
+  score_chunks((device const float *)tgt.q, (device const uchar *)tgt.ring, (device const uchar *)tgt.comp,
+               (device const int *)tgt.sel, (device const float2 *)tgt.cs, sc, cmax, tgt.at, gr.xy, t, sg, lane, tile);
 }
 
 // Batched values pass for m rows (grid.z = row), bit-exact with attend_values.
@@ -2172,52 +2177,13 @@ kernel void attend_values_batch(constant AttTarget *targets [[buffer(0)]], devic
                                 device const float *cmax [[buffer(2)]], device float *part [[buffer(3)]],
                                 uint3 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float4 p[2][ATT_CHUNK][4];
-  threadgroup float tmp[2][32], mxs[16];
-  threadgroup ulong row_ptrs[2 * ATT_CHUNK];
-  AttTarget tgt = targets[gr.z];
-  device const uchar *ring = (device const uchar *)tgt.ring;
-  device const uchar *comp = (device const uchar *)tgt.comp;
-  device const int *sel = (device const int *)tgt.sel;
+  threadgroup ValueTile tile;
+  constant AttTarget &tgt = targets[gr.z];
   sc += (ulong)gr.z * 64 * ATT_ROWS;
   cmax += (ulong)gr.z * (ATT_ROWS / ATT_CHUNK) * 64;
   part += (ulong)gr.z * (ATT_ROWS / ATT_CHUNK) * 64 * 514;
-  uint g = gr.x / 2, lo, nwin, n = att_rows_val(tgt.at, sel, lo, nwin), nc = (n + ATT_CHUNK - 1) / ATT_CHUNK;
-  uint rc = gr.y * 2 * ATT_CHUNK;
-  if (rc >= n) return;
-  if (t < min(n - rc, 2u * ATT_CHUNK)) {
-    uint r = rc + t;
-    uint idx = att_index_val(r, lo, nwin, tgt.at, sel);
-    row_ptrs[t] = ulong(r < nwin ? (ring + (ulong)idx * 1024ul)
-                                 : comp_row_ptr(comp, idx, tgt.at.packed, tgt.at.slice_off, tgt.at.page_shift));
-  }
-  if (t < 16) {
-    float m[ATT_ROWS / ATT_CHUNK], mx = -INFINITY;
-    for (uint k = 0; k < ATT_ROWS / ATT_CHUNK; k++) m[k] = cmax[min(k, nc - 1) * 64 + g * 16 + t];
-    for (uint k = 0; k < nc; k++) mx = max(mx, m[k]);
-    mxs[t] = mx;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint i = sg; i < 64; i += 16) {
-    uint c = i / 32, h = i % 32 / 2, r = i % 2 * 32 + lane, row = rc + c * ATT_CHUNK + r;
-    float e = 0;
-    if (row < n) e = exp(sc[(g * 16 + h) * ATT_ROWS + row] - mxs[h]);
-    ((threadgroup float *)p[c])[r * 16 + h] = bf(e);
-    float v = simd_sum(e);
-    if (lane == 0) tmp[c][i % 32] = v;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint c = t / 256, hq = t % 256 / 64, col = gr.x % 2 * 256 + t % 64 * 4;
-  uint r0 = rc + c * ATT_CHUNK, r1 = min(n, r0 + ATT_CHUNK);
-  if (r0 >= n) return;
-  float4 acc[4] = {0, 0, 0, 0};
-  att_values(0, row_ptrs + c * ATT_CHUNK, r0, min(r1, nwin), r0, p[c], hq, col, acc);
-  att_values(tgt.at.packed, row_ptrs + c * ATT_CHUNK, max(r0, nwin), r1, r0, p[c], hq, col, acc);
-  device float *out = part + ((gr.y * 2 + c) * 64 + g * 16 + hq * 4) * 514 + col;
-  for (uint k = 0; k < 4; k++)
-    *(device float2 *)(out + k * 514) = acc[k].xy, *(device float2 *)(out + k * 514 + 2) = acc[k].zw;
-  if (gr.x % 2 == 0 && t % 256 < 16)
-    part[((gr.y * 2 + c) * 64 + g * 16 + t % 256) * 514 + 512] = tmp[c][t % 256 * 2] + tmp[c][t % 256 * 2 + 1];
+  weight_chunks((device const uchar *)tgt.ring, (device const uchar *)tgt.comp, (device const int *)tgt.sel,
+                sc, cmax, part, tgt.at, gr.xy, t, sg, lane, tile);
 }
 
 // Batched combine pass for m rows (grid.z = row), bit-exact with attend_combine.
@@ -2225,28 +2191,10 @@ kernel void attend_combine_batch(constant AttTarget *targets [[buffer(0)]], devi
                                  device const float *cmax [[buffer(2)]], device const float *sink [[buffer(3)]],
                                  uint3 gr [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
   threadgroup float den;
-  AttTarget tgt = targets[gr.z];
-  device const int *sel = (device const int *)tgt.sel;
-  device float *o = (device float *)tgt.o;
+  constant AttTarget &tgt = targets[gr.z];
   part += (ulong)gr.z * (ATT_ROWS / ATT_CHUNK) * 64 * 514;
   cmax += (ulong)gr.z * (ATT_ROWS / ATT_CHUNK) * 64;
-  uint h = gr.x, col = gr.y * 256 + 2 * t, lo, nwin, n = att_rows_val(tgt.at, sel, lo, nwin);
-  uint nc = (n + ATT_CHUNK - 1) / ATT_CHUNK;
-  float2 v[ATT_ROWS / ATT_CHUNK], acc = 0;
-  for (uint k = 0; k < ATT_ROWS / ATT_CHUNK; k++)
-    v[k] = *(device const float2 *)(part + (min(k, nc - 1) * 64 + h) * 514 + col);
-  if (t == 0) {
-    float m[ATT_ROWS / ATT_CHUNK], s[ATT_ROWS / ATT_CHUNK], mx = -INFINITY, sum = 0;
-    for (uint k = 0; k < ATT_ROWS / ATT_CHUNK; k++) {
-      uint i = min(k, nc - 1) * 64 + h;
-      m[k] = cmax[i], s[k] = part[i * 514 + 512];
-    }
-    for (uint k = 0; k < nc; k++) mx = max(mx, m[k]), sum += s[k];
-    den = sum + exp(sink[h] - mx);
-  }
-  for (uint k = 0; k < nc; k++) acc += v[k];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  o[h * 512 + col] = bf(acc.x / den), o[h * 512 + col + 1] = bf(acc.y / den);
+  combine_chunks(part, cmax, sink, (device float *)tgt.o, (device const int *)tgt.sel, tgt.at, gr.xy, t, den);
 }
 
 // Attention of many query rows (prefill) on the matrix units: a threadgroup
@@ -2263,7 +2211,7 @@ kernel void q_rope(device const float *q [[buffer(0)]], device const float2 *cs 
                    uint2 i [[thread_position_in_grid]]) {
   qb[i.y * 32768 + i.x] = bfloat(rope1(q[i.y * 32768 + i.x], i.x % 512, 512, cs + (pos + i.y) * 32, false));
 }
-struct Keys { bfloat4 v[4]; };  // a thread's share of a chunk's slice: rows t / 32 + 8 i, columns 4 (t % 32)..
+struct Keys { bfloat4 v[4]; };  // Four rows per lane, eight rows apart.
 inline Keys keys_load(device const bfloat *ring, device const uchar *comp, uint packed, threadgroup const uint *rows,
                       uint r0, uint n, uint ds, uint t) {
   Keys c;
@@ -2275,21 +2223,64 @@ inline Keys keys_load(device const bfloat *ring, device const uchar *comp, uint 
   }
   return c;
 }
-inline Keys keys_load_ptrs(threadgroup const ulong *row_ptrs, uint nwin, uint packed,
-                           uint r0, uint n, uint ds, uint t) {
-  Keys c;
-  uint col = ds * 32 + t % 32;
-  for (uint i = 0; i < 4; i++) {
-    uint r = r0 + t / 32 + 8 * i;
-    c.v[i] = r >= n ? bfloat4(0)
-             : r < nwin ? ((device const bfloat4 *)row_ptrs[r])[col]
-                        : bfloat4(comp_row_values((device const uchar *)row_ptrs[r], col, packed));
-  }
-  return c;
-}
 inline void keys_store(threadgroup bfloat *kv, Keys c, uint t) {
   for (uint i = 0; i < 4; i++) *(threadgroup bfloat4 *)(kv + (t / 32 + 8 * i) * 128 + (t % 32) * 4) = c.v[i];
 }
+
+// Full tiles have a known format. Partial tiles may cross the window boundary.
+enum KeyLayout : uint {
+  FullBF16,  // Window or expanded cache rows.
+  FullFP4,   // Only packed cache rows.
+  MixedKeys  // Check bounds and format per row.
+};
+
+// Read eight consecutive values per lane. Each pair of four uses one
+// row address and, in the FP4 case, a single E4M3 scale.
+template <KeyLayout Mode>
+inline void load_keys(threadgroup const ulong *rows, uint nwin, uint packed, uint r0, uint n, uint ds, uint t,
+                      thread Keys &ka, thread Keys &kb) {
+  uint col = ds * 16 + (t % 32);
+  for (uint i = 0; i < 4; ++i) {
+    uint r = r0 + t / 32 + 8 * i;
+    if (Mode == MixedKeys && r >= n) {
+      ka.v[i] = kb.v[i] = bfloat4(0);
+    } else if (Mode == FullFP4 || (Mode == MixedKeys && r >= nwin && packed)) {
+      device const uchar *p = (device const uchar *)rows[r];
+      float4 a, b;
+      fp4x8_raw(((device const uint *)p)[col], a, b);
+      // fp4x8_raw leaves a factor of 2^-14 in both vectors.
+      float scale = e4m3_value(p[COMP_SCALES + col / 2]) * 16384.0f;
+      ka.v[i] = bfloat4(a * scale);
+      kb.v[i] = bfloat4(b * scale);
+    } else {
+      device const bfloat4 *v = (device const bfloat4 *)rows[r];
+      ka.v[i] = v[col * 2];
+      kb.v[i] = v[col * 2 + 1];
+    }
+  }
+}
+
+// Lanes 0 to 15 fill the first 128 columns. Lanes 16 to 31 fill the second.
+inline void store_key_pair(threadgroup bfloat (*kv)[32 * 128], Keys ka, Keys kb, uint t) {
+  threadgroup bfloat4 *dst = (threadgroup bfloat4 *)kv[t % 32 / 16];
+  for (uint i = 0; i < 4; ++i) {
+    uint at = (t / 32 + i * 8) * 32 + (t % 16) * 2;
+    dst[at] = ka.v[i];
+    dst[at + 1] = kb.v[i];
+  }
+}
+
+// Select the format once for a pair of adjacent 128-column slices.
+inline void load_key_pair(threadgroup const ulong *rows, uint nwin, uint packed, uint r0, uint n, uint ds, uint t,
+                          thread Keys &ka, thread Keys &kb) {
+  if (r0 + 32 > n || (packed && r0 < nwin && r0 + 32 > nwin))
+    load_keys<MixedKeys>(rows, nwin, packed, r0, n, ds, t, ka, kb);
+  else if (packed && r0 >= nwin)
+    load_keys<FullFP4>(rows, nwin, packed, r0, n, ds, t, ka, kb);
+  else
+    load_keys<FullBF16>(rows, nwin, packed, r0, n, ds, t, ka, kb);
+}
+
 kernel void attend_m(device const bfloat *qb [[buffer(0)]], device const bfloat *ring [[buffer(1)]],
                      device const uchar *comp [[buffer(2)]], device const int *sel [[buffer(3)]],
                      device const float *sink [[buffer(4)]], device float *o [[buffer(5)]],
@@ -2324,18 +2315,17 @@ kernel void attend_m(device const bfloat *qb [[buffer(0)]], device const bfloat 
   for (uint16_t i = 0; i < acc0.get_capacity(); i++)
     if (acc0.is_valid_element(i)) acc0[i] = acc1[i] = acc2[i] = acc3[i] = 0;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  Keys ka = keys_load_ptrs(row_ptrs, nwin, at.packed, 0, n, 0, t),
-       kb = keys_load_ptrs(row_ptrs, nwin, at.packed, 0, n, 1, t);
+  Keys ka, kb;
+  load_key_pair(row_ptrs, nwin, at.packed, 0, n, 0, t, ka, kb);
   for (uint r0 = 0; r0 < n; r0 += 32) {
     auto sc = sop.get_destination_cooperative_tensor<decltype(tq.slice(0, 0)), decltype(tk), float>();
     for (uint16_t i = 0; i < sc.get_capacity(); i++)
       if (sc.is_valid_element(i)) sc[i] = 0;
     for (uint ds = 0; ds < 4; ds += 2) {  // scores: the chunk's keys, two slices of 128 columns at a time
-      keys_store(kv[0], ka, t), keys_store(kv[1], kb, t);
+      store_key_pair(kv, ka, kb, t);
       threadgroup_barrier(mem_flags::mem_threadgroup);
       // the next pair; after the last, the first again, for the values
-      ka = keys_load_ptrs(row_ptrs, nwin, at.packed, r0, n, (ds + 2) % 4, t),
-      kb = keys_load_ptrs(row_ptrs, nwin, at.packed, r0, n, (ds + 3) % 4, t);
+      load_key_pair(row_ptrs, nwin, at.packed, r0, n, (ds + 2) % 4, t, ka, kb);
       auto q0 = tq.slice(ds * 128, 0), q1 = tq.slice(ds * 128 + 128, 0);
       sop.run(q0, tk, sc);
       sop.run(q1, tk1, sc);
@@ -2369,7 +2359,8 @@ kernel void attend_m(device const bfloat *qb [[buffer(0)]], device const bfloat 
       for (uint j = 0; j < 32u; j++) s2 += ss[t * 32u + j];
       sum[t] = s2;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Only the next chunk or the final division reads sum. Both follow
+    // the barrier after the value products.
     for (uint16_t i = 0; i < acc0.get_capacity(); i++)
       if (acc0.is_valid_element(i)) {
         float f = rescale[acc0.get_multidimensional_index(i)[1]];
@@ -2379,11 +2370,10 @@ kernel void attend_m(device const bfloat *qb [[buffer(0)]], device const bfloat 
     oop.run(tp, tk, acc2);
     oop.run(tp, tk1, acc3);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    keys_store(kv[0], ka, t), keys_store(kv[1], kb, t);
+    store_key_pair(kv, ka, kb, t);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (r0 + 32 < n)
-      ka = keys_load_ptrs(row_ptrs, nwin, at.packed, r0 + 32, n, 0, t),
-      kb = keys_load_ptrs(row_ptrs, nwin, at.packed, r0 + 32, n, 1, t);
+      load_key_pair(row_ptrs, nwin, at.packed, r0 + 32, n, 0, t, ka, kb);
     oop.run(tp, tk, acc0);
     oop.run(tp, tk1, acc1);
     threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -88,7 +88,7 @@ const APART_HEAD_FLOATS: usize = 514;
 /// Number of metadata integers written into every serialized snapshot header.
 const SNAPSHOT_META_LEN: c_int = 2;
 /// Total per-pass variables swapped by cooperative pass scheduling (`pass_own`).
-pub(super) const PASS_OWN_COUNT: usize = 73;
+pub(super) const PASS_OWN_COUNT: usize = 74;
 /// Total temporary resizable workspace buffers (`work_buffers`).
 pub(super) const WORK_BUF_COUNT: usize = 37;
 /// Per-pass temporary workspace buffers (`pass_work_buffers`).
@@ -406,6 +406,9 @@ pub(super) static mut DSEL: Buf = EMPTY_BUF;
 pub(super) static mut DLOG: Buf = EMPTY_BUF;
 /// Per-pass base and draft IDs, followed by one confidence logit per draft.
 pub(super) static mut DTOK: Buf = EMPTY_BUF;
+/// Prefix chosen while the current pass still owns the proposal destination.
+#[allow(non_upper_case_globals)]
+pub(super) static mut prepared_width: Option<c_int> = None;
 /// DSpark draft input embeddings `[BLOCK][DIM]` in BF16.
 pub(super) static mut DEROW: Buf = EMPTY_BUF;
 
@@ -457,9 +460,21 @@ pub(super) static mut K_mv_bf16: c_int = 0;
 /// Pipeline ID for `mvm_fp8`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut K_mvm_fp8: c_int = 0;
-/// Pipeline ID for `mvm_fp8_8`.
-#[allow(non_upper_case_globals)]
-pub(super) static mut K_mvm_fp8_8: c_int = 0;
+/// First FP8 projection width that computes two output rows per SIMD group.
+pub(super) const WIDE_FIRST: c_int = 3;
+/// Number of fixed widths through one full projection tile.
+pub(super) const WIDE_COUNT: usize = (KERNEL_ROWS - WIDE_FIRST + 1) as usize;
+/// Single and fused projections in order of increasing input width.
+const WIDE_NAMES: [[&core::ffi::CStr; 2]; WIDE_COUNT] = [
+    [c"mvm_fp8_w3", c"mvm_fp8_w3_3"],
+    [c"mvm_fp8_w4", c"mvm_fp8_w4_3"],
+    [c"mvm_fp8_w5", c"mvm_fp8_w5_3"],
+    [c"mvm_fp8_w6", c"mvm_fp8_w6_3"],
+    [c"mvm_fp8_w7", c"mvm_fp8_w7_3"],
+    [c"mvm_fp8_w8", c"mvm_fp8_w8_3"],
+];
+/// Single and fused projection IDs indexed by input width, starting at three.
+pub(super) static mut WIDE_FP8: [[c_int; 2]; WIDE_COUNT] = [[0; 2]; WIDE_COUNT];
 /// Pipeline ID for `mvm_bf16`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut K_mvm_bf16: c_int = 0;
@@ -472,9 +487,6 @@ pub(super) static mut K_mv_bf16_3: c_int = 0;
 /// Pipeline ID for `mvm_fp8_3`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut K_mvm_fp8_3: c_int = 0;
-/// Pipeline ID for `mvm_fp8_8_3`.
-#[allow(non_upper_case_globals)]
-pub(super) static mut K_mvm_fp8_8_3: c_int = 0;
 /// Pipeline ID for `mvm_bf16_3`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut K_mvm_bf16_3: c_int = 0;
@@ -690,15 +702,12 @@ pub(super) static mut experts_store: *mut ExpertStore = ptr::null_mut();
 /// Optional GGUF `Q6_K` output head replacing `head.w`.
 #[allow(non_upper_case_globals)]
 pub(super) static mut head_q6: Buf = EMPTY_BUF;
-/// Pipeline ID for 1-row `Q6_K` head (`gg_head1`).
-#[allow(non_upper_case_globals)]
-pub(super) static mut K_gg_head1: c_int = 0;
-/// Pipeline ID for up-to-4-row `Q6_K` head (`gg_head4`).
-#[allow(non_upper_case_globals)]
-pub(super) static mut K_gg_head4: c_int = 0;
-/// Pipeline ID for up-to-8-row `Q6_K` head (`gg_head8`).
-#[allow(non_upper_case_globals)]
-pub(super) static mut K_gg_head8: c_int = 0;
+/// Independent SIMD groups per threadgroup for Q6_K packing and projection.
+pub(super) const HEAD_SIMD_GROUPS: u32 = 8;
+/// Reorders four raw Q6_K blocks into each tile of the in-memory head.
+static mut PACK_Q6_HEAD: c_int = 0;
+/// Q6_K vocabulary projection for each supported input width, indexed by width minus one.
+pub(super) static mut Q6_HEAD: [c_int; KERNEL_ROWS as usize] = [0; KERNEL_ROWS as usize];
 
 /// Allocated row capacity of the current pass's private work buffers.
 #[allow(non_upper_case_globals)]
@@ -943,6 +952,7 @@ pub(super) fn pass_own_vars() -> [PassVariable; PASS_OWN_COUNT] {
         pass_var!(DSEL),
         pass_var!(DLOG),
         pass_var!(DTOK),
+        pass_var!(prepared_width),
         pass_var!(DEROW),
         pass_var!(GPR),
         pass_var!(event),
@@ -1542,6 +1552,45 @@ pub fn validate_gguf_experts(path: &CStr) -> Result<(), String> {
     read_gguf_experts(path).map(drop)
 }
 
+/// Converts a newly loaded output head in place. Both layouts have the
+/// same byte count, so the registered weight size and file span stay valid.
+///
+/// # Safety
+/// The loading thread owns the pinned backbone. The descriptor is the
+/// complete, validated Q6_K output matrix with no pending readers.
+pub(super) unsafe fn pack_q6_head() {
+    /// Four Q6_K blocks of 256 weights each are read by one SIMD group.
+    const ELEMENTS: u32 = 4 * 256;
+    const _: () = assert!((DIM as u32).is_multiple_of(ELEMENTS));
+    // The widest projection writes two vocabulary rows per SIMD group.
+    const _: () = assert!((VOCAB as u32).is_multiple_of(2 * HEAD_SIMD_GROUPS));
+    // SAFETY: The group is pinned until this dispatch completes. The
+    // aligned read populated exactly the payload beginning at Buf.off.
+    unsafe {
+        let b = &raw mut head_q6;
+        let bytes =
+            matrix_bytes(GG_Q6_K, DIM as u64, VOCAB as u64).expect("whole Q6_K blocks") as usize;
+        let offset = (*b).off as usize;
+        assert!(offset + bytes <= (*b).size);
+        if !offset.is_multiple_of(size_of::<u32>()) {
+            // The new planes use word loads, even for files with weaker alignment.
+            ptr::copy((*b).ptr.add(offset), (*b).ptr, bytes);
+            (*b).off = 0;
+        }
+        let groups = (DIM as u32 / ELEMENTS) * (VOCAB as u32 / HEAD_SIMD_GROUPS);
+        let mut command = ops::gpu_begin(gpu);
+        ops::gpu_select_kernel(&raw mut command, PACK_Q6_HEAD);
+        ops::gpu_bind_buffer(&raw mut command, 0, b, 0);
+        ops::gpu_run_kernel(
+            &raw mut command,
+            [groups, 1, 1],
+            [HEAD_SIMD_GROUPS * 32, 1, 1],
+        );
+        ops::gpu_commit(&raw mut command);
+        ops::gpu_sync(gpu);
+    }
+}
+
 /// Installs the GGUF backbone and optional Q6_K head. Draft stages keep their native weights.
 unsafe fn gguf_experts(path: *const c_char) {
     // SAFETY: The caller supplies a valid NUL-terminated path and initialized GPU and weights.
@@ -1592,9 +1641,18 @@ unsafe fn gguf_experts(path: *const c_char) {
                 },
                 1,
             );
-            K_gg_head1 = gpu_find_kernel(gpu, c"gg_head1".as_ptr());
-            K_gg_head4 = gpu_find_kernel(gpu, c"gg_head4".as_ptr());
-            K_gg_head8 = gpu_find_kernel(gpu, c"gg_head8".as_ptr());
+            PACK_Q6_HEAD = gpu_find_kernel(gpu, c"gg_pack_head".as_ptr());
+            let names = [
+                c"gg_head1",
+                c"gg_head2",
+                c"gg_head3",
+                c"gg_head4",
+                c"gg_head5",
+                c"gg_head6",
+                c"gg_head7",
+                c"gg_head8",
+            ];
+            Q6_HEAD = names.map(|name| gpu_find_kernel(gpu, name.as_ptr()));
         }
         // The process keeps one registered DeepSeek checkpoint across idle unloads.
         files.keep_descriptors(|fd| {
@@ -2133,12 +2191,10 @@ const STARTUP_KERNELS: &[(*mut c_int, &core::ffi::CStr)] = &[
     (&raw mut K_mv_fp8, c"mv_fp8"),
     (&raw mut K_mv_bf16, c"mv_bf16"),
     (&raw mut K_mvm_fp8, c"mvm_fp8"),
-    (&raw mut K_mvm_fp8_8, c"mvm_fp8_8"),
     (&raw mut K_mvm_bf16, c"mvm_bf16"),
     (&raw mut K_mv_fp8_3, c"mv_fp8_3"),
     (&raw mut K_mv_bf16_3, c"mv_bf16_3"),
     (&raw mut K_mvm_fp8_3, c"mvm_fp8_3"),
-    (&raw mut K_mvm_fp8_8_3, c"mvm_fp8_8_3"),
     (&raw mut K_mvm_bf16_3, c"mvm_bf16_3"),
     (&raw mut K_mv_fp8_hc_post, c"mv_fp8_hc_post"),
     (&raw mut K_mvm_fp8_hc_post, c"mvm_fp8_hc_post"),
@@ -2203,7 +2259,10 @@ const STARTUP_KERNELS: &[(*mut c_int, &core::ffi::CStr)] = &[
 
 /// Names required to open a native checkpoint, in registration order.
 pub fn startup_kernel_names() -> impl Iterator<Item = &'static core::ffi::CStr> {
-    STARTUP_KERNELS.iter().map(|&(_, name)| name)
+    STARTUP_KERNELS
+        .iter()
+        .map(|&(_, name)| name)
+        .chain(WIDE_NAMES.iter().flatten().copied())
 }
 
 /// Validates options, initializes Engram, looks up Metal kernels, and registers weights and spans.
@@ -2228,6 +2287,9 @@ pub(super) unsafe fn prepare_weights(dir: *const c_char, options: *const Options
 
         for &(slot, name) in STARTUP_KERNELS {
             slot.write(gpu_find_kernel(gpu, name.as_ptr()));
+        }
+        for (row, names) in WIDE_NAMES.iter().enumerate() {
+            WIDE_FP8[row] = names.map(|name| gpu_find_kernel(gpu, name.as_ptr()));
         }
 
         checkpoint = tensor_index_open(dir);
