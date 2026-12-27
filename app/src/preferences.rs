@@ -138,15 +138,87 @@ impl settings::Forms {
             let entry = if let Some(index) = index {
                 list[index].as_object_mut().ok_or("Invalid model entry")?
             } else {
-                list.push(Value::Object(template(m, &library.root)?));
+                list.push(Value::Object(template(m, library.source(m))?));
                 list.last_mut().unwrap().as_object_mut().unwrap()
             };
             self.patch(&prefix, &MODEL_SETTINGS, entry, Some(m))?;
+        }
+        // Keep settings outside this inventory intact, but never save a dangling reference
+        // after disabling or renaming the decision model selected in this window.
+        if let Some(id) = result.get("search_ranking_model").and_then(Value::as_str) {
+            let known = library.installed().any(|(_, m)| {
+                m.kind == "Decision"
+                    && self
+                        .baseline
+                        .get(&format!("models/{}/id", m.dir))
+                        .is_some_and(|previous| previous.eq_ignore_ascii_case(id))
+            });
+            let available = library.installed().any(|(_, m)| {
+                m.kind == "Decision" && self.served(m) && self.model_id(m).eq_ignore_ascii_case(id)
+            });
+            let changed = self.baseline.get("tools/search_ranking_model")
+                != self.values.get("tools/search_ranking_model");
+            if (known || changed) && !available {
+                return Err(format!(
+                    "Choose an enabled decision model or SearXNG in Tools. {id} is unavailable."
+                ));
+            }
         }
         Ok((result, removed))
     }
 }
 impl Desktop {
+    /// Compute defaults with the same local identities after a scan and on initial load.
+    fn model_values(&self, root: &Object) -> HashMap<String, String> {
+        let mut values = HashMap::new();
+        for (i, m) in self.library.installed() {
+            let path = self.library.root.join(&m.dir);
+            let existing = serving::find_entry(root, &path);
+            let prefix = format!("models/{}/", m.dir);
+            values.insert(
+                format!("{prefix}serve"),
+                if existing.is_some() { "on" } else { "off" }.to_owned(),
+            );
+            let entry = existing
+                .and_then(|index| root["models"][index].as_object().cloned())
+                .or_else(|| template(m, self.library.source(m)).ok())
+                .unwrap_or_default();
+            for spec in &MODEL_SETTINGS {
+                let default = || {
+                    if spec.key == "id" {
+                        return m.default_id();
+                    }
+                    if spec.key == "lookup" && m.kind == "Audio" {
+                        return "off".into();
+                    }
+                    resolve_model_default(
+                        spec,
+                        &path.to_string_lossy(),
+                        &entry,
+                        root,
+                        self.served(i),
+                    )
+                };
+                values.insert(
+                    format!("{prefix}{}", spec.key),
+                    entry.get(spec.key).map(display).unwrap_or_else(default),
+                );
+            }
+        }
+        values
+    }
+    /// Add only newly discovered fields. Existing editors, pending resets and baseline values survive.
+    pub(super) fn extend_forms(&mut self) {
+        let Some(root) = self.forms.loaded.as_ref() else {
+            return;
+        };
+        for (key, value) in self.model_values(root) {
+            if !self.forms.baseline.contains_key(&key) && !self.forms.reset.contains(&key) {
+                self.forms.baseline.insert(key.clone(), value.clone());
+                self.forms.values.entry(key).or_insert(value);
+            }
+        }
+    }
     /// Populate a clean draft without reading any session text or key contents.
     pub(super) fn load_forms(&mut self) {
         let Some(l) = &self.live else { return };
@@ -173,34 +245,7 @@ impl Desktop {
                 values.insert(format!("{prefix}/{}", spec.key), value);
             }
         }
-        for (i, m) in self.library.installed() {
-            let path = self.library.root.join(&m.dir);
-            let existing = serving::find_entry(&root, &path);
-            let prefix = format!("models/{}/", m.dir);
-            values.insert(
-                format!("{prefix}serve"),
-                if existing.is_some() { "on" } else { "off" }.to_owned(),
-            );
-            let entry = existing
-                .and_then(|index| root["models"][index].as_object().cloned())
-                .or_else(|| template(m, &self.library.root).ok())
-                .unwrap_or_default();
-            for spec in &MODEL_SETTINGS {
-                let default = || {
-                    resolve_model_default(
-                        spec,
-                        &path.to_string_lossy(),
-                        &entry,
-                        &root,
-                        self.served(i),
-                    )
-                };
-                values.insert(
-                    format!("{prefix}{}", spec.key),
-                    entry.get(spec.key).map(display).unwrap_or_else(default),
-                );
-            }
-        }
+        values.extend(self.model_values(&root));
         let client_file = clients::find_clients_file(&l.path);
         match clients::read_client_settings(&client_file) {
             Ok(config) => {
@@ -245,11 +290,12 @@ impl Desktop {
         };
         for spec in specs.iter().filter(|s| s.bulk_resettable()) {
             let key = format!("{prefix}{}", spec.key);
+            self.forms.enabled.remove(&key);
             self.forms.fields.remove(&key);
             self.forms.values.remove(&key);
             self.forms.reset.insert(key);
         }
-        if self.page == 8 {
+        if self.page == CLIENTS {
             self.forms.fields.retain(|k, _| !k.starts_with(&prefix));
             self.forms.values.retain(|k, _| !k.starts_with(&prefix));
         }
@@ -304,7 +350,7 @@ impl Desktop {
                 self.load_forms();
                 self.forms.values.extend(client_choices);
                 self.message = Some(
-                    if self.page == 8 {
+                    if self.page == CLIENTS {
                         "Client home saved. Use Set up Codex to write its configuration."
                     } else {
                         "Saved. Restart to apply server changes."
@@ -357,15 +403,26 @@ impl Desktop {
     /// Show the commands that the client profile will receive.
     pub(super) fn client_actions(&self, y: f32, w: f32, cx: &Context<Self>) -> (Div, f32) {
         let m = ui();
-        let pad = m.inset;
+        let pad = m.margin;
         let lines = self.launcher();
-        let height = 2. * pad + 2. * m.band + lines.lines().count() as f32 * m.line;
-        let mut panel = self.list_card([0., y, w, height]).child(strong(
-            [pad, pad, w - 2. * pad, m.line],
-            format!("Codex · http://{}/v1", self.forms.address()),
-            m.heading,
-            self.colors.ink,
-        ));
+        let height = m.command_height(lines.lines().count());
+        let mut panel = self
+            .card([0., y, w, height])
+            .child(strong(
+                [pad, pad, w / 2. - pad, m.line],
+                "Codex",
+                m.heading,
+                self.colors.ink,
+            ))
+            .child(
+                self.typography
+                    .literal(
+                        [w / 2., pad, w / 2. - pad, m.line],
+                        format!("http://{}/v1", self.forms.address()),
+                        self.colors.sub,
+                    )
+                    .justify_end(),
+            );
         for (i, line) in lines.lines().enumerate() {
             panel = panel.child(
                 text(
@@ -374,7 +431,7 @@ impl Desktop {
                     m.caption,
                     self.colors.sub,
                 )
-                .font_family(self.reader.family.clone()),
+                .font_family(self.typography.code.clone()),
             );
         }
         for (i, title) in ["Set up Codex", "Copy launcher", "Add to profile"]
@@ -382,12 +439,7 @@ impl Desktop {
             .enumerate()
         {
             panel = panel.child(self.button(
-                [
-                    pad + i as f32 * 5. * m.control,
-                    height - pad - m.control,
-                    5. * m.control - m.gap,
-                    m.control,
-                ],
+                m.buttons(w, height - pad - m.control, 3, i),
                 ("clients", i),
                 title,
                 i == 0,
@@ -427,6 +479,8 @@ mod tests {
             root: PathBuf::new(),
             entries: vec![],
             error: None,
+            index: Default::default(),
+            folders: Vec::new(),
         };
         form.values.insert("server/port".into(), "8201".into());
         form.values
@@ -439,6 +493,44 @@ mod tests {
         assert_eq!(out["search_timeout"], 0.5);
         form.values.insert("server/port".into(), "0".into());
         assert!(form.merged(&lib).is_err());
+    }
+    /// Saving a disabled decision model cannot leave the search service with an invalid model ID.
+    #[test]
+    fn ranker_must_be_reselected_if_its_model_is_disabled() {
+        let model = library::Model {
+            name: "Ranker".into(),
+            dir: "rank".into(),
+            kind: "Decision".into(),
+            model_type: Some("lfm3_vl".into()),
+            drafts: 0,
+            supported: true,
+            state: Presence::Present,
+            parts: vec![],
+            bytes: 1,
+            entry: Value::Null,
+        };
+        let library = Library {
+            entries: vec![model],
+            ..Default::default()
+        };
+        let mut draft=settings::Forms{loaded:json!({"models":[{"model":"rank","id":"decision"}],"search_ranking_model":"decision"}).as_object().cloned(),..Default::default()};
+        draft
+            .baseline
+            .insert("models/rank/serve".into(), "on".into());
+        draft
+            .baseline
+            .insert("models/rank/id".into(), "decision".into());
+        draft
+            .baseline
+            .insert("tools/search_ranking_model".into(), "decision".into());
+        draft.values = draft.baseline.clone();
+        draft
+            .values
+            .insert("models/rank/serve".into(), "off".into());
+        assert!(draft.merged(&library).is_err());
+        draft.values.remove("tools/search_ranking_model");
+        let (out, removed) = draft.merged(&library).unwrap();
+        assert!(removed && !out.contains_key("search_ranking_model"));
     }
     /// The model editor writes a path under the chosen library and applies the checkpoint cap.
     #[test]
@@ -459,6 +551,8 @@ mod tests {
             root: "models".into(),
             entries: vec![model],
             error: None,
+            index: Default::default(),
+            folders: Vec::new(),
         };
         let mut form = settings::Forms {
             loaded: json!({"models":[]}).as_object().cloned(),
@@ -476,6 +570,8 @@ mod tests {
             root: lib.root.clone(),
             entries: vec![qwen],
             error: None,
+            index: Default::default(),
+            folders: Vec::new(),
         };
         let (out, _) = form.merged(&qwen_lib).unwrap();
         assert_eq!(out["models"][0]["fp8_kv"], true);

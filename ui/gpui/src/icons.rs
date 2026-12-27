@@ -61,6 +61,8 @@ pub enum Symbol {
     Sun,
     /// Nighttime appearance.
     Moon,
+    /// Circle with a contrasting half for appearance settings.
+    Appearance,
     /// Preferences.
     Settings,
     /// Navigate back.
@@ -149,6 +151,9 @@ impl Symbol {
                 r#"<circle cx="12" cy="12" r="4.5"/><path d="M12 1.5V4m0 16v2.5M1.5 12H4m16 0h2.5M4.5 4.5l1.8 1.8m11.4 11.4 1.8 1.8m0-15-1.8 1.8M6.3 17.7l-1.8 1.8"/>"#
             ),
             Moon => outline!(r#"<path d="M20.8 14a9 9 0 1 1-10.9-11A8.2 8.2 0 0 0 21 14z"/>"#),
+            Appearance => outline!(
+                r#"<circle cx="12" cy="12" r="9.5"/><path d="M12 2.5a9.5 9.5 0 0 1 0 19Z" fill="currentColor"/>"#
+            ),
             Settings => outline!(
                 r#"<path d="M10 2h4l.7 2.2a8 8 0 0 1 2.6 1.5l2.2-.5 2 3.5-1.6 1.7a8 8 0 0 1 0 3.2l1.6 1.7-2 3.5-2.2-.5a8 8 0 0 1-2.6 1.5L14 22h-4l-.7-2.2a8 8 0 0 1-2.6-1.5l-2.2.5-2-3.5 1.6-1.7a8 8 0 0 1 0-3.2L2.5 8.7l2-3.5 2.2.5a8 8 0 0 1 2.6-1.5z"/><circle cx="12" cy="12" r="3.3"/>"#
             ),

@@ -72,11 +72,65 @@ counts change. Deliver pointer positions in window coordinates. Pass the
 drawing origin and the visible viewport to the menu so it can distinguish
 a diagonal aimed at its visible edge from movement toward another row.
 
+Call `Transitions::begin_with_appearance` once per frame to animate the
+palette. Use the updated design for both the controls and their surfaces.
+For numeric fields, pass the measured value and unit widths to
+`Input::measured_width`. It includes the same spacing and caret width as
+the editor.
+
 Use a monotonic clock for animation. Request a new frame while a control
 is moving. When idle, schedule a wake-up for the earliest pending menu
 or scroll deadline. The first frame after a delayed selection starts at
 the displayed position. The time spent waiting never advances the new
 animation.
+
+Use `Paint::card` for a themed group of related controls. Its fill and
+outline use the four `card_surface` colors. The same vector path supports
+a stationary card and hover or press feedback. Derive all four corners
+from the same reference control and apply `outset` once with the panel
+inset. For a segmented progress
+bar, `meter::paint_distribution` clips full-width rounded tracks at their
+cumulative boundaries, keeping the interior seams square.
+
+To align the cards that meet a rounded window edge, call `Paint::align_cards`
+after `Paint::begin` with a `surface::WindowInset`. The host supplies the
+gap and the inner contour. The renderer uses the card's final position
+and adjusts only corners near both edges. `Corner::boundary` samples the
+same curve as the renderer.
+
+Use `menu::dismissible` on the popup itself. It sees presses anywhere
+outside the popup, even if the trigger belongs to a narrower pane.
+Only the open popup handles dismissal. Keep keyboard handling in the host.
+
+## Lists and split views
+
+Use `list::Row` for one- or two-line items. Put `list::selection` underneath
+the selected item. The selection moves independently of the row's hit box.
+The same selection surface backs `SelectList`. For groups that share a
+selection, animate its vertical position in the parent list with one stable
+key. `Row::indented` moves the labels inward without moving the row's
+trailing value or narrowing the hit target. Use `Row::styled` to give
+a secondary line its own typeface, such as a monospace font for a path.
+Use `list::disclosure_face` for row hover feedback. Its contents remain
+visible at rest. Give each row a label and the correct selected state.
+
+Give each scrollable column a [Pane](src/viewport.rs). Call `layout` with
+the viewport and content heights, `advance` once per frame and `render`
+inside its bounds. Forward captured pointer movement to `drag` and clear
+`scroll.drag` on release. Include `scroll.wake_up()` in the window's
+animation deadlines. A pane consumes its own wheel events. Draw a fixed
+header and its divider outside the pane so the viewport cannot paint a
+line across a partially visible row. Put start and end padding inside the
+scrolling content. Apply `viewport::ScrollEdge::paint` over the viewport
+when the leading content moves out of view. Use a fade or a one-pixel line
+at a fixed header or inside a scrolling column. The overlay leaves pointer
+events to the content. Pointer proximity reveals the thumb without
+scrolling. Use `viewport::edge` around custom scrollbars and
+`Wheel::indicator` for their opacity. A fitting view has no grip.
+
+Use `Divider::handle` to start a drag and `Divider::grab` to retain the
+initial pointer offset. Pass the requested position and both minimum widths
+to `Divider::split`. Deduct the handle gap from the available width first.
 
 ## Animate content changes
 

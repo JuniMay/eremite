@@ -14,6 +14,8 @@ pub struct Wheel {
     pub min: f32,
     /// Opacity of the scrollbar grip.
     pub thumb: Spring,
+    /// The pointer is inside this scroll region's edge strip.
+    nearby: bool,
     /// Deadline for fading the grip.
     hide_at: Option<Instant>,
     /// Time of the first discrete step.
@@ -28,6 +30,20 @@ impl Wheel {
     pub fn position(&self) -> f32 {
         self.axis.value
     }
+    /// Opacity of a transient scroll indicator. A fitting view has no grip.
+    pub fn indicator(&self) -> f32 {
+        if self.max <= self.min {
+            0.
+        } else if self.drag.is_some() {
+            1.
+        } else {
+            self.thumb.value.clamp(0., 1.)
+        }
+    }
+    /// Pointer proximity reveals the indicator without scrolling or scheduling an idle timer.
+    pub fn set_nearby(&mut self, nearby: bool) {
+        self.nearby = nearby && self.max > self.min;
+    }
     /// Scroll toward an absolute position.
     pub fn seek(&mut self, pos: f32) {
         self.start = Some(Instant::now());
@@ -41,6 +57,7 @@ impl Wheel {
     }
     /// Stop scrolling at the current offset and dismiss the grip and its timer.
     pub fn cancel(&mut self) {
+        self.nearby = false;
         self.drag = None;
         self.axis = Spring::at(self.position());
         self.start = None;
@@ -74,21 +91,25 @@ impl Wheel {
             dt.min(now.saturating_duration_since(t).as_secs_f32())
         });
         (self.min, self.max) = bounds;
+        if self.max <= self.min {
+            self.axis = Spring::at(self.min);
+            self.cancel();
+            return false;
+        }
         self.axis.goal = self.axis.goal.clamp(self.min, self.max);
         if d.reduced || d[Glide] == 0. || self.drag.is_some() {
             self.axis = Spring::at(self.axis.goal)
         } else if self.revealing {
             self.axis.step(dt, d.settling_rate(), 1.)
         } else {
-            self.axis.step(dt, 5833.922 / d[Glide], 1.)
+            self.axis
+                .step(dt, crate::metrics::CRITICAL_RATE / (d[Glide] / 1000.), 1.)
         }
         self.axis.value = self.axis.value.clamp(self.min, self.max);
         self.revealing &= self.axis.moving();
-        let show = self.drag.is_some() || self.hide_at.is_some_and(|t| t > now);
-        d.response(&mut self.thumb, if show { 1. } else { 0. }, dt);
-        if !show {
-            self.hide_at = None
-        }
+        self.hide_at = self.hide_at.filter(|&t| t > now);
+        let show = self.nearby || self.drag.is_some() || self.hide_at.is_some();
+        d.response(&mut self.thumb, f32::from(show), dt);
         self.axis.moving() || self.thumb.moving()
     }
     /// Next deadline that needs a redraw when otherwise idle.
@@ -918,4 +939,15 @@ mod stopped_pointer {
             }
         }
     }
+}
+
+/// A viewport with no overflow must not capture a thumb or schedule a fade.
+#[test]
+fn a_fitting_viewport_has_no_thumb() {
+    let mut wheel = Wheel::default();
+    let d = Design::default();
+    wheel.bump(80., true, d);
+    wheel.advance((0., 0.), 0.1, d, Instant::now());
+    assert!(wheel.wake_up().is_none());
+    assert_eq!(wheel.thumb.value, 0.);
 }

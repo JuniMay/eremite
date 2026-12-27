@@ -12,54 +12,130 @@ pub(super) fn rows() -> &'static [Row] {
         serde_json::from_str(include_str!("../assets/fields.json")).expect("setting fields")
     })
 }
+/// A textual Off and numeric zero are different wire formats.
+fn off_value(row: &Row) -> Option<&'static str> {
+    match row[3].as_str() {
+        "state_disk" | "idle_unload" | "draft" => Some("0"),
+        _ if row[6] == "optional" => Some("off"),
+        _ => None,
+    }
+}
+/// JSON can represent the same disabled numeric value as zero or a decimal.
+fn is_off(value: &str, off: &str) -> bool {
+    if off == "0" {
+        value.trim().parse::<f64>() == Ok(0.)
+    } else {
+        value.trim().eq_ignore_ascii_case(off)
+    }
+}
+/// The field schema supplies both the limits for saving and the display capacity.
+fn spec(row: &Row) -> Option<&'static eremite_app::config::SettingSpec> {
+    use eremite_app::config::{
+        models_page::MODEL_SETTINGS, server_page::SERVER_SETTINGS, tools_page::TOOL_SETTINGS,
+    };
+    let fields = match row[0].as_str() {
+        "server" => SERVER_SETTINGS.as_slice(),
+        "tools" => TOOL_SETTINGS.as_slice(),
+        "clients" => return None,
+        _ => MODEL_SETTINGS.as_slice(),
+    };
+    fields.iter().find(|s| s.key == row[3])
+}
+/// Controls use the same lower and upper bounds as the JSON reader.
+fn valid_value(row: &Row, value: &str, max: usize) -> bool {
+    if off_value(row).is_some() && row[3] != "draft" {
+        return spec(row).is_some_and(|s| {
+            eremite_app::config::read_setting_text(s.kind, value).is_ok_and(|v| v.is_some())
+        });
+    }
+    Forms::valid(&row[6], value, max)
+}
 /// Both sides of an editor reserve the same clearance, even in the last row.
 fn row_height(field: &Row) -> f32 {
     let m = ui();
     let content = if field[3] == "draft" {
-        2. * m.inset
+        2. * m.content
     } else if matches!(field[6].as_str(), "task" | "ranking") {
         m.control
     } else {
         m.line
     };
-    content + 2. * m.small
+    content + 2. * m.margin
 }
-/// Keep numeric controls stable as their values change. Reserve extra columns for
-/// a suffix, an IPv4 address, a model identifier or a path, in increasing order.
-fn editor_rect(content: f32, top: f32, field: &Row) -> Rect {
+/// Measure the value separate from its enable control, using the same font and
+/// padding as the painted field. Editing a value never changes its width.
+fn editor_rect(content: f32, top: f32, field: &Row, digit: f32, limit: usize) -> Rect {
     let m = ui();
-    // Use the same clearance from the trailing edge as the top and bottom of a row.
-    let available = content - 2. * m.small;
+    let d = design();
     let kind = field[6].as_str();
-    let columns = match kind {
-        "switch" => 2.,
-        "host" => 6.,
-        "ranking" => 11.,
-        "task" => 8.,
-        "file" | "folder" => 10.,
-        "text" => match field[3].as_str() {
-            "default_size" | "state_tag" => 6.,
-            "id" | "model" => 9.,
-            _ => 10.,
-        },
-        _ if field[5] == "tokens" => 5.5,
-        _ if !field[5].is_empty() => 4.5,
-        _ => 3.5,
-    };
-    let width = (m.line * columns).min(available / 2.);
+    let available = (content - 2. * m.margin).max(0.);
+    let columns = available / 2.;
     let height = if matches!(kind, "switch" | "ranking" | "task") {
         m.control
     } else {
         m.line
     };
+    let width = match kind {
+        "switch" => d.switch_width(),
+        "ranking" | "task" => columns.min(m.option_width()),
+        _ => spec(field)
+            .and_then(|s| s.kind.number_cells(limit))
+            .map_or(columns, |cells| {
+                let suffix = field[5].chars().count() as f32 * digit;
+                let value = widgets::Input::measured_width(d, height, cells as f32 * digit, suffix)
+                    .max(2. * m.line);
+                value.min(available)
+            }),
+    };
     [
-        content - m.small - width,
+        content - m.margin - width,
         top + (row_height(field) - height) / 2.,
         width,
         height,
     ]
 }
-
+/// A checkbox precedes the title of an optional setting. The entire label is clickable.
+fn label_indent(row: &Row) -> f32 {
+    if off_value(row).is_some() {
+        ui().line
+    } else {
+        0.
+    }
+}
+/// One row plan supplies editor and label geometry, the separator and the containing card height.
+struct FieldRow {
+    /// Leading edge of the separator within the card.
+    top: f32,
+    /// Space available for the caption and any validation message.
+    label: Rect,
+    /// Complete editor bounds, including its optional enable control.
+    editor: Rect,
+    /// Height committed to the card.
+    height: f32,
+}
+impl FieldRow {
+    /// Stack a long label above the editor to keep the entire value and unit visible.
+    fn new(width: f32, top: f32, row: &Row, digit: f32, limit: usize, label_width: f32) -> Self {
+        let m = ui();
+        let mut editor = editor_rect(width, top, row, digit, limit);
+        let mut height = row_height(row);
+        let space = editor[0] - 2. * m.margin;
+        let label = if space >= label_width + label_indent(row) {
+            [m.margin, top, space, height]
+        } else {
+            let label_h = height - 2. * m.margin;
+            editor[1] = top + m.margin + label_h + m.small;
+            height = 2. * m.margin + label_h + m.small + editor[3];
+            [m.margin, top + m.margin, width - 2. * m.margin, label_h]
+        };
+        Self {
+            top,
+            label,
+            editor,
+            height,
+        }
+    }
+}
 /// Animated switches and editors retained separately per configuration scope.
 #[derive(Default)]
 pub struct Forms {
@@ -69,6 +145,8 @@ pub struct Forms {
     pub(super) baseline: HashMap<String, String>,
     /// Keys explicitly reset in the editor.
     pub(super) reset: HashSet<String>,
+    /// Last valid enabled value for each independently scoped optional field.
+    pub(super) enabled: HashMap<String, String>,
     /// Confirmation for removing configured entries.
     pub(super) removing: bool,
     /// Draft values. Only valid values update the preview.
@@ -89,6 +167,14 @@ impl Forms {
     pub(super) fn get<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
         self.values.get(key).map_or(fallback, String::as_str)
     }
+    /// Resolve the ID that saving this draft would give to the next server process.
+    pub(super) fn model_id(&self, model: &library::Model) -> String {
+        self.values
+            .get(&format!("models/{}/id", model.dir))
+            .map(|v| v.trim())
+            .filter(|id| !id.is_empty())
+            .map_or_else(|| model.default_id(), str::to_owned)
+    }
     /// Pending switches affect the served list at the next start.
     pub(super) fn served(&self, model: &library::Model) -> bool {
         let fallback = if data().models.contains(&model.name) {
@@ -97,6 +183,35 @@ impl Forms {
             "off"
         };
         model.ready() && self.get(&format!("models/{}/serve", model.dir), fallback) == "on"
+    }
+    /// Toggle without persisting the temporary enabled value or retaining a stale editor.
+    fn enabled_number(&self, path: &str, row: &Row, limit: usize) -> String {
+        let initial = match row[3].as_str() {
+            "draft" => "1",
+            "ced" => "128",
+            _ => row[4].as_str(),
+        };
+        self.enabled
+            .get(path)
+            .filter(|v| valid_value(row, v, limit))
+            .cloned()
+            .unwrap_or_else(|| initial.to_owned())
+    }
+    /// Keep the last valid value while disabled, using the setting's own serialized off value.
+    fn toggle_number(&mut self, path: String, row: &Row, current: &str, limit: usize) {
+        let Some(off) = off_value(row) else { return };
+        let value = if is_off(current, off) {
+            self.enabled_number(&path, row, limit)
+        } else {
+            if valid_value(row, current, limit) {
+                self.enabled.insert(path.clone(), current.to_owned());
+            }
+            off.into()
+        };
+        self.removing = false;
+        self.fields.remove(&path);
+        self.reset.remove(&path);
+        self.values.insert(path, value);
     }
     /// Apply an input check before reflecting the change.
     fn valid(kind: &str, text: &str, max: usize) -> bool {
@@ -130,7 +245,7 @@ impl Desktop {
                     .iter()
                     .find(|m| path == &format!("models/{}/draft", m.dir))
                     .map_or(0, |m| m.drafts);
-                if !Forms::valid(&row[6], field.read(cx).edit.text.trim(), cap) {
+                if !valid_value(row, field.read(cx).edit.text.trim(), cap) {
                     self.message = Some(format!("Check {} in Settings before restarting.", row[2]));
                     return;
                 }
@@ -150,9 +265,6 @@ impl Desktop {
         self.experts = false;
         self.confirm = false;
         self.running = true;
-        if self.ranking_selection().is_none() {
-            self.rank_with(None)
-        }
         self.message = Some(format!(
             "Simulated restart complete · {} models",
             self.active.len()
@@ -177,23 +289,25 @@ impl Desktop {
     }
     /// Initial client choice follows the same eligible set as the model editor.
     pub(super) fn client_default(&self) -> String {
-        self.active
-            .iter()
-            .copied()
-            .chain(self.library.installed().map(|(i, _)| i))
-            .find(|&i| self.library.entries[i].kind == "Chat")
-            .map(|i| self.runtime_name(i))
+        self.library
+            .installed()
+            .filter(|(_, m)| m.kind == "Chat" && self.forms.served(m))
+            .map(|(i, _)| self.configured_name(i))
+            .next()
             .unwrap_or_default()
     }
     /// Use a stable path so rescanning or reordering models cannot move settings between them.
     pub(super) fn scope(&self, page: usize) -> String {
+        self.form_scope(page, self.configured)
+    }
+    /// Rendering two checkpoints during a transition must keep their edits distinct.
+    fn form_scope(&self, page: usize, model: Option<usize>) -> String {
         match page {
             SETTINGS => "server/".into(),
-            6 => self
-                .configured
+            MODEL_FORM => model
                 .map(|i| format!("models/{}/", self.library.entries[i].dir))
                 .unwrap_or_default(),
-            7 => "tools/".into(),
+            TOOLS => "tools/".into(),
             _ => "clients/".into(),
         }
     }
@@ -213,20 +327,30 @@ impl Desktop {
                 || s == "server/api_key_file"
                 || s == &format!("{prefix}serve")
         };
+        self.forms.enabled.retain(|k, _| reset(k));
         self.forms.fields.retain(|k, _| reset(k));
         self.forms.values.retain(|k, _| reset(k));
         self.message = Some("Defaults restored in the preview".into());
     }
     /// Use the server's settings list when available and checkpoint metadata otherwise.
-    pub(super) fn visible(&self, page: usize, scope: &str, key: &str) -> bool {
-        if page != 6 {
+    pub(super) fn visible(
+        &self,
+        page: usize,
+        index: Option<usize>,
+        scope: &str,
+        key: &str,
+    ) -> bool {
+        if page != MODEL_FORM {
             return scope == ["server", "models", "tools", "clients"][page - SETTINGS];
         }
-        let Some(i) = self.configured else {
+        if !matches!(scope, "models" | "text" | "media" | "video") {
+            return false;
+        }
+        let Some(i) = index else {
             return false;
         };
         let model = &self.library.entries[i];
-        if self.live.is_some()
+        if self.running
             && key != "serve"
             && key != "id"
             && let Some(served) = self.served(i)
@@ -234,57 +358,57 @@ impl Desktop {
         {
             return served.settings.iter().any(|k| k == key);
         }
-        match scope {
-            "models" => true,
-            "text" => model.kind == "Chat" && model.supports_setting(key),
-            "media" => matches!(model.kind.as_str(), "Image" | "Video"),
-            "video" => model.kind == "Video",
-            _ => false,
-        }
+        model.supports_setting(key)
     }
-    /// A usable decision model must be in the running set and complete on disk.
-    pub fn eligible_decision(&self, slot: usize) -> bool {
-        self.running
-            && self.active.get(slot).is_some_and(|&i| {
-                let model = &self.library.entries[i];
-                model.ready() && model.kind == "Decision"
-            })
+    /// Use the draft's request ID for pending choices.
+    pub(super) fn configured_name(&self, index: usize) -> String {
+        self.forms.model_id(&self.library.entries[index])
     }
-    /// Map the configured serving ID back to a row, excluding unavailable models.
+    /// The ranker belongs to the next server start, independent of runtime slots.
+    pub fn eligible_decision(&self, index: usize) -> bool {
+        self.library
+            .entries
+            .get(index)
+            .is_some_and(|m| m.kind == "Decision" && self.forms.served(m))
+    }
+    /// Preserve an unavailable ID until the user explicitly changes the saved choice.
     pub fn ranking_selection(&self) -> Option<usize> {
         let id = self.forms.get("tools/search_ranking_model", "");
-        self.active
-            .iter()
-            .enumerate()
-            .position(|(slot, &i)| self.eligible_decision(slot) && self.runtime_name(i) == id)
+        (0..self.library.entries.len()).find(|&i| {
+            self.eligible_decision(i) && self.configured_name(i).eq_ignore_ascii_case(id)
+        })
     }
-    /// SearXNG is the default. A decision model is committed only after picking a row.
-    pub fn rank_with(&mut self, slot: Option<usize>) {
+    /// Only an explicit click on SearXNG clears the ranker.
+    pub fn rank_with(&mut self, index: Option<usize>) {
         let key = "tools/search_ranking_model";
-        if let Some(i) = slot.filter(|&i| self.eligible_decision(i)) {
-            let name = self.runtime_name(self.active[i]);
-            self.forms.values.insert(key.into(), name);
-        } else {
-            self.forms.values.remove(key);
+        match index {
+            Some(i) if self.eligible_decision(i) => {
+                self.forms
+                    .values
+                    .insert(key.into(), self.configured_name(i));
+            }
+            None => {
+                self.forms.values.remove(key);
+            }
+            Some(_) => return,
         }
         self.tabs.open = false;
     }
     /// One host field or switch. The same validation runs when typed or refocused.
     fn editor(
         &mut self,
-        page: usize,
+        (page, index): (usize, Option<usize>),
         row: &'static Row,
         idx: usize,
-        r: Rect,
+        layout: &FieldRow,
         win: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let [_, _, label, key, default, unit, kind] = row;
-        let full = self.scope(page) + key;
-        let current = self
-            .configured
+        let full = self.form_scope(page, index) + key;
+        let current = index
             .map(|i| &self.library.entries[i])
-            .filter(|_| page == 6);
+            .filter(|_| page == MODEL_FORM);
         let maximum = current.map_or(0, |m| m.drafts);
         let client;
         let base = if let Some(model) = current {
@@ -293,7 +417,7 @@ impl Desktop {
                 "serve" if data().models.contains(&model.name) => "on",
                 _ => model.entry[key].as_str().unwrap_or(default),
             }
-        } else if key == "model" && page == 8 {
+        } else if key == "model" && page == CLIENTS {
             client = self.client_default();
             &client
         } else {
@@ -306,7 +430,7 @@ impl Desktop {
             .cloned()
             .unwrap_or_else(|| base.to_owned());
         let base = base.as_str();
-        let [x, y, w, h] = r;
+        let [x, y, w, h] = layout.editor;
         let id = ("setting", idx);
         let mut group = place(x, y, w, h);
         if key == "api_key_file" {
@@ -343,11 +467,10 @@ impl Desktop {
             );
         }
         if kind == "ranking" {
-            let selected = self.ranking_selection().is_some();
-            let open = self.tabs.open && self.page == 7;
+            let selected = !self.forms.get("tools/search_ranking_model", "").is_empty();
+            let open = self.tabs.open && self.page == TOOLS;
             let angle = self.motion.selection("ranking-chevron", f32::from(open));
-            let anchor = self.tabs.anchor.clone();
-            let enabled = (0..self.active.len()).any(|slot| self.eligible_decision(slot));
+            let enabled = (0..self.library.entries.len()).any(|i| self.eligible_decision(i));
             return group
                 .child(self.options(
                     [0., 0., w, h],
@@ -374,21 +497,7 @@ impl Desktop {
                         self.colors.faint
                     },
                 ))
-                .child(
-                    gpui::canvas(
-                        |_, _, _| (),
-                        move |b, _, _, _| {
-                            anchor.set([
-                                b.left().as_f32(),
-                                b.top().as_f32(),
-                                b.size.width.as_f32(),
-                                b.size.height.as_f32(),
-                            ])
-                        },
-                    )
-                    .absolute()
-                    .inset_0(),
-                );
+                .child(self.tabs.measure_anchor());
         }
         if kind == "task" {
             let choices = ["fl2va", "ref2va"];
@@ -405,6 +514,56 @@ impl Desktop {
                 cx,
             ));
         }
+        let input = [0., 0., w, h];
+        if key == "lookup" {
+            group = group.children(replay::watch("optional-editor"));
+        }
+        if let Some(off) = off_value(row) {
+            let active = !is_off(base, off);
+            let current = base.to_owned();
+            let path = full.clone();
+            let key = ("enable-value", idx);
+            let m = ui();
+            let [left, top, width, height] = layout.label;
+            let outer = place(left - x, top - y, width, height);
+            let check = widgets::checkbox(
+                &self.paint,
+                self.d,
+                [0., (height - m.content) / 2., m.content, m.content],
+                self.motion
+                    .selection(("optional-check", idx), f32::from(active)),
+                self.cues.feel(key),
+            );
+            let target = outer.child(check).when(row[3] == "lookup", |node| {
+                node.children(replay::watch("lookup-check"))
+            });
+            group = group.child(
+                self.hit(
+                    target,
+                    key,
+                    label.clone(),
+                    move |s, _| s.forms.toggle_number(path.clone(), row, &current, maximum),
+                    cx,
+                )
+                .role(gpui::Role::CheckBox)
+                .aria_toggled(if active {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                }),
+            );
+            if !active {
+                let value = self.forms.enabled_number(&full, row, maximum);
+                return group.child(
+                    widgets::Input::surface(&self.paint, self.d, input, 0.)
+                        .justify_end()
+                        .text_size(px(m.caption))
+                        .text_color(rgb(self.colors.sub))
+                        .child(value)
+                        .when(!unit.is_empty(), |n| n.child(unit.clone())),
+                );
+            }
+        }
         let field = self
             .forms
             .fields
@@ -414,7 +573,7 @@ impl Desktop {
                 cx.observe(&f, move |s, f, cx| {
                     let input = f.read(cx).edit.text.trim();
                     s.forms.removing = false;
-                    if s.live.is_some() || Forms::valid(kind, input, maximum) {
+                    if s.live.is_some() || valid_value(row, input, maximum) {
                         s.forms.values.insert(full.clone(), input.to_owned());
                     }
                     cx.notify()
@@ -423,7 +582,7 @@ impl Desktop {
                 f
             })
             .clone();
-        let valid = Forms::valid(kind, field.read(cx).edit.text.trim(), maximum);
+        let valid = valid_value(row, field.read(cx).edit.text.trim(), maximum);
         let suffix = match kind.as_str() {
             "file" | "folder" => {
                 let target = if kind == "file" {
@@ -465,13 +624,22 @@ impl Desktop {
             _ => None,
         };
         group = group.child(
-            self.input([0., 0., w, h], field, valid, suffix, win, cx)
+            self.input(input, field, valid, suffix, win, cx)
                 .text_size(px(ui().caption))
-                .line_height(px(self.d.content())),
+                .line_height(px(self.d.content()))
+                .when(matches!(kind.as_str(), "file" | "folder"), |n| {
+                    self.typography.technical(n)
+                })
+                .children(replay::watch(match key.as_str() {
+                    "ctx" => "context-input",
+                    "lookup" => "lookup-input",
+                    "experts" => "path-value",
+                    _ => "other-input",
+                })),
         );
         if !valid {
             group = group.child(self.paint.wash(
-                [0., 0., w, h],
+                input,
                 self.d.radius(h),
                 self.colors.error,
                 self.d.ratio(eremite_gpui::Param::Hover),
@@ -483,111 +651,40 @@ impl Desktop {
     pub fn settings(
         &mut self,
         page: usize,
+        index: Option<usize>,
         w: f32,
         win: &Window,
         cx: &mut Context<Self>,
     ) -> (Div, f32) {
         let m = ui();
-        let edge = m.inset;
+        let edge = m.margin;
         let gap = data().space;
-        let models = page == 6;
-        let left = if models { (w * 0.3).min(272.) } else { 0. };
         let mut body = widgets::group();
-        let mut side_h = 0.;
         let mut y = 0.;
-        if models {
-            let Some(selected) = self.configured else {
-                return (body.child(strong([0.,0.,w,m.row],"No installed models",m.heading,self.colors.ink))
-                    .child(text([0.,m.row,w,m.line],"Complete a supported checkpoint in the models folder, then refresh Library.",m.body,self.colors.sub)),m.band*2.);
-            };
-            let entries: Vec<_> = self.library.installed().collect();
-            side_h = entries.len() as f32 * m.inventory_row + m.group_header;
-            let mut panel = self.list_card([0., 0., left - gap, side_h]).child(strong(
-                [edge, m.small, left - gap - 2. * edge, m.line],
-                "Models",
-                ui().label,
-                self.colors.ink,
-            ));
-            let index = entries
-                .iter()
-                .position(|(idx, _)| *idx == selected)
-                .unwrap_or(0);
-            let focus = self.motion.selection("configured", index as f32);
-            let face =
-                |index: f32| m.row_face(left - gap, m.group_header + m.inventory_row * index);
-            let [_, _, width, slot] = face(0.);
-            panel = panel.child(
-                self.paint
-                    .layer(face(focus), self.d.radius(slot), Finish::Well),
-            );
-            for (n, (i, model)) in entries.into_iter().enumerate() {
-                let rect = face(n as f32);
-                let id = ("configure", i);
-                let mut entry = place(rect[0], rect[1], rect[2], slot);
-                entry = entry.children(replay::watch(if model.ready() {
-                    "installed"
-                } else {
-                    "absent"
-                }));
-                let status = if self.forms.served(model) {
-                    "Serve on restart"
-                } else {
-                    "Not served"
-                };
-                let label_width = width - 2. * m.small;
-                entry = entry
-                    .child(strong(
-                        [m.small, 0., label_width, slot / 2.],
-                        model.short().to_owned(),
-                        m.body,
-                        self.colors.ink,
-                    ))
-                    .child(text(
-                        [m.small, slot / 2., label_width, slot / 2.],
-                        status,
-                        m.caption,
-                        self.colors.sub,
-                    ));
-                panel = panel.child(self.hit(
-                    entry,
-                    id,
-                    model.name.clone(),
-                    move |s, _| {
-                        s.configured = Some(i);
-                        s.scroll = Wheel::default()
-                    },
-                    cx,
-                ))
-            }
-            body = body.child(panel);
-            let model = &self.library.entries[selected];
-            body = body
-                .child(strong(
-                    [left, 0., w - left, m.line],
-                    model.name.clone(),
-                    ui().title,
-                    self.colors.ink,
-                ))
-                .child(text(
-                    [left, m.line, w - left, m.line],
-                    model.dir.clone(),
-                    ui().caption,
-                    self.colors.sub,
-                ));
-            y = m.inventory_row;
-        }
-        let content = w - left;
+        let content = w;
         let visible: Vec<_> = rows()
             .iter()
             .enumerate()
-            .filter(|(_, r)| self.visible(page, &r[0], &r[3]))
+            .filter(|(_, r)| self.visible(page, index, &r[0], &r[3]))
             .collect();
         for part in visible.chunk_by(|a, b| a.1[1] == b.1[1]) {
             let name = &part[0].1[1];
-            let card_h =
-                m.group_header + part.iter().map(|(_, field)| row_height(field)).sum::<f32>();
-            let mut card = self.list_card([left, y, content, card_h]).child(strong(
-                [edge, m.small, content - 2. * edge, m.line],
+            let max = index.map_or(0, |i| self.library.entries[i].drafts);
+            let mut card_h = m.group_header;
+            let plan = part
+                .iter()
+                .map(|(_, field)| {
+                    let label = self
+                        .typography
+                        .width(win, &field[2], m.label, FontWeight::NORMAL);
+                    let row =
+                        FieldRow::new(content, card_h, field, self.typography.digit, max, label);
+                    card_h += row.height;
+                    row
+                })
+                .collect::<Vec<_>>();
+            let mut card = self.card([0., y, content, card_h]).child(strong(
+                [edge, m.margin, content - 2. * edge, m.line],
                 name.clone(),
                 ui().heading,
                 self.colors.ink,
@@ -595,23 +692,16 @@ impl Desktop {
             if name == "Serving" {
                 card = card.children(replay::watch("settings-card"));
             }
-            let mut top = m.group_header;
-            for (i, &(idx, row)) in part.iter().enumerate() {
-                let height = row_height(row);
-                let bounds = editor_rect(content, top, row);
-                let x = bounds[0];
-                if i > 0 {
-                    card = card.child(self.colors.rule(edge, top, content - edge - m.small))
+            for (&(idx, row), layout) in part.iter().zip(plan) {
+                if layout.top > m.group_header {
+                    card = card.child(self.colors.rule(edge, layout.top, content - 2. * edge));
                 }
-                let editor = self.editor(page, row, idx, bounds, win, cx);
-                let max = self
-                    .configured
-                    .map_or(0, |i| self.library.entries[i].drafts);
+                let editor = self.editor((page, index), row, idx, &layout, win, cx);
                 let invalid = self
                     .forms
                     .fields
-                    .get(&(self.scope(page) + &row[3]))
-                    .is_some_and(|f| !Forms::valid(&row[6], &f.read(cx).edit.text, max));
+                    .get(&(self.form_scope(page, index) + &row[3]))
+                    .is_some_and(|f| !valid_value(row, &f.read(cx).edit.text, max));
                 let hint = if invalid {
                     match row[6].as_str() {
                         "host" => "Enter IPv4 or localhost".into(),
@@ -620,29 +710,35 @@ impl Desktop {
                         _ => "Enter a valid number".into(),
                     }
                 } else if row[6] == "ranking" {
-                    if let Some(slot) = self.ranking_selection() {
-                        self.runtime_name(self.active[slot])
-                    } else if (0..self.active.len()).any(|i| self.eligible_decision(i)) {
+                    let id = self.forms.get("tools/search_ranking_model", "");
+                    if self.ranking_selection().is_some() {
+                        id.to_owned()
+                    } else if !id.is_empty() {
+                        format!("Unavailable · {id}")
+                    } else if (0..self.library.entries.len()).any(|i| self.eligible_decision(i)) {
                         String::new()
                     } else {
-                        "No serving decision model".into()
+                        "Enable a decision model in Library".into()
                     }
                 } else if row[6] == "draft" {
                     format!("0 to {max} proposals")
                 } else {
                     String::new()
                 };
-                let width = x - edge - m.small;
+                let [_, top, width, height] = layout.label;
+                let indent = label_indent(row);
+                let width = width - indent;
+                let left = edge + indent;
                 let lines = if hint.is_empty() { 1. } else { 2. };
                 let pitch = if row[6] == "ranking" {
                     m.control / 2.
                 } else {
-                    m.inset
+                    m.content
                 };
                 let label_y = top + (height - pitch * lines) / 2.;
                 card = card
                     .child(text(
-                        [edge, label_y, width, pitch],
+                        [left, label_y, width, pitch],
                         row[2].clone(),
                         m.label,
                         self.colors.ink,
@@ -651,7 +747,7 @@ impl Desktop {
                 if !hint.is_empty() {
                     card = card.child(
                         text(
-                            [edge, label_y + pitch, width, pitch],
+                            [left, label_y + pitch, width, pitch],
                             hint,
                             m.caption,
                             if invalid {
@@ -665,70 +761,65 @@ impl Desktop {
                         }),
                     );
                 }
-                top += height;
             }
             body = body.child(card);
             y += card_h + gap;
         }
-        if page == 8 && self.live.is_some() {
+        if page == CLIENTS && self.live.is_some() {
             let (panel, height) = self.client_actions(y, w, cx);
             body = body.child(panel);
             y += height;
-        } else if page == 8 {
+        } else if page == CLIENTS {
             let default = self.client_default();
             let name = self.forms.get("clients/model", &default);
             let home = self.forms.get("clients/home", "~/.codex-eremite");
-            let snippet = format!(
-                "model = {name:?}     •     http://{}/v1",
-                self.forms.address()
-            );
-            body = body.child(
-                self.list_card([0., y, w, 161.])
-                    .child(strong(
-                        [edge, 12., w - 2. * edge, 29.],
-                        "Client setup preview",
-                        ui().heading,
-                        self.colors.ink,
-                    ))
-                    .child(text(
-                        [edge, 47., w - 2. * edge, 24.],
-                        snippet,
-                        ui().body,
-                        self.colors.sub,
-                    ))
-                    .child(text(
-                        [edge, 72., w - 2. * edge, 23.],
-                        format!("CODEX_HOME={home} codex"),
-                        ui().body,
-                        self.colors.sub,
-                    ))
-                    .child(self.button(
-                        [edge, 161. - edge - m.control, 130., m.control],
-                        ("setup", 0),
-                        "Preview setup",
-                        true,
-                        |s, _| s.message = Some("Preview only. No client files changed.".into()),
-                        cx,
-                    ))
-                    .child(self.button(
-                        [
-                            edge + 130. + m.gap,
-                            161. - edge - m.control,
-                            153.,
-                            m.control,
-                        ],
-                        ("setup", 1),
-                        "Shell profile",
-                        false,
-                        |s, _| {
-                            s.message = Some("Preview only. The shell profile is unchanged.".into())
-                        },
-                        cx,
-                    )),
-            );
-            y += 180.;
+            let lines = [
+                format!("model = {name:?}"),
+                format!("http://{}/v1", self.forms.address()),
+                format!("CODEX_HOME={home} codex"),
+            ];
+            let height = m.command_height(lines.len());
+            let mut card = self.card([0., y, w, height]).child(strong(
+                [edge, edge, w - 2. * edge, m.line],
+                "Client setup preview",
+                m.heading,
+                self.colors.ink,
+            ));
+            for (i, line) in lines.into_iter().enumerate() {
+                card = card.child(self.typography.literal(
+                    [
+                        edge,
+                        edge + m.band + i as f32 * m.line,
+                        w - 2. * edge,
+                        m.line,
+                    ],
+                    line,
+                    self.colors.sub,
+                ));
+            }
+            for (i, (title, message)) in [
+                ("Preview setup", "Preview only. No client files changed."),
+                (
+                    "Shell profile",
+                    "Preview only. The shell profile is unchanged.",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                card = card.child(self.button(
+                    m.buttons(w, height - edge - m.control, 2, i),
+                    ("setup", i),
+                    title,
+                    i == 0,
+                    move |s, _| s.message = Some(message.into()),
+                    cx,
+                ));
+            }
+            body = body.child(card);
+            y += height + gap;
         }
-        (body, y.max(side_h) + 12.)
+        (body, (y - gap).max(0.))
     }
 }
 
@@ -736,6 +827,37 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Zero in the settings file can be an integer or a decimal.
+    #[test]
+    fn numeric_zero_is_off_even_when_written_with_a_decimal() {
+        let row = rows().iter().find(|r| r[3] == "state_disk").unwrap();
+        let mut form = Forms::default();
+        form.toggle_number("server/state_disk".into(), row, "0.0", 0);
+        assert_eq!(form.get("server/state_disk", ""), row[4]);
+    }
+    /// Toggle each family with its real serialized Off value and restore the prior number.
+    #[test]
+    fn optional_numbers_restore_the_last_valid_value() {
+        let mut forms = Forms::default();
+        for row in rows().iter().filter(|r| off_value(r).is_some()) {
+            let path = format!("{}/{}", row[0], row[3]);
+            let off = off_value(row).unwrap();
+            forms.toggle_number(path.clone(), row, off, 5);
+            assert_ne!(forms.get(&path, ""), off);
+            assert!(valid_value(row, forms.get(&path, ""), 5));
+            let chosen = if row[3] == "ced" { "192" } else { "3" };
+            forms.toggle_number(path.clone(), row, chosen, 5);
+            assert_eq!(forms.get(&path, ""), off);
+            forms.toggle_number(path.clone(), row, off, 5);
+            assert_eq!(forms.get(&path, ""), chosen);
+            if row[3] == "ced" {
+                assert!(!valid_value(row, "127", 5));
+            }
+            if row[3] == "lookup" {
+                assert!(!valid_value(row, "16", 5));
+            }
+        }
+    }
     /// Port, host and model-specific draft limits have separate ranges.
     #[test]
     fn form_validation() {
@@ -757,9 +879,9 @@ mod tests {
     fn settings_row_margins_are_balanced() {
         let m = ui();
         for field in rows() {
-            let [_, y, _, h] = editor_rect(600., 0., field);
+            let [_, y, _, h] = editor_rect(600., 0., field, 7.2, 5);
             let lines = if field[3] == "draft" {
-                2. * m.inset
+                2. * m.content
             } else {
                 m.line
             };
@@ -769,10 +891,10 @@ mod tests {
                 h.max(lines)
             };
             let above = y + (h - visible) / 2.;
-            assert_eq!(above, m.small, "{} upper inset", field[2]);
+            assert_eq!(above, m.margin, "{} upper inset", field[2]);
             assert_eq!(
                 row_height(field) - above - visible,
-                m.small,
+                m.margin,
                 "{} lower inset",
                 field[2]
             );
@@ -783,9 +905,9 @@ mod tests {
     fn fields_fit_the_available_column() {
         for content in [400., 600., 800.] {
             for field in rows() {
-                let [x, y, w, h] = editor_rect(content, 0., field);
+                let [x, y, w, h] = editor_rect(content, 0., field, 7.2, 5);
                 assert!(w > 0. && x >= content * 0.5);
-                assert_eq!(x + w, content - ui().small);
+                assert_eq!(x + w, content - ui().margin);
                 if !matches!(field[6].as_str(), "switch" | "draft") {
                     assert_eq!(content - x - w, row_height(field) - y - h);
                 }
@@ -796,4 +918,47 @@ mod tests {
             }
         }
     }
+}
+
+/// A large token limit must have room for more digits than a small lookup count.
+#[test]
+fn design_context_reserves_more_space_than_lookup() {
+    let width = |name: &str| {
+        let field = rows().iter().find(|r| r[3] == name).unwrap();
+        editor_rect(600., 0., field, 7.2, 5)[2]
+    };
+    assert!(
+        width("ctx") > width("lookup"),
+        "context {} versus lookup {}",
+        width("ctx"),
+        width("lookup")
+    );
+}
+
+/// The smallest split must fit all digits and the unit beside a labeled checkbox.
+#[test]
+fn design_narrow_split_displays_the_full_replay_limit() {
+    let f = Frame::sized(
+        data().minimum[0],
+        data().minimum[1],
+        eremite_gpui::Disclosure { fraction: 0. },
+        0.,
+        Widths::default().rail(data().minimum[0]),
+    );
+    let m = ui();
+    let width = f.w - m.library_width(f.w) - m.margin;
+    let field = rows().iter().find(|r| r[3] == "ced").unwrap();
+    let digit = 7.25;
+    let bounds = editor_rect(width, 0., field, digit, 5);
+    let need = widgets::Input::measured_width(
+        design(),
+        m.line,
+        "1048576".len() as f32 * digit,
+        field[5].len() as f32 * digit,
+    );
+    let room = bounds[2];
+    assert!(
+        room >= need,
+        "replay limit needs {need} but only has {room} points"
+    );
 }

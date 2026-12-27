@@ -10,25 +10,65 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 /// Byte range within the unwrapped document and its optional role heading.
 type Line = (Range<usize>, bool);
 /// Reflow at whole graphemes. A visual wrap never adds a copied newline.
-fn wrap(text: &str, columns: usize, headings: &[usize]) -> Vec<Line> {
+fn wrap(
+    text: &str,
+    width: f32,
+    headings: &[usize],
+    mut advance: impl FnMut(&str, bool) -> f32,
+) -> Vec<Line> {
     let mut rows = Vec::new();
     let mut offset = 0;
     for line in text.split('\n') {
         let header = headings.binary_search(&offset).is_ok();
-        let mut rest = line;
-        while let Some((end, _)) = rest.grapheme_indices(true).nth(columns.max(1)) {
-            let at = rest[..end]
-                .grapheme_indices(true)
-                .rfind(|(_, g)| *g == " ")
-                .map_or(end, |(i, _)| i + 1);
-            rows.push((offset..offset + at, header));
-            offset += at;
-            rest = &rest[at..];
+        let mut begin = 0;
+        let mut last_space = None;
+        let mut used = 0.;
+        for (i, g) in line.grapheme_indices(true) {
+            let size = advance(g, header);
+            if i > begin && used + size > width {
+                let (end, consumed) = last_space.take().unwrap_or((i, used));
+                rows.push((offset + begin..offset + end, header));
+                begin = end;
+                used -= consumed;
+                if used + size > width && begin < i {
+                    rows.push((offset + begin..offset + i, header));
+                    begin = i;
+                    used = 0.;
+                }
+            }
+            used += size;
+            if g == " " {
+                last_space = Some((i + g.len(), used));
+            }
         }
-        rows.push((offset..offset + rest.len(), header));
-        offset += rest.len() + 1;
+        rows.push((offset + begin..offset + line.len(), header));
+        offset += line.len() + 1;
     }
     rows
+}
+/// Match the font and weight used to draw and hit-test each line.
+fn text_run(
+    win: &Window,
+    family: SharedString,
+    header: bool,
+    len: usize,
+    ink: u32,
+) -> gpui::TextRun {
+    let mut font = win.text_style().font();
+    font.family = family;
+    font.weight = if header {
+        FontWeight::SEMIBOLD
+    } else {
+        FontWeight::NORMAL
+    };
+    gpui::TextRun {
+        len,
+        font,
+        color: rgb(ink).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
 }
 /// Both presentations use the shared desktop session representation.
 fn transcript(index: usize) -> SessionText {
@@ -162,40 +202,23 @@ impl Document {
 pub struct Reader {
     /// Fetched only for the selected session of a connected window.
     remote: Option<SessionText>,
-    /// Measured monospaced font for token content.
-    pub(super) family: SharedString,
-    /// Advance of one character at the selected size.
-    character: f32,
+    /// Formatted and raw text use their respective families.
+    families: [SharedString; 2],
     /// Checkpoint and conversation currently in the reader.
-    selected: Option<(usize, usize)>,
-    /// Last text width in cells.
-    columns: usize,
+    selected: Option<(usize, u64)>,
+    /// Last available width in logical points.
+    width: f32,
     /// Scrollable formatted and raw documents.
     documents: [Document; 2],
 }
 impl Reader {
-    /// Match the desktop code face and measure it on the current display.
-    pub fn new(w: &Window) -> Self {
-        let font_names = w.text_system().all_font_names();
-        let mut font = w.text_style().font();
-        font.family = data()
-            .fonts
-            .iter()
-            .find(|s| font_names.contains(s))
-            .cloned()
-            .unwrap_or_else(|| "monospace".into())
-            .into();
-        let id = w.text_system().resolve_font(&font);
-        let character = w
-            .text_system()
-            .ch_advance(id, px(ui().caption))
-            .map_or(ui().caption, |n| n.as_f32());
+    /// Reuse the font selected for the window's technical content.
+    pub fn new(fonts: &Typography) -> Self {
         Self {
-            family: font.family,
-            character,
+            families: [fonts.interface.clone(), fonts.code.clone()],
             selected: None,
             remote: None,
-            columns: 0,
+            width: 0.,
             documents: Default::default(),
         }
     }
@@ -208,13 +231,50 @@ impl Reader {
     /// Replace the response and rewrap it on the next draw.
     pub fn set_transcript(&mut self, text: SessionText) {
         self.remote = Some(text);
-        self.columns = 0;
+        self.width = 0.;
     }
-    /// Reflow the visible text on width changes.
-    pub fn prepare(&mut self, model: usize, session: usize, rect: Rect) {
-        let changed = self.selected != Some((model, session));
-        let columns = ((rect[2] - data().space) / self.character).floor().max(1.) as usize;
-        let reflow = (changed || columns != self.columns).then(|| {
+    /// The fallback font may use wider glyphs even inside a monospaced run.
+    /// Measure each distinct grapheme once per flow, without retaining an extra transcript.
+    pub fn set_fonts(&mut self, fonts: &Typography) {
+        if self.families[0] != fonts.interface || self.families[1] != fonts.code {
+            self.families = [fonts.interface.clone(), fonts.code.clone()];
+            self.width = 0.;
+        }
+    }
+    /// Wrap both documents with the face that paints each glyph.
+    pub fn prepare(&mut self, model: usize, session: usize, rect: Rect, win: &Window) {
+        let families = self.families.clone();
+        let mut widths = HashMap::new();
+        self.reflow(model, session, rect, |g, header, format| {
+            let cache = widths
+                .entry((format, header))
+                .or_insert_with(HashMap::<String, f32>::new);
+            if let Some(&n) = cache.get(g) {
+                return n;
+            }
+            let run = text_run(win, families[format].clone(), header, g.len(), 0);
+            let width = win
+                .text_system()
+                .shape_line(g.to_owned().into(), px(ui().caption), &[run], None)
+                .width
+                .as_f32();
+            cache.insert(g.to_owned(), width);
+            width
+        });
+    }
+    /// A resize keeps the byte selection and proportional scroll position.
+    fn reflow(
+        &mut self,
+        model: usize,
+        session: usize,
+        rect: Rect,
+        mut advance: impl FnMut(&str, bool, usize) -> f32,
+    ) {
+        // A feed update can move a session to another row while preserving its number.
+        let identity = self.remote.as_ref().map_or(session as u64, |t| t.session);
+        let changed = self.selected != Some((model, identity));
+        let width = (rect[2] - data().space).max(1.);
+        let reflow = (changed || width != self.width).then(|| {
             self.remote.as_ref().map_or_else(
                 || std::borrow::Cow::Owned(transcript(session)),
                 std::borrow::Cow::Borrowed,
@@ -228,9 +288,11 @@ impl Reader {
             };
             if let Some(text) = &reflow {
                 let (body, headings) = source(text, format == 1);
-                doc.lines = wrap(&body, columns, &headings);
+                doc.lines = wrap(&body, width, &headings, |g, h| advance(g, h, format));
+                let replaced = !body.starts_with(&doc.source);
                 doc.source = body;
-                if changed {
+                doc.hits.borrow_mut().clear();
+                if changed || replaced {
                     doc.selection = [0; 2];
                     doc.drag = None;
                 }
@@ -243,8 +305,8 @@ impl Reader {
             doc.wheel.max = max;
             doc.wheel.axis = Spring::at(position * max);
         }
-        self.selected = Some((model, session));
-        self.columns = columns;
+        self.selected = Some((model, identity));
+        self.width = width;
     }
     /// Continue scrolling without issuing a page-level scroll.
     pub fn advance(&mut self, now: Instant, dt: f32, d: Design) -> bool {
@@ -321,18 +383,15 @@ impl Reader {
         let first = (offset / step).floor() as usize;
         let last = ((offset + h) / step).ceil() as usize;
         let mut body = place(0., -offset, width, step * doc.lines.len() as f32)
-            .font_family(self.family.clone())
+            .font_family(self.families[index].clone())
             .children(replay::watch("transcript"));
         doc.hits.borrow_mut().clear();
         let selected = doc.range();
         for (j, (range, header)) in doc.lines.iter().enumerate().take(last).skip(first) {
             let value = SharedString::from(doc.source[range.clone()].to_owned());
             let ink = if *header { colors.sub } else { colors.ink };
-            let weight = if *header {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            };
+            let header = *header;
+            let family = self.families[index].clone();
             let hits = doc.hits.clone();
             let start = range.start;
             let a = selected.start.clamp(start, range.end) - start;
@@ -340,16 +399,7 @@ impl Reader {
             let row = gpui::canvas(
                 |_, _, _| (),
                 move |bounds, _, win, cx| {
-                    let mut font = win.text_style().font();
-                    font.weight = weight;
-                    let run = gpui::TextRun {
-                        len: value.len(),
-                        font,
-                        color: rgb(ink).into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
+                    let run = text_run(win, family, header, value.len(), ink);
                     let line = win
                         .text_system()
                         .shape_line(value, px(m.caption), &[run], None);
@@ -360,7 +410,7 @@ impl Reader {
                         );
                         win.paint_quad(gpui::fill(
                             rect,
-                            rgb(blend(colors.surface, colors.ink, 0.21)),
+                            rgb(blend(colors.surface, colors.ink, SELECTION_TINT)),
                         ));
                     }
                     let _ = line.paint(
@@ -434,13 +484,20 @@ impl Reader {
                 cx.notify()
             }));
         if doc.wheel.max > 0. {
+            area = area.child(eremite_gpui::viewport::edge(
+                [width - m.gap, 0., m.gap, h],
+                move |s: &mut Desktop| &mut s.reader.documents[index].wheel,
+                cx,
+            ));
+        }
+        if doc.wheel.indicator() > 0. {
             let (travel, thumb) = scroll_thumb(h, step, doc.lines.len());
             let y = travel * offset / doc.wheel.max;
             let grip = place(width - m.gap, y, m.gap, thumb)
                 .rounded_full()
                 .bg(rgb(colors.faint))
                 .cursor_pointer()
-                .opacity(0.45 + 0.45 * doc.wheel.thumb.value.clamp(0., 1.))
+                .opacity(eremite_gpui::viewport::THUMB_OPACITY * doc.wheel.indicator())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, e: &MouseDownEvent, _, cx| {
@@ -459,45 +516,84 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl Reader {
+        /// Simulate a fixed advance without calling a platform text service.
+        fn fixed(&mut self, model: usize, session: usize, rect: Rect) {
+            self.reflow(model, session, rect, |_, _, _| 7.);
+        }
+    }
+    /// Double-width glyphs must fit the same text box as narrow Latin text.
+    #[test]
+    fn wide_glyphs_reflow_before_the_right_edge() {
+        let text = "示例中文加🙂";
+        let lines = wrap(text, 6., &[], |_, _| 2.);
+        for (range, _) in &lines {
+            let cells = text[range.clone()].chars().count() * 2;
+            assert!(cells <= 6, "{range:?} occupies {cells} cells");
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .map(|(r, _)| &text[r.clone()])
+                .collect::<String>(),
+            text
+        );
+    }
+    /// A refreshed session may shrink or be replaced while a selection exists.
+    #[test]
+    fn replacing_a_transcript_discards_stale_selection() {
+        let mut reader = Reader {
+            families: ["system".into(), "monospace".into()],
+            selected: None,
+            remote: None,
+            width: 0.,
+            documents: Default::default(),
+        };
+        let rect = [0., 0., 330., 200.];
+        reader.fixed(0, 0, rect);
+        reader.select_all(false);
+        reader.set_transcript(SessionText::default());
+        reader.fixed(0, 0, rect);
+        assert!(reader.documents[0].range().is_empty());
+        assert!(reader.copy(false, false).is_none());
+    }
     /// A backward selection retains exact newlines when reflowed.
     #[test]
     fn selections_follow_source_bytes() {
         let mut reader = Reader {
-            family: "monospace".into(),
-            character: 7.,
+            families: ["system".into(), "monospace".into()],
             selected: None,
             remote: None,
-            columns: 0,
+            width: 0.,
             documents: Default::default(),
         };
         for raw in [false, true] {
-            reader.prepare(0, 0, [0., 0., 310., 190.]);
+            reader.fixed(0, 0, [0., 0., 310., 190.]);
             let expected = source(&transcript(0), raw).0;
             reader.select_all(raw);
             assert_eq!(reader.copy(raw, false), Some(expected.as_str()));
             let end = expected.char_indices().nth(180).unwrap().0;
             reader.documents[usize::from(raw)].selection = [end, 0];
-            reader.prepare(0, 0, [0., 0., 190., 190.]);
+            reader.fixed(0, 0, [0., 0., 190., 190.]);
             assert_eq!(reader.copy(raw, false), Some(&expected[..end]));
         }
-        reader.prepare(0, 1, [0., 0., 310., 190.]);
+        reader.fixed(0, 1, [0., 0., 310., 190.]);
         assert!(reader.copy(false, false).is_none() && reader.copy(true, false).is_none());
     }
     /// A taller pane should reveal additional messages above the same final line.
     #[test]
     fn height_only_resize_keeps_last_reply_in_view() {
         let mut reader = Reader {
-            family: "monospace".into(),
-            character: 7.,
+            families: ["system".into(), "monospace".into()],
             selected: None,
             remote: None,
-            columns: 0,
+            width: 0.,
             documents: Default::default(),
         };
-        reader.prepare(0, 0, [0., 0., 336., 200.]);
+        reader.fixed(0, 0, [0., 0., 336., 200.]);
         let end = reader.documents[1].wheel.max;
         assert!(end > 116.);
-        reader.prepare(0, 0, [0., 0., 336., 316.]);
+        reader.fixed(0, 0, [0., 0., 336., 316.]);
         assert_eq!(reader.documents[1].wheel.position(), end - 116.);
     }
     /// A line wrap must not lose text or split an extended grapheme.
@@ -506,7 +602,7 @@ mod tests {
         let text = transcript(0);
         let raw = text.write_raw_text();
         assert!(raw.contains("<|im_end|>"));
-        let wrapped = wrap(&raw, 23, &[]);
+        let wrapped = wrap(&raw, 23., &[], |_, _| 1.);
         assert_eq!(
             wrapped
                 .into_iter()
@@ -515,7 +611,7 @@ mod tests {
             raw.replace('\n', "")
         );
         let word = "e\u{301}x";
-        let result = wrap(word, 1, &[]);
+        let result = wrap(word, 1., &[], |_, _| 1.);
         assert_eq!(&word[result[0].0.clone()], "e\u{301}");
         assert_ne!(raw, transcript(1).write_raw_text());
     }

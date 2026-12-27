@@ -52,6 +52,14 @@ impl Desktop {
             self.cues.feel(id),
         )
         .text_size(px(ui().caption));
+        let node = match id {
+            ("models-folder", 0) => node.children(replay::watch("add-folder")),
+            ("offline", 0) => node.children(replay::watch("startup-action")),
+            ("download" | "remove-saved" | "use-gguf", _) => {
+                node.children(replay::watch("part-action"))
+            }
+            _ => node,
+        };
         let node = if id.0 == "canvas" {
             node.children(replay::watch("tree-action"))
         } else if matches!(id.0, "power" | "refresh" | "restart") {
@@ -60,6 +68,22 @@ impl Desktop {
             node
         };
         self.hit(self.shell_target(r, node), id, title.to_owned(), run, cx)
+    }
+    /// One trigger for menus whose choices share the window-level list.
+    pub(super) fn picker_button(&self, key: Id, trigger: Rect, name: &str, open: bool) -> Div {
+        eremite_gpui::menu::Picker {
+            id: key.0,
+            items: &[(name.to_owned(), None)],
+            trigger,
+            width: trigger[2],
+            selected: 0,
+            highlight: 0.,
+            opacity: self.motion.disclosure(key, open).fraction,
+            open,
+            design: self.d,
+            paint: &self.paint,
+        }
+        .button("", self.cues.feel(key))
     }
     /// A short row of mutually exclusive options.
     pub(super) fn options(
@@ -122,6 +146,7 @@ impl Desktop {
     /// Keep resizable panels on the vector path so changes in width or height
     /// never require an image of the entire interior.
     pub(super) fn card(&self, r: Rect) -> Div {
-        self.framed(r, Rim::Plain, Rim::Plain)
+        self.paint
+            .card(r, ui().card_corners(self.d), Default::default())
     }
 }

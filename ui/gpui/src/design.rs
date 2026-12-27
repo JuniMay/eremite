@@ -480,6 +480,11 @@ impl Design {
     pub fn weight(self) -> FontWeight {
         FontWeight(self[Weight])
     }
+    /// Interpolate between the platform's ordinary weight and the selected label.
+    pub fn selection_weight(self, amount: f32) -> FontWeight {
+        let base = FontWeight::NORMAL.0;
+        FontWeight(base + (self[Weight] - base) * amount)
+    }
     /// Advance a spring toward its target with the active motion policy.
     pub fn response(self, s: &mut motion::Spring, target: f32, dt: f32) {
         if self.reduced {
@@ -549,7 +554,7 @@ impl Design {
     }
     /// A critically damped response reaches 98 percent at the configured settling time.
     pub fn settling_rate(self) -> f32 {
-        5833.922 / self[Settle]
+        crate::metrics::CRITICAL_RATE / (self[Settle] / 1000.)
     }
     /// Resolve timing and damping for the current settings.
     pub fn motion(self) -> crate::motion::Response {

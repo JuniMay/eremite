@@ -8,19 +8,21 @@ pub fn axis(colors: Colors, x: f32, y: f32, w: f32, period: usize, seconds: Opti
         ["5m", "3m 45s", "2m 30s", "1m 15s", "Now"],
         ["1h", "45m", "30m", "15m", "Now"],
     ][period];
-    let mut out = place(x, y, w, 20.);
+    let m = ui();
+    let span = m.part_row;
+    let mut out = place(x, y, w, m.line);
     for (i, t) in labels.into_iter().enumerate() {
-        if w < 340. && i % 2 == 1 {
+        if w < labels.len() as f32 * (span + m.margin) && i % 2 == 1 {
             continue;
         }
-        let left = (w - 52.) * i as f32 / 4.;
+        let left = (w - span) * i as f32 / (labels.len() - 1) as f32;
         let t = match seconds {
             Some(n) if i < 4 => {
-                eremite_app::text::format_duration((n * (4 - i) as f64 / 4.).round() as u64)
+                monitor::interval_label((n * (4 - i) as f64 / 4. * 10.).round() / 10.)
             }
             _ => t.to_owned(),
         };
-        let n = text([left, 0., 52., 20.], t, ui().meta, colors.faint);
+        let n = text([left, 0., span, m.line], t, ui().meta, colors.faint);
         out = out.child(match i {
             0 => n,
             4 => n.justify_end(),
@@ -93,7 +95,6 @@ impl Desktop {
                     ),
                 ],
                 THROUGHPUT => vec![
-                    ("Prefill", rate(recent.prefill_tokens_per_second)),
                     ("Recent", rate(recent.decode_tokens_per_second)),
                     ("This run", rate(run.decode_tokens_per_second)),
                 ],
@@ -155,11 +156,7 @@ impl Desktop {
                     ),
                 ];
             }
-            THROUGHPUT => vec![
-                ("Prefill", "846 tok/s"),
-                ("30s average", "56.7 tok/s"),
-                ("This run", "49.8 tok/s"),
-            ],
+            THROUGHPUT => vec![("30s average", "56.7 tok/s"), ("This run", "49.8 tok/s")],
             BUSY => vec![("Recent", "71%"), ("This run", "66%")],
             DISK => vec![("Read wait", "4.2 ms/tok"), ("Expert hits", "89.5%")],
             DRAFT => vec![
@@ -188,6 +185,7 @@ impl Desktop {
                     .text_size(px(m.number))
                     .line_height(px(h))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .children(replay::watch("dashboard-number"))
                     .child(if self.running { number } else { "—".into() }),
             )
             .when(self.running, |d| {
@@ -200,37 +198,22 @@ impl Desktop {
                 )
             })
     }
-    /// Plot decoding and prefill in one bounded chart.
+    /// Plot generated tokens per second on a single scale.
     fn speed(&self, w: f32, h: f32) -> Div {
         let m = ui();
-        let left = m.inset;
+        let left = m.margin;
         let width = w - 2. * left;
         let value_y = m.group_header - m.unit;
         let top = value_y + m.control + m.gap;
         let height = h - top - m.line - m.small;
         let mut node =
             widgets::group().child(self.value(THROUGHPUT, [left, value_y, width, m.control]));
-        let legend = width >= m.control * 9.;
-        if legend {
-            let center = value_y + m.control / 2.;
-            for (i, (name, c)) in [("Decode", self.colors.ink), ("Prefill", self.colors.middle)]
-                .into_iter()
-                .enumerate()
-            {
-                let x = w - left - (2 - i) as f32 * 2. * m.row;
-                node = node.child(dot(x, center, m.gap, c)).child(text(
-                    [
-                        x + m.small,
-                        center - m.line / 2.,
-                        2. * m.row - m.small,
-                        m.line,
-                    ],
-                    name,
-                    m.caption,
-                    self.colors.sub,
-                ));
-            }
-        }
+        node = node.child(right(
+            [left, value_y, width, m.control],
+            "Decode",
+            m.caption,
+            self.colors.sub,
+        ));
         for f in [0., 0.5, 1.] {
             node = node.child(self.colors.rule(left, top + height * f, width));
         }
@@ -242,15 +225,6 @@ impl Desktop {
                 self.colors.ink,
                 true,
             ));
-            if legend {
-                node = node.child(self.plot(
-                    [left, top + height * 0.53, width, height * 0.47],
-                    4,
-                    self.period,
-                    self.colors.middle,
-                    false,
-                ));
-            }
         }
         node.child(axis(
             self.colors,
@@ -336,7 +310,7 @@ impl Desktop {
             let row = [
                 start + m.small,
                 cy - m.line / 2.,
-                w - start - m.small - m.inset,
+                w - start - m.small - m.margin,
                 m.line,
             ];
             beside = beside
@@ -352,90 +326,109 @@ impl Desktop {
     /// Request table reused by the full History view.
     pub fn requests(&self, [x, y, w, h]: Rect, rows: usize) -> Div {
         let mut node = place(x, y, w, h).overflow_hidden();
+        let m = ui();
         if !self.running || self.request_rows(self.page == 2).is_empty() {
             return node.child(text(
-                [0., 8., w, 27.],
+                [0., 0., w, m.control],
                 "No active requests",
-                ui().body,
+                m.body,
                 self.colors.sub,
             ));
         }
-        let full = w >= 380.;
-        let x1 = if full { 62. } else { 0. };
-        let x2 = w * if full { 0.52 } else { 0.56 };
-        let start = ui().line;
-        if start > 0. {
-            if full {
-                node = node.child(text(
-                    [0., 0., 57., 22.],
-                    "ID",
-                    ui().caption,
-                    self.colors.faint,
-                ))
-            }
+        let RequestColumns {
+            model: x1,
+            stage: x2,
+            progress: right_space,
+        } = m.request_columns(w);
+        let full = right_space > 0.;
+        let start = m.line;
+        if full {
             node = node
                 .child(text(
-                    [x1, 0., x2 - x1, 22.],
-                    "Model",
-                    ui().caption,
+                    [0., 0., x1 - m.gap, start],
+                    "ID",
+                    m.caption,
                     self.colors.faint,
                 ))
-                .child(text(
-                    [x2, 0., 87., 22.],
-                    "Stage",
-                    ui().caption,
-                    self.colors.faint,
-                ));
-            if full {
-                node = node.child(right(
-                    [w - 90., 0., 90., 22.],
+                .child(right(
+                    [w - right_space, 0., right_space, start],
                     "Progress",
-                    ui().caption,
+                    m.caption,
                     self.colors.faint,
                 ))
-            }
         }
-        for (i, [id, model, status, progress]) in self
+        node = node
+            .child(text(
+                [x1, 0., x2 - x1, start],
+                "Model",
+                m.caption,
+                self.colors.faint,
+            ))
+            .child(text(
+                [x2, 0., w - x2 - right_space, start],
+                "Stage",
+                m.caption,
+                self.colors.faint,
+            ));
+        for (i, request) in self
             .request_rows(self.page == 2)
             .iter()
             .take(rows)
             .enumerate()
         {
-            let top = start + i as f32 * ui().control;
-            let color = match status.as_str() {
+            let top = start + i as f32 * m.row;
+            node = node.child(place(0., top, w, m.row).children(replay::watch("request-line")));
+            let stage = &request.stage;
+            let color = match stage.as_str() {
                 "Waiting" => self.colors.wait,
                 "Done" => self.colors.sub,
                 _ => self.colors.on,
             };
-            node = node
-                .child(self.colors.rule(0., top, w))
-                .child(text(
-                    [x1, top, x2 - x1 - 6., ui().control],
-                    model.clone(),
-                    ui().body,
-                    self.colors.ink,
-                ))
-                .child(dot(x2 + 3., top + ui().control / 2., 6., color))
-                .child(text(
-                    [x2 + 13., top, w - x2 - 12., ui().control],
-                    status.clone(),
-                    ui().caption,
-                    self.colors.sub,
-                ));
+            let label_x = x2 + m.margin;
+            let label_w = w - label_x - right_space;
+            node = node.child(self.colors.rule(0., top, w)).child(text(
+                [x1, top, x2 - x1 - m.gap, m.row],
+                request.model.clone(),
+                m.body,
+                self.colors.ink,
+            ));
+            if let Some(portion) = request.prefill {
+                let bar_w = (if full { label_w } else { w - x2 }).max(0.);
+                let [label, bar] = m.prefill(x2, top, bar_w);
+                node = node
+                    .child(readings(
+                        label,
+                        [
+                            caption("Prefill", self.colors.sub),
+                            caption(format!("{:.0}%", portion * 100.), self.colors.ink),
+                        ],
+                    ))
+                    .child(self.bar(bar, &[(portion, color)]));
+            } else {
+                node = node
+                    .child(dot(x2 + m.gap / 2., top + m.row / 2., m.gap, color))
+                    .child(text(
+                        [label_x, top, label_w, m.row],
+                        stage.clone(),
+                        m.caption,
+                        self.colors.sub,
+                    ));
+            }
             if full {
                 node = node
-                    .child(text(
-                        [0., top, 57., ui().control],
-                        format!("#{id}"),
-                        ui().caption,
+                    .child(note(
+                        [0., top, x1 - m.gap, m.row],
+                        format!("#{}", request.id),
                         self.colors.sub,
                     ))
-                    .child(right(
-                        [w - 103., top, 103., ui().control],
-                        progress.clone(),
-                        ui().body,
-                        self.colors.ink,
-                    ))
+                    .child(
+                        note(
+                            [w - right_space, top, right_space, m.row],
+                            request.detail.clone(),
+                            self.colors.ink,
+                        )
+                        .justify_end(),
+                    )
             }
         }
         node
@@ -443,6 +436,10 @@ impl Desktop {
     /// Filtered log rows with independent time, source and event columns.
     pub fn log(&self, [x, y, w, h]: Rect, query: &str) -> Div {
         let mut node = place(x, y, w, h).overflow_hidden();
+        let m = ui();
+        let clock = self.typography.digit * "00:00:00".len() as f32 + m.margin;
+        let source = m.log_source(w, clock);
+        let left = clock + source;
         let lower = query.to_lowercase();
         let mut count = 0;
         for [time, src, msg] in self.log_rows() {
@@ -456,36 +453,31 @@ impl Desktop {
             if top + ui().control > h {
                 break;
             }
-            let long = w >= 295.;
             if count > 0 {
                 node = node.child(self.colors.rule(0., top, w))
             }
-            node = node.child(text(
-                [0., top, 70., ui().control],
+            node = node.child(note(
+                [0., top, clock - m.small, m.control],
                 time.clone(),
-                ui().caption,
                 self.colors.faint,
             ));
-            if long {
-                node = node.child(text(
-                    [71., top, 72., ui().control],
+            if source > 0. {
+                node = node.child(note(
+                    [clock, top, source - m.small, m.control],
                     src.clone(),
-                    ui().caption,
                     self.colors.sub,
                 ))
             }
-            let left = if long { 145. } else { 70. };
-            node = node.child(text(
-                [left, top, w - left, ui().control],
+            node = node.child(note(
+                [left, top, w - left, m.control],
                 msg.clone(),
-                ui().body,
                 self.colors.ink,
             ));
             count += 1;
         }
         if count == 0 {
             node = node.child(text(
-                [0., 4., w, 30.],
+                [0., 0., w, m.control],
                 "No matches. Clear the filter.",
                 ui().body,
                 self.colors.sub,
@@ -502,25 +494,30 @@ impl Desktop {
         let selected = self.detail == Some(id);
         let m = ui();
         let metric = (BUSY..=STATES).contains(&id);
-        let pad = m.inset;
+        let pad = m.margin;
         let mut node = place(x, y, w, h);
         if id == MEMORY {
             node = node.children(replay::watch("column"));
         }
         let margin = if metric { m.unit } else { 0. };
         let rect = [margin, margin, w - 2. * margin, h - 2. * margin];
-        let edge = if selected { 0.7 } else { fx.hover * 0.25 };
+        let edge = if selected {
+            SELECTED_EDGE
+        } else {
+            fx.hover * HOVER_EDGE
+        };
         let alpha = if metric { edge.max(fx.pressure) } else { 1. };
-        let fill = blend(
-            self.colors.surface,
-            self.colors.ink,
-            fx.pressure * self.d.ratio(eremite_gpui::Param::Hover),
-        );
-        let border = blend(self.colors.rule_color, self.colors.ink, edge);
-        let edges = self.frame_corners(rect, Rim::Plain, Rim::Plain);
+        let edges = m.card_corners(self.d);
         node = node.child(
             self.paint
-                .panel(rect, edges, fill, border, 1.)
+                .card(
+                    rect,
+                    edges,
+                    eremite_gpui::motion::Feel {
+                        hover: edge,
+                        pressure: fx.pressure,
+                    },
+                )
                 .opacity(alpha),
         );
         let content = [
@@ -593,7 +590,7 @@ impl Desktop {
             .motion
             .disclosure("ring-layout", stacked(width))
             .fraction;
-        let pad = ui().inset;
+        let pad = ui().margin;
         let mut root = widgets::group().child(self.card(board.summary));
         for (id, r) in board.cells.into_iter().enumerate() {
             let [x, y, w, h] = r;
@@ -640,17 +637,16 @@ impl Desktop {
     pub fn inspector(&self, f: Frame, id: usize, reveal: f32, cx: &Context<Self>) -> Div {
         let [x, y, w, h] = f.drawer;
         let m = ui();
+        let [edge, _, inner, room] = m.inside([0., 0., w, h]);
+        let divider = m.part_row;
+        let body_top = divider + edge;
+        let body = [edge, body_top, inner, room - divider - m.band];
         let mut panel = self
             .card([x, y, w, h])
             .child(strong(
-                [
-                    ui().inset,
-                    ui().small,
-                    w - 2. * ui().inset - ui().row,
-                    ui().control,
-                ],
+                [edge, edge, inner - m.row, m.control],
                 data().tiles[id].clone(),
-                ui().heading,
+                m.heading,
                 self.colors.ink,
             ))
             .child(self.hit(
@@ -665,53 +661,56 @@ impl Desktop {
                 |s, _| s.detail = None,
                 cx,
             ))
-            .child(self.colors.rule(ui().inset, 61., w - 2. * ui().inset));
+            .child(self.colors.rule(edge, divider, inner));
         if id == LOG {
-            panel = panel.child(self.log([ui().inset, 80., w - 2. * ui().inset, h - 155.], ""))
+            panel = panel.child(self.log(body, ""))
         } else if id == REQUESTS {
-            panel = panel.child(self.requests([ui().inset, 80., w - 2. * ui().inset, h - 155.], 6))
+            let rows = ((body[3] - m.line) / m.row).floor().max(0.) as usize;
+            panel = panel.child(self.requests(body, rows))
         } else {
-            let (v, u) = self.reading(id);
+            let (value, unit) = self.reading(id);
             panel = panel.child(strong(
-                [ui().inset, 78., w - 2. * ui().inset, 45.],
+                [edge, body_top, inner, m.row],
                 if self.running {
-                    format!("{v} {u}")
+                    format!("{value} {unit}")
                 } else {
                     "Stopped".to_owned()
                 },
-                ui().title,
+                m.title,
                 self.colors.ink,
             ));
             if self.running {
-                if id == MEMORY || id == STATES {
+                let pos = body_top + m.row + m.small;
+                let used = if matches!(id, MEMORY | STATES) {
                     panel = panel.child(self.bar(
-                        [ui().inset, 149., w - 2. * ui().inset, 17.],
+                        [edge, pos, inner, m.content],
                         &self.usage().shares(self.colors),
-                    ))
+                    ));
+                    m.content
                 } else {
+                    let metric = match id {
+                        BUSY => 1,
+                        DISK => 2,
+                        DRAFT => 3,
+                        _ => 0,
+                    };
                     panel = panel.child(self.plot(
-                        [ui().inset, 130., w - 2. * ui().inset, 69.],
-                        match id {
-                            BUSY => 1,
-                            DISK => 2,
-                            DRAFT => 3,
-                            _ => 0,
-                        },
+                        [edge, pos, inner, 2. * m.row],
+                        metric,
                         0,
                         self.colors.ink,
                         true,
                     ));
-                }
+                    2. * m.row
+                };
+                let start = pos + used + edge;
                 let details = self.breakdown(id);
-                let start = m.band * 4. + m.small;
                 let pitch = m
                     .row
-                    .min((h - start - m.band - m.small) / details.len().max(1) as f32);
+                    .min((h - start - m.band - edge) / details.len().max(1) as f32);
                 for (i, (key, value)) in details.into_iter().enumerate() {
-                    panel = panel.child(self.colors.pair(
-                        ui().inset,
-                        start + i as f32 * pitch,
-                        w - 2. * ui().inset,
+                    panel = panel.child(self.pair(
+                        [edge, start + i as f32 * pitch, inner, pitch],
                         key,
                         value,
                     ));
@@ -726,12 +725,7 @@ impl Desktop {
             _ => "Open History",
         };
         panel = panel.child(self.button(
-            [
-                m.small,
-                h - m.control - m.small,
-                w - 2. * m.small,
-                ui().control,
-            ],
+            m.buttons(w, h - m.band, 1, 0),
             ("jump", id),
             label,
             true,
@@ -747,55 +741,6 @@ impl Desktop {
     }
 }
 
-/// The ring stays in card coordinates as the drawer or window moves.
-struct RingLayout {
-    /// Left edge.
-    x: f32,
-    /// Vertical center of both numeric lines.
-    center: f32,
-    /// Diameter including its antialiased boundary.
-    side: f32,
-    /// Legend reflow from a column to a row.
-    stack: f32,
-    /// A shorter card uses a tighter legend baseline.
-    label_h: f32,
-}
-/// Reserve four line heights for the circle and a label and value column.
-fn stacked(width: f32) -> bool {
-    let m = ui();
-    width < 2. * m.inset + 4. * m.line + 3.5 * m.row
-}
-/// Interpolate using shared motion. Width only constrains the available space.
-fn ring_layout(w: f32, h: f32, travel: f32) -> RingLayout {
-    let m = ui();
-    let remaining = h - m.group_header - m.small;
-
-    // First make room below. Only then can the ring use the legend column.
-    let smooth = |t: f32| {
-        let u = t.clamp(0., 1.);
-        u * u * (3. - 2. * u)
-    };
-    let rise = smooth(2. * travel);
-    let slide = smooth(2. * travel - 1.);
-    let stack = smooth((travel - 0.4) / 0.2);
-    let label_h = ((remaining - 3. * m.line - m.gap) / 2.).clamp(m.caption + m.unit, m.line);
-    let tall = remaining - 2. * label_h - m.gap;
-    let broad = (w - 2. * m.inset - 3.5 * m.row)
-        .max(3. * m.line)
-        .min(w * 0.44)
-        .min(remaining);
-    let turn = tall.min(3. * m.control);
-    let side = broad + (turn - broad) * rise + (tall - turn) * slide;
-    let x = m.inset + ((w - side) / 2. - m.inset) * slide;
-    let center = m.group_header + side / 2. + (remaining - broad) * (1. - rise) / 2.;
-    RingLayout {
-        x,
-        center,
-        side,
-        stack,
-        label_h,
-    }
-}
 /// Each point of drawer travel must give a continuous reading, in either direction.
 #[test]
 fn ring_travels_with_its_card() {
@@ -836,5 +781,26 @@ fn one_legend_in_each_resting_layout() {
             "{width}: {}",
             ring.stack
         );
+    }
+}
+
+/// The memory ring always fits the padded content, even on tall windows in mid-transition.
+#[test]
+fn ring_never_touches_the_card() {
+    let m = ui();
+    for width in [208., 230., 320., 440.] {
+        for height in [m.control * 5., 314., 550., 1100.] {
+            for step in 0..=100 {
+                let r = ring_layout(width, height, step as f32 / 100.);
+                let right = width - r.x - r.side;
+                assert!(
+                    r.x >= m.margin - 0.001 && right >= m.margin - 0.001,
+                    "{width}x{height} at {step}%: left {}, right {right}",
+                    r.x
+                );
+                assert!(r.center - r.side / 2. >= m.group_header - 0.001);
+                assert!(r.center + r.side / 2. <= height - m.small + 0.001);
+            }
+        }
     }
 }

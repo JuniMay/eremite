@@ -14,6 +14,108 @@ use gpui::{
     px, rgb,
 };
 
+/// Raised selection shared by navigation, pickers and multi-line lists.
+pub fn selection(paint: &Paint, d: Design, bounds: Rect) -> gpui::Div {
+    paint.tinted(
+        bounds,
+        d.list_radius().min(bounds[2].min(bounds[3]) / 2.),
+        Finish::RaisedRow,
+        d.ratio(SelectTint),
+    )
+}
+
+/// One or two lines of text above a separate, freely moving selection.
+pub struct Row<'a> {
+    /// Bounds of the complete hit target.
+    pub bounds: Rect,
+    /// Main label, truncated within the row.
+    pub title: &'a str,
+    /// Optional context on a second line.
+    pub detail: Option<&'a str>,
+    /// Optional second value at the trailing edge of the detail line.
+    pub trailing: Option<&'a str>,
+    /// Horizontal distance from the face to the text.
+    pub inset: f32,
+    /// Selected rows take their color from the raised surface.
+    pub selected: bool,
+}
+/// A disclosure responds across its whole row, with the same ink as a list hover.
+pub fn disclosure_face(paint: &Paint, d: Design, r: Rect, feel: motion::Feel) -> gpui::Div {
+    let [x, y, w, h] = r;
+    place(x, y, w, h).child(paint.wash(
+        [0., 0., w, h],
+        d.list_radius(),
+        d.ink(),
+        feel.pressure.max(feel.hover) * d.ratio(Hover),
+    ))
+}
+impl Row<'_> {
+    /// Draw the hover surface and labels. The caller supplies the action and selection track.
+    pub fn paint(&self, paint: &Paint, d: Design, feel: motion::Feel) -> gpui::Div {
+        self.indented(paint, d, feel, 0.)
+    }
+    /// Indent a nested row's text while its trailing status and hit area stay aligned with peers.
+    pub fn indented(&self, paint: &Paint, d: Design, feel: motion::Feel, indent: f32) -> gpui::Div {
+        self.styled(paint, d, feel, indent, std::convert::identity)
+    }
+    /// Apply the host's type role to secondary text without changing the title or hit box.
+    pub fn styled(
+        &self,
+        paint: &Paint,
+        d: Design,
+        feel: motion::Feel,
+        indent: f32,
+        style_detail: impl FnOnce(gpui::Div) -> gpui::Div,
+    ) -> gpui::Div {
+        let [x, y, w, h] = self.bounds;
+        let leading = self.inset + indent.max(0.);
+        let width = (w - leading - self.inset).max(0.);
+        // Keep the two baselines together, centered vertically in the whole row.
+        let pad = if self.detail.is_some() {
+            d.pad().min((h / 2. - d.content()).max(0.))
+        } else {
+            0.
+        };
+        let pitch = if self.detail.is_some() {
+            h / 2. - pad
+        } else {
+            h
+        };
+        let ink = if self.selected {
+            d.control_ink()
+        } else {
+            d.ink()
+        };
+        let label = |top: f32, value: &str, sz: f32, color: u32| {
+            place(leading, pad + top, width, pitch)
+                .flex()
+                .items_center()
+                .text_color(rgb(color))
+                .line_height(px(pitch))
+                .text_size(px(sz))
+                .child(gpui::div().min_w_0().truncate().child(value.to_owned()))
+        };
+        let mut row = disclosure_face(paint, d, [x, y, w, h], feel).child(
+            label(0., self.title, d[Font], ink).font_weight(if self.selected {
+                FontWeight::SEMIBOLD
+            } else {
+                d.weight()
+            }),
+        );
+        if let Some(detail) = self.detail {
+            let mut line = label(pitch, detail, (d[Font] - 1.).max(1.), d.muted());
+            if let Some(extra) = self.trailing {
+                line = line
+                    .justify_between()
+                    .gap(px(d.inset()))
+                    .child(gpui::div().flex_shrink_0().child(extra.to_owned()));
+            }
+            row = row.child(style_detail(line));
+        }
+        row
+    }
+}
+
 /// Sidebar rows anchored to a caller-owned vertical selection track.
 pub struct Sidebar<'a> {
     /// Stable element ID for this collection.
@@ -79,12 +181,12 @@ impl Sidebar<'_> {
                 [
                     inset * 2. + icon_size,
                     0.,
-                    w - inset * 3. - icon_size,
+                    w - inset * (crate::metrics::GROUP_INSET + 1.) - icon_size,
                     pitch,
                 ],
                 name.to_owned(),
             )
-            .font_weight(FontWeight(400. + (d[Weight] - 400.) * amount))
+            .font_weight(d.selection_weight(amount))
             .text_color(rgb(tone));
             let row = place(left, center - pitch / 2., w, pitch)
                 .child(widgets::symbol(
@@ -198,11 +300,10 @@ impl SelectList<'_> {
         let selection = self.position * row - offset;
         // Keep a stable slot in the display list, even beyond the clip. Translation
         // reuses the same material and leaves every following chart layer intact.
-        list = list.child(self.paint.tinted(
+        list = list.child(super::list::selection(
+            self.paint,
+            d,
             [0., selection, rows_w, row],
-            d.list_radius(),
-            Finish::RaisedRow,
-            d.ratio(SelectTint),
         ));
         for (i, name) in self.items.iter().enumerate() {
             let y = i as f32 * row - offset;
@@ -237,6 +338,16 @@ impl SelectList<'_> {
                 .aria_selected(i == self.selected),
             );
         }
+        if self.scroll.max > self.scroll.min {
+            list = list.child(crate::viewport::edge(
+                [rows_w - pad, 0., pad, h],
+                scroll,
+                cx,
+            ));
+        }
+        if self.scroll.indicator() == 0. {
+            return list;
+        }
         let (travel, thumb) = scroll_thumb(h, row, self.items.len());
         let scroll_y = travel * self.scroll.position() / self.scroll.max.max(1.);
         let grip = place((rows_w - pad).max(0.), scroll_y, pad, thumb)
@@ -244,7 +355,7 @@ impl SelectList<'_> {
             .cursor_pointer()
             .rounded_full()
             .bg(crate::surface::renderer::theme(d).scroll_thumb)
-            .opacity(self.scroll.thumb.value.clamp(0., 1.))
+            .opacity(self.scroll.indicator() * crate::viewport::THUMB_OPACITY)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |g, e: &MouseDownEvent, _, cx| {

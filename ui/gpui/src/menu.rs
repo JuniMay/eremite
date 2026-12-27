@@ -1,4 +1,5 @@
 //! A cascading menu with pointer intent and animated row changes.
+use crate::metrics;
 use crate::{
     Design, Finish, Paint, design::Param::*, motion::Cues, navigation::Branches, place,
     surface::blend, widgets,
@@ -6,6 +7,22 @@ use crate::{
 use gpui::{Context, MouseButton, MouseMoveEvent, div, prelude::*, px, rgb};
 use std::time::Instant;
 use widgets::{arrow_icon, check_mark, text};
+/// Dismiss a transient surface on a press anywhere outside its real hit box.
+/// The original event continues to the clicked control.
+pub fn dismissible<V: 'static>(
+    panel: gpui::Stateful<gpui::Div>,
+    open: bool,
+    close: impl Fn(&mut V, &mut Context<V>) + 'static,
+    cx: &Context<V>,
+) -> gpui::Stateful<gpui::Div> {
+    panel.when(open, |node| {
+        node.occlude()
+            .on_mouse_down_out(cx.listener(move |view, _, _, cx| {
+                close(view, cx);
+                cx.notify();
+            }))
+    })
+}
 /// Blend label colors as the selection travels between rows.
 fn menu_ink(d: Design, index: usize, row: Option<f32>) -> u32 {
     let covered = row.map_or(0., |v| (1. - (v - index as f32).abs()).clamp(0., 1.));
@@ -197,7 +214,13 @@ impl CascadingMenu<'_> {
             let line = place(p, p + row * i as f32, w - 2. * p, row)
                 .text_color(rgb(ink))
                 .when(active, |v| {
-                    v.child(check_mark(d[Icon] * 0.65, row / 2., d[Icon], ink, d))
+                    v.child(check_mark(
+                        d[Icon] * metrics::CHECK_COLUMN / 2.,
+                        row / 2.,
+                        d[Icon],
+                        ink,
+                        d,
+                    ))
                 })
                 .child(text(
                     [d[Icon] + p, 0., w - 2. * p - d[Icon], row],
@@ -279,6 +302,34 @@ impl Picker<'_> {
         let name = name.into();
         let h = self.trigger[3];
         let (title, color) = self.items.get(self.selected).cloned().unwrap_or_default();
+        // A standalone selector uses the same face as its neighboring actions.
+        // Keep the labeled swatch picker for inspectors with a dedicated label.
+        if name.is_empty() && color.is_none() {
+            let width = self.trigger[2];
+            let pad = d.pad();
+            let icon = d[Icon];
+            let angle = std::f32::consts::FRAC_PI_2 * (1. + 2. * self.opacity);
+            let y = h / 2. + d.press_offset(h, fx.pressure);
+            return self
+                .paint
+                .face(self.trigger, d.button_radius(h), Finish::Action, 1., fx)
+                .font_weight(d.weight())
+                .text_color(rgb(d.control_ink()))
+                .child(
+                    place(pad, y - h / 2., (width - 2. * pad - icon).max(0.), h)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().min_w_0().truncate().child(title)),
+                )
+                .child(arrow_icon(
+                    width - pad - icon / 2.,
+                    y,
+                    icon,
+                    angle,
+                    d.control_ink(),
+                ));
+        }
         let icon = d[Icon];
         let side = icon + d.inset();
         let mut btn = self
@@ -299,7 +350,7 @@ impl Picker<'_> {
                 fill,
             )))
         }
-        let s = self.opacity;
+        let spread = metrics::CHEVRON_SPREAD[0] + metrics::CHEVRON_SPREAD[1] * self.opacity;
         let caret = div()
             .relative()
             .size(px(side))
@@ -311,15 +362,15 @@ impl Picker<'_> {
             ))
             .child(arrow_icon(
                 side / 2.,
-                side * (0.36 - 0.06 * s),
-                side * 0.64,
+                side * (0.5 - spread),
+                side * (0.5 + metrics::CHEVRON_SPREAD[0]),
                 -std::f32::consts::FRAC_PI_2,
                 d.control_ink(),
             ))
             .child(arrow_icon(
                 side / 2.,
-                side * (0.64 + 0.06 * s),
-                side * 0.64,
+                side * (0.5 + spread),
+                side * (0.5 + metrics::CHEVRON_SPREAD[0]),
                 std::f32::consts::FRAC_PI_2,
                 d.control_ink(),
             ));
@@ -356,18 +407,22 @@ impl Picker<'_> {
         let opacity = self.opacity.clamp(0., 1.);
         let anchor = (offset(idx) + height / 2.).min(h);
         let top = (y - anchor).clamp(gap, (view_h - gap - h).max(gap));
-        let movement = (1. - opacity) * (y - top - h / 2.) * 0.15;
+        let movement = (1. - opacity) * (y - top - h / 2.) * metrics::MENU_TRAVEL;
         let outer_radius = d.list_radius() + gap;
         let mut menu = self
             .paint
             .layer([left, top + movement, mw, h], outer_radius, Finish::Popup)
             .id("picker-popover")
-            .when(self.open, |v| v.occlude())
             .opacity(opacity);
         if color {
             menu = menu.child(
-                place(icon + 3. * gap, height + 2. * gap, mw - icon - 5. * gap, 1.)
-                    .bg(crate::surface::renderer::theme(d).menu_separator),
+                place(
+                    icon + (1. + metrics::GROUP_INSET) * gap,
+                    height + 2. * gap,
+                    mw - icon - (1. + 2. * metrics::GROUP_INSET) * gap,
+                    1.,
+                )
+                .bg(crate::surface::renderer::theme(d).menu_separator),
             )
         }
         let high = self.highlight.clamp(0., (count - 1) as f32);
@@ -422,21 +477,13 @@ impl Picker<'_> {
                 ),
             )
         }
-        let mut root = place(0., 0., view_w, view_h);
-        if self.open {
-            root = root.child(
-                place(0., 0., view_w, view_h)
-                    .id("dismiss")
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |g, _, _, cx| {
-                            dispatch(g, PickerAction::Close, cx);
-                            cx.stop_propagation()
-                        }),
-                    ),
-            )
-        }
+        let root = place(0., 0., view_w, view_h);
+        let menu = dismissible(
+            menu,
+            self.open,
+            move |v, cx| dispatch(v, PickerAction::Close, cx),
+            cx,
+        );
         root.child(menu)
     }
 }

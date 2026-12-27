@@ -1,8 +1,45 @@
 //! Rotary controls, monochrome charts and a progress display.
 use super::*;
 use crate::design::{Design, Param::*};
+use crate::metrics::meter as gauge;
 use crate::surface::{Finish, Paint};
 use gpui::{PathBuilder, canvas, point};
+
+/// Paint a segmented track with two rounded ends. Clipping one full-width
+/// shape per span keeps narrow segments from rounding their internal joins.
+pub fn paint_distribution(
+    win: &mut Window,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    parts: &[(f32, u32)],
+    empty: u32,
+) {
+    let radius = bounds.size.height.min(bounds.size.width) / 2.;
+    if radius <= px(0.) {
+        return;
+    }
+    let draw =
+        |w: &mut Window, ink: u32| w.paint_quad(gpui::fill(bounds, rgb(ink)).corner_radii(radius));
+    let mut end = parts
+        .iter()
+        .map(|(fraction, _)| fraction.max(0.))
+        .sum::<f32>();
+    if end < 1. {
+        draw(win, empty);
+    }
+    // Paint from the trailing end towards the leading edge. Adjacent spans
+    // share one cutoff. The layer below fills any partial boundary pixel.
+    for &(fraction, ink) in parts.iter().rev() {
+        if fraction <= 0. {
+            continue;
+        }
+        let mut mask = bounds;
+        mask.size.width *= end.clamp(0., 1.);
+        end -= fraction;
+        win.with_content_mask(Some(gpui::ContentMask { bounds: mask }), |win| {
+            draw(win, ink)
+        });
+    }
+}
 
 /// Draw line segments in a shared coordinate system without native image assets.
 fn strokes(segments: Vec<[f32; 4]>, weight: f32, ink: u32) -> impl IntoElement {
@@ -131,7 +168,7 @@ pub fn knob(
     let a = (fraction - 0.5) * span;
     let width = (d[Stroke] / surface::SCALE).max(1.);
     root = root
-        .child(strokes(lit, width * 1.5, d.ink()))
+        .child(strokes(lit, width * gauge::ACTIVE_WEIGHT, d.ink()))
         .child(strokes(off, width, d.muted()))
         .child(paint.layer(
             [left, left, 2. * radius, 2. * radius],
@@ -153,7 +190,7 @@ pub fn knob(
                 radius - rim - d.inset(),
                 a,
             )],
-            width * 3.,
+            width * gauge::NEEDLE_WEIGHT,
             d.control_ink(),
         ));
     root
@@ -174,7 +211,7 @@ pub fn display(
     let pad = rim * 2.;
     let w = width - 2. * pad;
     let h = height - 2. * pad;
-    let radius = d.list_radius().min(height / 3.);
+    let radius = d.list_radius().min(height * metrics::MAX_GUTTER);
     let mut unit = paint
         .layer(rect, radius + rim, Finish::Frame)
         .child(paint.layer(
@@ -206,10 +243,16 @@ pub fn display(
             let mut peaks = vec![];
             for i in 0..cfg.columns {
                 let level =
-                    (value(i * 4) * (0.65 + phase * 0.35) * cfg.steps as f32).round() as usize;
+                    (value(i * 4) * (1. - gauge::PULSE + phase * gauge::PULSE) * cfg.steps as f32)
+                        .round() as usize;
                 for j in 0..cfg.steps {
                     let y = h - (j as f32 + 0.5) * step;
-                    let seg = [pitch * (i as f32 + 0.17), y, pitch * (i as f32 + 0.83), y];
+                    let seg = [
+                        pitch * (i as f32 + gauge::SIDE),
+                        y,
+                        pitch * (i as f32 + (1. - gauge::SIDE)),
+                        y,
+                    ];
                     if j < level {
                         bars.push(seg)
                     } else {
@@ -217,11 +260,9 @@ pub fn display(
                     }
                 }
             }
-            face = face.child(strokes(peaks, step * 0.63, grid)).child(strokes(
-                bars,
-                step * 0.63,
-                pen,
-            ));
+            face = face
+                .child(strokes(peaks, step * gauge::BAND, grid))
+                .child(strokes(bars, step * gauge::BAND, pen));
         }
         1 => {
             let mut scale = vec![];
@@ -236,24 +277,27 @@ pub fn display(
             let mut trace = vec![];
             for i in 1..values.len() {
                 let dx = w / (values.len() - 1) as f32;
-                let sample = |n| h * (1. - value(n) * (0.65 + 0.35 * phase));
+                let sample = |n| h * (1. - value(n) * (1. - gauge::PULSE + phase * gauge::PULSE));
                 trace.push([(i - 1) as f32 * dx, sample(i - 1), i as f32 * dx, sample(i)]);
             }
             face = face.child(strokes(scale, thickness, grid)).child(strokes(
                 trace,
-                thickness * 3.,
+                thickness * gauge::NEEDLE_WEIGHT,
                 pen,
             ));
         }
         2 => {
             let dx = w / cfg.columns as f32;
             let dy = h / cfg.rows as f32;
-            let side = dx.min(dy) * 0.68;
+            let side = dx.min(dy) * gauge::DOT_FILL;
             for j in 0..cfg.rows {
                 for i in 0..cfg.columns {
                     let level = value(i + cfg.columns * j);
-                    let tint =
-                        surface::blend(grid, pen, (level * level + phase * level * 0.25).min(1.));
+                    let tint = surface::blend(
+                        grid,
+                        pen,
+                        (level * level + phase * level * gauge::DOT_PULSE).min(1.),
+                    );
                     face = face.child(
                         place(
                             (i as f32 + 0.5) * dx - side / 2.,
@@ -269,14 +313,14 @@ pub fn display(
         }
         _ => {
             let r = (w / 2.).min(h);
-            let sweep = std::f32::consts::PI * 0.8;
+            let sweep = std::f32::consts::PI * gauge::ARC;
             let mut ticks = Vec::new();
             for i in 0..=cfg.ticks {
                 let f = i as f32 / cfg.ticks as f32;
                 let frac = if i % d.instruments().dial.major_every == 0 {
-                    0.74
+                    gauge::TICKS[0]
                 } else {
-                    0.88
+                    gauge::TICKS[1]
                 };
                 ticks.push(tick(w / 2., h, r * frac, r, (f - 0.5) * sweep))
             }
@@ -284,8 +328,8 @@ pub fn display(
             face = face
                 .child(strokes(ticks, thickness * 2., pen))
                 .child(strokes(
-                    vec![tick(w / 2., h, 0., r * 0.86, a)],
-                    thickness * 3.,
+                    vec![tick(w / 2., h, 0., r * gauge::NEEDLE, a)],
+                    thickness * gauge::NEEDLE_WEIGHT,
                     d.accent(),
                 ))
                 .child(
@@ -314,8 +358,8 @@ pub fn progress(
         (radius - p).max(0.),
         Finish::Screen,
     ));
-    let label = d[Mono] * 4.;
-    let length = w - label - 5. * p;
+    let label = d[Mono] * gauge::PERCENT_EMS;
+    let length = w - label - (gauge::START + metrics::GROUP_INSET) * p;
     let count = d.instruments().meter.ticks;
     let dim = surface::renderer::packed(surface::renderer::theme(d).border_strong);
     let (lit, label_ink) = (d.accent(), d.ink());
@@ -324,9 +368,14 @@ pub fn progress(
         let k = (progress * count as f32 - i as f32).clamp(0., 1.);
         let shade = surface::blend(dim, lit, k);
         unit = unit.child(
-            place(3. * p + dx * i as f32, h / 2. - p, dx * 0.7, 2. * p)
-                .rounded(px(dx / 6.))
-                .bg(rgb(shade)),
+            place(
+                gauge::START * p + dx * i as f32,
+                h / 2. - p,
+                dx * gauge::LIGHT_WIDTH,
+                2. * p,
+            )
+            .rounded(px(dx * gauge::LIGHT_RADIUS))
+            .bg(rgb(shade)),
         );
     }
     unit.child(

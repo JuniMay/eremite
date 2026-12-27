@@ -20,11 +20,11 @@ impl Rail {
     /// A single model name gets five row widths, the rest have compact icons.
     pub fn new(width: f32, count: usize, d: Design) -> Self {
         let m = ui();
-        let preferred = d.outer() + m.inset + m.gap;
-        let label = 5. * m.row;
+        let preferred = d.outer() + m.content + m.gap;
+        let label = m.model_label();
         let icons = count.saturating_sub(1) as f32;
         let needed = preferred * icons + label;
-        let all = 3. * m.control;
+        let all = m.short_action();
         let all_left = width - all;
         let next = all_left - m.gap - m.control;
         let prev = next - m.gap - m.control;
@@ -90,7 +90,7 @@ pub(super) struct ModelTabs {
     pub anchor: std::rc::Rc<std::cell::Cell<Rect>>,
     /// Local query, independent of the Library filter.
     pub query: Entity<TextField>,
-    /// Model indices in the filtered list, in display order.
+    /// Indexes into the current list of models, folders or fonts.
     rows: Vec<usize>,
     /// Highlighted result for keyboard input.
     cursor: usize,
@@ -110,10 +110,10 @@ pub(super) struct ModelTabs {
 impl ModelTabs {
     /// Filter the list in response to text edits.
     pub fn new(cx: &mut Context<Desktop>) -> Self {
-        let query = cx.new(|cx| TextField::new("", "Find a running model", cx));
+        let query = cx.new(|cx| TextField::new("", "Search", cx));
         cx.observe(&query, |s, field, cx| {
-            if s.tabs.open && s.page == 3 {
-                s.filter_models(&field.read(cx).edit.text);
+            if s.tabs.open && matches!(s.page, MODELS | APPEARANCE) {
+                s.filter_choices(&field.read(cx).edit.text);
                 cx.notify();
             }
         })
@@ -134,6 +134,34 @@ impl ModelTabs {
             rail: None,
             tip: Default::default(),
         }
+    }
+    /// Center the current choice in a refreshed list, even after filtering.
+    fn set_rows(&mut self, rows: Vec<usize>, selected: Option<usize>, row_height: f32) {
+        self.cursor = rows
+            .iter()
+            .position(|&slot| Some(slot) == selected)
+            .unwrap_or(0);
+        self.rows = rows;
+        self.results = Wheel::default();
+        self.results
+            .reveal(self.cursor.saturating_sub(self.visible / 2) as f32 * row_height);
+    }
+    /// Record the trigger in window coordinates, including any scrolling offset.
+    pub(super) fn measure_anchor(&self) -> impl IntoElement + use<> {
+        let anchor = self.anchor.clone();
+        gpui::canvas(
+            |_, _, _| (),
+            move |b, _, _, _| {
+                anchor.set([
+                    b.left().as_f32(),
+                    b.top().as_f32(),
+                    b.size.width.as_f32(),
+                    b.size.height.as_f32(),
+                ])
+            },
+        )
+        .absolute()
+        .inset_0()
     }
     /// Reposition the highlight on selection without pulling back a manual scroll.
     pub fn advance(
@@ -162,8 +190,7 @@ impl ModelTabs {
     /// Apply the same reveal, scrolling and clipping to both model lists.
     pub fn advance_results(&mut self, frame: Frame, d: Design, dt: f32, now: Instant) -> bool {
         // Leave room for search and one page row below the list.
-        let available = (frame.h - 3. * ui().band) / d.list_row();
-        self.visible = (available.floor() as usize).clamp(1, 8);
+        self.visible = ui().visible_choices(frame.h, d.list_row());
         let max = self.rows.len().saturating_sub(self.visible) as f32 * d.list_row();
         self.results.advance((0., max), dt, d, now)
     }
@@ -236,68 +263,94 @@ impl Desktop {
         }
     }
     /// Match the displayed alias and the original checkpoint name.
-    fn filter_models(&mut self, query: &str) {
+    fn filter_choices(&mut self, query: &str) {
         let query = query.trim().to_lowercase();
-        let rows = (0..self.tab_count())
-            .filter(|&i| {
-                self.tab_name(i).to_lowercase().contains(&query)
-                    || self.active.get(i).is_some_and(|&id| {
-                        self.library.entries[id]
-                            .name
-                            .to_lowercase()
-                            .contains(&query)
-                    })
-            })
-            .collect::<Vec<_>>();
-        self.tabs.cursor = rows.iter().position(|&i| i == self.model).unwrap_or(0);
-        self.tabs.results = Wheel::default();
-        self.tabs.results.reveal(
-            self.tabs.cursor.saturating_sub(self.tabs.visible / 2) as f32 * self.d.list_row(),
-        );
-        self.tabs.rows = rows;
+        let (rows, selected) = if self.page == APPEARANCE {
+            let names = self.typography.names();
+            let selected = self.typography.name(self.typography.role);
+            let rows = names
+                .iter()
+                .enumerate()
+                .filter_map(|(i, name)| name.to_lowercase().contains(&query).then_some(i))
+                .collect();
+            (rows, names.iter().position(|name| name == selected))
+        } else {
+            let rows = (0..self.tab_count())
+                .filter(|&i| {
+                    self.tab_name(i).to_lowercase().contains(&query)
+                        || self.active.get(i).is_some_and(|&id| {
+                            self.library.entries[id]
+                                .name
+                                .to_lowercase()
+                                .contains(&query)
+                        })
+                })
+                .collect();
+            (rows, Some(self.model))
+        };
+        self.tabs.set_rows(rows, selected, self.d.list_row());
     }
     /// Clear the last query and focus the search field after it is attached.
-    fn open_models(&mut self, cx: &mut Context<Self>) {
+    pub fn open_fonts(&mut self, role: FontRole, cx: &mut Context<Self>) {
+        self.typography.role = role;
+        self.open_choices(cx);
+    }
+    /// Open a filtered choice list at its current selection.
+    fn open_choices(&mut self, cx: &mut Context<Self>) {
         self.tabs.open = true;
         self.tabs.focus = true;
         self.tabs.query.update(cx, |q, cx| q.set("", cx));
-        self.filter_models("");
+        self.filter_choices("");
     }
-    /// The ranking list uses real running entries only, never demonstration aliases.
+    /// A download destination is always one of the configured directories.
+    pub(super) fn open_destinations(&mut self) {
+        let folders = &self.library.folders;
+        let selected = folders.iter().position(|p| *p == self.library.root);
+        self.open_list((0..folders.len()).collect(), selected);
+    }
+    /// Ranker rows use inventory indices and the IDs configured for the next start.
     pub fn open_decisions(&mut self) {
-        let rows: Vec<_> = (0..self.active.len())
+        let rows: Vec<_> = (0..self.library.entries.len())
             .filter(|&i| self.eligible_decision(i))
             .collect();
-        let selected = self.ranking_selection();
-        self.tabs.cursor = rows.iter().position(|&i| Some(i) == selected).unwrap_or(0);
+        self.open_list(rows, self.ranking_selection());
+    }
+    /// Open a bounded choice list with the current item in view.
+    fn open_list(&mut self, rows: Vec<usize>, selected: Option<usize>) {
+        self.tabs.set_rows(rows, selected, self.d.list_row());
         self.tabs.focus = false;
         self.tabs.open = true;
-        self.tabs.results = Wheel::default();
-        self.tabs.results.reveal(
-            self.tabs.cursor.saturating_sub(self.tabs.visible / 2) as f32 * self.d.list_row(),
-        );
-        self.tabs.rows = rows;
     }
     /// Number of items after eligibility checks or filtering.
     #[cfg(feature = "snapshots")]
     pub fn result_count(&self) -> usize {
         self.tabs.rows.len()
     }
-    /// Resolve the visible result back to the model, even after filtering.
-    fn choose_result(&mut self, row: usize) {
-        if let Some(&model) = self.tabs.rows.get(row) {
-            if self.page == 7 {
-                self.rank_with(Some(model))
-            } else {
-                self.show_model(model)
+    /// Commit one filtered choice to its original model, folder or font.
+    fn choose_result(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(&index) = self.tabs.rows.get(row) else {
+            return;
+        };
+        self.tabs.open = false;
+        match self.page {
+            LIBRARY => {
+                if let Some(path) = self.library.folders.get(index) {
+                    self.select_destination(path.clone(), cx);
+                }
             }
+            APPEARANCE => {
+                self.typography.select(index);
+                self.save_appearance();
+            }
+            TOOLS => self.rank_with(Some(index)),
+            _ => self.show_model(index),
         }
     }
     /// The search field retains normal editing keys. Arrow keys move through results.
-    pub fn picker_key(&mut self, key: &str) -> bool {
+    pub fn picker_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         match key {
             "escape" => self.tabs.open = false,
-            "enter" => self.choose_result(self.tabs.cursor),
+            "enter" => self.choose_result(self.tabs.cursor, cx),
             "up" | "down" => {
                 let t = &mut self.tabs;
                 let last = t.rows.len().saturating_sub(1);
@@ -502,7 +555,7 @@ impl Desktop {
                     out.child(self.hit(face, key, title, move |s, _| s.show_model(index), cx))
                 } else {
                     out.child(
-                        face.opacity(0.4)
+                        face.opacity(SECONDARY_ALPHA)
                             .id(key)
                             .aria_label(title)
                             .aria_description("Unavailable"),
@@ -514,7 +567,7 @@ impl Desktop {
                 ("choose-model", 0),
                 &format!("All ({count})"),
                 false,
-                |s, cx| s.open_models(cx),
+                |s, cx| s.open_choices(cx),
                 cx,
             ));
         }
@@ -524,7 +577,7 @@ impl Desktop {
     pub fn model_picker(&mut self, f: Frame, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let visible = self.motion.disclosure("models-list", self.tabs.open);
         if visible.fraction <= 0. {
-            if self.page == 3
+            if self.page == MODELS
                 && self.running
                 && !self.tabs.open
                 && let Some((i, x)) = self.tabs.tip.get()
@@ -532,8 +585,12 @@ impl Desktop {
             {
                 let alpha = self.cues.values(("model-tab", i)).0;
                 let label = self.tab_name(i);
-                let start =
-                    x - text_width(w, &label, ui().caption, FontWeight::NORMAL) / 2. - ui().small;
+                let start = x
+                    - self
+                        .typography
+                        .width(w, &label, ui().caption, FontWeight::NORMAL)
+                        / 2.
+                    - ui().small;
                 return self
                     .tooltip(
                         label,
@@ -559,31 +616,46 @@ impl Desktop {
             .tabs
             .rows
             .iter()
-            .map(|&i| self.tab_name(i))
+            .map(|&i| match self.page {
+                LIBRARY => self
+                    .library
+                    .folders
+                    .get(i)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                APPEARANCE => self.typography.names().get(i).cloned().unwrap_or_default(),
+                TOOLS => self.configured_name(i),
+                _ => self.tab_name(i),
+            })
             .collect::<Vec<_>>();
-        let pad = m.small;
-        let ranking = self.page == 7;
+        let pad = m.margin;
+        let searchable = matches!(self.page, MODELS | APPEARANCE);
+        let anchored = self.page != MODELS;
         let [anchor_x, anchor_y, anchor_w, anchor_h] = self.tabs.anchor.get();
-        let width = if ranking {
+        let width = if anchored {
             anchor_w
         } else {
-            (m.row * 10.).min(f.w)
+            m.popup_width().min(f.w)
         };
-        let left = if ranking { anchor_x } else { f.x + f.w - width };
+        let left = if anchored {
+            anchor_x
+        } else {
+            f.x + f.w - width
+        };
         let height = self.tabs.visible.min(names.len().max(1)) as f32 * self.d.list_row();
-        let body_top = if ranking { pad } else { m.band };
+        let body_top = if !searchable {
+            pad
+        } else {
+            pad + m.control + m.small
+        };
         let full = height + pad + body_top;
-        let top = if ranking {
+        let top = if anchored {
             (anchor_y + anchor_h + m.gap).clamp(f.y, (f.height - full - pad).max(f.y))
         } else {
             f.y + m.band
         };
-        let mut panel = self.framed(
-            [0., 0., width, full],
-            if ranking { Rim::Row } else { Rim::Well },
-            Rim::Row,
-        );
-        if !ranking {
+        let mut panel = self.card([0., 0., width, full]);
+        if searchable {
             panel = panel.child(self.input(
                 [pad, pad, width - 2. * pad, m.control],
                 self.tabs.query.clone(),
@@ -597,10 +669,11 @@ impl Desktop {
         if names.is_empty() {
             panel = panel.child(text(
                 bounds,
-                if ranking {
-                    "No serving decision model"
-                } else {
-                    "No matching models"
+                match self.page {
+                    LIBRARY => "Add a model folder",
+                    TOOLS => "Enable a decision model in Library",
+                    APPEARANCE => "No matching fonts",
+                    _ => "No matching models",
                 },
                 m.body,
                 self.colors.sub,
@@ -624,30 +697,22 @@ impl Desktop {
                 |s| &mut s.tabs.results,
                 |s| &mut s.cues,
                 |s, i, cx| {
-                    s.choose_result(i);
+                    s.choose_result(i, cx);
                     cx.notify()
                 },
                 cx,
             ));
         }
-        let backdrop = widgets::group()
-            .id("models-dismiss")
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
-                    s.tabs.open = false;
-                    cx.stop_propagation();
-                    cx.notify()
-                }),
-            );
-        widgets::group().child(backdrop).child(
-            visible
-                .clip([left, top, width, full], panel)
-                .id("models-picker")
-                .occlude()
-                .opacity(visible.fraction),
-        )
+        let popup = visible
+            .clip([left, top, width, full], panel)
+            .id("models-picker")
+            .opacity(visible.fraction);
+        widgets::group().child(eremite_gpui::menu::dismissible(
+            popup,
+            self.tabs.open,
+            |s, _| s.tabs.open = false,
+            cx,
+        ))
     }
 }
 /// The selected tab stays reachable with long lists at both sizes.

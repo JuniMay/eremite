@@ -231,6 +231,10 @@ impl Corner {
         self.offset += gap;
         self
     }
+    /// Sample the rendered outline from its horizontal to its vertical tangent.
+    pub fn boundary(self, t: f32) -> [f32; 2] {
+        self.point(t, 0.)
+    }
     /// Return coordinates measured inward from the nominal rectangular corner.
     /// The normalized gradient is the outward normal of the original curve.
     fn point(self, t: f32, inset: f32) -> [f32; 2] {
@@ -255,8 +259,16 @@ impl Corner {
             b * (1. - y) + self.offset - step * ny,
         ]
     }
-    /// Draw the same contour for solid washes and panel borders. Fit adjoining
-    /// corners to the available size when the containing rectangle contracts.
+    /// Use the same segment count for the outer edge and the inset rule.
+    fn subdivisions(reach: f32, scale: f32) -> usize {
+        // The sagitta of a circular arc is at most radius * angle² / 8.
+        // Leave room for the higher curvature around a superellipse's bend.
+        const TARGET_PIXELS: f32 = 0.02;
+        (std::f32::consts::FRAC_PI_2 * (reach * scale / (8. * TARGET_PIXELS)).sqrt())
+            .ceil()
+            .max(1.) as usize
+    }
+    /// Trace four corners clockwise, respecting the available width and height.
     fn path(
         [w, h]: [f32; 2],
         edges: gpui::Corners<Self>,
@@ -277,9 +289,7 @@ impl Corner {
             let reach = (a.max(b) + curve.offset).max(0.);
             // Bound the length of a chord by the display-pixel size. Straight
             // edges require only their endpoints.
-            let n = (std::f32::consts::FRAC_PI_2 * (reach * scale).sqrt())
-                .ceil()
-                .max(1.) as usize;
+            let n = Self::subdivisions(reach, scale);
             for i in 0..=n {
                 let t = if index % 2 == 0 { i } else { n - i } as f32 / n as f32;
                 let [x, y] = curve.point(t, inset);
@@ -460,11 +470,55 @@ struct Layer {
     /// Image uploaded to the renderer.
     image: Arc<RenderImage>,
 }
+/// An optional corner profile for a card adjacent to two window edges.
+#[derive(Clone, Copy)]
+pub struct WindowInset {
+    /// Distance from the window to the card's straight edges.
+    pub gap: f32,
+    /// Inner contour at that distance.
+    pub corner: Corner,
+}
+impl WindowInset {
+    /// Resolve after placement so scrolling and moving panels use window coordinates.
+    pub fn fit(
+        self,
+        [x, y, w, h]: Rect,
+        [width, height]: [f32; 2],
+        mut edges: gpui::Corners<Corner>,
+    ) -> gpui::Corners<Corner> {
+        if self.gap <= 0. {
+            return edges;
+        }
+        let adjust = |original: &mut Corner, dx: f32, dy: f32| {
+            let delta = (dx - self.gap).abs().max((dy - self.gap).abs());
+            if delta >= self.gap {
+                return;
+            }
+            let fraction = delta / self.gap;
+            let amount = fraction * fraction * (3. - 2. * fraction);
+            let mix = |near: f32, far: f32| near + (far - near) * amount;
+            original.offset = mix(self.corner.offset, original.offset);
+            for i in 0..2 {
+                original.span[i] = mix(self.corner.span[i], original.span[i]);
+                original.powers[i] = mix(self.corner.powers[i], original.powers[i]);
+            }
+        };
+        let right = width - x - w;
+        let bottom = height - y - h;
+        adjust(&mut edges.top_left, x, y);
+        adjust(&mut edges.top_right, right, y);
+        adjust(&mut edges.bottom_left, x, bottom);
+        adjust(&mut edges.bottom_right, right, bottom);
+        edges
+    }
+}
 /// Cache entries in drawing order.
 #[derive(Default)]
 struct State {
     /// Settings used by this frame.
     last: Option<Design>,
+    /// Reference for the current window only.
+    inset: Option<WindowInset>,
     /// Reusable rendered surfaces.
     layers: Vec<Option<Layer>>,
     /// Next entry in drawing order.
@@ -481,6 +535,11 @@ impl Paint {
         let mut s = self.0.borrow_mut();
         s.slot = 0;
         s.last = Some(d);
+        s.inset = None;
+    }
+    /// Enable a platform-specific frame contour for cards for this pass.
+    pub fn align_cards(&self, inset: WindowInset) {
+        self.0.borrow_mut().inset = Some(inset);
     }
     /// Build a child group with independent measures and colors in the same paint pass.
     pub fn with_design<R>(&self, design: Design, draw: impl FnOnce(&Self, Design) -> R) -> R {
@@ -663,21 +722,74 @@ impl Paint {
         let edges = corners.map(|&enabled| if enabled { curve } else { Corner::default() });
         self.panel(rect, edges, c, c, 0.).opacity(amount.min(1.))
     }
-    /// A vector panel whose four corners can follow different adjacent controls.
-    /// The border and face are parallel offsets of the same path.
+    /// A flat panel with a solid fill and a border parallel to its outline.
     pub fn panel(
         &self,
-        [x, y, w, h]: Rect,
+        rect: Rect,
         edges: gpui::Corners<Corner>,
         fill: u32,
         rule: u32,
         stroke: f32,
+    ) -> gpui::Div {
+        Self::panel_path(
+            rect,
+            edges,
+            rgb(fill).into(),
+            rgb(rule).into(),
+            stroke,
+            None,
+        )
+    }
+
+    /// Apply the current card material to a vector outline, without baking a resize-dependent image.
+    pub fn card(&self, rect: Rect, edges: gpui::Corners<Corner>, feel: motion::Feel) -> gpui::Div {
+        use crate::palette::lerp_rgba;
+        use gpui::{linear_color_stop, linear_gradient};
+        let d = self.0.borrow().last.expect("paint pass");
+        let theme = renderer::theme(d);
+        let surface = theme
+            .card_surface
+            .tinted(theme.hover, feel.pressure * d.ratio(Hover));
+        let edge = |color| lerp_rgba(color, theme.text_primary, feel.hover.clamp(0., 1.));
+        let shade =
+            |a, b| linear_gradient(180., linear_color_stop(a, 0.), linear_color_stop(b, 1.));
+        Self::panel_path(
+            rect,
+            edges,
+            shade(surface.top, surface.bottom),
+            shade(edge(surface.bevel_top), edge(surface.bevel_bottom)),
+            d[Stroke],
+            self.0.borrow().inset,
+        )
+    }
+
+    /// Draw both layers from one curve and offset the inner stroke along the normal.
+    fn panel_path(
+        [x, y, w, h]: Rect,
+        edges: gpui::Corners<Corner>,
+        fill: gpui::Background,
+        rule: gpui::Background,
+        stroke: f32,
+        frame: Option<WindowInset>,
     ) -> gpui::Div {
         place(x, y, w, h).child(
             gpui::canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
                     let size = [bounds.size.width.as_f32(), bounds.size.height.as_f32()];
+                    let edges = frame.map_or(edges, |profile| {
+                        let view = window.viewport_size();
+                        profile.fit(
+                            [
+                                bounds.left().as_f32(),
+                                bounds.top().as_f32(),
+                                size[0],
+                                size[1],
+                            ],
+                            [view.width.as_f32(), view.height.as_f32()],
+                            edges,
+                        )
+                    });
                     let limit = size[0].min(size[1]) / 2.;
                     if limit <= 0. {
                         return;
@@ -687,7 +799,7 @@ impl Paint {
                         let mut path = Corner::path(size, edges, window.scale_factor(), inset);
                         path.translate(bounds.origin);
                         if let Ok(fill) = path.build() {
-                            window.paint_path(fill, rgb(color))
+                            window.paint_path(fill, color)
                         }
                     };
                     if stroke > 0. {
@@ -819,6 +931,112 @@ mod tests {
 #[cfg(test)]
 mod consistency_tests {
     use super::*;
+    /// A compact picker is a button with a menu indicator. The label must not change the face.
+    #[test]
+    fn design_compact_picker_has_the_standard_button_face() {
+        let d = Design::default().with_corner_reference(Some(28.)).unwrap();
+        let paint = Paint::default();
+        let rect = [0., 0., 82., 28.];
+        let items = [(String::from("All"), None)];
+        let picker = crate::menu::Picker {
+            id: "check",
+            items: &items,
+            trigger: rect,
+            width: 160.,
+            selected: 0,
+            highlight: 0.,
+            opacity: 0.,
+            open: false,
+            paint: &paint,
+            design: d,
+        };
+        for feel in [
+            motion::Feel::default(),
+            motion::Feel {
+                hover: 1.,
+                pressure: 0.5,
+            },
+        ] {
+            paint.begin(d);
+            let _ = widgets::button(&paint, d, rect, "All", false, feel);
+            let _ = picker.button("", feel);
+            let state = paint.0.borrow();
+            let key = |i: usize| state.layers[i].as_ref().unwrap().key;
+            assert!(
+                key(0) == key(1),
+                "picker radius {} and gap {} differ from button radius {} and gap {}",
+                key(1).extent,
+                key(1).gap,
+                key(0).extent,
+                key(0).gap
+            );
+        }
+    }
+    /// Straight path segments stay within a twentieth of a physical pixel of the parallel curve.
+    #[test]
+    fn corner_tessellation_bounds_the_visible_gap() {
+        let d = Design::default().with_corner_reference(Some(28.)).unwrap();
+        let mut worst = 0f32;
+        for scale in [1., 1.5, 2., 3.] {
+            for gap in [2., 8., 10., 16.] {
+                for inset in [0., 1.] {
+                    let curve = Corner::new([112., 28.], 5.6, d).outset(gap);
+                    let n = Corner::subdivisions(curve.span[0] + gap, scale);
+                    for i in 0..n {
+                        let at = |t: f32| curve.point((i as f32 + t) / n as f32, inset);
+                        let [x, y] = at(0.);
+                        let [u, v] = at(1.);
+                        for t in 1..16 {
+                            let [a, b] = at(t as f32 / 16.);
+                            let err = scale * ((u - x) * (y - b) - (x - a) * (v - y)).abs()
+                                / (u - x).hypot(v - y);
+                            assert!(err <= 0.05, "{err} px at {scale}x gap {gap}");
+                            worst = worst.max(err);
+                        }
+                    }
+                }
+            }
+        }
+        println!("Largest sampled chord deviation {worst:.6} physical pixels");
+    }
+    /// Compare the actual normal displacement to the independently measured distance
+    /// of the vector edge from the raster control, including a nested tab bed.
+    #[test]
+    fn normal_offsets_survive_nested_outlines() {
+        let d = Design::default().with_corner_reference(Some(28.)).unwrap();
+        let mut worst = 0f32;
+        for (w, h, bed) in [
+            (112., 28., 0.),
+            (132., 24., 0.),
+            (206., 40., 0.),
+            (114., 24., 2.),
+        ] {
+            let face = Shape::new(w, h, 5.6, d);
+            let outline = Corner::new([w, h], 5.6, d).outset(bed);
+            let frame = outline.outset(8.);
+            for i in 0..=256 {
+                let t = i as f32 / 256.;
+                let [x, y] = outline.point(t, 0.);
+                for inset in [0., 1.] {
+                    let [u, v] = frame.point(t, inset);
+                    let shift = (x + 8. - u).hypot(y + 8. - v);
+                    let (distance, nx, ny) = face.at(w / 2. + bed + 8. - u, h / 2. + bed + 8. - v);
+                    let expected = 8. - inset;
+                    let skew = ((x + 8. - u) * ny - (y + 8. - v) * nx).abs();
+                    let err = (shift - expected)
+                        .abs()
+                        .max((distance + bed + expected).abs())
+                        .max(skew);
+                    assert!(
+                        err <= 0.001,
+                        "{w} × {h}, t={t}, clearance error {err} points"
+                    );
+                    worst = worst.max(err);
+                }
+            }
+        }
+        println!("Largest sampled displacement, distance or tangential error {worst:.7} pt");
+    }
     /// The frame should keep its distance from the face across the entire bend.
     #[test]
     fn vector_panel_follows_the_face_normal() {

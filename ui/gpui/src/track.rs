@@ -203,7 +203,8 @@ impl Track {
             if m.follow == 0. {
                 self.position = Spring::at(self.position.goal)
             } else {
-                self.position.step(dt, 5.833922 / m.follow, 1.)
+                self.position
+                    .step(dt, metrics::CRITICAL_RATE / m.follow, 1.)
             }
         } else {
             if self.kind == Kind::Tab && !self.design.bounce {
@@ -246,7 +247,7 @@ pub fn labels(names: &[String], track: &Track, cy: f32, hot: Vec<f32>) -> impl I
                 }
                 let active = (1. - (selected - i as f32).abs()).max(0.);
                 let mut font = style.font();
-                font.weight = FontWeight(400. + (d[Weight] - 400.) * active);
+                font.weight = d.selection_weight(active);
                 let ink = surface::blend(
                     d.track_ink(),
                     d.control_ink(),

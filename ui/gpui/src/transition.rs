@@ -225,6 +225,12 @@ impl Default for Transitions {
     }
 }
 impl Transitions {
+    /// Begin a frame whose controls follow the same light-to-dark transition as its panels.
+    pub fn begin_with_appearance(&mut self, d: &mut Design, now: Instant) {
+        self.begin(*d, now);
+        self.design.dark_mix = self.disclosure("appearance", d.dark()).fraction;
+        d.dark_mix = self.design.dark_mix;
+    }
     /// Begin once per render with the same design and instant as the view's other controls.
     pub fn begin(&mut self, design: Design, now: Instant) {
         self.design = design;
@@ -398,6 +404,32 @@ impl Transitions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The strip and its parent use the same palette even when the first frame opens dark.
+    #[test]
+    fn design_first_dark_frame_and_reversals_share_one_palette() {
+        let mut motion = Transitions::default();
+        let mut d = Design::default();
+        d.reduced = true;
+        d.backdrop = 1;
+        let mut now = Instant::now();
+        for (reduced, backdrop) in [
+            (true, 1),
+            (false, 0),
+            (false, 0),
+            (false, 1),
+            (false, 1),
+            (true, 0),
+        ] {
+            d.reduced = reduced;
+            d.backdrop = backdrop;
+            motion.begin_with_appearance(&mut d, now);
+            assert_eq!(motion.design.dark_mix, d.dark_mix);
+            if reduced {
+                assert_eq!(d.dark_mix, backdrop as f32);
+            }
+            now += std::time::Duration::from_millis(16);
+        }
+    }
     /// A docked pane never crosses the main content while opening or reversing.
     #[test]
     fn both_sides_of_a_split_follow_the_same_disclosure() {

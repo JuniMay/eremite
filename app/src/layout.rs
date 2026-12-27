@@ -1,6 +1,40 @@
 //! Shared window, navigation and dashboard geometry.
 use super::*;
 
+/// Consistent line spacing for captions and ordinary labels.
+pub const LEADING: f32 = 1.35;
+/// Fraction of the startup check row assigned to its title.
+pub const CHECK_TITLE: f32 = 0.31;
+/// A selected dashboard card keeps its outline when the mouse leaves.
+pub const SELECTED_EDGE: f32 = 0.7;
+/// The hint on an unselected card stays subtle.
+pub const HOVER_EDGE: f32 = 0.25;
+/// Lower emphasis for an unavailable action or an older expert record.
+pub const SECONDARY_ALPHA: f32 = 0.4;
+/// Reading selection strength against the page background.
+pub const SELECTION_TINT: f32 = 0.21;
+/// One keyboard shortcut moves the slider by ten percentage points.
+pub const COARSE_PERCENT: f32 = 10.;
+/// Repeated menu choices share one bounded viewport.
+pub const MAX_VISIBLE_CHOICES: usize = 8;
+/// The smallest gap between labeled expert columns.
+pub const MIN_EXPERT_STRIDE: usize = 8;
+/// Maximum vertical stretch of a cell relative to its width.
+pub const CELL_ASPECT: f32 = 1.5;
+/// Keep space between neighboring cells within one quarter of their pitch.
+pub const CELL_GUTTER: f32 = 0.25;
+/// The gap between strokes along a stored branch.
+pub const DASH_SPACING: f32 = 1.7;
+/// Reserve vertical headroom above the highest graph sample.
+pub const CHART_HEADROOM: f32 = 1.1;
+/// Strokes in logical points for filled and plain line charts.
+pub const PLOT_STROKES: [f32; 2] = [2., 1.5];
+/// Fraction of the gauge diameter occupied by the ring.
+pub const RING_WEIGHT: f32 = 0.105;
+/// Centerline of the gauge stroke, including the outer clearance.
+pub const RING_RADIUS: f32 = 0.435;
+/// Number of segments around a full gauge.
+pub const RING_SEGMENTS: usize = 128;
 /// Throughput and memory carry both a graph and a legend.
 pub const THROUGHPUT: usize = 0;
 /// Memory breakdown.
@@ -18,7 +52,7 @@ pub const REQUESTS: usize = 6;
 /// Recent events.
 pub const LOG: usize = 7;
 
-/// Page measurements belong to the server shell. The grid uses thirds of the sample gap.
+/// Page measurements belong to the server shell. The grid uses thirds of the page inset.
 pub struct Measures {
     /// One outer inset shared by the header, rail, dashboard and page viewport.
     pub margin: f32,
@@ -26,8 +60,8 @@ pub struct Measures {
     pub shell: f32,
     /// Small gap inside titles and buttons.
     pub small: f32,
-    /// Padding shared by cards and headers.
-    pub inset: f32,
+    /// Height of the body font and symbol box, independent of container padding.
+    pub content: f32,
     /// Inner half-gap, shared by neighboring controls.
     pub gap: f32,
     /// Grid unit for dividing a row.
@@ -38,7 +72,7 @@ pub struct Measures {
     pub control: f32,
     /// Navigation row pitch.
     pub row: f32,
-    /// Upper edge of the first sidebar item.
+    /// Bottom of the pinned header, above the page inset.
     pub nav_top: f32,
     /// Vertical spacing between a selector and the next group.
     pub band: f32,
@@ -90,7 +124,8 @@ pub fn ui() -> &'static Measures {
         let shell = control - unit / 2.;
         let band = control + space;
         let group_header = row + unit;
-        let inventory_row = line * 2. + unit * 2.;
+        let part_row = control + 2. * space;
+        let inventory_row = part_row + 2. * space;
         Measures {
             margin: space,
             shell,
@@ -100,7 +135,7 @@ pub fn ui() -> &'static Measures {
             number: line,
             meta: body - 2.,
             small: unit * 2.,
-            inset: space + unit,
+            content: d.content(),
             line,
             control,
             row,
@@ -108,10 +143,10 @@ pub fn ui() -> &'static Measures {
             band,
             group_header,
             inventory_row,
-            part_row: control + 2. * unit * 2.,
+            part_row,
             // A chart needs a selector, a value, a plot and the time axis.
             chart_height: 5. * band + line,
-            request_height: 2. * group_header + 6. * control,
+            request_height: 2. * group_header + 6. * row,
             caption: body - 1.,
             body,
             label: body,
@@ -123,6 +158,180 @@ pub fn ui() -> &'static Measures {
 }
 
 impl Measures {
+    /// All ordinary panels enclose the same continuous control outline. Compute the
+    /// parallel curve once from the shared style, independent of page and last row.
+    pub fn card_corners(&self, d: Design) -> gpui::Corners<eremite_gpui::surface::Corner> {
+        let curve =
+            eremite_gpui::surface::Corner::new([self.control; 2], d.radius(self.control), d)
+                .outset(self.margin);
+        gpui::Corners {
+            top_left: curve,
+            top_right: curve,
+            bottom_left: curve,
+            bottom_right: curve,
+        }
+    }
+    /// Match the inner contour of the desktop window only where two insets meet.
+    pub fn window_inset(&self, d: Design) -> eremite_gpui::surface::WindowInset {
+        eremite_gpui::surface::WindowInset {
+            gap: self.margin,
+            corner: eremite_gpui::surface::Corner::new(
+                [self.control; 2],
+                data().window_inset_corner,
+                d,
+            ),
+        }
+    }
+    /// Width for a reset, refresh or other longer title bar action.
+    pub fn wide_action(&self) -> f32 {
+        4. * self.control
+    }
+    /// Reserve a full gutter between the file information and its action.
+    pub fn file_gap(&self) -> f32 {
+        self.margin + self.gap
+    }
+    /// Keep the size in a stable column at the right edge of the text.
+    pub fn size_column(&self, width: f32) -> f32 {
+        (3. * self.line).min(width / 2.)
+    }
+    /// The prefill stage stacks its label, a small gap and the meter.
+    pub fn prefill(&self, x: f32, y: f32, w: f32) -> [Rect; 2] {
+        let start = y + (self.row - self.content - self.unit - self.unit) / 2.;
+        [
+            [x, start, w, self.content],
+            [x, start + self.content + self.unit, w, self.unit],
+        ]
+    }
+    /// Equal insets for the family label and the disclosure arrow.
+    pub fn family_row(&self, y: f32, width: f32) -> Rect {
+        [self.unit, y, width - 2. * self.unit, self.row]
+    }
+    /// The two labels share the same space, even in a narrow header.
+    pub fn library_tabs(&self) -> f32 {
+        self.long_action()
+    }
+    /// Ordinary title bar buttons and paired actions share this width.
+    pub fn action_width(&self) -> f32 {
+        3. * (self.row - self.unit)
+    }
+    /// Space for a short verb such as Copy.
+    pub fn short_action(&self) -> f32 {
+        3. * self.control
+    }
+    /// File transfer buttons include room for a two-word action.
+    pub fn file_action(&self) -> f32 {
+        3. * self.row
+    }
+    /// A descriptive action, labeled pair or filter.
+    pub fn long_action(&self) -> f32 {
+        5. * self.control
+    }
+    /// The selected model and the tree title need a recognizable name.
+    pub fn model_label(&self) -> f32 {
+        5. * self.row
+    }
+    /// Overlay common to fonts, model selection and ranking.
+    pub fn popup_width(&self) -> f32 {
+        2. * self.model_label()
+    }
+    /// Keep space for a search field, its framing and the list anchor.
+    pub fn visible_choices(&self, h: f32, row: f32) -> usize {
+        (((h - 3. * self.band) / row).floor() as usize).clamp(1, MAX_VISIBLE_CHOICES)
+    }
+    /// A pair of longer settings choices can expand up to this limit.
+    pub fn option_width(&self) -> f32 {
+        9. * self.control
+    }
+    /// Wide two-way selectors.
+    pub fn section_tabs(&self) -> f32 {
+        8. * self.control
+    }
+    /// Selected file view and the menu used to filter the list.
+    pub fn filter_width(&self) -> f32 {
+        6. * self.control
+    }
+    /// Reserve one column for each legend label and its amount.
+    pub fn legend_width(&self) -> f32 {
+        3.5 * self.row
+    }
+    /// Keep three timestamp widths free for messages when showing the source.
+    pub fn log_source(&self, width: f32, clock: f32) -> f32 {
+        if width >= 4. * clock {
+            clock + self.margin
+        } else {
+            0.
+        }
+    }
+    /// Keep room for the expert heading and its information button.
+    pub fn expert_title(&self, width: f32) -> f32 {
+        self.wide_action().min(width / 2.)
+    }
+    /// The layer breakdown may occupy at most one fifth of the chart.
+    pub fn breakdown_width(&self, width: f32) -> f32 {
+        (width / 5.).min(self.long_action())
+    }
+    /// Keep the explanation narrow enough to stay next to the information button.
+    pub fn hint_width(&self, width: f32) -> f32 {
+        width.min(2. * self.section_tabs())
+    }
+    /// Scroll distance that doubles the tree scale.
+    pub fn zoom_step(&self) -> f32 {
+        4. * self.row
+    }
+    /// Minimum width for the tree title and the optional zoom readout.
+    pub fn tree_labels(&self, width: f32) -> (bool, bool) {
+        (width >= 14. * self.row, width >= 9. * self.row)
+    }
+    /// A scroll edge softens the topmost line without reaching the next one.
+    pub fn edge_depth(&self) -> f32 {
+        self.content + self.unit
+    }
+    /// Two lines of readings and one full gutter before the treemap.
+    pub fn memory_top(&self) -> f32 {
+        2. * self.line + self.margin
+    }
+    /// Apply the same clearance on all four sides of a content region.
+    pub fn inside(&self, [x, y, w, h]: Rect) -> Rect {
+        [
+            x + self.margin,
+            y + self.margin,
+            (w - 2. * self.margin).max(0.),
+            (h - 2. * self.margin).max(0.),
+        ]
+    }
+    /// Minimum width for a plot and an allocation legend side by side.
+    pub fn dashboard_min(&self) -> f32 {
+        20. * self.line
+    }
+    /// Computed display columns for the request table, from one set of value slots.
+    pub fn request_columns(&self, w: f32) -> RequestColumns {
+        let id = 2. * self.control;
+        let progress = 4. * self.control;
+        let stage = 4. * self.line;
+        let full = w >= id + progress + stage + 4. * self.control;
+        let progress = if full { progress } else { 0. };
+        let model = if full { id } else { 0. };
+        let stage = (w - progress - stage).max(w / 2.);
+        RequestColumns {
+            model,
+            stage,
+            progress,
+        }
+    }
+    /// Primary button groups share the available space and both trailing margins.
+    pub fn buttons(&self, width: f32, top: f32, count: usize, index: usize) -> Rect {
+        let step = (width - 2. * self.margin + self.small) / count.max(1) as f32;
+        [
+            self.margin + index as f32 * step,
+            top,
+            step - self.small,
+            self.control,
+        ]
+    }
+    /// A card with a title, fixed-height content rows and an action footer.
+    pub fn command_height(&self, rows: usize) -> f32 {
+        2. * self.margin + self.band + rows as f32 * self.line + self.small + self.control
+    }
     /// Keep model selectors and pane bounds identical for drawing and input.
     pub fn model_room(&self, available: f32) -> f32 {
         (available - self.band).max(self.session_height() + self.band)
@@ -133,7 +342,7 @@ impl Measures {
     }
     /// Anchor a corner control at equal distances from the top and trailing edges.
     pub fn corner(&self, width: f32, span: f32) -> Rect {
-        [width - self.small - span, self.small, span, self.control]
+        [width - self.margin - span, self.margin, span, self.control]
     }
     /// Keep header action height independent of card controls.
     pub fn header_action(&self, right: f32, width: f32) -> Rect {
@@ -148,34 +357,103 @@ impl Measures {
             self.control,
         ]
     }
-    /// Equal clearance around row highlights, including the first and last.
-    pub fn row_face(&self, width: f32, top: f32) -> Rect {
-        let pad = self.small;
-        [
-            pad,
-            top + pad,
-            width - 2. * pad,
-            self.inventory_row - 2. * pad,
-        ]
+    /// Adjacent labels share a centered two-line block. A progress bar consumes its own baseline.
+    pub fn part_lines(&self, width: f32, progress: bool) -> [Rect; 2] {
+        let pitch = (self.part_row - 2. * self.small) / 2.;
+        // Shift both lines up by half the meter height to keep the block centered.
+        let start = self.small - if progress { self.unit / 2. } else { 0. };
+        [0., 1.].map(|i| [self.margin, start + i * pitch, width, pitch])
     }
-    /// The chevron occupies a full icon box inside the same text boundary as actions.
-    pub fn disclosure_x(&self, width: f32) -> f32 {
-        width - self.inset - self.symbol / 2.
+    /// Center a trailing action with a full outer margin on both axes.
+    pub fn part_action(&self, width: f32, span: f32) -> Rect {
+        self.action(width - self.margin, self.part_row, span)
     }
-    /// Columns shared by the inventory header and all body rows.
-    pub fn columns(&self, width: f32) -> [f32; 4] {
-        let usable = width - 2. * self.inset;
-        let start = self.inset;
-        // Reserve two shares for the longest text and one each for the statuses.
-        [
-            start,
-            start + usable * 0.4,
-            start + usable * 0.58,
-            start + usable * 0.76,
-        ]
+    /// Two header lines and a row of labeled values, separated by a rule.
+    pub fn summary_height(&self) -> f32 {
+        2. * (self.margin + 2. * self.line + self.small)
+    }
+    /// One column for search and its filter. Remaining width belongs to the checkpoint.
+    pub fn library_width(&self, w: f32) -> f32 {
+        (w * 0.34).clamp(7. * self.control, 11. * self.control)
+    }
+    /// Keep a compact two-way switch beside the title in the detail toolbar.
+    pub fn model_tabs(&self, w: f32) -> Rect {
+        let width = (w - self.library_width(w) - self.margin).min(self.filter_width());
+        [w - width, 0., width, self.control]
+    }
+    /// Two readable lines and equal top and bottom padding.
+    pub fn choice_height(&self) -> f32 {
+        self.part_row
+    }
+    /// Long single-line fields and tracks stay within a readable reach.
+    pub fn editor_max(&self) -> f32 {
+        10. * self.control
     }
 }
 
+/// The ring stays in card coordinates as the drawer or window moves.
+pub(super) struct RingLayout {
+    /// Left edge.
+    pub x: f32,
+    /// Vertical center of both numeric lines.
+    pub center: f32,
+    /// Diameter including its antialiased boundary.
+    pub side: f32,
+    /// Legend reflow from a column to a row.
+    pub stack: f32,
+    /// A shorter card uses a tighter legend baseline.
+    pub label_h: f32,
+}
+/// Reserve four line heights for the circle and a label and value column.
+pub(super) fn stacked(width: f32) -> bool {
+    let m = ui();
+    width < 2. * m.margin + 4. * m.line + m.legend_width()
+}
+/// Interpolate using shared motion. Width only constrains the available space.
+pub(super) fn ring_layout(w: f32, h: f32, travel: f32) -> RingLayout {
+    let m = ui();
+    let remaining = h - m.group_header - m.small;
+
+    // First make room below. Only then can the ring use the legend column.
+    let smooth = |t: f32| {
+        let u = t.clamp(0., 1.);
+        u * u * (3. - 2. * u)
+    };
+    let rise = smooth(2. * travel);
+    let slide = smooth(2. * travel - 1.);
+    let stack = smooth((travel - 0.4) / 0.2);
+    let label_h = ((remaining - 3. * m.line - m.gap) / 2.).clamp(m.caption + m.unit, m.line);
+    // Fit both endpoints before interpolating the diameter and center.
+    let tall = (remaining - 2. * label_h - m.gap)
+        .min(w - 2. * m.margin)
+        .max(0.);
+    let broad = (w - 2. * m.margin - m.legend_width())
+        .max(3. * m.line)
+        .min(w * 0.44)
+        .min(remaining);
+    let turn = tall.min(3. * m.control);
+    let side = broad + (turn - broad) * rise + (tall - turn) * slide;
+    let x = m.margin + ((w - side) / 2. - m.margin) * slide;
+    let slack = (remaining - 2. * label_h - m.gap - tall).max(0.);
+    let center =
+        m.group_header + side / 2. + ((remaining - broad) * (1. - rise) + slack * slide) / 2.;
+    RingLayout {
+        x,
+        center,
+        side,
+        stack,
+        label_h,
+    }
+}
+/// Column boundaries shared by a request table's headings and values.
+pub struct RequestColumns {
+    /// Start of the model label, with room for an ID on large tables.
+    pub model: f32,
+    /// Start of the stage and its indicator.
+    pub stage: f32,
+    /// Width reserved for the progress value.
+    pub progress: f32,
+}
 /// One dashboard section for each pair of cards and one continuous reading strip.
 pub struct Dashboard {
     /// Chart, memory and table bounds plus the four metric hit regions.
@@ -191,11 +469,11 @@ impl Dashboard {
         let m = ui();
         let gap = data().space;
         let mut cells = [[0.; 4]; LOG + 1];
-        let paired = width >= 30. * m.inset;
+        let paired = width >= m.dashboard_min();
         let columns = if paired { 4 } else { 2 };
         let lines = 4 / columns;
-        let summary_h = (m.row + m.line + m.inset) * lines as f32;
-        let table_min = m.group_header + 4. * m.control + m.line + m.small;
+        let summary_h = (m.row + m.line + m.content) * lines as f32;
+        let table_min = m.group_header + 4. * m.row + m.line + m.small;
         let graph_min = 4. * m.control + m.line;
         let room = available - 2. * gap - summary_h;
         // Bound the table's empty space and let its companion graphs grow.
@@ -203,7 +481,7 @@ impl Dashboard {
         let plot_h = (room - table_h).max(graph_min);
         let mut y = 0.;
         // Give the legend enough room for the ring, labels and values.
-        let memory_width = ((width - gap) * 0.39).max(13. * m.inset);
+        let memory_width = ((width - gap) * 0.39).max(13. * m.content);
         let plot_width = if paired {
             width - memory_width - gap
         } else {
@@ -247,6 +525,56 @@ impl Dashboard {
     }
 }
 
+/// A divider retains its initial pointer offset until the button is released.
+#[derive(Clone, Copy)]
+pub(super) enum Resize {
+    /// Physical width of the left navigation strip.
+    Sidebar(Divider),
+    /// Local plot width of the cache and session split.
+    Reader(Divider),
+}
+/// Divider positions survive page changes and are independent of scroll offsets.
+#[derive(Default)]
+pub(super) struct Widths {
+    /// Latest expanded rail width chosen by the user.
+    pub sidebar: Option<f32>,
+    /// Fraction of the available split occupied by the cache canvas.
+    pub tree: Option<f32>,
+    /// The currently captured divider.
+    pub dragging: Option<Resize>,
+    /// Crossing into a narrow window overrides an earlier manual expansion.
+    pub was_narrow: bool,
+}
+impl Widths {
+    /// Keep both toolbars usable while allowing the user to trade tree space for reading width.
+    pub(super) fn split(&self, w: f32) -> f32 {
+        let m = ui();
+        let room = w - m.margin;
+        let preferred = self
+            .tree
+            .map_or_else(|| (w * 0.44).min(m.control * 13.), |ratio| room * ratio);
+        Divider::split(room, preferred, 8. * m.control, 10. * m.control)
+    }
+}
+impl Widths {
+    /// Keep native title buttons clear and reserve space for a usable main view.
+    pub fn rail(&self, width: f32) -> f32 {
+        let m = ui();
+        let min = data().sidebar - m.margin;
+        let max = (width - 2. * m.margin - 19. * m.control).clamp(min, 2. * data().sidebar);
+        self.sidebar.unwrap_or(data().sidebar).clamp(min, max)
+    }
+    /// Dragging below the midpoint between the two rail sizes folds the rail.
+    pub fn resize_rail(&mut self, requested: f32) -> bool {
+        let m = ui();
+        let fold = (m.control + 2. * m.margin + data().sidebar - m.margin) / 2.;
+        if requested < fold {
+            return true;
+        }
+        self.sidebar = Some(requested.clamp(data().sidebar - m.margin, 2. * data().sidebar));
+        false
+    }
+}
 /// Geometry of the persistent navigation and active page.
 #[derive(Clone, Copy)]
 pub struct Frame {
@@ -258,6 +586,8 @@ pub struct Frame {
     pub compact: f32,
     /// Navigation rail width.
     pub side: f32,
+    /// Unfolded width, including during a reversal.
+    pub expanded: f32,
     /// Body left edge.
     pub x: f32,
     /// Content top.
@@ -274,13 +604,13 @@ pub struct Frame {
 impl Frame {
     /// The default rail follows the available width until explicitly toggled.
     pub fn narrow(width: f32) -> bool {
-        width < data().sidebar + 2. * ui().row + 40. * ui().inset
+        width < data().sidebar + 2. * ui().row + 40. * ui().content
     }
     /// Anchor the button to the trailing inset of the expanded rail. The compact
     /// header reserves two control widths for the native buttons and their spacing.
     pub fn sidebar_button(self) -> Rect {
         let m = ui();
-        let expanded = data().sidebar - m.margin - m.shell;
+        let expanded = self.expanded - m.margin - m.shell;
         let compact = if cfg!(target_os = "macos") {
             2. * (m.margin + m.row - m.unit)
         } else {
@@ -306,13 +636,14 @@ impl Frame {
     }
     /// Resolve the drawer target using this frame's current sidebar width.
     pub fn with_detail(self, detail: bool) -> Self {
-        Self::animated(
+        Self::sized(
             self.width,
             self.height,
             eremite_gpui::Disclosure {
                 fraction: f32::from(detail),
             },
             self.compact,
+            self.expanded,
         )
     }
     /// Reserve a wide detail panel on desktop, overlay it on narrow windows.
@@ -328,20 +659,31 @@ impl Frame {
         )
     }
     /// Follow both edges even while the user reverses a transition.
+    #[cfg(any(test, feature = "snapshots"))]
     pub fn animated(
         width: f32,
         height: f32,
         detail: eremite_gpui::Disclosure,
         compact: f32,
     ) -> Self {
+        Self::sized(width, height, detail, compact, data().sidebar)
+    }
+    /// Resolve every horizontal measurement from the same rail width.
+    pub fn sized(
+        width: f32,
+        height: f32,
+        detail: eremite_gpui::Disclosure,
+        compact: f32,
+        expanded: f32,
+    ) -> Self {
         let g = data().space;
         let m = ui();
         let narrow = Self::narrow(width);
-        let side = data().sidebar + (m.control + 2. * m.margin - data().sidebar) * compact;
+        let side = expanded + (m.control + 2. * m.margin - expanded) * compact;
         let pad = m.margin;
         let x = side + pad;
-        let y = m.nav_top;
-        let split = !narrow && width - x - pad - data().detail - g >= m.inset * 30.;
+        let y = m.nav_top + m.margin;
+        let split = !narrow && width - x - pad - data().detail - g >= m.dashboard_min();
         let ([_, _, w, h], drawer) = detail.trailing(
             [x, y, width - x - pad, height - y - pad],
             data().detail,
@@ -353,6 +695,7 @@ impl Frame {
             height,
             compact,
             side,
+            expanded,
             x,
             y,
             w,
@@ -367,6 +710,26 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Dragging the rail and toggling a drawer agree on the same body bounds.
+    #[test]
+    fn rail_drag_clamps_and_folds() {
+        let mut widths = Widths::default();
+        assert!(!widths.resize_rail(210.));
+        assert_eq!(widths.rail(1000.), 210.);
+        let f = Frame::sized(
+            1000.,
+            650.,
+            eremite_gpui::Disclosure { fraction: 0. },
+            0.,
+            widths.rail(1000.),
+        );
+        assert_eq!(f.sidebar_button()[0] + ui().shell + ui().margin, 210.);
+        assert_eq!(f.with_detail(true).side, 210.);
+        assert!(widths.resize_rail(60.));
+        assert_eq!(widths.rail(1000.), 210.);
+        assert!(!widths.resize_rail(500.));
+        assert!(widths.rail(720.) <= 720. - 2. * ui().margin - 19. * ui().control);
+    }
     /// Window padding is independent of control height and the navigation width.
     #[test]
     fn one_outer_margin_surrounds_the_window_contents() {
@@ -383,13 +746,14 @@ mod tests {
                 let [_, y, _, button] = f.sidebar_button();
                 let gaps = [
                     y,
-                    f.y - y - button,
+                    m.nav_top - y - button,
                     f.x - f.side,
                     w - f.x - f.w,
                     h - f.y - f.h,
                 ];
                 assert_eq!(gaps, [gap; 5], "window {w}, sidebar {}", f.side);
-                assert_eq!(f.y, 50.);
+                assert_eq!(m.nav_top, 50.);
+                assert_eq!(f.y - m.nav_top, gap);
                 assert_eq!(button, 26.);
                 assert_eq!(m.page_title, 15.);
                 assert_eq!(m.symbol, 14.);
@@ -441,7 +805,7 @@ mod tests {
     #[test]
     fn one_corner_scale_for_every_control() {
         let d = design();
-        let expected = ui().control * 0.2;
+        let expected = ui().control * 0.28;
         for height in [
             ui().line,
             ui().shell,
@@ -480,11 +844,11 @@ mod tests {
             );
             if cfg!(target_os = "macos") {
                 assert!(
-                    x >= m.inset + 2. * design().outer() + m.small,
+                    x >= m.content + 2. * design().outer() + m.small,
                     "clear native buttons including variable padding"
                 );
             }
-            assert_eq!(y * 2. + height, frame.y);
+            assert_eq!(y * 2. + height, m.nav_top);
             last = x;
         }
     }
@@ -525,7 +889,7 @@ mod tests {
                 assert!(origin.x.as_f32() + 54. <= frame.sidebar_button()[0]);
             }
             assert!(origin.y.as_f32() + 14. < frame.y);
-            assert_eq!(frame.y, ui().nav_top);
+            assert_eq!(frame.y, ui().nav_top + ui().margin);
         }
     }
     /// The normal window fits every tile with and without the detail panel.

@@ -108,6 +108,26 @@ pub struct SettingSpec {
     pub kind: SettingKind,
 }
 
+impl SettingKind {
+    /// Character cells for a fixed-width editor. Unbounded positive values start
+    /// with the count field's whole part. Longer fractional input can scroll.
+    pub fn number_cells(self, draft_limit: usize) -> Option<usize> {
+        let (most, whole) = match self {
+            Self::CountOrOff { most, .. } => (most, true),
+            Self::Number { most, whole, .. } => (most, whole),
+            Self::Seconds => (MOST_SECONDS, false),
+            Self::Port => (u16::MAX as f64, true),
+            Self::DraftLimit => (draft_limit as f64, true),
+            Self::Positive => (MOST_COUNT, false),
+            Self::Host => return Some("255.255.255.255".len()),
+            Self::Size => return Some(2 * (u32::MAX.ilog10() as usize + 1) + "x".len()),
+            _ => return None,
+        };
+        let digits = (most.max(1.) as u64).ilog10() as usize + 1;
+        Some(digits + if whole { 0 } else { ".00".len() })
+    }
+}
+
 impl SettingSpec {
     /// Returns whether this setting can be omitted to fall back to a default.
     /// Required server or checkpoint keys return false.

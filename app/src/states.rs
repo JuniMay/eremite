@@ -132,7 +132,7 @@ impl Canvas {
             || matches!(event.delta, gpui::ScrollDelta::Lines(_))
         {
             // Four wheel detents double or halve the visible scale.
-            self.zoom_at(event.position, (dy / (ui().row * 4.)).exp2())
+            self.zoom_at(event.position, (dy / ui().zoom_step()).exp2())
         } else {
             self.interrupt();
             self.camera.pan([delta.x.as_f32() / w, dy / h]);
@@ -167,21 +167,28 @@ impl Canvas {
         true
     }
 }
-/// Width shared by graph placement, hit tests and transcript wrapping.
-pub(super) fn split(w: f32) -> f32 {
-    (w * 0.44).min(ui().control * 13.)
+impl Widths {
+    /// One text rectangle for the wrapping, drawing and pointer paths.
+    pub(super) fn text_rect(&self, w: f32, h: f32) -> Rect {
+        let m = ui();
+        let width = w - self.split(w) - m.margin;
+        let top = 2. * m.band + m.gap;
+        [
+            m.margin,
+            top,
+            width - 2. * m.margin,
+            h - top - m.band - m.margin,
+        ]
+    }
 }
-/// Layout of the scrollable area relative to its card. Both toolbars stay in place.
-pub fn text_rect(w: f32, h: f32) -> Rect {
-    let m = ui();
-    let width = w - split(w) - super::data().space;
-    let top = 2. * m.band + m.gap;
-    [
-        m.inset,
-        top,
-        width - 2. * m.inset,
-        h - top - m.band - m.inset,
-    ]
+/// Assign rows for the graphical labels while retaining shared prefix lengths.
+fn canvas_tree(sessions: &[Session]) -> (Vec<eremite_core::view::tree::TreeNode>, usize) {
+    let (mut nodes, _) = build_session_tree(sessions);
+    // The textual diagram can share a line. Each clickable endpoint needs its own row.
+    for node in &mut nodes {
+        node.row = node.sessions.start;
+    }
+    (nodes, sessions.len())
 }
 /// Joining neighboring leaves after deletion preserves the shortest shared run between them.
 fn remaining(original: &[Session], indices: &[usize]) -> Vec<Session> {
@@ -211,13 +218,13 @@ fn run(from: [f32; 2], to: [f32; 2], weight: f32, ink: u32, ssd: bool) -> impl I
             let at = |x: f32, y: f32| point(bounds.left() + px(x), bounds.top() + px(y));
             let mut path = PathBuilder::stroke(px(weight));
             if ssd {
-                path = path.dash_array(&[px(weight), px(weight * 1.7)])
+                path = path.dash_array(&[px(weight), px(weight * DASH_SPACING)])
             }
             let [x, y] = from;
             let [end, base] = to;
             path.move_to(at(x, y));
             if base != y {
-                let bend = ((end - x) / 2.).min((base - y).abs() / 2.).min(ui().inset);
+                let bend = ((end - x) / 2.).min((base - y).abs() / 2.).min(ui().margin);
                 path.curve_to(at(x + bend, y + bend), at(x + bend, y));
                 path.line_to(at(x + bend, base - bend));
                 path.curve_to(at(x + 2. * bend, base), at(x + bend, base));
@@ -252,13 +259,13 @@ impl Desktop {
             return self
                 .card([0., 0., width, h])
                 .child(strong(
-                    [m.inset, m.small, width - 2. * m.inset, m.control],
+                    [m.margin, m.margin, width - 2. * m.margin, m.control],
                     "KV cache",
                     m.heading,
                     self.colors.ink,
                 ))
                 .child(text(
-                    [m.inset, m.band, width - 2. * m.inset, m.row],
+                    [m.margin, m.band, width - 2. * m.margin, m.row],
                     msg.to_string(),
                     m.body,
                     self.colors.sub,
@@ -268,7 +275,7 @@ impl Desktop {
             .filter(|i| !self.deleted.contains(&(dir.clone(), *i)))
             .collect();
         let sessions = remaining(leaves, &indices);
-        let (nodes, rows) = build_session_tree(&sessions);
+        let (nodes, rows) = canvas_tree(&sessions);
         let mut card = self
             .card([0., 0., width, h])
             .children(replay::watch("tree-origin"));
@@ -276,13 +283,13 @@ impl Desktop {
         let bottom = h - m.band;
         let height = bottom - start;
         let marker = 2. * m.control + m.small;
-        let length = (width - m.inset * 2. - marker).max(1.);
+        let length = (width - m.margin * 2. - marker).max(1.);
         let camera = self.canvas.displayed();
         let pitch = height / rows.max(1) as f32 * camera.zoom;
         let largest = sessions.iter().map(|s| s.tokens).max().unwrap_or(1);
         let end = largest.max(1).div_ceil(1000) * 1000;
         let x = |pos: u64| {
-            m.inset + length * (camera.offset[0] + pos as f32 / end as f32 * camera.zoom)
+            m.margin + length * (camera.offset[0] + pos as f32 / end as f32 * camera.zoom)
         };
         let y = |i: usize| height * camera.offset[1] + pitch * (i as f32 + 0.5);
         let mut body = widgets::group();
@@ -291,7 +298,7 @@ impl Desktop {
         for tick in 0..=ticks {
             let at = end * tick / ticks;
             let left = x(at);
-            if left < m.inset - m.unit || left > width - marker {
+            if left < m.margin - m.unit || left > width - marker {
                 continue;
             }
             let label = if at > 0 && at.is_multiple_of(1000) {
@@ -308,7 +315,7 @@ impl Desktop {
             ));
         }
         card = card.child(right(
-            [width - marker - m.inset, bottom + m.small, marker, m.line],
+            [width - marker - m.margin, bottom + m.small, marker, m.line],
             "tokens",
             m.caption,
             self.colors.sub,
@@ -340,20 +347,20 @@ impl Desktop {
                 cx,
             ));
         }
-        let wide = width >= m.row * 14.;
+        let (wide, show_scale) = m.tree_labels(width);
         let title = if wide {
             format!("KV cache  ·  {} sessions", sessions.len())
         } else {
             "KV cache".into()
         };
         card = card.child(strong(
-            [m.inset, fit[1], left - m.inset - m.gap, m.control],
+            [m.margin, fit[1], left - m.margin - m.gap, m.control],
             title,
             m.heading,
             self.colors.ink,
         ));
         let percent = format!("{:.0}%", camera.zoom * 100.);
-        if width >= m.row * 9. {
+        if show_scale {
             let value_w = 2. * m.control;
             left -= value_w + m.gap;
             card = card.child(right(
@@ -386,7 +393,7 @@ impl Desktop {
                     }
                 });
             card = card.child(right(
-                [m.row * 5., fit[1], left - m.row * 5., m.control],
+                [m.model_label(), fit[1], left - m.model_label(), m.control],
                 info,
                 m.caption,
                 self.colors.sub,
@@ -394,7 +401,8 @@ impl Desktop {
         }
         for (node_id, node) in nodes.iter().enumerate() {
             let origin = node.parent.map_or(node.row, |p| nodes[p].row);
-            let selected = node.sessions.clone().any(|j| indices[j] == self.session);
+            let selected = self.canvas.reader_open
+                && node.sessions.clone().any(|j| indices[j] == self.session);
             let ssd = node.sessions.clone().all(|j| self.saved(model, indices[j]));
             let ink = if selected {
                 self.colors.ink
@@ -455,7 +463,16 @@ impl Desktop {
             }
             for &j in &node.ending {
                 let s = &sessions[j];
-                let center = y(node.row);
+                let center = y(j);
+                if j != node.row {
+                    body = body.child(run(
+                        [x(node.end), y(node.row)],
+                        [x(node.end), center],
+                        weight,
+                        ink,
+                        ssd,
+                    ));
+                }
                 let index = indices[j];
                 let label_x = x(node.end) + m.gap;
                 if center < 0. || center > height || x(node.end) < 0. || x(node.start) > width {
@@ -464,7 +481,7 @@ impl Desktop {
                 let item_height = pitch.min(m.band);
                 let top = center - item_height / 2.;
                 let key = ("session", index);
-                let active = index == self.session;
+                let active = self.canvas.reader_open && index == self.session;
                 for snap in s
                     .snapshots
                     .iter()
@@ -545,7 +562,7 @@ impl Desktop {
                         |_, _, _| (),
                         move |b, _, _, _| {
                             bounds.set([
-                                b.left().as_f32() + m.inset,
+                                b.left().as_f32() + m.margin,
                                 b.top().as_f32(),
                                 length,
                                 height,
@@ -580,6 +597,9 @@ impl Desktop {
     /// Closing the transcript leaves the camera and active branch untouched.
     pub(super) fn close_reader(&mut self) {
         self.canvas.reader_open = false;
+        if matches!(self.widths.dragging, Some(Resize::Reader(_))) {
+            self.widths.dragging = None;
+        }
         self.reader.release();
         self.copied_until = None;
         self.confirm = false;
@@ -591,13 +611,13 @@ impl Desktop {
             .motion
             .disclosure(("session-reader", model), self.canvas.reader_open);
         let gap = super::data().space;
-        let width = w - split(w) - gap;
+        let width = w - self.widths.split(w) - gap;
         let (plot, side) = reader.trailing([0., 0., w, h], width, gap, true);
         let tree = self.tree(plot[2], h, model, cx);
         if reader.fraction <= 0. {
             return tree;
         }
-        let pad = m.inset;
+        let pad = m.margin;
         let n = self.session;
         let Some(session) = self.leaves(model).get(n) else {
             return tree;
@@ -607,7 +627,7 @@ impl Desktop {
             .map_or_else(|| data().context, |m| m.context_length as u64);
         let number = session.number;
         let close = m.corner(width, m.control);
-        let choices = (5. * m.control).min(width - 2. * m.inset - 4. * m.control);
+        let choices = m.long_action().min(width - 2. * m.margin - m.wide_action());
         let choice_left = close[0] - m.gap - choices;
         let mut panel = self
             .card(side)
@@ -624,13 +644,13 @@ impl Desktop {
                 cx,
             ))
             .child(strong(
-                [pad, m.small, choice_left - pad - m.gap, m.control],
+                [pad, m.margin, choice_left - pad - m.gap, m.control],
                 format!("Session {}", session.number),
                 m.heading,
                 self.colors.ink,
             ))
             .child(self.options(
-                [choice_left, m.small, choices, m.control],
+                [choice_left, m.margin, choices, m.control],
                 ("raw", 0),
                 &["Formatted", "Raw"],
                 usize::from(self.raw),
@@ -660,7 +680,7 @@ impl Desktop {
                     self.colors.ink,
                 )],
             ));
-        let rect = text_rect(w, h);
+        let rect = self.widths.text_rect(w, h);
         let panels = self.motion.panels(
             ("transcript", model),
             Axis::Horizontal,
@@ -680,9 +700,9 @@ impl Desktop {
             }
             self.reader.view(self.colors, index, rect[2], rect[3], cx)
         }));
-        let pad = m.small;
+        let pad = m.margin;
         let bottom = h - m.control - pad;
-        let remove = 4. * m.control;
+        let remove = m.wide_action();
         let copy_width = 2. * m.control + m.gap;
         let copy_x = width - pad - copy_width - if session.busy { 0. } else { remove + m.gap };
         panel = panel.child(self.button(
@@ -707,7 +727,7 @@ impl Desktop {
                     self.colors.on,
                 ))
                 .child(text(
-                    [2. * pad, bottom, width - 3. * pad, m.control],
+                    [2. * pad, bottom, width - 2. * pad - m.margin, m.control],
                     "Decoding",
                     m.body,
                     self.colors.ink,
@@ -719,7 +739,7 @@ impl Desktop {
                     [
                         pad,
                         bottom,
-                        (copy_x - pad - m.gap).min(3. * m.control),
+                        (copy_x - pad - m.gap).min(m.short_action()),
                         m.control,
                     ],
                     "On SSD",
@@ -732,7 +752,7 @@ impl Desktop {
                     [
                         pad,
                         bottom,
-                        (copy_x - pad - m.gap).min(3. * m.control),
+                        (copy_x - pad - m.gap).min(m.short_action()),
                         m.control,
                     ],
                     ("unload", n),
@@ -773,9 +793,27 @@ impl Desktop {
                 cx,
             ))
         }
-        widgets::group()
+        let boundary = plot[2];
+        let mut both = widgets::group()
             .child(tree)
-            .child(panel.opacity(reader.fraction))
+            .child(panel.opacity(reader.fraction));
+        if reader.fraction == 1. && self.canvas.reader_open {
+            let grip = place(
+                boundary + (gap - m.unit) / 2.,
+                (h - m.band) / 2.,
+                m.unit,
+                m.band,
+            )
+            .rounded_full()
+            .bg(rgb(self.colors.rule_color));
+            both = both.child(grip).child(Divider::handle(
+                [boundary, 0., gap, h],
+                "Resize session viewer",
+                move |s, x| s.widths.dragging = Some(Resize::Reader(Divider::grab(x, boundary))),
+                cx,
+            ));
+        }
+        both
     }
 }
 
@@ -785,6 +823,26 @@ mod tests {
     use super::*;
     /// A pointer stays over the same token and row through zoom, pan and fit.
     #[test]
+    fn resize_keeps_reader_text_inside_card() {
+        let m = ui();
+        for width in [532., 708., 1050.] {
+            let mut prior = 0.;
+            for step in 0..=100 {
+                let sizes = Widths {
+                    tree: Some(step as f32 / 100.),
+                    ..Default::default()
+                };
+                let x = sizes.split(width);
+                let rect = sizes.text_rect(width, 460.);
+                assert!(x >= prior && x >= 8. * m.control);
+                assert!(width - x - m.margin >= 10. * m.control);
+                assert!((width - (x + m.margin + rect[0] + rect[2] + m.margin)).abs() < 0.001);
+                prior = x;
+            }
+        }
+    }
+    /// Camera transforms preserve the point under the cursor.
+    #[test]
     fn camera_holds_its_focus_and_stops_at_edges() {
         let mut c = Camera::default();
         c.magnify(2., [0.25, 0.75]);
@@ -793,6 +851,24 @@ mod tests {
         assert_eq!(c.offset, [-1., 0.]);
         c.magnify(0.25, [0.5, 0.5]);
         assert_eq!(c, Camera::default());
+    }
+    /// Distinct saved sessions can end at the same prefix or inside a continuation.
+    #[test]
+    fn every_terminal_session_gets_a_selectable_row() {
+        let sessions = [(10, 10), (10, 10), (30, 0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (tokens, shared_with_next))| Session {
+                number: i as u64,
+                tokens,
+                shared_with_next,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let (nodes, rows) = canvas_tree(&sessions);
+        assert_eq!(rows, 3);
+        assert_eq!(nodes.iter().map(|n| n.ending.len()).sum::<usize>(), 3);
+        assert_eq!(nodes.iter().find(|n| n.end == 30).unwrap().row, 2);
     }
     /// The shared portion of newly adjacent branches is the minimum across skipped leaves.
     #[test]
@@ -871,14 +947,19 @@ impl Desktop {
         };
         let id = model.id.clone();
         self.session_data.tokens = leaf.tokens;
-        self.session_data.key = Some((id.clone(), number));
+        let key = (id.clone(), number);
+        self.session_data.key = Some(key.clone());
         let job = cx.background_spawn(async move {
             eremite_app::feed::ask_session_text(&settings, &id, number)
         });
         self.session_data.pending = Some(cx.spawn(async move |weak, cx| {
             let result = job.await;
             let _ = weak.update(cx, |s, cx| {
+                if s.session_data.key.as_ref() != Some(&key) {
+                    return;
+                }
                 s.session_data.pending = None;
+                s.session_data.ready = false;
                 match result {
                     Ok(t) if t.session == number => {
                         s.reader.set_transcript(t);
@@ -917,8 +998,8 @@ impl Desktop {
             let result = job.await;
             let _ = weak.update(cx, |s, cx| {
                 s.message = Some(match result {
-                    Ok(()) if delete => "Session deleted".into(),
-                    Ok(()) => "Session unloaded".into(),
+                    Ok(()) if delete => "Deletion requested".into(),
+                    Ok(()) => "Unload requested".into(),
                     Err(reason) => format!("State unchanged · {reason}"),
                 });
                 cx.notify()

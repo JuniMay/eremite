@@ -7,7 +7,7 @@ use eremite_core::view::{
 };
 
 /// One binary gibibyte.
-const GIB: f64 = 1_073_741_824.;
+pub(super) const GIB: f64 = (1u64 << 30) as f64;
 /// Allocation for each example workload in GiB.
 #[derive(Default, Deserialize)]
 pub struct Allocation {
@@ -256,6 +256,7 @@ fn map_groups(items: &[MemoryTile], [x, y, w, h]: Rect, gap: f32) -> Vec<(&Memor
 /// In a narrow Free group a vertical split can leave the reserved share too
 /// thin to label. Stack both shares if each can keep a full caption line.
 fn group_cells<'a>(
+    typography: &Typography,
     item: &'a MemoryTile,
     inside: Rect,
     gap: f32,
@@ -275,7 +276,7 @@ fn group_cells<'a>(
         }
     };
     let fits = tiles.iter().all(|(p, r)| {
-        r[2] >= text_width(win, shortest(p), m.meta, FontWeight::NORMAL) + 2. * m.unit
+        r[2] >= typography.width(win, shortest(p), m.meta, FontWeight::NORMAL) + 2. * m.unit
     });
     let split = (h + gap) * item.parts[0].bytes as f32 / item.bytes as f32;
     if fits || split.min(h + gap - split) < m.line + gap {
@@ -287,7 +288,7 @@ fn group_cells<'a>(
     ]
 }
 /// A child owns a curved corner only where it reaches both edges of the
-/// group's content box. The treemap converts from double to single precision.
+/// group’s tile area. The treemap converts from double to single precision.
 fn exterior([x, y, w, h]: Rect, [left, top, width, height]: Rect) -> gpui::Corners<bool> {
     let tol = width.max(height) * f32::EPSILON * 2.;
     let l = x <= left + tol;
@@ -301,17 +302,16 @@ fn exterior([x, y, w, h]: Rect, [left, top, width, height]: Rect) -> gpui::Corne
         bottom_right: b && r,
     }
 }
-/// Reserve only the measured amount and one gutter for a visible total.
-fn header_widths(width: f32, show_total: bool, amount_width: f32) -> [f32; 2] {
+/// Keep a readable group name. In tight columns omit the repeated GiB suffix first.
+fn header_widths(width: f32, label: f32, total: f32, digits: f32) -> [f32; 2] {
     let m = ui();
-    let span = (width - 2. * m.small).max(0.);
-    let value = if show_total {
-        amount_width.min(span)
+    let span = (width - 2. * m.margin).max(0.);
+    let room = span - label - m.gap;
+    if let Some(value) = [total, digits].into_iter().find(|&w| w <= room) {
+        [span - value - m.gap, value]
     } else {
-        0.
-    };
-    let gap = if show_total { m.gap } else { 0. };
-    [(span - value - gap).max(0.), value]
+        [span, 0.]
+    }
 }
 /// Neutral shades identify the same component across all model groups.
 fn colors(kind: TileKind, c: Colors) -> (u32, u32) {
@@ -332,7 +332,7 @@ impl Desktop {
     fn memory_part(
         &self,
         r: Rect,
-        parent: Option<Rect>,
+        group: Rect,
         part: &MemoryTile,
         key: Id,
         win: &Window,
@@ -342,7 +342,7 @@ impl Desktop {
         let [_, _, w, h] = r;
         let (color, ink) = colors(part.kind, self.colors);
         let amount = format_tile_gib(part.bytes);
-        let name = if parent.is_none() {
+        let name = if !part.parts.is_empty() {
             part.name.as_str()
         } else {
             match part.kind {
@@ -359,17 +359,27 @@ impl Desktop {
         if let Some(first) = label.get_mut(..1) {
             first.make_ascii_uppercase()
         }
-        let radius = self.d.radius(w.min(h));
-        let corners = exterior(r, parent.unwrap_or(r));
         let hot = self.cues.values(key).0;
+        let corners = exterior(r, group);
         let mut tile = self
             .paint
             .wash_corners(
                 r,
-                radius,
+                self.d.radius(w.min(h)),
                 blend(color, ink, hot * self.d.ratio(eremite_gpui::Param::Hover)),
                 1.,
                 corners,
+            )
+            .children(
+                [
+                    corners.top_left,
+                    corners.top_right,
+                    corners.bottom_left,
+                    corners.bottom_right,
+                ]
+                .into_iter()
+                .filter(|&outer| outer)
+                .filter_map(|_| replay::watch("tile-round")),
             )
             .children(replay::watch("allocation"));
         let pad = if w < m.control * 2. || h < m.line {
@@ -380,8 +390,9 @@ impl Desktop {
         let width = w - 2. * pad;
         // Match the actual glyph advances. A narrow tile should show a full
         // name at caption size before falling back to just its amount.
-        let fits =
-            |s: &str, size: f32, weight: FontWeight| text_width(win, s, size, weight) <= width;
+        let fits = |s: &str, size: f32, weight: FontWeight| {
+            self.typography.width(win, s, size, weight) <= width
+        };
         if part.kind == TileKind::ReclaimableFileCache
             && !fits(&label, m.meta, FontWeight::SEMIBOLD)
         {
@@ -390,9 +401,11 @@ impl Desktop {
         let label_size = [m.body, m.caption, m.meta]
             .into_iter()
             .find(|&size| fits(&label, size, FontWeight::SEMIBOLD));
-        let value_size = [m.caption, m.meta]
-            .into_iter()
-            .find(|&size| fits(&amount, size, FontWeight::NORMAL));
+        let value_size = [m.caption, m.meta].into_iter().find(|&size| {
+            self.typography
+                .width(win, &amount, size, FontWeight::NORMAL)
+                <= width
+        });
         let line = m.line.min((h - pad) / 2.);
         if let (Some(sz), Some(v)) = (label_size, value_size)
             && line >= m.caption + m.unit
@@ -452,51 +465,72 @@ impl Desktop {
         let mut root = widgets::group().children(replay::watch("memory"));
         let mut index = 0;
         let mut area = widgets::group();
-        let top = m.band + m.small;
-        for (item, rect) in map_groups(&tiles, [0., top, w, h - top], m.gap) {
-            let [x, y, width, height] = rect;
-            let pad = m.gap;
+        let top = m.memory_top();
+        let map = [0., top, w, h - top];
+        for (item, rect) in map_groups(&tiles, map, m.gap) {
+            let [_, _, width, height] = rect;
+            let pad = m.margin;
             // Leave at least one caption line inside the shortest group.
-            let header = m.control.min((height - pad) / 2.);
+            let header = (height - pad - m.content).min(m.content + 2. * pad);
+            let line_top = (header - m.content) / 2.;
             if header < m.meta + m.unit || width < 2. * m.control {
                 let key = ("allocation", index);
                 index += 1;
                 if self.cues.hot(key) {
                     caption = format!("{}    {}", item.name, format_tile_gib(item.bytes))
                 }
-                area = area.child(self.memory_part(rect, None, item, key, win, cx));
+                area = area.child(self.memory_part(rect, rect, item, key, win, cx));
                 continue;
             }
-            let mut group = self.framed([x, y, width, height], Rim::Plain, Rim::Tile);
-            let display_total = item.model.is_none() || width > m.inset * 9.;
+            let mut group = self.card(rect);
             let total = format_tile_gib(item.bytes);
+            let digits = total.strip_suffix(" GiB").unwrap_or(&total);
+            let name = item.name.split('-').next().unwrap_or(&item.name);
+            let full = self
+                .typography
+                .width(win, &total, m.caption, FontWeight::NORMAL);
             let [name_w, value_w] = header_widths(
                 width,
-                display_total,
-                text_width(win, &total, m.caption, FontWeight::NORMAL),
+                self.typography
+                    .width(win, name, m.caption, FontWeight::SEMIBOLD),
+                full,
+                self.typography
+                    .width(win, digits, m.caption, FontWeight::NORMAL),
             );
-            let label_size = if name_w >= text_width(win, &item.name, m.body, FontWeight::SEMIBOLD)
+            let label_size = if name_w
+                >= self
+                    .typography
+                    .width(win, &item.name, m.body, FontWeight::SEMIBOLD)
             {
                 m.body
             } else {
                 m.caption
             };
-            group = group.child(strong(
-                [m.small, 0., name_w, header],
-                item.name.clone(),
-                label_size,
-                self.colors.ink,
-            ));
-            if display_total {
-                group = group.child(right(
-                    [width - value_w - m.small, 0., value_w, header],
-                    total,
-                    m.caption,
-                    self.colors.sub,
-                ));
+            group = group.child(
+                strong(
+                    [pad, line_top, name_w, m.content],
+                    item.name.clone(),
+                    label_size,
+                    self.colors.ink,
+                )
+                .children(replay::watch("memory-label")),
+            );
+            if value_w > 0. {
+                group = group.child(
+                    note(
+                        [width - value_w - pad, line_top, value_w, m.content],
+                        if value_w == full {
+                            total.clone()
+                        } else {
+                            digits.to_owned()
+                        },
+                        self.colors.sub,
+                    )
+                    .justify_end(),
+                );
             }
             let inside = [pad, header, width - 2. * pad, height - header - pad];
-            for (part, cell) in group_cells(item, inside, m.unit, win) {
+            for (part, cell) in group_cells(&self.typography, item, inside, m.unit, win) {
                 let key = ("allocation", index);
                 index += 1;
                 if self.cues.hot(key) {
@@ -507,7 +541,7 @@ impl Desktop {
                         format_tile_gib(part.bytes)
                     );
                 }
-                group = group.child(self.memory_part(cell, Some(inside), part, key, win, cx));
+                group = group.child(self.memory_part(cell, inside, part, key, win, cx));
             }
             area = area.child(group);
         }
@@ -537,26 +571,45 @@ impl Desktop {
             )
         };
         let free = Usage::from_groups(&tiles).free();
-        let summary = format!(
-            "Free {free:.1} ({:.1} reserved)    ·    File cache {:.1}    ·    Wired {:.1}    ·    Swap {:.1} GiB",
-            reserve, files, wired, swap
-        );
+        let installed = format!("{capacity:.0} GiB installed");
+        let trailing = self
+            .typography
+            .width(win, &installed, m.body, FontWeight::NORMAL)
+            .min(w);
+        let mut summary = place(0., m.line, w, m.line)
+            .flex()
+            .items_center()
+            .gap(px(m.margin))
+            .text_size(px(m.caption))
+            .text_color(rgb(self.colors.sub))
+            .overflow_hidden();
+        for (label, amount) in [
+            ("Free", free),
+            ("incl. reserve", reserve),
+            ("File cache", files),
+            ("Wired", wired),
+            ("Swap", swap),
+        ] {
+            summary = summary.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(m.unit))
+                    .child(label)
+                    .child(div().child(format!("{amount:.1}"))),
+            );
+        }
         root = root
+            .child(summary.child("GiB"))
             .child(text(
-                [0., m.line, w, m.line],
-                summary,
-                m.caption,
-                self.colors.sub,
-            ))
-            .child(text(
-                [0., 0., w - 220., m.line],
+                [0., 0., w - trailing - m.small, m.line],
                 caption,
                 m.body,
                 self.colors.ink,
             ))
             .child(right(
-                [w - 220., 0., 220., m.line],
-                format!("{capacity:.0} GiB installed"),
+                [w - trailing, 0., trailing, m.line],
+                installed,
                 m.body,
                 self.colors.sub,
             ))
@@ -573,9 +626,22 @@ mod tests {
     /// 136 points for a 48-point name and a 44-point total.
     #[test]
     fn compact_system_heading_fits_both_values() {
-        let [label, value] = header_widths(136., true, 44.);
+        let [label, value] = header_widths(136., 48., 44., 22.);
         assert!(label >= 48. && value >= 44., "label {label}, value {value}");
-        assert!(label + value + 2. * ui().small + ui().gap <= 136.);
+        assert!(label + value + 2. * ui().margin + ui().gap <= 136.);
+    }
+    /// Short group names and their totals fit the narrowest column of the compact fixture.
+    #[test]
+    fn narrow_groups_keep_legible_headings() {
+        let width = 108.;
+        for (needed, full, number) in [(44., 51., 22.), (40., 58., 29.)] {
+            let [name, value] = header_widths(width, needed, full, number);
+            assert!(
+                name >= needed && value >= number,
+                "name {name}/{needed}, amount {value}/{number}"
+            );
+            assert!(name + value + 2. * ui().margin + ui().gap <= width);
+        }
     }
     /// Only the server can release its guard. System memory must exclude both server categories.
     #[test]
@@ -667,7 +733,7 @@ mod tests {
         for [w, h] in [data().window, data().compact, data().minimum] {
             let f = Frame::new(w, h, false);
             let gap = ui().gap;
-            let area = [0., 0., f.w, f.h - ui().band - ui().small];
+            let area = [0., 0., f.w, f.h - ui().memory_top()];
             let rects = map_groups(&groups, area, gap);
             assert_eq!(rects.len(), groups.len());
             for (tile, [_, _, width, height]) in rects {

@@ -1,7 +1,7 @@
 {
   "geometry": {
     "shape": "rounded",
-    "corner": 0.2,
+    "corner": 0.28,
     "tab_inset": 0.07142857142857142,
     "clearance": 0.25
   },

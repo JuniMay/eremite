@@ -1,4 +1,5 @@
 //! A text composer and its two anchored menus. Application actions belong to the host.
+use crate::metrics;
 use crate::{
     Design, Finish, Paint, Rect,
     design::Param::*,
@@ -244,7 +245,7 @@ impl<V: 'static> View<'_, V> {
         let center = h / 2.;
         let mode = self.composer.modes[self.composer.index].0.clone();
         let mut sheet = widgets::group();
-        let editor = place(h, 0., w - 2. * h - d[Font] * 6., h)
+        let editor = place(h, 0., w - 2. * h - d[Font] * metrics::SEND_EMS, h)
             .id("editing")
             .flex()
             .items_center()
@@ -290,28 +291,33 @@ impl<V: 'static> View<'_, V> {
             ),
         );
         for i in 0..2 {
-            let pos = button / 2. + (i as f32 - 0.5) * icon * 0.55;
+            let pos = button / 2. + (i as f32 - 0.5) * icon * metrics::SLIDER_TRACKS;
             controls = controls
                 .child(
-                    place(button / 2. - icon / 2., pos, icon, icon / 10.)
-                        .rounded_full()
-                        .bg(rgb(d.control_ink())),
+                    place(
+                        button / 2. - icon / 2.,
+                        pos,
+                        icon,
+                        icon * metrics::MARK_STROKE,
+                    )
+                    .rounded_full()
+                    .bg(rgb(d.control_ink())),
                 )
                 .child(
                     place(
-                        button / 2. + (i as f32 - 0.5) * icon / 2. - icon / 6.,
+                        button / 2. + (i as f32 - 0.5) * icon / 2. - icon * metrics::SLIDER_RADIUS,
                         pos - icon / 8.,
-                        icon / 3.,
-                        icon / 3.,
+                        2. * icon * metrics::SLIDER_RADIUS,
+                        2. * icon * metrics::SLIDER_RADIUS,
                     )
                     .rounded_full()
                     .bg(rgb(d.control_ink())),
                 )
         }
         let mode_box = place(
-            right - button / 2. - d[Font] * 6.,
+            right - button / 2. - d[Font] * metrics::SEND_EMS,
             0.,
-            d[Font] * 6. - pad,
+            d[Font] * metrics::SEND_EMS - pad,
             h,
         )
         .flex()
@@ -406,9 +412,17 @@ impl<V: 'static> View<'_, V> {
         );
         pop = pop
             .child(
-                text([pad * 2., pad, w - row - 4. * pad, row], heading)
-                    .text_size(px(d[Font] + zoom))
-                    .font_weight(FontWeight::SEMIBOLD),
+                text(
+                    [
+                        pad * 2.,
+                        pad,
+                        w - row - 2. * metrics::GROUP_INSET * pad,
+                        row,
+                    ],
+                    heading,
+                )
+                .text_size(px(d[Font] + zoom))
+                .font_weight(FontWeight::SEMIBOLD),
             )
             .child(self.hit(button, "composer-x", "Close options", Command::Close, cx));
         let y = pad + row + gap;
@@ -550,8 +564,13 @@ impl<V: 'static> View<'_, V> {
                 .child("Clear context");
             pop = pop
                 .child(
-                    place(2. * pad, divider, w - 4. * pad, d[Stroke] / surface::SCALE)
-                        .bg(crate::surface::renderer::theme(d).group_separator),
+                    place(
+                        2. * pad,
+                        divider,
+                        w - 2. * metrics::GROUP_INSET * pad,
+                        d[Stroke] / surface::SCALE,
+                    )
+                    .bg(crate::surface::renderer::theme(d).group_separator),
                 )
                 .child(self.hit(clear, key, "Clear context", Command::Clear, cx));
         }

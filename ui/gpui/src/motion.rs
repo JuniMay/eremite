@@ -129,7 +129,9 @@ impl Spring {
         // Carry subpixel steps forward until they can change the displayed value.
         self.remainder = distance - (self.value - self.goal);
         self.velocity = k * (v * c - (v * decay + x * rate * rate) * sin_over_wave);
-        if (self.value - self.goal).abs() < 0.0008 && self.velocity.abs() < 0.04 {
+        if (self.value - self.goal).abs() < crate::metrics::REST[0]
+            && self.velocity.abs() < crate::metrics::REST[1]
+        {
             *self = Self::at(self.goal);
         }
     }

@@ -20,6 +20,8 @@ pub mod list;
 pub mod menu;
 /// Dials, progress and monochrome charts.
 pub mod meter;
+/// Fixed sizing relationships for the shared controls.
+mod metrics;
 /// Gesture feedback and time-based animation.
 pub mod motion;
 /// Scroll state and submenu intent.
@@ -34,6 +36,8 @@ pub mod surface;
 pub mod track;
 /// Directional panels, selection and expandable rows.
 pub mod transition;
+/// Independent scrolling regions and horizontal split handles.
+pub mod viewport;
 /// Reusable labels, icons and control faces.
 pub mod widgets;
 

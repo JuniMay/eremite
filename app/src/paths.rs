@@ -20,10 +20,10 @@ impl Target {
             directories: !files,
             multiple: false,
             prompt: Some(
-                if files {
-                    "Choose file"
-                } else {
-                    "Choose folder"
+                match self {
+                    Self::File(_) => "Choose file",
+                    Self::Folder(_) => "Choose folder",
+                    Self::Library => "Add folder",
                 }
                 .into(),
             ),
@@ -94,29 +94,68 @@ impl Desktop {
             Target::Library => self.scan_folder(path, cx),
         }
     }
-    /// Use the same read-only scan on refresh and when switching model folders.
+    /// Retain the full list when changing only the destination for new transfers.
+    pub(super) fn select_destination(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.library.folders.contains(&path) && path != self.library.root {
+            self.reconcile(self.library.folders.clone(), path, false, cx);
+        }
+    }
+    /// Removing a reference never changes files or the configured server models.
+    pub(super) fn forget_folder(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if path == self.library.root {
+            return;
+        }
+        let mut folders = self.library.folders.clone();
+        folders.retain(|p| p != path);
+        self.reconcile(folders, self.library.root.clone(), false, cx);
+    }
+    /// Refresh all known folders or inspect just the one newly added.
     pub(super) fn scan_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let mut folders = self.library.folders.clone();
+        let refresh = folders.contains(&path);
+        if !refresh {
+            folders.push(path);
+        }
+        self.reconcile(folders, self.library.root.clone(), refresh, cx)
+    }
+    /// Changes of membership and destination reuse existing directory indexes.
+    fn reconcile(
+        &mut self,
+        folders: Vec<PathBuf>,
+        root: PathBuf,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.chooser.busy {
             return;
         }
-        if self.replay_copy.is_some() && path != self.library.root {
+        if !self.downloads.is_empty()
+            && (root != self.library.root || folders.len() < self.library.folders.len())
+        {
+            self.message = Some("Pause active downloads before changing folders.".into());
+            return;
+        }
+        if self.replay_copy.is_some() {
             self.use_library(Library {
-                root: path,
+                root,
+                folders,
                 entries: self.library.entries.clone(),
-                error: None,
+                ..Default::default()
             });
             return;
         }
         self.chooser.busy = true;
-        let job = cx.background_spawn(async move { Library::open(path) });
+        let index = self.library.index.clone();
+        let job =
+            cx.background_spawn(async move { Library::indexed(folders, root, index, refresh) });
         cx.spawn(async move |entity, cx| {
-            let library = job.await;
+            let result = job.await;
             let _ = entity.update(cx, |s, cx| {
                 s.chooser.busy = false;
-                s.use_library(library);
-                cx.notify()
+                s.use_library(result);
+                cx.notify();
             });
         })
-        .detach()
+        .detach();
     }
 }

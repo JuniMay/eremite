@@ -83,11 +83,51 @@ fn tap_footer(f: Frame, i: usize, w: &mut Window, cx: &mut App) {
 }
 /// Center a pointer in the matching navigation item at either window size.
 fn nav_y(i: usize) -> f32 {
-    ui().nav_top + i as f32 * ui().row + ui().shell / 2.
+    ui().nav_top + ui().margin + i as f32 * ui().row + ui().shell / 2.
 }
-/// Vertical center of the first inventory item beneath its search and table headers.
+/// Center of the first checkpoint below its family header.
 fn inventory_y(f: Frame) -> f32 {
-    f.y + ui().band + ui().line + ui().group_header + ui().inventory_row / 2.
+    let m = ui();
+    f.y + m.band + m.small + m.row + m.choice_height() / 2.
+}
+/// Open the inventory picker through its real target and use keyboard navigation.
+fn filter_to(f: Frame, choice: usize, w: &mut Window, cx: &mut App) {
+    let m = ui();
+    click(
+        f.x + m.library_width(f.w) - m.line,
+        f.y + m.control / 2.,
+        w,
+        cx,
+    );
+    for key in std::iter::once("home")
+        .chain(std::iter::repeat_n("down", choice))
+        .chain(["enter"])
+    {
+        w.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+    }
+}
+/// Center of one destination in the Settings disclosure above the footer.
+fn settings_y(f: Frame, page: usize) -> f32 {
+    let row = SETTINGS_PAGES
+        .iter()
+        .position(|p| *p == page)
+        .expect("settings page");
+    let m = ui();
+    f.footer()[2][1] - m.small - (SETTINGS_PAGES.len() - row) as f32 * m.row + m.unit + m.shell / 2.
+}
+/// The first download sits below the tabs and the checkpoint metadata.
+fn transfer_y(f: Frame) -> f32 {
+    let m = ui();
+    f.y + m.band + m.summary_height() + m.margin + 1.5 * m.part_row
+}
+/// Open a checkpoint already active in the sample without using catalog sort order.
+fn edit_active(view: &Entity<Desktop>, cx: &mut App) {
+    view.update(cx, |s, cx| {
+        let index = *s.active.first().expect("active fixture");
+        s.choose_entry(index);
+        s.go(6);
+        cx.notify()
+    });
 }
 /// Capture the rendered window and require distinct text and background in the active tab.
 #[cfg(feature = "snapshots")]
@@ -130,12 +170,12 @@ fn snapshot(name: &str, small: bool, w: &Window) {
                 let column = if diagonal {
                     *i
                 } else {
-                    at(m.small + m.control / 2.)
+                    at(m.margin + m.control / 2.)
                 };
                 im.get_pixel(if search { x + column } else { x - 1 - column }, y + i)[1]
             };
-            let outer = (0..at(m.small)).min_by_key(brightness).unwrap();
-            let inner = (at(m.small)..at(m.small + m.line / 4.))
+            let outer = (0..at(m.margin)).min_by_key(brightness).unwrap();
+            let inner = (at(m.margin)..at(m.margin + m.line / 4.))
                 .min_by_key(brightness)
                 .unwrap();
             (inner - outer) as f32 / w.scale_factor()
@@ -148,14 +188,14 @@ fn snapshot(name: &str, small: bool, w: &Window) {
         let (straight, bend) = (measure(false), measure(true));
         println!("{name} top {straight:.2} diagonal {bend:.2}");
         verify(
-            (straight - m.small).abs() <= 1. / w.scale_factor()
+            (straight - m.margin).abs() <= 1. / w.scale_factor()
                 && (bend - straight).abs() <= 2. / w.scale_factor(),
             "consistent clearance along the curve",
         );
     }
     if name == "settings" {
         // Measure the rendered field interiors. Ignore thin separators between controls.
-        let edge = at(f.x + f.w - m.small);
+        let edge = at(f.x + f.w - m.margin);
         let mut runs = Vec::new();
         let (mut width, mut height) = (0u32, 0u32);
         for y in at(f.y + m.group_header)..at(f.y + m.group_header + 4. * m.band) {
@@ -194,7 +234,7 @@ fn snapshot(name: &str, small: bool, w: &Window) {
     if name == "logs" {
         // The last record must have a visible timestamp, even on the smaller viewport.
         let last = f.y + m.band + m.group_header + (data().log.len() as f32 - 0.5) * m.control;
-        let start = f.x + m.inset;
+        let start = f.x + m.margin;
         let visible = (at(last)..at(last + m.small))
             .any(|y| (at(start)..at(start + 2. * m.control)).any(|x| im.get_pixel(x, y)[1] < 190));
         if !visible {
@@ -221,7 +261,7 @@ fn snapshot(name: &str, small: bool, w: &Window) {
     if name == "overview" && !small {
         let (mut low, mut high) = (255u8, 0u8);
         for y in at(nav_y(0) - ui().small)..at(nav_y(0) + ui().small) {
-            for x in at(ui().row + ui().small)..at(data().sidebar - ui().inset) {
+            for x in at(ui().row + ui().small)..at(data().sidebar - ui().margin) {
                 let p = im.get_pixel(x, y)[1];
                 low = low.min(p);
                 high = high.max(p);
@@ -246,10 +286,27 @@ pub(super) fn run(
         w.on_next_frame(move |w, cx| run(view, step, since, small, w, cx));
         return;
     }
-    let shot = |_name: &str, _w: &Window| {
-        #[cfg(feature = "snapshots")]
-        snapshot(_name, small, _w);
-    };
+    smoke_step(&view, step, small, w, cx, |name, window| {
+        snapshot(name, small, window)
+    });
+    if step == 29 {
+        println!(
+            "Dashboard, details, section navigation, model views, settings and fixed grid passed"
+        );
+        w.remove_window();
+    } else {
+        w.on_next_frame(move |w, cx| run(view, step + 1, Instant::now(), small, w, cx));
+    }
+}
+/// Dispatch the same deterministic input sequence in an isolated mock or a preview.
+pub(super) fn smoke_step(
+    view: &Entity<Desktop>,
+    step: usize,
+    small: bool,
+    w: &mut Window,
+    cx: &mut App,
+    shot: impl Fn(&str, &Window),
+) {
     let s = view.read(cx);
     let size = w.viewport_size();
     let f = Frame::new(
@@ -259,12 +316,7 @@ pub(super) fn run(
     );
     let end = f.width - (f.x - f.side);
     let nav = |i: usize, w: &mut Window, cx: &mut App| click(35., nav_y(i), w, cx);
-    let pass = |ok: bool, what: &str| {
-        if !ok {
-            eprintln!("Step {step} failed: {what}");
-            std::process::exit(1)
-        }
-    };
+    let pass = |ok: bool, what: &str| assert!(ok, "Step {step} failed: {what}");
     match step {
         0 => {
             pass(
@@ -321,7 +373,7 @@ pub(super) fn run(
         7 => {
             pass(s.model == 1, "media jobs");
             shot("jobs", w);
-            nav(4, w, cx);
+            shortcut("5", w, cx);
         }
         8 => {
             pass(s.page == 4, "library");
@@ -329,24 +381,24 @@ pub(super) fn run(
             click(f.x + 110., inventory_y(f), w, cx);
         }
         9 => {
-            pass(s.selected == Some(0), "expand model");
+            pass(s.selected.is_some(), "selected checkpoint");
             shot("parts", w);
-            tap_footer(f, 0, w, cx);
+            shortcut(",", w, cx);
         }
         10 => {
-            pass(s.page == SETTINGS, "settings");
+            pass(s.page == SETTINGS && s.settings_open, "server settings");
             shot("settings", w);
-            nav(1, w, cx);
+            edit_active(view, cx);
         }
         11 => {
             pass(s.page == 6, "model settings");
             shot("model-settings", w);
-            nav(2, w, cx);
+            click(ui().line, settings_y(f, 7), w, cx);
         }
         12 => {
             pass(s.page == 7, "tool settings");
             shot("tools", w);
-            nav(3, w, cx);
+            click(ui().line, settings_y(f, 8), w, cx);
         }
         13 => {
             pass(s.page == 8, "client settings");
@@ -354,7 +406,10 @@ pub(super) fn run(
             escape(w, cx);
         }
         14 => {
-            pass(s.page == 4, "return from settings");
+            pass(
+                s.page == 3,
+                "return to model activity after leaving settings",
+            );
             nav(0, w, cx);
         }
         15 => {
@@ -375,18 +430,18 @@ pub(super) fn run(
         }
         18 => {
             pass(s.running, "start preview");
-            tap_footer(f, 0, w, cx);
+            shortcut(",", w, cx);
         }
         19 => {
             pass(s.page == SETTINGS, "settings after restart");
-            nav(1, w, cx);
+            edit_active(view, cx);
         }
         20 => {
             pass(s.page == 6, "model edit");
             if s.configured.is_some() {
                 click(
                     f.x + f.w - 36.,
-                    f.y + ui().inventory_row + ui().group_header + ui().row / 2.,
+                    f.y + ui().band + ui().group_header + ui().row / 2.,
                     w,
                     cx,
                 );
@@ -407,14 +462,14 @@ pub(super) fn run(
         }
         23 => {
             pass(s.page == 6 && s.message.is_none(), "dismiss restart notice");
-            tap_footer(f, 0, w, cx);
+            nav(0, w, cx);
         }
         24 => {
             pass(s.page == 0, "return to server");
-            nav(4, w, cx);
+            shortcut("5", w, cx);
         }
         25 => {
-            click(f.x + f.w - 35., f.y + 17., w, cx);
+            filter_to(f, 4, w, cx);
         }
         26 => {
             pass(s.filter == 4, "missing parts filter");
@@ -427,8 +482,8 @@ pub(super) fn run(
                 && s.library.entries[i].downloadable()
             {
                 click(
-                    f.x + f.w - ui().inset - 1.5 * ui().row,
-                    inventory_y(f) + ui().inventory_row * 1.5 + ui().part_row / 2.,
+                    f.x + f.w - ui().margin - 1.5 * ui().row,
+                    transfer_y(f),
                     w,
                     cx,
                 );
@@ -448,15 +503,9 @@ pub(super) fn run(
         29 => {
             pass(s.page == 4 && s.filter == 4, "refresh preserves filter");
             pass(FAILURES.get() == 0, "matching pane outlines");
-            println!(
-                "Dashboard, details, section navigation, model views, settings and fixed grid passed"
-            );
-            w.remove_window();
-            return;
         }
         _ => unreachable!(),
     }
-    w.on_next_frame(move |w, cx| run(view, step + 1, Instant::now(), small, w, cx));
 }
 
 /// One frame of position observations for a replayed control.
@@ -472,6 +521,44 @@ thread_local! {
     /// Collect actual painted origins only while a scripted transition is running.
     static OBSERVED:std::cell::RefCell<Option<SamplesByControl>>=const{std::cell::RefCell::new(None)};
 }
+/// Collect painted coordinates inside a GPUI test window without taking a screenshot.
+#[cfg(test)]
+pub(super) fn mock_positions(cx: &mut gpui::VisualTestContext) -> SamplesByControl {
+    OBSERVED.with(|v| *v.borrow_mut() = Some(Vec::new()));
+    cx.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear(cx)
+    });
+    OBSERVED.with(|v| v.borrow_mut().take().unwrap())
+}
+/// Name of the second corner for measurements that need a complete rectangle.
+fn measured_end(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "library-tabs" => "library-tabs-end",
+        "memory-label" => "memory-bottom",
+        "lookup-input" => "lookup-end",
+        "context-input" => "context-end",
+        "transparency" => "transparency-end",
+        "optional-editor" => "optional-end",
+        "part-card" => "part-end",
+        "part-action" => "part-action-end",
+        "startup-card" => "startup-end",
+        "startup-action" => "startup-action-end",
+        "circle" => "circle-end",
+        "column" => "column-end",
+        "last-setting" => "editor-end",
+        "settings-card" => "card-end",
+        "library-edge" => "library-end",
+        "entry-hover" => "hover-end",
+        "header-action" => "header-end",
+        "theme-action" => "theme-end",
+        "status-dot" => "status-end",
+        "go-settings" => "settings-end",
+        "frame-end" => "page-end",
+        _ => return None,
+    })
+}
+
 /// A transparent measurement of the element's on-screen position.
 pub(super) fn watch(name: &'static str) -> Option<impl IntoElement> {
     OBSERVED.with(|v| v.borrow().is_some()).then(|| {
@@ -480,68 +567,57 @@ pub(super) fn watch(name: &'static str) -> Option<impl IntoElement> {
             move |b, _, window, _| {
                 OBSERVED.with(|v| {
                     if let Some(entries) = v.borrow_mut().as_mut() {
-                        if name == "transcript"
-                            && matches!(
-                                window.text_style().font().family.as_ref(),
-                                "Menlo"
-                                    | "SF Mono"
-                                    | "Consolas"
-                                    | "DejaVu Sans Mono"
-                                    | "Liberation Mono"
-                                    | "monospace"
-                            )
-                        {
-                            entries.push(("monospaced", [0., 0.]));
-                        }
-                        if matches!(
-                            name,
-                            "last-setting" | "settings-card" | "transfer-row" | "transfer-button"
-                        ) {
-                            match name {
-                                "last-setting" => entries.push((
-                                    "editor-end",
-                                    [b.right().as_f32(), b.bottom().as_f32()],
-                                )),
-                                "settings-card" => entries
-                                    .push(("card-end", [b.right().as_f32(), b.bottom().as_f32()])),
-                                _ => {}
-                            }
-                            entries.push((name, [b.top().as_f32(), b.bottom().as_f32()]));
-                            return;
-                        }
-                        match name {
-                            "library-edge" => entries
-                                .push(("library-end", [b.right().as_f32(), b.bottom().as_f32()])),
-                            "entry-hover" => entries
-                                .push(("hover-end", [b.right().as_f32(), b.bottom().as_f32()])),
-                            _ => {}
-                        }
-                        if matches!(
-                            name,
-                            "header-action"
-                                | "theme-action"
-                                | "go-settings"
-                                | "frame-end"
-                                | "status-dot"
-                        ) {
-                            entries.push((
-                                match name {
-                                    "header-action" => "header-end",
-                                    "theme-action" => "theme-end",
-                                    "status-dot" => "status-end",
-                                    "go-settings" => "settings-end",
-                                    _ => "page-end",
-                                },
-                                [b.right().as_f32(), b.bottom().as_f32()],
+                        // A one-point witness inherits the text's alpha in synthetic windows.
+                        #[cfg(test)]
+                        if name == "model-folder-path" {
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(b.origin, size(px(1.), px(1.))),
+                                rgb(0x232323),
                             ));
                         }
-                        if name == "rail-origin" {
-                            entries.push(("rail-end", [b.right().as_f32(), b.top().as_f32()]))
+                        if matches!(name, "settings-card" | "entry-hover") {
+                            let clip = window.content_mask().bounds;
+                            entries.push((
+                                "visible-clip",
+                                [clip.top().as_f32(), clip.bottom().as_f32()],
+                            ));
                         }
-                        if name == "tree-action" {
-                            entries.push(("tree-end", [b.right().as_f32(), b.top().as_f32()]))
+                        let [left, top, right, bottom] =
+                            [b.left(), b.top(), b.right(), b.bottom()].map(|p| p.as_f32());
+                        if let Some(end) = measured_end(name) {
+                            entries.push((end, [right, bottom]));
                         }
-                        entries.push((name, [b.left().as_f32(), b.top().as_f32()]))
+                        if matches!(
+                            name,
+                            "transcript"
+                                | "dashboard-number"
+                                | "path-value"
+                                | "lookup-input"
+                                | "context-input"
+                                | "model-folder-path"
+                        ) && matches!(
+                            window.text_style().font().family.as_ref(),
+                            "Menlo"
+                                | "SF Mono"
+                                | "Consolas"
+                                | "DejaVu Sans Mono"
+                                | "Liberation Mono"
+                                | "monospace"
+                        ) {
+                            entries.push(("monospaced", [left, top]));
+                        }
+                        match name {
+                            "part-content" => entries.push(("part-limit", [right, top])),
+                            "rail-origin" => entries.push(("rail-end", [right, top])),
+                            "tree-action" => entries.push(("tree-end", [right, top])),
+                            _ => {}
+                        }
+                        let position = match name {
+                            "last-setting" | "settings-card" | "transfer-row"
+                            | "transfer-button" => [top, bottom],
+                            _ => [left, top],
+                        };
+                        entries.push((name, position));
                     }
                 });
             },
@@ -580,8 +656,8 @@ pub(super) fn observe(
         4 => Some(("log", 0, 1.)),
         6 => Some(("experts", 0, 1.)),
         7 => Some(("jobs", 0, 1.)),
-        9 => Some(("second", 1, -1.)),
-        10 => Some(("second", 1, 1.)),
+        9 => Some(("second", 1, 1.)),
+        10 => Some(("second", 1, -1.)),
         11 => Some(("memory", 1, -1.)),
         13 => Some(("busy", 0, -1.)),
         14 => Some(("decode", 0, -1.)),
@@ -626,8 +702,8 @@ pub(super) fn observe(
             f.x + 5. * ui().row + ui().gap + ui().control / 2.,
             f.y + 18.,
         ),
-        7 => (35., nav_y(4)),
-        8 | 9 => (f.x + 110., inventory_y(f)),
+        7 => (0., 0.),
+        8 | 9 => (f.x + ui().row, f.y + ui().band + ui().small + ui().row / 2.),
         11 => (35., nav_y(2)),
         12 => (f.x + 55., f.y + ui().control / 2.),
         13 => (
@@ -635,7 +711,7 @@ pub(super) fn observe(
             f.y + ui().band + data().space + ui().control / 2.,
         ),
         14 => (35., nav_y(3)),
-        15 => (f.x + ui().inset, f.y + ui().control / 2.),
+        15 => (f.x + ui().margin, f.y + ui().control / 2.),
         _ => {
             let failed = FAILURES.with(|n| n.get());
             if failed > 0 {
@@ -646,7 +722,11 @@ pub(super) fn observe(
             return;
         }
     };
-    click(x, y, w, cx);
+    if step == 7 {
+        shortcut("5", w, cx)
+    } else {
+        click(x, y, w, cx)
+    }
     w.on_next_frame(move |w, cx| observe(view, step + 1, Instant::now(), w, cx));
 }
 
@@ -684,8 +764,8 @@ pub(super) fn review(
     };
     let nav = |i, w: &mut Window, cx: &mut App| click(35., nav_y(i), w, cx);
     let controls_y = f.y + 2. * ui().band + ui().small + ui().control / 2.;
-    let right = f.x + f.w - ui().inset;
-    let button = ui().control * 2.5;
+    let right = f.x + f.w - ui().margin;
+    let button = ui().short_action();
     match step {
         0 => click(f.x + ui().row, f.y + ui().row, w, cx),
         1 | 2 => {
@@ -844,7 +924,7 @@ pub(super) fn review(
                 "reduced motion suppresses automatic playback",
             );
             click(right - button - ui().control, controls_y, w, cx);
-            nav(4, w, cx);
+            shortcut("5", w, cx);
         }
         14 => click(f.x + ui().row, inventory_y(f), w, cx),
         15 => {
@@ -859,18 +939,21 @@ pub(super) fn review(
                 check(v >= 250, "light Library expansion");
             }
             capture("library-open", w);
-            tap_footer(f, 0, w, cx);
+            edit_active(&view, cx);
         }
-        16 => nav(1, w, cx),
+        16 => {
+            check(s.page == 6, "open the Library settings tab");
+        }
         17 => {
             check(
-                !samples.iter().any(|(name, _)| *name == "absent"),
-                "no absent models in Settings",
+                s.configured.is_some_and(|i| s.library.entries[i].ready()),
+                "the editor requires installed files",
             );
             check(
-                samples.iter().any(|(name, _)| *name == "installed")
-                    == s.library.entries.iter().any(|m| m.ready()),
-                "installed choices match the inventory",
+                s.library
+                    .installed()
+                    .all(|(_, m)| m.state == Presence::Present && m.supported),
+                "only complete supported models are editable",
             );
             capture("eligible", w);
             let failed = FAILURES.with(|n| n.get());
@@ -901,21 +984,18 @@ pub(super) fn empty(
     }
     let s = view.read(cx);
     assert!(s.active.is_empty() && s.configured.is_none());
+    let size = w.viewport_size();
+    let f = Frame::new(size.width.as_f32(), size.height.as_f32(), false);
     match step {
-        0 => click(
-            32.,
-            w.viewport_size().height.as_f32() - ui().margin - ui().shell / 2.,
-            w,
-            cx,
-        ),
-        1 => click(35., nav_y(1), w, cx),
-        2 => {
-            assert_eq!(s.page, 6);
-            #[cfg(feature = "snapshots")]
-            snapshot("no-models", false, w);
-            click(35., nav_y(2), w, cx)
+        0 => shortcut("5", w, cx),
+        1 => {
+            assert_eq!(s.page, 4);
+            assert!(s.library.installed().next().is_none());
+            snapshot("no-models", Frame::narrow(f.width), w);
+            shortcut(",", w, cx)
         }
-        3 => click(35., nav_y(3), w, cx),
+        2 => click(ui().line, settings_y(f, 7), w, cx),
+        3 => click(ui().line, settings_y(f, 8), w, cx),
         4 => {
             assert_eq!(s.page, 8);
             println!("Empty model, tool and client settings passed");
@@ -1056,8 +1136,9 @@ pub(super) fn polish(
             {
                 snapshot("breakdown", f.side < data().sidebar, w);
                 let [left, top, width, _] = Frame::new(f.width, f.height, true).drawer;
-                let join =
-                    left + ui().inset + (width - 2. * ui().inset) * s.usage().shares(s.colors)[0].0;
+                let join = left
+                    + ui().margin
+                    + (width - 2. * ui().margin) * s.usage().shares(s.colors)[0].0;
                 let im = w.render_to_image().unwrap();
                 let at = |v: f32| (v * w.scale_factor()).round() as u32;
                 let high = (at(join - 2.)..=at(join + 3.))
@@ -1071,8 +1152,8 @@ pub(super) fn polish(
             click(35., nav_y(3), w, cx);
         }
         2 => click(
-            f.x + 5. * ui().row + 2. * ui().gap + ui().control + ui().inset + ui().control / 2.,
-            f.y + ui().inset,
+            f.x + 5. * ui().row + 2. * ui().gap + ui().control + ui().margin + ui().control / 2.,
+            f.y + ui().margin,
             w,
             cx,
         ),
@@ -1099,7 +1180,7 @@ pub(super) fn polish(
                             | "snapshot_interval"
                             | "state_tag"
                             | "fp8_kv"
-                    ) && v.visible(6, &row[0], &row[3])
+                    ) && v.visible(MODEL_FORM, v.configured, &row[0], &row[3])
                 })
             });
             println!("Cache controls visible {cache}");
@@ -1136,11 +1217,15 @@ fn shortcut(key: &str, w: &mut Window, cx: &mut App) {
 /// A point in the terminal run of the first or second session at the fitted scale.
 fn leaf(f: Frame, row: usize) -> [f32; 2] {
     let m = ui();
-    let width = if row == 0 { f.w } else { states::split(f.w) };
-    let plot = width - 2. * m.inset - 2. * m.control - m.small;
+    let width = if row == 0 {
+        f.w
+    } else {
+        Widths::default().split(f.w)
+    };
+    let plot = width - 2. * m.margin - 2. * m.control - m.small;
     let height = m.model_room(f.h) - 3. * m.band;
     [
-        f.x + m.inset + plot * 0.82,
+        f.x + m.margin + plot * 0.82,
         f.y + 3. * m.band + height * (row as f32 + 0.5) / states::data().sessions.len() as f32,
     ]
 }
@@ -1166,12 +1251,12 @@ pub(super) fn cache(
     let s = view.read(cx);
     let top = f.y + 2. * m.band;
     let height = m.model_room(f.h) - m.band;
-    let control = top + m.small + m.control / 2.;
-    let edge = f.x + f.w - m.small;
-    let sep = states::split(f.w);
+    let control = top + m.margin + m.control / 2.;
+    let edge = f.x + f.w - m.margin;
+    let sep = s.widths.split(f.w);
     let split = f.x + sep;
-    let plot = f.w - 2. * m.inset - 2. * m.control - m.small;
-    let area = states::text_rect(f.w, height);
+    let plot = f.w - 2. * m.margin - 2. * m.control - m.small;
+    let area = s.widths.text_rect(f.w, height);
     let tx = split + data().space + area[0];
     let ty = top + area[1];
     let fit = edge - (m.row + m.small) / 2.;
@@ -1181,7 +1266,7 @@ pub(super) fn cache(
         let [x, y, width, height] = f.footer()[1];
         click(x + width / 2., y + height / 2., w, cx)
     };
-    let copy_y = top + height - m.small - m.control / 2.;
+    let copy_y = top + height - m.margin - m.control / 2.;
     let drag = |x: f32, y: f32, dx: f32, dy: f32, w: &mut Window, cx: &mut App| {
         mouse(0, x, y, w, cx);
         mouse(1, x + dx, y + dy, w, cx);
@@ -1201,7 +1286,7 @@ pub(super) fn cache(
                 "disconnected copy target",
             );
             check(!s.canvas.reader_open, "full canvas on entry");
-            pinch_at(f.x + m.inset + plot / 2., canvas_y, 0.5, w, cx)
+            pinch_at(f.x + m.margin + plot / 2., canvas_y, 0.5, w, cx)
         }
         2 => {
             check(
@@ -1223,7 +1308,7 @@ pub(super) fn cache(
             shot("canvas", w);
             let branch =
                 top + m.band + (height - 2. * m.band) * 1.5 / states::data().sessions.len() as f32;
-            click(f.x + m.inset + plot * 0.82, branch, w, cx)
+            click(f.x + m.margin + plot * 0.82, branch, w, cx)
         }
         3 => {
             check(
@@ -1270,7 +1355,7 @@ pub(super) fn cache(
             check(s.canvas.camera == states::Camera::default(), "fit");
             let y =
                 top + m.band + (height - 2. * m.band) * 1.5 / states::data().sessions.len() as f32;
-            click(f.x + m.inset + plot * 0.82, y, w, cx);
+            click(f.x + m.margin + plot * 0.82, y, w, cx);
         }
         8 | 13 => {
             check(
@@ -1354,7 +1439,7 @@ pub(super) fn cache(
         }
         22 => {
             shot("dark-overview", w);
-            tap_footer(f, 0, w, cx)
+            shortcut(",", w, cx)
         }
         23 => {
             shot("dark-settings", w);
@@ -1516,11 +1601,11 @@ pub(super) fn scale(
         snapshot(_name, f.side < data().sidebar, _w);
     };
     match step {
-        0 => click(35., nav_y(4), w, cx),
+        0 => shortcut("5", w, cx),
         1..=4 => {
             report_library();
             LIBRARY.with_borrow_mut(|v| *v = Some(Vec::new()));
-            click(f.x + m.row, inventory_y(f), w, cx)
+            click(f.x + m.row, f.y + m.band + m.margin + m.row / 2., w, cx)
         }
         5 => {
             report_library();
@@ -1540,7 +1625,7 @@ pub(super) fn scale(
             let width = if !s.canvas.reader_open {
                 f.w
             } else {
-                states::split(f.w)
+                s.widths.split(f.w)
             };
             let button = last("tree-end").unwrap()[0] - action[0];
             verify(
@@ -1588,9 +1673,9 @@ pub(super) fn scale(
             );
         }
         9 => {
-            let span = f.w - 2. * m.inset - 2. * m.control - m.small;
+            let span = f.w - 2. * m.margin - 2. * m.control - m.small;
             let zoom = s.canvas.camera.zoom;
-            let expected = (1. - zoom) * (x - f.x - m.inset) / span;
+            let expected = (1. - zoom) * (x - f.x - m.margin) / span;
             verify(
                 (s.canvas.camera.offset[0] - expected + m.line / span).abs() < 0.001
                     && s.scroll.position() == 0.,
@@ -1688,7 +1773,7 @@ pub(super) fn scale(
                 let at = |x: f32| (x * w.scale_factor()).round() as u32;
                 let y = at(f.y + m.control / 2.);
                 let rim = image.get_pixel(at(f.x + 1.), y)[1];
-                let bed = image.get_pixel(at(f.x + m.inset), y)[1];
+                let bed = image.get_pixel(at(f.x + m.margin), y)[1];
                 println!("Outer / inner strip brightness: {rim} / {bed}");
                 // The newly exposed leading edge belongs to the next compact pill.
                 let pitch = model_tabs::Rail::new(f.w, s.tab_count(), s.d).pitch;
@@ -1913,12 +1998,7 @@ pub(super) fn sidebar(
     let tap =
         |[x, y, wid, h]: Rect, w: &mut Window, cx: &mut App| click(x + wid / 2., y + h / 2., w, cx);
     let transfer = |w: &mut Window, cx: &mut App| {
-        click(
-            f.x + f.w - m.inset - 1.5 * m.row,
-            inventory_y(f) + 1.5 * m.inventory_row + m.part_row / 2.,
-            w,
-            cx,
-        )
+        click(f.x + f.w - m.margin - 1.5 * m.row, transfer_y(f), w, cx)
     };
     let current = || s.transfers.values().next();
     match step {
@@ -1971,7 +2051,7 @@ pub(super) fn sidebar(
                 }),
                 cx,
             );
-            click(m.inset + m.small, nav_y(1), w, cx)
+            click(m.margin + m.small, nav_y(1), w, cx)
         }
         4 => {
             verify(
@@ -2002,9 +2082,9 @@ pub(super) fn sidebar(
         }
         7 => {
             verify(!s.d.dark() && s.d.dark_mix == 0., "explicit Light");
-            click(m.inset + m.small, nav_y(4), w, cx)
+            shortcut("5", w, cx)
         }
-        8 => click(f.x + f.w - m.row, f.y + m.control / 2., w, cx),
+        8 => filter_to(f, 4, w, cx),
         9 => click(f.x + m.row, inventory_y(f), w, cx),
         10 => {
             verify(
@@ -2092,12 +2172,12 @@ pub(super) fn layout_check(
         0 => {
             println!(
                 "Header {} pt, bounce {}, damping {}",
-                f.y,
+                m.nav_top,
                 s.d.bounce,
                 s.d.motion().damping
             );
             verify(
-                f.y == m.shell + 2. * m.margin && !s.d.bounce && s.d.motion().damping == 1.,
+                m.nav_top == m.shell + 2. * m.margin && !s.d.bounce && s.d.motion().damping == 1.,
                 "balanced header and critically damped controls",
             );
             #[cfg(feature = "snapshots")]
@@ -2114,7 +2194,7 @@ pub(super) fn layout_check(
                     "sidebar tint reaches header and clears on collapse",
                 );
             }
-            settings(w, cx)
+            shortcut(",", w, cx)
         }
         1 | 2 => {
             let distinct = |name: &str| {
@@ -2126,16 +2206,11 @@ pub(super) fn layout_check(
                 points.dedup();
                 points.len()
             };
-            let rows = distinct(if step == 1 {
-                "settings-rail"
-            } else {
-                "server-rail"
-            });
-            let button = distinct(if step == 1 { "go-back" } else { "go-settings" });
-            println!("Transition has {rows} row origins and {button} footer origins");
+            let rows = distinct("settings-rail");
+            let button = distinct("go-settings");
             verify(
-                rows >= 3 && button >= 3,
-                "navigation and footer travel together",
+                rows >= 3 && button == 1,
+                "the settings list moves above a fixed footer button",
             );
             if step == 1 {
                 let [top, bottom] = last("settings-card");
@@ -2146,7 +2221,7 @@ pub(super) fn layout_check(
                     (right - (bottom - end)).abs() < 1.,
                     "last field has equal right and bottom margins",
                 );
-                let above = start - (top + m.group_header + 2. * (m.line + 2. * m.small));
+                let above = start - (top + m.group_header + 2. * (m.line + 2. * m.margin));
                 println!("Last editor top gap {above}, bottom gap {}", bottom - end);
                 verify((above - (bottom - end)).abs() <= 1., "balanced last row");
                 #[cfg(feature = "snapshots")]
@@ -2164,10 +2239,10 @@ pub(super) fn layout_check(
                 shot("server-form", w);
                 settings(w, cx)
             } else {
-                click(m.inset + m.small, nav_y(4), w, cx)
+                shortcut("5", w, cx)
             }
         }
-        3 => click(f.x + f.w - m.row, f.y + m.control / 2., w, cx),
+        3 => filter_to(f, 4, w, cx),
         4 => click(f.x + m.row, inventory_y(f), w, cx),
         5 => {
             let [a, b] = last("transfer-row");
@@ -2235,7 +2310,7 @@ pub(super) fn choices(
     let folder = "sample folder/state";
     let key = "server/api_key_file";
     match step {
-        0 => tap_footer(f, 0, w, cx),
+        0 => shortcut(",", w, cx),
         1 => pick(Ok(Some(PathBuf::from(file))), first("choose-file"), w, cx),
         2 => {
             verify(
@@ -2271,19 +2346,19 @@ pub(super) fn choices(
                 "folder chooser",
             );
             shot("chosen-folder", w);
-            click(m.inset + m.small, nav_y(2), w, cx)
+            click(m.margin + m.small, settings_y(f, 7), w, cx)
         }
         6 => {
             verify(s.page == 7 && width > 0., "ranking control");
             click(target.0, target.1, w, cx)
         }
         7 => {
-            let expected = (0..s.active.len())
+            let expected = (0..s.library.entries.len())
                 .filter(|&i| s.eligible_decision(i))
                 .count();
             verify(
                 s.tabs.open && s.result_count() == expected && expected > 0,
-                "only serving decision models",
+                "only enabled decision models",
             );
             shot("ranking-list", w);
             click(
@@ -2317,7 +2392,12 @@ pub(super) fn choices(
                 let mut copy = s.library.entries[index].clone();
                 copy.dir = "test-decision".into();
                 copy.name = "Sample decision".into();
-                s.active.push(s.library.entries.len());
+                s.forms
+                    .values
+                    .insert("models/test-decision/serve".into(), "on".into());
+                s.forms
+                    .values
+                    .insert("models/test-decision/id".into(), copy.name.clone());
                 s.library.entries.push(copy);
                 cx.notify()
             });
@@ -2335,7 +2415,16 @@ pub(super) fn choices(
                 "selected model ID",
             );
             view.update(cx, |s, cx| {
-                s.running = false;
+                s.disconnected();
+                verify(
+                    s.ranking_selection().is_some(),
+                    "decision is eligible offline",
+                );
+                for (_, entry) in s.library.installed().filter(|(_, m)| m.kind == "Decision") {
+                    s.forms
+                        .values
+                        .insert(format!("models/{}/serve", entry.dir), "off".into());
+                }
                 cx.notify()
             });
             click(target.0, target.1, w, cx)
@@ -2356,7 +2445,8 @@ pub(super) fn choices(
         15 => {
             verify(
                 s.page == 4
-                    && s.library.root == std::path::Path::new("example-models")
+                    && s.library.root != std::path::Path::new("example-models")
+                    && s.library.folders.contains(&PathBuf::from("example-models"))
                     && !s.chooser.busy,
                 "model directory selected",
             );
@@ -2425,12 +2515,12 @@ pub(super) fn edges(
             } else {
                 println!(
                     "Toggle left {x}, reserved controls end at {}",
-                    m.inset + 2. * s.d.outer()
+                    m.margin + 2. * s.d.outer()
                 )
             }
             verify(
-                (!cfg!(target_os = "macos") || x >= m.inset + 2. * s.d.outer() + m.small)
-                    && (2. * y + m.shell - f.y).abs() < 1.,
+                (!cfg!(target_os = "macos") || x >= m.margin + 2. * s.d.outer() + m.small)
+                    && (2. * y + m.shell - m.nav_top).abs() < 1.,
                 "native button clearance",
             );
             verify(
@@ -2442,7 +2532,8 @@ pub(super) fn edges(
             let [_, foot] = last("settings-end");
             let margins = [
                 y,
-                f.y - bottom,
+                m.nav_top - bottom,
+                f.y - m.nav_top,
                 f.width - right,
                 last("go-settings")[0],
                 f.side - rail_right,
@@ -2470,22 +2561,19 @@ pub(super) fn edges(
                 "footer icons have matching sizes and insets",
             );
             shot("toggle-spacing", w);
-            click(m.inset + m.small, nav_y(4), w, cx)
+            shortcut("5", w, cx)
         }
-        2 => {
-            let width = (f.w * 0.61).min(526.);
-            click(f.x + f.w - width * 0.7, f.y + m.control / 2., w, cx)
-        }
+        2 => filter_to(f, 1, w, cx),
         3 => {
             verify(s.filter == 1, "supported models selected");
             view.update(cx, |s, cx| {
-                s.scroll.seek(s.scroll.max);
+                s.inventory.scroll.seek(s.inventory.scroll.max);
                 cx.notify()
             })
         }
         4 => {
             let [x, y] = last("hover-end");
-            hover(x - m.row, y - m.inset, w, cx)
+            hover(x - m.row, y - m.margin, w, cx)
         }
         5 => {
             let [rx, ry] = last("library-end");
@@ -2494,18 +2582,21 @@ pub(super) fn edges(
             let gaps = [left - f.x, rx - tx, ry - ty];
             println!("Last row margins {gaps:?}");
             verify(
-                gaps.iter().all(|g| (*g - m.small).abs() < 1.),
+                gaps.iter().all(|g| (*g - m.margin).abs() < 1.),
                 "same left, right and lower hover inset",
             );
             shot("library-edges", w);
-            tap_footer(f, 0, w, cx)
+            edit_active(&view, cx)
         }
-        6 => click(m.inset + m.small, nav_y(1), w, cx),
+        6 => verify(
+            s.page == 6 && s.configured.is_some(),
+            "Library shows the selected checkpoint settings",
+        ),
         7 => {
             shot("model-margins", w);
-            tap_footer(f, 0, w, cx)
+            click(m.margin + m.small, nav_y(1), w, cx)
         }
-        8 => click(m.inset + m.small, nav_y(1), w, cx),
+        8 => verify(s.page == 1, "Memory opens directly from the editor"),
         9 => {
             shot("server-pool", w);
             verify(
@@ -2611,16 +2702,7 @@ fn live_step(
                     next = 7;
                 } else {
                     if step == 4 {
-                        tap_footer(
-                            Frame::new(
-                                w.viewport_size().width.as_f32(),
-                                w.viewport_size().height.as_f32(),
-                                false,
-                            ),
-                            0,
-                            w,
-                            cx,
-                        )
+                        shortcut(",", w, cx)
                     } else {
                         click(ui().line, nav_y(step), w, cx)
                     }

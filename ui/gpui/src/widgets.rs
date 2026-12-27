@@ -136,19 +136,37 @@ pub struct Input {
     pub suffix: Option<AnyElement>,
 }
 impl Input {
-    /// Draw the control and its contents.
-    pub fn paint(self, paint: &Paint, d: Design, rect: Rect, cx: &mut gpui::App) -> gpui::Div {
-        TextField::apply_design(&self.field, d, cx);
+    /// Horizontal gutters and accessory spacing shared by measurement and painting.
+    fn spacing(d: Design, h: f32) -> (f32, f32) {
+        let pad = d.pad().min(h * metrics::MAX_GUTTER);
+        (pad + d.inset().min(h / 2.) / 2., pad)
+    }
+    /// Minimum width for the measured string, caret and optional suffix.
+    pub fn measured_width(d: Design, height: f32, text: f32, suffix: f32) -> f32 {
+        let (gutter, gap) = Self::spacing(d, height);
+        (gutter * 2.
+            + text
+            + crate::field::CARET_WIDTH
+            + if suffix > 0. { suffix + gap } else { 0. })
+        .ceil()
+    }
+    /// Draw the same inset and text gutters for an editable field and a read-only value.
+    pub fn surface(paint: &Paint, d: Design, rect: Rect, focus: f32) -> gpui::Div {
         let h = rect[3];
         let inset = d.inset().min(h / 2.);
         let row = h - 2. * inset;
-        let pad = d.pad().min(h / 3.);
+        let (gutter, pad) = Self::spacing(d, h);
         paint
-            .well(rect, row, if self.valid { self.focus } else { -1. })
+            .well(rect, row, focus)
             .flex()
             .items_center()
-            .px(px(pad + inset / 2.))
+            .px(px(gutter))
             .gap(px(pad))
+    }
+    /// Draw the control and its contents.
+    pub fn paint(self, paint: &Paint, d: Design, rect: Rect, cx: &mut gpui::App) -> gpui::Div {
+        TextField::apply_design(&self.field, d, cx);
+        Self::surface(paint, d, rect, if self.valid { self.focus } else { -1. })
             .children(self.prefix)
             .child(div().flex_1().min_w_0().h_full().child(self.field))
             .children(self.suffix)
@@ -322,7 +340,7 @@ pub fn mark<const N: usize>(
                     b.center().y + px(extent * (x * sn + y * co)),
                 )
             };
-            let mut path = PathBuilder::stroke(px(extent / 10.));
+            let mut path = PathBuilder::stroke(px(extent * metrics::MARK_STROKE));
             for [a, b, c, d] in &strokes {
                 path.move_to(pos(*a, *b));
                 path.line_to(pos(*c, *d));
@@ -339,7 +357,13 @@ pub fn mark<const N: usize>(
 }
 /// Two crossing strokes for a close button.
 pub fn cross(extent: f32, ink: u32) -> impl IntoElement {
-    symbol(Symbol::Close, extent / 2., extent / 2., extent * 0.62, ink)
+    symbol(
+        Symbol::Close,
+        extent / 2.,
+        extent / 2.,
+        extent * metrics::CLOSE_GLYPH,
+        ink,
+    )
 }
 /// Length-weighted center of the two strokes.
 fn check_center(path: &[[f32; 4]]) -> (f32, f32) {
@@ -552,7 +576,7 @@ pub fn pin(
     paint
         .face(rect, d.button_radius(h), Finish::Toggle, p, feel)
         .child(mark(
-            pin_w * 0.25,
+            pin_w * metrics::PIN_CENTER,
             pin_y,
             icon,
             -std::f32::consts::FRAC_PI_4 * p,
@@ -568,9 +592,15 @@ pub fn pin(
             ],
         ))
         .child(
-            center(pin_w * 0.65, pin_y, pin_w * 0.6, h, title)
-                .font_weight(d.weight())
-                .text_color(rgb(surface::blend(d.control_ink(), pin_tone, p))),
+            center(
+                pin_w * metrics::PIN_LABEL[0],
+                pin_y,
+                pin_w * metrics::PIN_LABEL[1],
+                h,
+                title,
+            )
+            .font_weight(d.weight())
+            .text_color(rgb(surface::blend(d.control_ink(), pin_tone, p))),
         )
 }
 /// A disclosure header with a fixed icon box. The same open fraction can
@@ -587,7 +617,7 @@ pub fn disclosure(
     let ink = surface::blend(
         d.ink(),
         d.action_ink(),
-        feel.hover * 0.55 + feel.pressure * 0.4,
+        feel.hover * metrics::ACTION_FEEDBACK[0] + feel.pressure * metrics::ACTION_FEEDBACK[1],
     );
     place(x, y, w, h)
         .child(

@@ -17,7 +17,7 @@ gpui::actions!(
 );
 
 /// Caret stroke in logical points.
-const CARET_WIDTH: f32 = 2.;
+pub(crate) const CARET_WIDTH: f32 = 2.;
 /// The editing of one line of text: the text, the selection and the text
 /// that an input method composes, as byte offsets in the text.
 #[derive(Clone, Debug, Default, PartialEq)]

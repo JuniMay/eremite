@@ -1,36 +1,37 @@
 //! Navigation rail, window header and persistent actions.
 use super::*;
+
+/// Tint the native blurred surface, with full opacity on a folded or unsupported rail.
+fn rail_color(d: Design, colors: Colors, expanded: f32, transparency: f32) -> gpui::Rgba {
+    let amount = expanded.clamp(0., 1.);
+    let tint = blend(d.paper(), colors.side, amount);
+    let opacity = if window_background() == gpui::WindowBackgroundAppearance::Blurred {
+        1. - transparency * amount
+    } else {
+        1.
+    };
+    rgba((tint << 8) | (opacity * 255.).round() as u32)
+}
 impl Desktop {
     /// All three footer actions use the same positions for drawing and hover hints.
     fn footer(&self, f: Frame, cx: &Context<Self>) -> Div {
         let m = ui();
         let [settings, appearance, status] = f.footer();
-        let page = usize::from(self.page >= SETTINGS);
-        let transition = self
-            .motion
-            .panels("rail-footer", Axis::Horizontal, page)
-            .with_gap(0.);
-        let [x, y, side, _] = settings;
-        let center = side / 2.;
-        let pad = (self.d.outer() - side) / 2.;
-        let mut col = widgets::group().child(transition.paint(
-            [x - pad, y - pad, side + 2. * pad, side + 2. * pad],
-            |group| {
-                let back = group == 1;
-                let key = ("settings", 0);
-                let r = [pad, pad, side, side];
-                let button = self
-                    .footer_icon(r, key, if back { "Back" } else { "Settings" }, 1.)
-                    .children(replay::watch(if back { "go-back" } else { "go-settings" }));
-                widgets::group().child(self.hit(
-                    self.shell_target(r, button),
-                    key,
-                    if back { "Back to server" } else { "Settings" },
-                    move |s, _| s.go(if back { s.previous } else { SETTINGS }),
-                    cx,
-                ))
-            },
-        ));
+        let center = m.control / 2.;
+        let key = ("settings", 0);
+        let button = self
+            .footer_icon(settings, key, "Settings", 1.)
+            .children(replay::watch("go-settings"));
+        let mut col = widgets::group().child(
+            self.hit(
+                self.shell_target(settings, button),
+                key,
+                "Settings",
+                |s, _| s.settings_open = !s.settings_open,
+                cx,
+            )
+            .aria_expanded(self.settings_open),
+        );
         let key = ("appearance-toggle", 0);
         let phase = self.d.dark_mix;
         let icon = self
@@ -49,6 +50,7 @@ impl Desktop {
                 |s, cx| {
                     s.d.backdrop = usize::from(!s.d.dark());
                     sync_appearance(cx, s.d.dark());
+                    s.save_appearance();
                 },
                 cx,
             )
@@ -122,7 +124,7 @@ impl Desktop {
             return widgets::group();
         };
         let label = match targets[i] {
-            "settings" if self.page >= SETTINGS => "Back to server".into(),
+            "settings" if self.settings_open => "Collapse settings".into(),
             "settings" => "Settings".into(),
             "appearance-toggle" => self.appearance_action().into(),
             _ => self.service_label(),
@@ -150,7 +152,10 @@ impl Desktop {
     ) -> Div {
         let m = ui();
         let screen = w.viewport_size().width.as_f32();
-        let width = (text_width(w, &value, m.caption, FontWeight::NORMAL) + 2. * m.small)
+        let width = (self
+            .typography
+            .width(w, &value, m.caption, FontWeight::NORMAL)
+            + 2. * m.small)
             .min(screen - 2. * m.small);
         let left = left.min(screen - width - m.small).max(m.small);
         self.paint
@@ -171,104 +176,133 @@ impl Desktop {
     /// Stable application rail. Settings occupies the full body of the window.
     pub(super) fn rail(&self, f: Frame, cx: &Context<Self>) -> Div {
         let m = ui();
-        let expanded = 1. - f.compact;
-        let narrow = expanded <= 0.;
-        let sw = f.side;
-        let left = m.margin;
-        let icon_x = m.control / 2.;
-        let text_x = m.shell;
-        let label_width = (sw - 2. * left - text_x - m.unit).max(0.);
-        let page = usize::from(self.page >= SETTINGS);
-        let slide = self
-            .motion
-            .panels("rail-context", Axis::Horizontal, page)
-            .with_gap(0.);
-        let rows = slide.paint(
-            [0., f.y - m.unit, sw, SETTINGS as f32 * m.row + 2. * m.unit],
-            |group| {
-                let settings = group == 1;
-                let offset = if settings { SETTINGS } else { 0 };
-                let target = if settings {
-                    self.last_settings
-                } else if self.page >= SETTINGS {
-                    self.previous
-                } else {
-                    self.page
-                };
-                let pitch = m.row;
-                let y = m.unit;
-                let mut col = widgets::group();
-                let selection = self
-                    .motion
-                    .selection(("rail-selection", offset), (target - offset) as f32);
-                let row = [left, y + selection * pitch, sw - 2. * left, m.shell];
-                col = col.child(self.paint.tinted(
-                    row,
-                    self.d.button_radius(m.shell),
-                    Finish::RaisedRow,
-                    self.d.ratio(eremite_gpui::Param::SelectTint),
-                ));
-                for (i, &name) in PAGES
-                    .iter()
-                    .enumerate()
-                    .take(if settings { PAGES.len() } else { SETTINGS })
-                    .skip(offset)
-                {
-                    let top = y + (i - offset) as f32 * pitch;
-                    let key = ("section", i);
-                    let ink = if target == i {
-                        self.colors.ink
-                    } else {
-                        blend(self.colors.sub, self.colors.ink, self.cues.values(key).0)
-                    };
-                    let mut n = place(left, top, sw - 2. * left, m.shell).child(icon(
-                        name,
-                        icon_x,
-                        m.shell / 2.,
-                        ui().symbol,
-                        ink,
-                    ));
-                    if !narrow {
-                        n = n.child(
-                            text([text_x, 0., label_width, m.shell], name, ui().label, ink)
-                                .opacity(expanded)
-                                .font_weight(if target == i {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                }),
-                        );
-                    }
-                    col = col.child(
-                        self.hit(
-                            self.shell_target([left, top, sw - 2. * left, m.shell], n),
-                            key,
-                            name,
-                            move |s, _| s.go(i),
-                            cx,
-                        )
-                        .aria_selected(target == i),
-                    );
-                }
-                col = col.children(replay::watch(if settings {
-                    "settings-rail"
-                } else {
-                    "server-rail"
-                }));
+        let alpha = 1. - f.compact;
+        let top: &[usize] = if self.running {
+            &[0, 1, 2, MODELS]
+        } else if self.saved_available() {
+            &[0, SAVED]
+        } else {
+            &[0]
+        };
+        let bottom = &SETTINGS_PAGES;
+        let group = self.motion.disclosure("settings-group", self.settings_open);
+        let height = bottom.len() as f32 * m.row;
+        let end = f.footer()[2][1] - m.small;
+        let clip = group.height(height);
+        // Animate one highlight in rail coordinates, including the gap between groups.
+        let target = destination(self.page);
+        let main = top.iter().position(|&i| i == target);
+        let detail = bottom.iter().position(|&i| i == target);
+        let top_y = f.y - m.unit;
+        let settings_y = end - height;
+        let selected = main
+            .map(|row| top_y + row as f32 * m.row)
+            .or_else(|| detail.map(|row| settings_y + row as f32 * m.row));
+        let mut body = place(0., 0., f.side, f.height)
+            .bg(rail_color(
+                self.d,
+                self.colors,
+                alpha,
+                self.appearance.transparency(),
+            ))
+            .children(replay::watch("rail-origin"));
+        if let Some(y) = selected {
+            let position = self.motion.selection("rail-selection", y + m.unit);
+            let rect = [m.margin, position, f.side - 2. * m.margin, m.shell];
+            let opacity = if detail.is_some() && !self.settings_open {
+                group.fraction
+            } else {
+                1.
+            };
+            body = body.child(
+                eremite_gpui::list::selection(&self.paint, self.d, rect)
+                    .opacity(opacity)
+                    .children(replay::watch("nav-highlight")),
+            );
+        }
+        body = body.child(self.nav_group(f, top, false, cx).top(px(top_y)));
+        if clip > 0. {
+            body = body.child(
+                place(0., end - clip, f.side, clip)
+                    .overflow_hidden()
+                    .child(self.nav_group(f, bottom, true, cx).opacity(group.fraction)),
+            );
+        }
+        body.child(self.footer(f, cx))
+    }
 
-                col
+    /// Each group supplies its labels and hit targets above the shared selection.
+    fn nav_group(&self, f: Frame, pages: &[usize], settings: bool, cx: &Context<Self>) -> Div {
+        let m = ui();
+        let w = f.side - 2. * m.margin;
+        let target = destination(self.page);
+        let mut group = place(0., 0., f.side, m.row * pages.len() as f32).children(replay::watch(
+            if settings {
+                "settings-rail"
+            } else {
+                "server-rail"
             },
-        );
-        place(0., 0., sw, f.height)
-            .bg(rgb(blend(self.d.paper(), self.colors.side, expanded)))
-            .children(replay::watch("rail-origin"))
-            .child(rows)
-            .child(self.footer(f, cx))
+        ));
+        for (slot, &page) in pages.iter().enumerate() {
+            let key = ("section", page);
+            let active = page == target;
+            let label = if page == 0 && !self.running {
+                "Startup"
+            } else {
+                PAGES[page]
+            };
+            let ink = if active {
+                self.colors.ink
+            } else {
+                blend(self.colors.sub, self.colors.ink, self.cues.values(key).0)
+            };
+            let y = m.unit + slot as f32 * m.row;
+            let r = [m.margin, y, w, m.shell];
+            let mut face = place(m.margin, y, w, m.shell).child(icon(
+                PAGES[page],
+                m.control / 2.,
+                m.shell / 2.,
+                m.symbol,
+                ink,
+            ));
+            if f.compact < 1. {
+                face = face.child(
+                    text(
+                        [m.shell, 0., w - m.shell - m.unit, m.shell],
+                        label,
+                        m.label,
+                        ink,
+                    )
+                    .opacity(1. - f.compact)
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    }),
+                );
+            }
+            group = group.child(
+                self.hit(
+                    self.shell_target(r, face),
+                    key,
+                    label,
+                    move |s, cx| {
+                        s.go(page);
+                        if page == SAVED {
+                            s.refresh_saved(cx)
+                        }
+                    },
+                    cx,
+                )
+                .aria_selected(active),
+            );
+        }
+        group
     }
 }
 impl Desktop {
     /// Keep lifecycle actions in one place for every page.
-    pub(super) fn header(&self, f: Frame, cx: &Context<Self>) -> Div {
+    pub(super) fn header(&self, f: Frame, scale: f32, cx: &Context<Self>) -> Div {
         let m = ui();
         let [x, y, side, h] = f.sidebar_button();
         let start = f.x.max(x + side + data().space);
@@ -305,46 +339,50 @@ impl Desktop {
             )
             .aria_expanded(!folded),
         );
-        let header = self
-            .motion
-            .panels("header", Axis::Vertical, self.page.min(SETTINGS));
-        h.child(header.paint([start, 0., w, f.y], |page| {
-            self.header_content(page, w, f, cx)
-        }))
-    }
-    /// Keep the title and actions together on the incoming and outgoing headers.
-    fn header_content(&self, page: usize, w: f32, f: Frame, cx: &Context<Self>) -> Div {
-        let m = ui();
-        let mut actions_area = widgets::group();
-        let title = if page >= SETTINGS {
-            "Settings"
-        } else {
-            PAGES[page]
-        };
-        let note = if let Some(l) = &self.live {
-            if page == 4 { "Local models" } else { l.label() }
-        } else if page == 3 && self.tabs.samples {
-            "Simulated models"
-        } else if page == 4 {
-            "Read-only scan"
-        } else {
-            "Simulation"
-        };
-        let action_width = (m.row - m.unit) * 3.;
-        let save = self.live.is_some() && page >= SETTINGS;
-        let actions = if save {
+        let page = self.page;
+        let action_width = m.action_width();
+        let save = self.live.is_some() && matches!(page, SETTINGS | MODEL_FORM | TOOLS | CLIENTS);
+        let actions = if matches!(page, SAVED | APPEARANCE) {
+            m.wide_action()
+        } else if save {
             3. * (action_width + m.gap)
-        } else if page >= SETTINGS || page == 4 {
+        } else if page >= LIBRARY {
             2. * (action_width + m.gap)
         } else {
             action_width
         };
-        let title_area = w - actions - data().space;
-        actions_area = actions_area.child(
-            place(0., 0., title_area, f.y)
+        let title_key = destination(page);
+        let tabs = if title_key == LIBRARY {
+            m.library_tabs()
+        } else {
+            0.
+        };
+        let available = w - actions - m.margin - tabs;
+        let compact_title = available < m.wide_action();
+        let titles = self.motion.panels("header", Axis::Vertical, title_key);
+        let title = titles.paint([start, 0., available, m.nav_top], |tab| {
+            let title = match tab {
+                0 if !self.running => "Startup",
+                SETTINGS | TOOLS | CLIENTS => "Settings",
+                _ => PAGES[tab],
+            };
+            let note = if compact_title {
+                ""
+            } else if tab == APPEARANCE {
+                "Desktop"
+            } else if self.live.is_none() {
+                "Simulation"
+            } else if tab == 4 {
+                "Local models"
+            } else if tab == SAVED {
+                "On disk"
+            } else {
+                self.live.as_ref().map_or("", |l| l.label())
+            };
+            place(0., 0., available, m.nav_top)
                 .flex()
                 .items_center()
-                .gap(px(data().space))
+                .gap(px(m.margin))
                 .child(
                     div()
                         .text_size(px(m.page_title))
@@ -354,19 +392,87 @@ impl Desktop {
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(m.caption))
                         .text_color(rgb(self.colors.sub))
                         .child(note),
                 )
                 .window_control_area(WindowControlArea::Drag)
-                .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, w, _| {
+                .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, win, _| {
                     if e.click_count == 2 {
-                        w.titlebar_double_click()
+                        win.titlebar_double_click()
                     } else {
-                        w.start_window_move()
+                        win.start_window_move()
                     }
-                }),
-        );
+                })
+        });
+        let mut actions = self.header_actions(page, w, action_width, save, cx);
+        if title_key == LIBRARY {
+            let r = [available, m.margin, tabs, m.shell];
+            actions = actions
+                .child(self.options(
+                    r,
+                    ("library-tabs", 0),
+                    &["Models", "Folders"],
+                    usize::from(self.folders_open),
+                    Self::library_tab,
+                    cx,
+                ))
+                .child(
+                    place(available, m.margin, tabs, m.shell)
+                        .children(replay::watch("library-tabs")),
+                );
+        }
+        let hairline = 1. / scale;
+        place(0., 0., f.width, m.nav_top)
+            .child(h)
+            .child(title)
+            .child(place(start, 0., w, m.nav_top).child(actions))
+            .when(self.appearance.edge == ScrollEdge::Line, |header| {
+                header.child(self.appearance.edge.paint(
+                    [0., m.nav_top - hairline, f.width, hairline],
+                    self.d.paper(),
+                    self.colors.rule_color,
+                    scale,
+                ))
+            })
+    }
+    /// Lifecycle actions stay fixed in the header, outside the moving title viewport.
+    fn header_actions(
+        &self,
+        page: usize,
+        w: f32,
+        action_width: f32,
+        save: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let m = ui();
+        let mut actions_area = widgets::group();
+        if page == APPEARANCE {
+            return actions_area.child(self.button(
+                m.header_action(w, m.wide_action()),
+                ("reset-appearance", 0),
+                "Reset defaults",
+                false,
+                |s, _| {
+                    s.appearance.reset();
+                    s.typography.reset();
+                    s.save_appearance();
+                },
+                cx,
+            ));
+        }
+        if page == SAVED {
+            return actions_area.child(self.button(
+                m.header_action(w, m.wide_action()),
+                ("saved-refresh", 0),
+                "Refresh",
+                false,
+                Self::refresh_saved,
+                cx,
+            ));
+        }
         if save {
             actions_area = actions_area.child(self.button(
                 m.header_action(w - 2. * (action_width + m.gap) - m.gap, action_width),
@@ -392,16 +498,20 @@ impl Desktop {
                 .child(self.button(
                     m.header_action(w, action_width),
                     ("restart", 0),
-                    "Restart",
+                    if self.running {
+                        "Restart"
+                    } else {
+                        "Start server"
+                    },
                     true,
                     |s, cx| s.restart(cx),
                     cx,
                 ));
-        } else if page == 4 {
+        } else if page == LIBRARY {
             actions_area = actions_area.child(self.button(
                 m.header_action(w - action_width - m.gap, action_width + m.gap),
                 ("models-folder", 0),
-                "Choose folder",
+                "Add folder…",
                 false,
                 |s, cx| s.choose_path(paths::Target::Library, cx),
                 cx,

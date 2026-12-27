@@ -27,487 +27,1035 @@ fn amount(bytes: u64) -> String {
     if bytes == 0 {
         "—".into()
     } else {
-        format!("{:.1} GiB", bytes as f64 / 1073741824.)
+        format!("{:.1} GiB", bytes as f64 / memory::GIB)
     }
 }
 /// The filter tests independent facts instead of inventing a single status.
 fn matches(m: &Model, filter: usize, query: &str) -> bool {
     let q = query.to_lowercase();
-    let name = m.name.to_lowercase().contains(&q) || m.dir.to_lowercase().contains(&q);
+    let name = m.name.to_lowercase().contains(&q)
+        || m.dir.to_lowercase().contains(&q)
+        || m.family().to_lowercase().contains(&q)
+        || m.parts.iter().any(|p| p.name.to_lowercase().contains(&q));
     name && match filter {
         1 => m.supported,
         2 => m.downloadable(),
-        3 => m.state == Presence::Present,
+        3 => m.state == Presence::Present || m.kind == "Auxiliary",
         4 => matches!(m.state, Presence::Absent | Presence::Partial),
         _ => true,
     }
 }
+/// Filter labels apply to the entire inventory. Model options stay with their checkpoint.
+const FILTERS: [&str; 5] = ["All", "Supported", "Downloads", "On disk", "Missing"];
+
 impl Desktop {
-    /// Reconcile by relative directory rather than row number.
-    pub(super) fn use_library(&mut self, library: Library) {
-        if let Some(error) = &library.error {
-            self.message = Some(error.clone());
-            return;
-        }
-        let switched = library.root != self.library.root;
-        let current = self
-            .configured
-            .map(|i| self.library.entries[i].dir.as_str());
-        let selected = self.selected.map(|i| &self.library.entries[i].dir);
-        let lookup = |path: &String| library.entries.iter().position(|m| &m.dir == path);
-        self.selected = if switched {
-            None
-        } else {
-            selected.and_then(lookup)
-        };
-        self.configured = library.selection(current);
-        self.active = self
-            .active
-            .iter()
-            .filter_map(|&i| lookup(&self.library.entries[i].dir))
-            .filter(|&i| library.entries[i].ready())
-            .collect();
-        self.model = 0;
-        self.experts = false;
-        self.session = 0;
-        self.library = library;
-        if self.live.is_some() {
-            self.sync_active();
-            self.load_forms();
-        }
-        if switched {
-            self.transfers.clear();
-            self.unloaded.clear();
-            self.deleted.clear();
-        }
-        self.scroll = Wheel::default();
-        self.message = Some("Model folder rescanned".into());
-    }
-    /// A status row makes the difference between available files and serving explicit.
-    fn library_item(
-        &self,
-        i: usize,
-        y: f32,
-        w: f32,
-        expansion: eremite_gpui::Disclosure,
-        cx: &Context<Self>,
-    ) -> Div {
-        let m = &self.library.entries[i];
-        let key = ("inventory", i);
-        let selected = Some(i) == self.selected;
-        let u = ui();
-        let pad = u.inset;
-        let mut row = place(0., y, w, u.inventory_row)
-            .child(self.colors.rule(pad, 0., w - 2. * pad))
-            .child(
-                self.paint
-                    .wash(
-                        u.row_face(w, 0.),
-                        self.d.radius(u.inventory_row - 2. * u.small),
-                        self.colors.side,
-                        1.,
-                    )
-                    .opacity(self.cues.values(key).0 * (1. - expansion.fraction))
-                    .children(replay::watch("entry-hover")),
-            );
-        if i == 1 {
-            row = row.children(replay::watch("second"));
-        }
-        let [left, a, b, c] = u.columns(w);
-        row = row
-            .child(strong(
-                [left, u.unit, a - left - u.gap, u.line],
-                m.short().to_owned(),
-                ui().body,
-                self.colors.ink,
-            ))
-            .child(text(
-                [
-                    left,
-                    u.inventory_row / 2. - u.unit,
-                    a - left - u.gap,
-                    u.line,
-                ],
-                m.kind.clone(),
-                ui().caption,
-                self.colors.sub,
-            ))
-            .child(text(
-                [a, 0., b - a - u.unit, u.inventory_row],
-                if m.supported {
-                    "Recognized"
-                } else {
-                    "Unsupported"
-                },
-                ui().body,
-                if m.supported {
-                    self.colors.ink
-                } else {
-                    self.colors.sub
-                },
-            ))
-            .child(text(
-                [b, 0., c - b - u.unit, u.inventory_row],
-                if m.downloadable() {
-                    "Catalog"
-                } else {
-                    "Local only"
-                },
-                ui().body,
-                self.colors.sub,
-            ))
-            .child(text(
-                [
-                    c,
-                    0.,
-                    u.disclosure_x(w) - u.symbol / 2. - u.small - c,
-                    u.inventory_row,
-                ],
-                m.state.label(),
-                ui().body,
-                match m.state {
-                    Presence::Present => self.colors.on,
-                    Presence::Partial => self.colors.wait,
-                    _ => self.colors.sub,
-                },
-            ))
-            .child(widgets::arrow_icon(
-                u.disclosure_x(w),
-                u.inventory_row / 2.,
-                u.label,
-                expansion.angle(),
-                self.colors.sub,
-            ));
-        widgets::group().child(self.hit(
-            row,
-            key,
-            m.name.clone(),
-            move |s, _| {
-                s.selected = if selected { None } else { Some(i) };
-            },
-            cx,
-        ))
-    }
-    /// Expand required parts in place so missing shards remain attached to the entry.
-    fn inventory_details(&self, i: usize, y: f32, w: f32, cx: &Context<Self>) -> (Div, f32) {
-        let m = &self.library.entries[i];
-        let u = ui();
-        // A complete single part already has a status in its parent row.
-        let show_parts = m.parts.len() > 1 || m.state != Presence::Present || self.live.is_some();
-        let h = if show_parts {
-            u.inventory_row + m.parts.len() as f32 * u.part_row
-        } else {
-            u.inventory_row
-        };
-        let mut body = place(u.gap, y, w - 2. * u.gap, h);
-        let inset = u.inset - u.gap;
-        let end = w - u.gap - u.inset;
-        let size = if m.bytes == 0 {
-            "Not on disk".into()
-        } else {
-            format!("{} on disk", amount(m.bytes))
-        };
-        let note = 4. * u.row;
-        body = body
-            .child(self.colors.rule(inset, 0., end - inset))
-            .child(text(
-                [inset, 0., end - inset - note - u.gap, u.inventory_row],
-                m.dir.clone(),
-                u.caption,
-                self.colors.sub,
-            ))
-            .child(right(
-                [end - note, 0., note, u.inventory_row],
-                size,
-                u.caption,
-                self.colors.sub,
-            ));
-        if !show_parts {
-            return (body, h);
-        }
-        // Align the part status with the engine column above. The size reserves
-        // its own trailing column, including while the button changes state.
-        let [action_x, dy, action_w, action_h] = u.action(end, u.part_row, 3. * u.row);
-        let size_w = 3. * u.control;
-        let size_x = action_x - u.inset - size_w;
-        let detail_x = u.columns(w)[1] - u.gap;
-        let detail_w = size_x - detail_x - u.small;
-        for (k, part) in m.parts.iter().enumerate() {
-            let top = u.inventory_row + k as f32 * u.part_row;
-            let download = part.download.clone();
-            let key = match (&download, &self.live) {
-                (Some((family, id)), Some(_)) => {
-                    format!("{}/{family}/{id}", self.library.root.display())
+    /// Commit a filter without discarding a still-visible model or its edits.
+    fn filter_action(&mut self, action: eremite_gpui::menu::PickerAction, cx: &mut Context<Self>) {
+        use eremite_gpui::menu::PickerAction::*;
+        match action {
+            Hover(i) if self.filter_cursor == Some(i) => return,
+            Hover(i) => self.filter_cursor = Some(i),
+            Select(i) => {
+                self.filter_cursor = None;
+                if i != self.filter {
+                    self.filter = i;
+                    self.inventory = Pane::default();
+                    self.folders_open = false;
                 }
-                _ => format!("{}/{}", m.dir, part.name),
-            };
-            let status = self.transfers.get(&key);
-            let amount = if part.bytes > 0 {
-                amount(part.bytes)
-            } else {
-                "—".to_string()
-            };
-            let heading = strong(
-                [inset, top, detail_x - inset - u.small, u.part_row],
-                part.name.clone(),
-                u.body,
-                self.colors.ink,
-            );
-            body = body.child(self.colors.rule(inset, top, end - inset));
-            if let Some(repo) = part.sources.first().filter(|_| self.live.is_some()) {
-                let url = format!("https://huggingface.co/{repo}");
-                body = body.child(self.hit(
-                    heading,
-                    ("repository", k),
-                    format!("Open {repo}"),
-                    move |_, cx| cx.open_url(&url),
-                    cx,
-                ));
-            } else {
-                body = body.child(heading)
             }
-            body = body.child(right(
-                [size_x, top, size_w, u.part_row],
-                amount,
-                u.caption,
-                self.colors.sub,
-            ));
-            let center = top + u.part_row / 2.;
-            if let Some(transfer) = status {
-                let fraction = transfer.fraction;
-                let state = if transfer.active {
-                    "Downloading"
-                } else if fraction >= 1. {
-                    "Complete"
-                } else {
-                    "Paused"
-                };
-                let block = u.line + u.unit + u.gap;
-                let label = [detail_x, center - block / 2., detail_w, u.line];
-                body = body
-                    .child(text(
-                        label,
-                        transfer.note.as_deref().unwrap_or(state).to_owned(),
-                        u.caption,
-                        self.colors.sub,
-                    ))
-                    .child(right(
-                        label,
-                        format!("{:.0}%", fraction * 100.),
-                        u.caption,
-                        self.colors.ink,
-                    ))
-                    .child(
-                        self.bar(
-                            [detail_x, center + block / 2. - u.unit, detail_w, u.unit],
-                            &[(fraction, self.colors.ink)],
-                        )
-                        .children(replay::watch("transfer-progress")),
-                    );
-            } else if let Some(first) = part.missing.first() {
-                let count = part.missing.len();
-                let headline = if count == 1 {
-                    "1 missing file".into()
-                } else {
-                    format!("{count} missing files")
-                };
-                let filename = first.rsplit('/').next().unwrap_or(first);
-                body = body
-                    .child(text(
-                        [detail_x, center - u.inset, detail_w, u.inset],
-                        headline,
-                        u.caption,
-                        self.colors.wait,
-                    ))
-                    .child(
-                        text(
-                            [detail_x, center, detail_w, u.inset],
-                            filename.to_owned(),
-                            u.caption,
-                            self.colors.sub,
-                        )
-                        .id(("missing-files", k))
-                        .aria_description(part.missing.join(", ")),
-                    );
-            } else {
-                let source = if part.sources.is_empty() {
-                    "Local files".into()
-                } else {
-                    part.sources.join(", ")
-                };
-                body = body.child(text(
-                    [detail_x, top, detail_w, u.part_row],
-                    source,
-                    u.caption,
-                    self.colors.sub,
-                ));
-            }
-            if !part.sources.is_empty() && part.state != Presence::Present {
-                let caption = match status {
-                    Some(p) if p.active => "Pause",
-                    Some(_) if self.live.is_some() => "Resume",
-                    Some(p) if p.fraction >= 1. => "Replay",
-                    Some(_) => "Resume",
-                    None if part.state == Presence::Partial => "Resume",
-                    _ => "Download",
-                };
-                let row_end = if k + 1 == m.parts.len() {
-                    h
-                } else {
-                    top + u.part_row
-                };
-                body = body.child(
-                    place(inset, top, end - inset, row_end - top)
-                        .children(replay::watch("transfer-row")),
-                );
-                body = body.child(
-                    self.button(
-                        [action_x, top + dy, action_w, action_h],
-                        ("download", k),
-                        caption,
-                        false,
-                        move |s, cx| s.transfer(key.clone(), download.clone(), cx),
-                        cx,
-                    )
-                    .children(replay::watch("transfer-button")),
-                );
-            } else {
-                body = body.child(right(
-                    [action_x, top, action_w, u.part_row],
-                    part.state.label(),
-                    u.caption,
-                    self.colors.sub,
-                ));
-            }
+            Close => self.filter_cursor = None,
         }
-        (body, h)
+        cx.notify()
     }
-    /// A read-only scan reports all catalog models and extra local checkpoints.
-    pub fn catalog(&self, w: f32, win: &Window, cx: &mut Context<Self>) -> (Div, f32) {
-        let u = ui();
-        let query = self.search.read(cx).edit.text.clone();
-        let filters = ["All", "Supported", "Downloads", "On disk", "Missing"];
-        let controls = (w * 0.61).min(526.);
-        let mut page = widgets::group()
+    /// Keyboard navigation is local to the open filter. Escape leaves the query untouched.
+    pub(super) fn filter_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        use eremite_gpui::menu::PickerAction::*;
+        let Some(i) = self.filter_cursor else {
+            return false;
+        };
+        let last = FILTERS.len() - 1;
+        let action = match key {
+            "escape" | "tab" => Close,
+            "up" => Hover(i.saturating_sub(1)),
+            "down" => Hover((i + 1).min(last)),
+            "home" => Hover(0),
+            "end" => Hover(last),
+            "enter" | "space" => Select(i),
+            _ => return false,
+        };
+        self.filter_action(action, cx);
+        true
+    }
+    /// Anchor the picker to the trailing edge of the left column.
+    fn filter_controls(
+        &self,
+        left: f32,
+        h: f32,
+        win: &Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, Div) {
+        let m = ui();
+        let d = self.d.scaled(m.control / self.d.outer());
+        let items = FILTERS.map(|name| (name.to_owned(), None));
+        let selected = FILTERS[self.filter];
+        let width = (self
+            .typography
+            .width(win, selected, m.caption, FontWeight::MEDIUM)
+            + 2. * m.line)
+            .min(left - m.row * 2. - m.small);
+        let trigger = [left - width, 0., width, m.control];
+        let popup = eremite_gpui::menu::Picker {
+            id: "model-filter-item",
+            items: &items,
+            trigger,
+            width: left.min(m.filter_width()),
+            selected: self.filter,
+            highlight: self.motion.selection(
+                "filter-hover",
+                self.filter_cursor.unwrap_or(self.filter) as f32,
+            ),
+            opacity: self
+                .motion
+                .disclosure("filter-open", self.filter_cursor.is_some())
+                .fraction,
+            open: self.filter_cursor.is_some(),
+            paint: &self.paint,
+            design: d,
+        };
+        let key = ("library-filter", 0);
+        let button = popup
+            .button("", self.cues.feel(key))
+            .text_size(px(m.caption))
+            .children(replay::watch("filter-button"));
+        let tools = widgets::group()
             .child(self.input(
-                [0., 0., w - controls - data().space, u.control],
+                [0., 0., trigger[0] - m.small, m.control],
                 self.search.clone(),
                 true,
                 None,
                 win,
                 cx,
             ))
-            .child(self.options(
-                [w - controls, 0., controls, u.control],
-                ("filter", 0),
-                &filters,
-                self.filter,
-                |s, i| {
-                    s.filter = i;
-                    s.selected = None;
-                    s.scroll = Wheel::default()
-                },
-                cx,
-            ));
-        let path = self
-            .library
-            .root
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let count = self
-            .library
-            .entries
-            .iter()
-            .filter(|m| matches(m, self.filter, &query))
-            .count();
-        let source =
-            self.library.error.clone().unwrap_or_else(|| {
-                format!("{path}   /   {count} entries    ·    File presence only")
-            });
-        page = page
-            .child(text(
-                [1., u.control + u.gap, w - 205., u.line],
-                source,
-                ui().body,
-                if self.library.error.is_some() {
-                    self.colors.error
-                } else {
-                    self.colors.sub
-                },
-            ))
-            .child(right(
-                [w - 204., u.control + u.gap, 204., u.line],
-                if self.live.is_some() {
-                    "Hugging Face"
-                } else {
-                    "Downloads are simulated"
-                },
-                ui().caption,
-                self.colors.sub,
-            ));
-        let pages = self
-            .motion
-            .panels("library-filters", Axis::Horizontal, self.filter);
-        let mut height = 0.;
-        let maximum = self
-            .library
-            .entries
-            .iter()
-            .map(|m| u.inventory_row * 2. + m.parts.len() as f32 * u.part_row)
-            .sum::<f32>()
-            + u.group_header
-            + u.small;
-        let list = pages.paint([0., u.band + u.line, w, maximum], |filter| {
-            let mut list = widgets::group();
-            let mut y = ui().group_header;
-            for (i, model) in self.library.entries.iter().enumerate() {
-                if !matches(model, filter, &query) {
-                    continue;
-                }
-                let exp = self
-                    .motion
-                    .disclosure(("inventory-expand", i), self.selected == Some(i));
-                list = list.child(self.library_item(i, y, w, exp, cx));
-                y += ui().inventory_row;
-                if exp.fraction > 0. {
-                    let (details, full) = self.inventory_details(i, 0., w, cx);
-                    list = list.child(exp.clip([0., y, w, full], details).id(("expanded", i)));
-                    y += exp.height(full);
-                }
+            .child(
+                self.hit(
+                    button,
+                    key,
+                    format!("Filter models, {selected}"),
+                    |s, _| s.filter_cursor = Some(s.filter),
+                    cx,
+                )
+                .aria_expanded(popup.open),
+            );
+        (
+            tools,
+            popup.popup([left, h], |s| &mut s.cues, Self::filter_action, cx),
+        )
+    }
+    /// Reconcile by checkpoint path without replacing pending edits or active transfers.
+    pub(super) fn use_library(&mut self, library: Library) {
+        if let Some(error) = &library.error
+            && library.folders.iter().any(|p| {
+                !self.library.folders.contains(p)
+                    && library.index.get(p).is_some_and(Result::is_err)
+            })
+        {
+            self.message = Some(error.clone());
+            return;
+        }
+        let changed = library.root != self.library.root || library.folders != self.library.folders;
+        let added = library.folders.len() > self.library.folders.len();
+        let current = self
+            .configured
+            .map(|i| self.library.entries[i].dir.as_str());
+        let selected = self.selected.map(|i| &self.library.entries[i].dir);
+        let lookup = |path: &String| library.entries.iter().position(|m| &m.dir == path);
+        self.selected = selected.and_then(lookup);
+        self.configured = library.selection(current);
+        let focused = self
+            .active
+            .get(self.model)
+            .and_then(|&i| lookup(&self.library.entries[i].dir));
+        if self.live.is_none() {
+            self.active = self
+                .active
+                .iter()
+                .filter_map(|&i| lookup(&self.library.entries[i].dir))
+                .filter(|&i| library.entries[i].ready())
+                .collect();
+        }
+        self.detail_offsets.clear();
+        self.library = library;
+        if self.live.is_some() {
+            self.map_active();
+        } else if let Some(slot) = self.active.iter().position(|&i| Some(i) == focused) {
+            self.model = slot;
+        } else {
+            self.reset_activity();
+        }
+        self.extend_forms();
+        self.tabs.open = false;
+        self.message = None;
+        if changed {
+            self.save_folders();
+        }
+        if added && destination(self.page) == LIBRARY {
+            self.library_tab(1);
+        }
+    }
+    /// Change one selection without moving the neighboring column.
+    pub(super) fn choose_entry(&mut self, index: usize) {
+        let ready = self.library.entries[index].ready();
+        self.selected = Some(index);
+        self.folders_open = false;
+        if ready {
+            self.configured = Some(index);
+        } else if self.page == MODEL_FORM {
+            self.go(LIBRARY);
+        }
+        self.restore_detail(self.page);
+    }
+    /// A revisited detail and an outgoing one start from the same visible position.
+    pub(super) fn restore_detail(&mut self, page: usize) {
+        self.model_form = Pane::default();
+        if let Some(offset) = self.selected.and_then(|index| {
+            self.detail_offsets
+                .get(&(index, usize::from(page == MODEL_FORM)))
+        }) {
+            self.model_form.scroll.max = *offset;
+            self.model_form.scroll.axis = eremite_gpui::motion::Spring::at(*offset);
+        }
+    }
+    /// Match the pending override to this exact file, never to a quantization nickname.
+    fn set_experts(&mut self, index: usize, file: Option<&str>) {
+        let Some(model) = self.library.entries.get(index) else {
+            return;
+        };
+        if !model.ready() || !model.supports_setting("experts") {
+            return;
+        }
+        let key = format!("models/{}/experts", model.dir);
+        self.forms.fields.remove(&key);
+        self.forms.reset.remove(&key);
+        self.forms
+            .values
+            .insert(key, file.unwrap_or("Checkpoint").into());
+        self.choose_entry(index);
+        self.go(MODEL_FORM);
+    }
+    /// Family headers and checkpoint rows share the left scroll viewport.
+    fn checkpoint_list(
+        &self,
+        filter: usize,
+        query: &str,
+        selected: Option<usize>,
+        w: f32,
+        cx: &Context<Self>,
+    ) -> (Div, f32, Vec<usize>) {
+        let m = ui();
+        let mut families = std::collections::BTreeMap::<&str, Vec<usize>>::new();
+        for (i, model) in self.library.entries.iter().enumerate() {
+            if matches(model, filter, query) {
+                families.entry(model.family()).or_default().push(i);
             }
-            if y == ui().group_header {
-                list = list.child(text(
-                    [ui().inset, y, w - 44., 58.],
-                    "No models match. Clear the search or choose All.",
-                    ui().body,
-                    self.colors.sub,
-                ));
-                y += 68.;
+        }
+        let mut list = widgets::group();
+        let mut y = 0.;
+        let order = families.values().flatten().copied().collect();
+        let mut target = None;
+        let row_h = m.choice_height();
+        let pitch = row_h + m.unit;
+        let row_width = w - 2. * m.margin;
+        for (group, (family, items)) in families.into_iter().enumerate() {
+            if group > 0 {
+                y += m.small;
             }
-            let starts = u.columns(w);
-            let mut card = self
-                .list_card([0., 0., w, y])
-                .children(replay::watch("library-edge"));
-            for (j, heading) in ["Model", "Engine", "Download", "Files"]
-                .into_iter()
-                .enumerate()
-            {
-                let next = starts.get(j + 1).copied().unwrap_or(w - u.inset);
-                card = card.child(strong(
-                    [starts[j], 0., next - starts[j], u.group_header],
-                    heading,
-                    u.caption,
+            let name = family.to_owned();
+            let expanded = !self.folded_families.contains(family);
+            let phase = self.motion.disclosure(
+                SharedString::from(format!("family-{filter}-{name}")),
+                expanded,
+            );
+            let key = ("family", group);
+            let feel = self.cues.feel(key);
+            let hover = feel.pressure.max(feel.hover);
+            let [x, top, span, h] = m.family_row(y, w);
+            let face =
+                eremite_gpui::list::disclosure_face(&self.paint, self.d, [x, top, span, h], feel);
+            list = list.child(
+                face.children(replay::watch("family-background"))
+                    .when(hover > 0., |n| n.children(replay::watch("family-hover"))),
+            );
+            let header = place(x, top, span, h)
+                .when(group == 1, |node| node.children(replay::watch("second")))
+                .child(widgets::arrow_icon(
+                    span - m.margin - m.symbol / 2.,
+                    m.row / 2.,
+                    m.caption,
+                    phase.angle(),
                     self.colors.sub,
                 ))
+                .child(
+                    strong(
+                        [m.margin, 0., span - 2. * m.margin - m.symbol - m.gap, h],
+                        name.clone(),
+                        m.caption,
+                        self.colors.sub,
+                    )
+                    .children(replay::watch("family-label")),
+                );
+            list = list.child(
+                self.hit(
+                    header,
+                    key,
+                    family.to_string(),
+                    move |s, _| {
+                        if !s.folded_families.remove(&name) {
+                            s.folded_families.insert(name.clone());
+                        }
+                    },
+                    cx,
+                )
+                .aria_expanded(expanded),
+            );
+            y += m.row;
+            let natural = items.len() as f32 * pitch - m.unit;
+            let mut rows = widgets::group();
+            if phase.fraction > 0. {
+                if let Some(at) = items.iter().position(|&i| Some(i) == selected) {
+                    let row = at as f32 * pitch;
+                    let shown = (phase.height(natural) - row).clamp(0., row_h);
+                    if shown > 0. {
+                        target = Some((y + row, shown / row_h));
+                    }
+                }
+                for (slot, index) in items.into_iter().enumerate() {
+                    let model = &self.library.entries[index];
+                    let active = Some(index) == selected;
+                    let key = ("inventory", index);
+                    let status = if self.forms.served(model) {
+                        "Enabled"
+                    } else {
+                        model.state.label()
+                    };
+                    let detail = &model.kind;
+                    let title = model.short();
+                    let row = eremite_gpui::list::Row {
+                        bounds: [m.margin, slot as f32 * pitch, row_width, row_h],
+                        title,
+                        detail: Some(detail),
+                        trailing: Some(status),
+                        inset: m.margin,
+                        selected: active,
+                    }
+                    .paint(&self.paint, self.d, self.cues.feel(key))
+                    .children(replay::watch(if model.ready() {
+                        "installed"
+                    } else {
+                        "absent"
+                    }))
+                    .child(
+                        place(m.margin, 0., m.line, row_h).children(replay::watch("model-label")),
+                    )
+                    .children(replay::watch("entry-hover"));
+                    rows = rows.child(
+                        self.hit(
+                            row,
+                            key,
+                            format!("{title}, {detail}, {status}"),
+                            move |s, _| s.choose_entry(index),
+                            cx,
+                        )
+                        .aria_selected(active),
+                    );
+                }
+                list = list.child(phase.clip([0., y, w, natural], rows));
             }
-            card = card.child(list);
-            if filter == self.filter {
-                height = y + u.band + u.line;
+            y += phase.height(natural);
+        }
+        if y == 0. {
+            list = list.child(text(
+                [m.margin, 0., w - 2. * m.margin, m.row],
+                "No matches",
+                m.body,
+                self.colors.sub,
+            ));
+            y = m.row;
+        }
+        // One indicator travels in list coordinates. Family clips apply only to their rows.
+        let mut layers = widgets::group();
+        if let Some((to, opacity)) = target {
+            let position = self.motion.selection(("inventory-selection", filter), to);
+            let rect = [m.margin, position, row_width, row_h];
+            layers = layers.child(
+                eremite_gpui::list::selection(&self.paint, self.d, rect)
+                    .opacity(opacity)
+                    .children(replay::watch("model-highlight")),
+            );
+        }
+        (layers.child(list), y, order)
+    }
+    /// One summary for the checkpoint. A single complete part needs no duplicate row.
+    fn checkpoint_summary(&self, model: &Model, w: f32, cx: &Context<Self>) -> Div {
+        let m = ui();
+        let c = self.colors;
+        let edge = m.margin;
+        let inner = w - 2. * edge;
+        let line = m.line;
+        let height = m.summary_height();
+        let mut card = self.card([0., 0., w, height]);
+        let status = if model.ready() {
+            c.on
+        } else if model.state == Presence::Partial {
+            c.wait
+        } else {
+            c.sub
+        };
+        let title = strong(
+            [edge, m.margin, inner / 2., line],
+            "Checkpoint",
+            m.heading,
+            c.ink,
+        );
+        let single = model.parts.iter().find(|p| p.experts.is_none());
+        if let Some(repo) = single
+            .and_then(|part| part.sources.first())
+            .filter(|_| model.ready() && self.live.is_some())
+        {
+            let url = format!("https://huggingface.co/{repo}");
+            card = card.child(self.hit(
+                title,
+                ("checkpoint-source", 0),
+                format!("Open {repo}"),
+                move |_, cx| cx.open_url(&url),
+                cx,
+            ));
+        } else {
+            card = card.child(title);
+        }
+        let divider = m.margin + line * 2. + m.small;
+        card = card
+            .child(right(
+                [w - edge - inner / 2., m.margin, inner / 2., line],
+                model.state.label(),
+                m.caption,
+                status,
+            ))
+            .child(
+                self.typography
+                    .literal(
+                        [edge, m.margin + line, inner, line],
+                        model.dir.clone(),
+                        c.sub,
+                    )
+                    .children(replay::watch("path-value"))
+                    .id("checkpoint-location")
+                    .aria_label(model.dir.clone()),
+            )
+            .child(c.rule(edge, divider, inner));
+        let facts = [
+            ("Type", caption(model.kind.clone(), c.ink)),
+            (
+                "Engine",
+                caption(
+                    if model.supported {
+                        "Recognized"
+                    } else {
+                        "Unsupported"
+                    },
+                    c.ink,
+                ),
+            ),
+            ("Size on disk", caption(amount(model.bytes), c.ink)),
+        ];
+        let stride = (inner + m.small) / facts.len() as f32;
+        for (slot, (label, value)) in facts.into_iter().enumerate() {
+            let x = edge + stride * slot as f32;
+            let y = divider + m.small;
+            card = card
+                .child(text(
+                    [x, y, stride - m.small, line],
+                    label,
+                    m.caption,
+                    c.sub,
+                ))
+                .child(
+                    place(x, y + line, stride - m.small, line)
+                        .flex()
+                        .items_center()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(m.body))
+                        .child(value),
+                );
+        }
+        card
+    }
+
+    /// Keep all parts of a checkpoint in one group and all expert sets in another.
+    fn inventory_details(&self, i: usize, w: f32, cx: &Context<Self>) -> (Div, f32) {
+        let u = ui();
+        let model = &self.library.entries[i];
+        let mut body = widgets::group();
+        let mut y = 0.;
+        let aux_only = model.kind == "Auxiliary";
+        if !aux_only {
+            body = body.child(self.checkpoint_summary(model, w, cx));
+            y = u.summary_height() + u.margin;
+        }
+        let current = self
+            .forms
+            .get(&format!("models/{}/experts", model.dir), "Checkpoint");
+        for auxiliary in [false, true] {
+            let parts = model
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.experts.is_some() == auxiliary)
+                .collect::<Vec<_>>();
+            if parts.is_empty()
+                || (!auxiliary && parts.len() == 1 && parts[0].1.state == Presence::Present)
+            {
+                continue;
             }
-            card
+            let height = u.part_row * (parts.len() + 1) as f32;
+            let action_width = u.file_action();
+            let mut group = self.card([0., y, w, height]).child(strong(
+                [u.margin, 0., w - 2. * u.margin - action_width, u.part_row],
+                if auxiliary {
+                    "GGUF experts"
+                } else {
+                    "Required files"
+                },
+                u.heading,
+                self.colors.ink,
+            ));
+            if auxiliary && model.ready() && !matches!(current, "" | "Checkpoint") {
+                group = group.child(self.button(
+                    u.part_action(w, action_width),
+                    ("native", i),
+                    "Use native",
+                    false,
+                    move |s, _| s.set_experts(i, None),
+                    cx,
+                ));
+            }
+            for (row, (part, _)) in parts.into_iter().enumerate() {
+                let top = u.part_row * (row + 1) as f32;
+                group = group
+                    .child(self.colors.rule(u.margin, top, w - 2. * u.margin))
+                    .child(self.part_row(i, part, [0., top, w, u.part_row], current, cx));
+            }
+            body = body.child(group);
+            y += height + u.margin;
+        }
+        (body, (y - u.margin).max(0.))
+    }
+
+    /// Draw each file action beside its status, preserving the row center during a transfer.
+    fn part_row(
+        &self,
+        i: usize,
+        k: usize,
+        [x, y, w, h]: Rect,
+        override_path: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let model = &self.library.entries[i];
+        let part = &model.parts[k];
+        let u = ui();
+        let edge = u.margin;
+        let auxiliary = part.experts.is_some();
+        let transfer = match (&part.download, &self.live) {
+            (Some((family, id)), Some(_)) => {
+                format!("{}/{family}/{id}", self.library.source(model).display())
+            }
+            _ => format!("{}/{}", model.dir, part.name),
+        };
+        let progress = self.transfers.get(&transfer);
+        let action = u.part_action(w, u.file_action());
+        let mut row = place(x, y, w, h)
+            .children(replay::watch("part-card"))
+            .children(replay::watch("transfer-row"));
+        let title_width = action[0] - edge - u.file_gap();
+        row = row.child(place(edge, 0., title_width, h).children(replay::watch("part-content")));
+        let [mut first, mut second] = u.part_lines(title_width, progress.is_some());
+        if progress.is_none() && (auxiliary || !part.missing.is_empty()) {
+            let amount_w = u.size_column(title_width);
+            let compact = title_width < u.model_label();
+            let block = if compact { first[3] } else { h };
+            let y = if compact { first[1] } else { 0. };
+            row = row.child(right(
+                [edge + title_width - amount_w, y, amount_w, block],
+                amount(part.bytes),
+                u.caption,
+                self.colors.sub,
+            ));
+            first[2] -= amount_w + u.small;
+            if !compact {
+                second[2] = first[2];
+            }
+        }
+        let mut title = part.name.clone();
+        let mut subtitle = text(second, part.state.label(), u.caption, self.colors.sub);
+        if let Some(set) = &part.experts {
+            title = std::path::Path::new(&part.name)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            // Keep the quantization visible even in a compact file list.
+            if let Some((_, tag)) = title.rsplit_once("-UD-") {
+                title = format!("UD-{tag}");
+            }
+            let tone = if set.found == set.total {
+                self.colors.sub
+            } else {
+                self.colors.wait
+            };
+            subtitle = readings(
+                second,
+                [
+                    caption(format!("{} / {} files", set.found, set.total), tone),
+                    caption("Check revision", self.colors.sub),
+                ],
+            )
+            .justify_start()
+            .gap(px(u.margin));
+            if let Some(file) = set.first.as_ref().filter(|_| model.ready()) {
+                let name = file.display().to_string();
+                if name == override_path {
+                    row = row.child(right(action, "Selected", u.caption, self.colors.on));
+                } else {
+                    row = row.child(self.button(
+                        action,
+                        ("use-gguf", k),
+                        "Use experts",
+                        false,
+                        move |s, _| s.set_experts(i, Some(&name)),
+                        cx,
+                    ));
+                }
+            } else if set.first.is_none() {
+                row = row.child(right(
+                    action,
+                    "Missing first file",
+                    u.caption,
+                    self.colors.wait,
+                ));
+            }
+        } else if !part.sources.is_empty() && part.state != Presence::Present {
+            let other = self.library.source(model) != self.library.root;
+            let target = part.download.clone();
+            let action_label = if other {
+                "Set destination"
+            } else {
+                match progress {
+                    Some(p) if p.active => "Pause",
+                    Some(p) if p.fraction >= 1. && self.live.is_none() => "Replay",
+                    Some(_) => "Resume",
+                    None if part.state == Presence::Partial => "Resume",
+                    _ => "Download",
+                }
+            };
+            let folder = self.library.source(model).to_owned();
+            row = row.child(
+                self.button(
+                    action,
+                    ("download", k),
+                    action_label,
+                    false,
+                    move |s, cx| {
+                        if other {
+                            s.select_destination(folder.clone(), cx)
+                        } else {
+                            s.transfer(transfer.clone(), target.clone(), cx)
+                        }
+                    },
+                    cx,
+                )
+                .children(replay::watch("transfer-button")),
+            );
+            if let Some(state) = progress {
+                let description = state.note.as_deref().unwrap_or(if state.active {
+                    "Downloading"
+                } else {
+                    "Paused"
+                });
+                subtitle = readings(
+                    second,
+                    [
+                        caption(description.to_owned(), self.colors.sub),
+                        caption(format!("{:.0}%", state.fraction * 100.), self.colors.ink),
+                    ],
+                );
+                row = row.child(
+                    self.bar(
+                        [edge, u.part_row - u.small, title_width, u.unit],
+                        &[(state.fraction, self.colors.ink)],
+                    )
+                    .children(replay::watch("transfer-progress")),
+                );
+            } else if let Some(first) = part.missing.first() {
+                subtitle = readings(
+                    second,
+                    [
+                        caption(format!("{} missing", part.missing.len()), self.colors.wait),
+                        self.typography.technical(caption(
+                            first.rsplit('/').next().unwrap_or(first).to_owned(),
+                            self.colors.sub,
+                        )),
+                    ],
+                )
+                .justify_start()
+                .gap(px(u.margin));
+            }
+        } else {
+            row = row.child(right(
+                action,
+                part.state.label(),
+                u.caption,
+                self.colors.sub,
+            ));
+            let sources = if part.sources.is_empty() {
+                amount(model.bytes)
+            } else {
+                part.sources.join(", ")
+            };
+            subtitle = self.typography.literal(second, sources, self.colors.sub);
+        }
+        let label = strong(first, title, u.body, self.colors.ink)
+            .when(auxiliary, |title| self.typography.technical(title));
+        if let Some(repo) = part.sources.first().filter(|_| self.live.is_some()) {
+            let url = format!("https://huggingface.co/{repo}");
+            row = row.child(self.hit(
+                label,
+                ("repository", k),
+                format!("Open {repo}"),
+                move |_, cx| cx.open_url(&url),
+                cx,
+            ))
+        } else {
+            row = row.child(label)
+        }
+        row = row.child(
+            subtitle
+                .id(("part-description", k))
+                .aria_description(if auxiliary {
+                    part.name.clone()
+                } else {
+                    part.missing.join(", ")
+                }),
+        );
+        row
+    }
+    /// Switch between models and their folders without losing the current checkpoint.
+    pub(super) fn library_tab(&mut self, index: usize) {
+        self.filter_cursor = None;
+        if self.page == MODEL_FORM {
+            self.go(LIBRARY);
+        }
+        self.folders_open = index == 1;
+        self.tabs.open = false;
+        self.scroll = Wheel::default();
+    }
+    /// Directory membership and the default for new downloads are separate settings.
+    fn sources(&self, w: f32, cx: &Context<Self>) -> (Div, f32) {
+        let m = ui();
+        let pad = m.margin;
+        let inner = w - 2. * pad;
+        let trigger = [w - pad - inner / 2., pad, inner / 2., m.control];
+        let current = self.library.root.to_string_lossy();
+        let open = self.tabs.open && self.folders_open;
+        let key = ("download-folder", 0);
+        let button = self
+            .typography
+            .technical(self.picker_button(key, trigger, &current, open))
+            .children(replay::watch("destination-picker"))
+            .child(self.tabs.measure_anchor());
+        let target = self
+            .card([0., 0., w, m.part_row])
+            .child(text(
+                [pad, pad, inner / 2. - m.small, m.control],
+                "Download new models to",
+                m.body,
+                self.colors.ink,
+            ))
+            .child(
+                self.hit(
+                    button,
+                    key,
+                    format!("Download new models to {current}"),
+                    |s, _| s.open_destinations(),
+                    cx,
+                )
+                .aria_expanded(open),
+            );
+        let y = m.part_row + pad;
+        let top = m.group_header;
+        let height = top + m.part_row * self.library.folders.len() as f32;
+        let mut card = self.card([0., y, w, height]).child(strong(
+            [pad, pad, inner, m.line],
+            "Model folders",
+            m.heading,
+            self.colors.ink,
+        ));
+        for (i, path) in self.library.folders.iter().enumerate() {
+            let at = top + i as f32 * m.part_row;
+            let full = path.to_string_lossy();
+            let name = if path.is_relative() && self.live.is_none() {
+                "Sample models"
+            } else {
+                path.file_name().and_then(|s| s.to_str()).unwrap_or(&full)
+            };
+            let mut action = m.part_action(w, m.short_action());
+            action[1] += at;
+            if i > 0 {
+                card = card.child(self.colors.rule(pad, at, inner))
+            }
+            let label = eremite_gpui::list::Row {
+                bounds: [pad, at, action[0] - pad - m.margin, m.part_row],
+                title: name,
+                detail: Some(&full),
+                trailing: None,
+                inset: 0.,
+                selected: false,
+            }
+            .styled(&self.paint, self.d, Default::default(), 0., |line| {
+                self.typography
+                    .technical(line)
+                    .children(replay::watch("model-folder-path"))
+            });
+            card = card.child(label);
+            if *path == self.library.root {
+                card = card.child(right(action, "Destination", m.caption, self.colors.sub));
+            } else {
+                let folder = path.clone();
+                card = card.child(
+                    self.button(
+                        action,
+                        ("remove-folder", i),
+                        "Remove",
+                        false,
+                        move |s, cx| s.forget_folder(&folder, cx),
+                        cx,
+                    )
+                    .children(replay::watch("remove-folder")),
+                );
+            }
+        }
+        let mut body = widgets::group().child(target).child(card);
+        let mut height = y + height;
+        if let Some(reason) = &self.library.error {
+            height += m.small;
+            body = body.child(note(
+                [pad, height, inner, m.line],
+                reason.clone(),
+                self.colors.error,
+            ));
+            height += m.line;
+        }
+        (body, height)
+    }
+    /// Each tab has one bounded page. The model and file lists scroll independently.
+    pub fn catalog(&mut self, w: f32, h: f32, win: &Window, cx: &mut Context<Self>) -> (Div, f32) {
+        let folders = self.folders_open;
+        let mut source = folders.then(|| self.sources(w, cx));
+        let extent = source.as_ref().map_or(h, |(_, height)| height.max(h));
+        let pages = self.motion.panels(
+            "library-tabs-content",
+            Axis::Horizontal,
+            usize::from(folders),
+        );
+        let body = pages.paint([0., 0., w, extent], |tab| {
+            if tab == 0 {
+                self.checkpoints(w, h, win, cx)
+            } else {
+                source.take().unwrap_or_else(|| self.sources(w, cx)).0
+            }
         });
-        (page.child(list), height)
+        (body, extent)
+    }
+    /// Checkpoints and the current model have independent scroll positions.
+    fn checkpoints(&mut self, w: f32, h: f32, win: &Window, cx: &mut Context<Self>) -> Div {
+        let m = ui();
+        let query = self.search.read(cx).edit.text.trim().to_lowercase();
+        let left = m.library_width(w);
+        let right = left + m.margin;
+        let width = w - right;
+        let body_h = h - m.band;
+        let selected = self
+            .selected
+            .or(self.configured)
+            .filter(|&i| {
+                self.library
+                    .entries
+                    .get(i)
+                    .is_some_and(|model| matches(model, self.filter, &query))
+            })
+            .or_else(|| {
+                self.library
+                    .entries
+                    .iter()
+                    .position(|model| matches(model, self.filter, &query))
+            });
+        if !self.folders_open
+            && matches!(self.page, LIBRARY | MODEL_FORM)
+            && selected != self.selected
+        {
+            if let Some(i) = selected {
+                self.choose_entry(i)
+            } else {
+                self.selected = None;
+                self.go(LIBRARY);
+            }
+        }
+        let (mut page, popup) = self.filter_controls(left, h, win, cx);
+        let slides = self
+            .motion
+            .panels("library-filters", Axis::Horizontal, self.filter);
+        // Measure the active list before clipping it to the inset card.
+        let (active, total, order) = self.checkpoint_list(self.filter, &query, selected, left, cx);
+        let mut current = Some(active);
+        let extent = total + 2. * m.margin;
+        let view_h = body_h.min(extent);
+        let column = [0., m.band, left, view_h];
+        self.inventory.layout(view_h, extent);
+        let list = slides.paint([0., 0., left, total.max(view_h)], |filter| {
+            if filter == self.filter {
+                current.take().expect("current list painted once")
+            } else {
+                self.checkpoint_list(filter, &query, selected, left, cx).0
+            }
+        });
+        let side = self
+            .card(column)
+            .children(replay::watch("library-edge"))
+            .child(self.inventory.render(
+                [0., 0., left, view_h],
+                "library-list",
+                self.d,
+                place(0., m.margin, left, total).child(list),
+                |s| &mut s.inventory,
+                cx,
+            ));
+        page = page.child(side.when(self.inventory.scroll.position() > 0., |view| {
+            view.child(self.appearance.edge.paint(
+                [m.margin, 0., left - 2. * m.margin, m.edge_depth()],
+                self.colors.surface,
+                self.colors.rule_color,
+                win.scale_factor(),
+            ))
+        }));
+        let ready = selected.is_some_and(|i| self.library.entries[i].ready());
+        let mode = usize::from(self.page == MODEL_FORM && ready);
+        let tabs = m.model_tabs(w);
+        let label_w = if ready {
+            tabs[0] - right - m.margin
+        } else {
+            width
+        };
+        if ready {
+            page = page.child(
+                self.options(
+                    tabs,
+                    ("library-view", 0),
+                    &["Files", "Settings"],
+                    mode,
+                    |s, tab| {
+                        if let Some(i) = s.selected {
+                            s.choose_entry(i);
+                            s.go(if tab == 1 { MODEL_FORM } else { LIBRARY });
+                        }
+                    },
+                    cx,
+                )
+                .child(
+                    place(tabs[0], tabs[1], tabs[2], tabs[3])
+                        .children(replay::watch("library-mode")),
+                ),
+            );
+        }
+        // A checkpoint slides vertically in list order. Its own tabs travel horizontally.
+        let rank = selected
+            .and_then(|i| order.iter().position(|v| *v == i))
+            .unwrap_or(order.len());
+        let slides = self
+            .motion
+            .panels(("checkpoint", self.filter), Axis::Vertical, rank);
+        let details = slides.paint([right, 0., width, h], |slot| {
+            let model = order.get(slot).copied();
+            let title = model
+                .map_or("Files", |i| self.library.entries[i].name.as_str())
+                .to_owned();
+            let heading = strong(
+                [0., 0., label_w, m.control],
+                title.clone(),
+                m.heading,
+                self.colors.ink,
+            )
+            .children(replay::watch("checkpoint-heading"))
+            .id("current-model")
+            .aria_label(title);
+            let panels = self.motion.panels(
+                ("checkpoint-view", model.unwrap_or(usize::MAX)),
+                Axis::Horizontal,
+                mode,
+            );
+            let surface = panels.paint([0., m.band, width, body_h], |tab| {
+                let (content, full) = match model {
+                    Some(i) if tab == 1 && self.library.entries[i].ready() => {
+                        self.settings(MODEL_FORM, Some(i), width, win, cx)
+                    }
+                    Some(i) => self.inventory_details(i, width, cx),
+                    None => (
+                        text(
+                            [0., 0., width, m.row],
+                            "Try another search or choose All.",
+                            m.body,
+                            self.colors.sub,
+                        ),
+                        m.row,
+                    ),
+                };
+                let key = model.map(|i| (i, tab));
+                if tab != mode || slot != rank {
+                    let offset = key
+                        .and_then(|k| self.detail_offsets.get(&k))
+                        .copied()
+                        .unwrap_or_default();
+                    return place(0., -offset, width, full).child(content);
+                }
+                self.model_form.layout(body_h, full);
+                if let Some(key) = key {
+                    self.detail_offsets
+                        .insert(key, self.model_form.scroll.position());
+                }
+                self.model_form
+                    .render(
+                        [0., 0., width, body_h],
+                        "library-detail",
+                        self.d,
+                        content,
+                        |s| &mut s.model_form,
+                        cx,
+                    )
+                    .when(self.model_form.scroll.position() > 0., |pane| {
+                        pane.child(
+                            self.appearance
+                                .edge
+                                .paint(
+                                    [0., 0., width, m.edge_depth()],
+                                    self.d.paper(),
+                                    self.colors.rule_color,
+                                    win.scale_factor(),
+                                )
+                                .children(replay::watch("form-edge")),
+                        )
+                    })
+            });
+            widgets::group().child(heading).child(surface)
+        });
+        page = page.child(details);
+        page.child(popup)
     }
     /// Show running model details, initially selecting its state tree.
     pub fn show_model(&mut self, i: usize) {
@@ -516,12 +1064,17 @@ impl Desktop {
         self.experts = false;
         self.session = 0;
         self.invalidate_session();
-        self.go(3);
+        self.go(MODELS);
     }
     /// Historical charts and request rows share the dashboard's data source.
     pub fn history_page(&self, w: f32, win: &Window, cx: &mut Context<Self>) -> (Div, f32) {
         let mut root = widgets::group().child(self.options(
-            [0., 0., 240., ui().control],
+            [
+                0.,
+                0.,
+                (w - ui().margin).min(ui().dashboard_min()) / 2.,
+                ui().control,
+            ],
             ("history", 0),
             &["Activity", "Server log"],
             usize::from(self.logs),
@@ -532,14 +1085,14 @@ impl Desktop {
             cx,
         ));
         let m = ui();
-        let edge = m.inset;
+        let edge = m.margin;
         let panels = self
             .motion
             .panels("history-tabs", Axis::Horizontal, usize::from(self.logs));
         let controls =
             self.motion
                 .panels("history-tools", Axis::Horizontal, usize::from(self.logs));
-        let tool_width = 295.;
+        let tool_width = ((w - m.margin) / 2.).min(m.editor_max());
         root = root.child(
             controls.paint([w - tool_width, 0., tool_width, m.control], |tab| {
                 if tab == 1 {
@@ -552,15 +1105,30 @@ impl Desktop {
                         cx,
                     )
                 } else {
+                    let intervals = self
+                        .live
+                        .as_ref()
+                        .and_then(|l| l.monitor.history.as_ref())
+                        .map(|h| monitor::periods(h.windows))
+                        .unwrap_or_else(|| vec![60., 300., 3600.]);
+                    let labels = intervals
+                        .into_iter()
+                        .map(monitor::interval_label)
+                        .collect::<Vec<_>>();
+                    let width = (labels.len() as f32 * 2. * m.row).min(tool_width);
+                    if labels.len() == 1 {
+                        return right(
+                            [0., 0., tool_width, m.control],
+                            labels[0].clone(),
+                            m.caption,
+                            self.colors.sub,
+                        );
+                    }
                     self.options(
-                        [tool_width - 203., 0., 203., m.control],
+                        [tool_width - width, 0., width, m.control],
                         ("period", 0),
-                        if self.live.is_some() {
-                            &["Now", "Recent", "History"]
-                        } else {
-                            &["1 min", "5 min", "1 hr"]
-                        },
-                        self.period,
+                        &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+                        self.period.min(labels.len() - 1),
                         |s, i| s.period = i,
                         cx,
                     )
@@ -569,7 +1137,7 @@ impl Desktop {
         );
         let rows = ui()
             .request_height
-            .max(m.band + m.line + self.request_rows(true).len() as f32 * m.control + m.small);
+            .max(m.band + m.line + self.request_rows(true).len() as f32 * m.row + m.small);
         let chart_h = m.chart_height;
         let history_h = chart_h + data().space + rows;
         let log_h = m.group_header + m.control * self.log_rows().len() as f32 + m.small;
@@ -580,7 +1148,7 @@ impl Desktop {
                     .card([0., 0., w, log_h])
                     .children(replay::watch("log"))
                     .child(strong(
-                        [edge, m.small, w - 2. * edge, m.control],
+                        [edge, m.margin, w - 2. * edge, m.control],
                         "Server log",
                         m.heading,
                         self.colors.ink,
@@ -590,17 +1158,8 @@ impl Desktop {
                         &query,
                     ));
             }
-            let names = [
-                "Decode", "GPU busy", "SSD read", "Draft", "Prefill", "Lookup",
-            ];
-            let values = [
-                "58.4 tok/s",
-                "76%",
-                "2.42 GB/s",
-                "68.2%",
-                "846 tok/s",
-                "42%",
-            ];
+            let names = ["Decode", "GPU busy", "SSD read", "Draft", "Lookup"];
+            let values = ["58.4 tok/s", "76%", "2.42 GB/s", "68.2%", "42%"];
             let width = w - 2. * edge;
             let period_count = 3;
             let charts = self.motion.panels(
@@ -609,9 +1168,9 @@ impl Desktop {
                 self.history * period_count + self.period,
             );
             let chart = self
-                .framed([0., 0., w, chart_h], Rim::Tabs(names.len()), Rim::Plain)
+                .card([0., 0., w, chart_h])
                 .child(self.options(
-                    [m.small, m.small, (w - 2. * m.small).min(572.), m.control],
+                    [m.margin, m.margin, w - 2. * m.margin, m.control],
                     ("metric", 0),
                     &names,
                     self.history,
@@ -634,7 +1193,7 @@ impl Desktop {
                                         format!(
                                             "{} {}",
                                             monitor::value(number),
-                                            ["tok/s", "%", "GB/s", "%", "tok/s", "%"][metric]
+                                            ["tok/s", "%", "GB/s", "%", "%"][metric]
                                         )
                                     } else {
                                         values[metric].to_owned()
@@ -672,7 +1231,7 @@ impl Desktop {
             widgets::group().child(chart).child(
                 self.card([0., chart_h + data().space, w, rows])
                     .child(strong(
-                        [edge, m.small, width, m.control],
+                        [edge, m.margin, width, m.control],
                         "Request history",
                         m.heading,
                         self.colors.ink,
@@ -693,12 +1252,12 @@ impl Desktop {
         if !self.running || self.active.is_empty() {
             return (
                 text(
-                    [0., 4., w, 32.],
-                    "No active models. Enable a model in Settings and restart the server.",
+                    [0., 0., w, ui().row],
+                    "No active models. Enable a checkpoint in Library and restart the server.",
                     ui().body,
                     self.colors.sub,
                 ),
-                56.,
+                ui().inventory_row,
             );
         }
         let mut body = self.model_tabs(w, cx);
@@ -749,7 +1308,7 @@ impl Desktop {
         }
         {
             content = content.child(self.options(
-                [0., 0., 213., ui().control],
+                [0., 0., ui().section_tabs(), ui().control],
                 ("mode", 0),
                 &["States", "Experts"],
                 usize::from(self.experts),
@@ -810,7 +1369,7 @@ impl Desktop {
             rows.push(("Load failed", e.clone()))
         }
         let height = 2. * m.band + (rows.len() + s.requests.len()) as f32 * m.row;
-        let pad = m.inset;
+        let pad = m.margin;
         let inner = w - 2. * pad;
         let mut panel = self
             .card([0., 0., w, height])
@@ -820,7 +1379,7 @@ impl Desktop {
                 "jobs"
             }))
             .child(strong(
-                [pad, m.small, inner, m.control],
+                [pad, m.margin, inner, m.control],
                 format!("{label} · {}", served.id),
                 m.heading,
                 self.colors.ink,
@@ -829,7 +1388,7 @@ impl Desktop {
         for (key, value) in rows {
             panel = panel
                 .child(self.colors.rule(pad, y, inner))
-                .child(self.colors.pair(pad, y, inner, key, value));
+                .child(self.pair([pad, y, inner, m.row], key, value));
             y += m.row;
         }
         if let Some((step, total, _)) = steps
@@ -842,15 +1401,38 @@ impl Desktop {
             y += m.line;
         }
         for job in &s.requests {
-            panel = panel.child(text(
-                [pad, y, inner, m.row],
-                format!(
-                    "#{}    {:?}    {} prompt tokens    {} output tokens",
-                    job.id, job.status, job.prompt_tokens, job.generated_tokens
-                ),
-                m.body,
-                self.colors.ink,
-            ));
+            if matches!(job.status, eremite_core::view::status::Activity::Prefill) {
+                let (done, total, progress) = monitor::prompt_progress(job);
+                panel = panel
+                    .child(readings(
+                        [pad, y, inner, m.line],
+                        [
+                            caption(format!("#{}", job.id), self.colors.ink),
+                            caption("Prefill", self.colors.sub),
+                            caption(format!("{done} / {total} tokens"), self.colors.ink),
+                        ],
+                    ))
+                    .child(self.bar(
+                        [pad, y + m.line, inner, m.unit],
+                        &[(progress, self.colors.ink)],
+                    ));
+            } else {
+                panel = panel.child(readings(
+                    [pad, y, inner, m.row],
+                    [
+                        caption(format!("#{}", job.id), self.colors.ink),
+                        caption(format!("{:?}", job.status), self.colors.sub),
+                        caption(
+                            format!("{} prompt tokens", job.prompt_tokens),
+                            self.colors.ink,
+                        ),
+                        caption(
+                            format!("{} output tokens", job.generated_tokens),
+                            self.colors.ink,
+                        ),
+                    ],
+                ));
+            }
             y += m.row;
         }
         (panel, room.max(height))

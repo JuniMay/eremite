@@ -17,7 +17,7 @@ pub struct Simulation {
     first_token: usize,
 }
 /// One of the availability buckets used in the legend.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Route {
     /// No activation here.
     Idle,
@@ -39,7 +39,7 @@ impl Route {
     fn ink(self, colors: Colors) -> u32 {
         match self {
             Self::Idle => colors.rule_color,
-            Self::Trail => blend(colors.rule_color, colors.middle, 0.4),
+            Self::Trail => blend(colors.rule_color, colors.middle, SECONDARY_ALPHA),
             Self::Hit => colors.ink,
             Self::Ahead => colors.middle,
             Self::Late => colors.wait,
@@ -100,13 +100,94 @@ impl Playback {
             .get_or_insert(now + Duration::from_millis(data().experts.interval_ms));
     }
 }
+/// Sources in wire order, separate from idle cells and older trails.
+const SOURCES: [Route; 5] = [
+    Route::Hit,
+    Route::Ahead,
+    Route::Late,
+    Route::Substitute,
+    Route::Disk,
+];
+/// Count events independently of the unique cells visible in the picture.
+struct Snapshot {
+    /// Per-token records in this report.
+    tokens: usize,
+    /// Latest picks of each active request, plus older trails.
+    cells: Vec<Route>,
+    /// Picks across every reported token by routed layer and source.
+    layers: Vec<[usize; 5]>,
+}
+impl Snapshot {
+    /// Include repeated picks of the same expert.
+    fn counts(&self) -> [usize; 5] {
+        self.layers.iter().fold([0; 5], |mut sum, counts| {
+            for (a, n) in sum.iter_mut().zip(counts) {
+                *a += n;
+            }
+            sum
+        })
+    }
+    /// Mock frames show the source of the current token only.
+    fn sample(sim: &Simulation, token: usize) -> Self {
+        let cells = sim.frame(token);
+        let layers = cells
+            .chunks_exact(sim.columns)
+            .map(|row| SOURCES.map(|kind| row.iter().filter(|&&r| r == kind).count()))
+            .collect();
+        Self {
+            tokens: 1,
+            cells,
+            layers,
+        }
+    }
+}
+
+/// The highest reported source code wins a grid tie regardless of request order.
+fn snapshot(
+    requests: &[eremite_core::view::status::Request],
+    layers: usize,
+    columns: usize,
+    picks: usize,
+) -> Snapshot {
+    let mut cells = vec![Route::Idle; layers * columns];
+    let mut counts = vec![[0; 5]; layers];
+    let mut tokens = 0;
+    for request in requests {
+        for (age, route) in request.routes.iter().rev().enumerate() {
+            tokens += 1;
+            for (slot, (&id, &source)) in route
+                .experts
+                .iter()
+                .zip(&route.sources)
+                .take(layers * picks)
+                .enumerate()
+            {
+                let Some(&kind) = SOURCES.get(source as usize) else {
+                    continue;
+                };
+                if id as usize >= columns {
+                    continue;
+                }
+                let layer = slot / picks;
+                counts[layer][source as usize] += 1;
+                let cell = &mut cells[layer * columns + id as usize];
+                *cell = (*cell).max(if age == 0 { kind } else { Route::Trail });
+            }
+        }
+    }
+    Snapshot {
+        tokens,
+        cells,
+        layers: counts,
+    }
+}
 impl Desktop {
-    /// Show a moving matrix and counters computed from the same simulated token.
+    /// Draw current cells and the breakdown of all reported picks in one canvas.
     pub fn expert_view(&self, w: f32, h: f32, model: usize, cx: &Context<Self>) -> Div {
         let m = ui();
-        let pad = m.inset;
+        let pad = m.margin;
         let measured = self.served(model);
-        let (layers, columns, token, active, previous, mix) = if let Some(served) = measured {
+        let (layers, columns, picture, previous, mix) = if let Some(served) = measured {
             let status = &served.status;
             let counts = &status.engine_counters;
             let layers = counts.routed_layers as usize;
@@ -124,36 +205,13 @@ impl Desktop {
                     self.colors.sub,
                 ));
             }
-            let mut cells = vec![Route::Idle; total];
-            let mut token = 0;
-            for request in &status.requests {
-                token += request.generated_tokens as usize;
-                for (age, route) in request.routes.iter().rev().enumerate() {
-                    for (slot, (&id, &source)) in
-                        route.experts.iter().zip(&route.sources).enumerate()
-                    {
-                        let layer = slot / picks;
-                        if layer >= layers || id as usize >= columns {
-                            continue;
-                        }
-                        let cell = &mut cells[layer * columns + id as usize];
-                        if age > 0 {
-                            if *cell == Route::Idle {
-                                *cell = Route::Trail;
-                            }
-                            continue;
-                        }
-                        *cell = match source {
-                            0 => Route::Hit,
-                            1 => Route::Ahead,
-                            2 => Route::Late,
-                            3 => Route::Substitute,
-                            _ => Route::Disk,
-                        };
-                    }
-                }
-            }
-            (layers, columns, token, cells, Vec::new(), 1.)
+            (
+                layers,
+                columns,
+                snapshot(&status.requests, layers, columns, picks),
+                Vec::new(),
+                1.,
+            )
         } else {
             let sim = &data().experts;
             let token = sim.first_token + self.routes.step;
@@ -162,35 +220,39 @@ impl Desktop {
             (
                 sim.layers,
                 sim.columns,
-                token,
-                sim.frame(token),
+                Snapshot::sample(sim, token),
                 sim.frame(token.saturating_sub(1)),
                 1. - (goal - progress).abs(),
             )
         };
-        let count = |kind| active.iter().filter(|&&v| v == kind).count();
-        let hit = count(Route::Hit);
-        let all = active.len() - count(Route::Idle) - count(Route::Trail);
+        let counts = picture.counts();
+        let [hit, ahead, late, _, _] = counts;
+        let all = counts.into_iter().sum::<usize>();
+        let Snapshot {
+            cells: active,
+            layers: bars,
+            tokens,
+        } = picture;
         let paused = self.routes.paused || self.d.reduced;
         let mut root = self
-            .framed([0., 0., w, h], Rim::Action, Rim::Plain)
+            .card([0., 0., w, h])
             .children(replay::watch("experts"))
             .child(strong(
-                [pad, m.small, w * 0.45, m.control],
+                [pad, m.margin, m.expert_title(w), m.control],
                 if measured.is_some() {
-                    format!("Expert routes · {token} tokens")
+                    "Expert routes".to_owned()
                 } else {
-                    format!("Token {token}")
+                    format!("Token {}", data().experts.first_token + self.routes.step)
                 },
                 m.heading,
                 self.colors.ink,
             ));
         if measured.is_none() {
-            let button = m.control * 2.5;
+            let button = m.short_action();
             let right = m.corner(w, button)[0];
             if !self.d.reduced {
                 root = root.child(self.button(
-                    [right, m.small, button, m.control],
+                    [right, m.margin, button, m.control],
                     ("play", 0),
                     if paused { "Resume" } else { "Pause" },
                     false,
@@ -204,7 +266,7 @@ impl Desktop {
                 right - button - m.gap
             };
             root = root.child(self.button(
-                [x, m.small, button, m.control],
+                [x, m.margin, button, m.control],
                 ("next", 0),
                 "Step",
                 false,
@@ -218,13 +280,13 @@ impl Desktop {
             let toggle = ("reduce", 0);
             let toggled = self.d.reduced;
             let node = place(
-                x - 5. * m.control,
-                m.small,
-                5. * m.control - m.gap,
+                x - m.long_action(),
+                m.margin,
+                m.long_action() - m.gap,
                 m.control,
             )
             .child(text(
-                [0., 0., 3.4 * m.control, m.control],
+                [0., 0., m.long_action() - m.gap - sw, m.control],
                 "Reduce motion",
                 m.caption,
                 self.colors.sub,
@@ -232,7 +294,7 @@ impl Desktop {
             .child(self.motion.switch(
                 "expert-reduce",
                 &self.paint,
-                [3.4 * m.control, 0., sw, m.control],
+                [m.long_action() - m.gap - sw, 0., sw, m.control],
                 toggled,
                 self.cues.values(toggle).0,
             ));
@@ -253,7 +315,7 @@ impl Desktop {
         }
         let metrics = [
             (
-                "Cache hit",
+                "In-memory %",
                 if all == 0 {
                     "—".into()
                 } else {
@@ -261,8 +323,8 @@ impl Desktop {
                 },
             ),
             ("In memory", hit.to_string()),
-            ("Read ahead", count(Route::Ahead).to_string()),
-            ("Late", count(Route::Late).to_string()),
+            ("Read ahead", ahead.to_string()),
+            ("Late", late.to_string()),
         ];
         let span = (w - 2. * pad) / metrics.len() as f32;
         for (i, (label, value)) in metrics.into_iter().enumerate() {
@@ -283,11 +345,19 @@ impl Desktop {
         }
         let left = pad + m.row;
         let top = 2. * m.band + m.line + m.line;
-        let pitch = (w - left - pad) / columns as f32;
+        let bar_w = m.breakdown_width(w - left - pad);
+        let grid_w = w - left - pad - bar_w - m.small;
+        let pitch = grid_w / columns as f32;
+        root = root.child(text(
+            [left + grid_w + m.small, top - m.line, bar_w, m.line],
+            "Source",
+            m.meta,
+            self.colors.sub,
+        ));
         let row = (h - top - m.band) / layers as f32;
-        let gap = (pitch / 4.).min(m.unit);
-        let cell_h = (row - gap.min(row / 4.)).min(pitch * 1.5);
-        for col in (0..columns).step_by((m.row / pitch).ceil().max(8.) as usize) {
+        let gap = (pitch * CELL_GUTTER).min(m.unit);
+        let cell_h = (row - gap.min(row * CELL_GUTTER)).min(pitch * CELL_ASPECT);
+        for col in (0..columns).step_by(((m.row / pitch).ceil() as usize).max(MIN_EXPERT_STRIDE)) {
             root = root.child(text(
                 [left + col as f32 * pitch, top - m.line, m.row, m.line],
                 col.to_string(),
@@ -309,6 +379,23 @@ impl Desktop {
         let grid = gpui::canvas(
             |_, _, _| (),
             move |b, _, win, _| {
+                for (i, counts) in bars.iter().enumerate() {
+                    let total = counts.iter().sum::<usize>();
+                    let x = b.left() + px(grid_w + m.small);
+                    let y = b.top() + px(i as f32 * row + (row - cell_h) / 2.);
+                    let portions = std::array::from_fn::<_, 5, _>(|i| {
+                        (
+                            counts[i] as f32 / total.max(1) as f32,
+                            SOURCES[i].ink(colors),
+                        )
+                    });
+                    eremite_gpui::meter::paint_distribution(
+                        win,
+                        Bounds::new(point(x, y), size(px(bar_w), px(cell_h))),
+                        &portions,
+                        colors.rule_color,
+                    );
+                }
                 for (i, current) in active.iter().enumerate() {
                     let x = (i % columns) as f32 * pitch;
                     let y = (i / columns) as f32 * row + (row - cell_h) / 2.;
@@ -356,6 +443,62 @@ impl Desktop {
                     self.colors.sub,
                 ));
         }
+        let key = ("expert-info", 0usize);
+        let info = place(pad + m.expert_title(w), m.margin, m.control, m.control)
+            .id(key)
+            .child(
+                strong(
+                    [0., 0., m.control, m.control],
+                    "ⓘ",
+                    m.heading,
+                    self.colors.sub,
+                )
+                .justify_center(),
+            )
+            .aria_label("What the expert counts and layer bars measure");
+        root = root.child(eremite_gpui::motion::feedback(
+            info,
+            key,
+            |s| &mut s.cues,
+            cx,
+        ));
+        let alpha = self.cues.values(key).0;
+        if alpha > 0. {
+            let scope = if measured.is_some() {
+                format!("{tokens} token records across active requests")
+            } else {
+                "Current simulation token".to_owned()
+            };
+            let width = m.hint_width(w - 2. * pad);
+            let lines = [
+                scope.as_str(),
+                "Counts and bars include repeated picks. Each bar is one layer.",
+                "Share = in-memory picks divided by all reported picks.",
+                "Grid = latest token per request. Faint cells are older picks.",
+                "Overlaps use the last matching source in the legend.",
+            ];
+            let height = 2. * m.small + lines.len() as f32 * m.line;
+            let mut help = self.paint.wash(
+                [pad, m.band, width, height],
+                self.d.radius(m.control),
+                self.colors.ink,
+                1.,
+            );
+            for (i, line) in lines.into_iter().enumerate() {
+                help = help.child(text(
+                    [
+                        m.small,
+                        m.small + i as f32 * m.line,
+                        width - 2. * m.small,
+                        m.line,
+                    ],
+                    line.to_owned(),
+                    m.caption,
+                    self.colors.surface,
+                ));
+            }
+            root = root.child(help.opacity(alpha));
+        }
         root
     }
 }
@@ -364,7 +507,48 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Step counters stop on pause and do not catch up for time spent in the background.
+    /// Two requests can pick the same expert in several consecutive tokens.
+    #[test]
+    fn repeated_picks_count_each_route_in_the_reported_window() {
+        use eremite_core::view::status::{Request, Route as Sample};
+        let request = Request {
+            generated_tokens: 200,
+            routes: vec![
+                Sample {
+                    experts: vec![0],
+                    sources: vec![1],
+                },
+                Sample {
+                    experts: vec![0],
+                    sources: vec![0],
+                },
+            ],
+            ..Default::default()
+        };
+        let report = snapshot(&[request.clone(), request], 1, 2, 1);
+        assert_eq!((report.tokens, report.counts()[0]), (4, 2));
+        assert_eq!(report.layers, [[2, 2, 0, 0, 0]]);
+        assert!(report.cells == [Route::Hit, Route::Idle]);
+    }
+    /// Unknown source codes, invalid IDs and surplus layers must not add picks.
+    #[test]
+    fn layer_counts_are_independent_of_request_order() {
+        use eremite_core::view::status::{Request, Route as Sample};
+        let make = |codes: Vec<u8>| Request {
+            routes: vec![Sample {
+                experts: vec![0, 1, 1, 9, 0],
+                sources: codes,
+            }],
+            ..Default::default()
+        };
+        let first = make(vec![2, 3, 4, 1, 1]);
+        let second = make(vec![1, 1, 99, 0, 0]);
+        let a = snapshot(&[first.clone(), second.clone()], 2, 2, 2);
+        let b = snapshot(&[second, first], 2, 2, 2);
+        assert!(a.cells == b.cells);
+        assert_eq!(a.layers, [[0, 2, 1, 1, 0], [0, 0, 0, 0, 1]]);
+    }
+    /// Pause and resume at the next playback interval.
     #[test]
     fn playback_resumes_without_skipping_tokens() {
         let mut player = Playback::default();

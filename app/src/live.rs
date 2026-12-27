@@ -55,25 +55,26 @@ impl Live {
             &catalog::read_catalog()?,
         );
         let models = default.ok_or("Select a models directory with --models")?;
-        Ok((
-            Self {
-                path,
-                log,
-                settings: None,
-                child: None,
-                stopping: None,
-                subscription: None,
-                run: ServerRun::Unknown,
-                problem: None,
-                monitor: Default::default(),
-                show_log: false,
-                checks: Vec::new(),
-                hooks: vec![],
-                #[cfg(target_os = "macos")]
-                menu: None,
-            },
-            models,
-        ))
+        Ok((Self::unconnected(path, log), models))
+    }
+    /// Construct a feed owner before subscribing or opening any file.
+    pub(super) fn unconnected(path: PathBuf, log: PathBuf) -> Self {
+        Self {
+            path,
+            log,
+            settings: None,
+            child: None,
+            stopping: None,
+            subscription: None,
+            run: ServerRun::Unknown,
+            problem: None,
+            monitor: Default::default(),
+            show_log: false,
+            checks: Vec::new(),
+            hooks: vec![],
+            #[cfg(target_os = "macos")]
+            menu: None,
+        }
     }
     /// Server responses never use the address or key from an unsaved editor.
     pub fn address(&self) -> &str {
@@ -86,8 +87,7 @@ impl Live {
             Some(&self.path),
         );
     }
-    /// A test may stop only the private child it launched.
-    #[cfg(feature = "snapshots")]
+    /// Whether this window still owns a server process, even after a lost connection.
     pub fn owns_child(&self) -> bool {
         self.child.is_some()
     }
@@ -239,6 +239,27 @@ impl Live {
         }))
     }
 }
+/// Button bounds within the startup card.
+fn startup_action(i: usize, y: f32) -> Rect {
+    let m = ui();
+    [
+        m.margin + i as f32 * (m.wide_action() + m.gap),
+        y,
+        m.wide_action(),
+        m.control,
+    ]
+}
+/// Lower edge of the startup card when the log is closed.
+fn startup_bottom(y: f32) -> f32 {
+    y + ui().control + ui().margin
+}
+/// The first action follows the card on both adjoining sides.
+#[test]
+fn startup_margin_is_equal_on_both_axes() {
+    let [x, y, _, h] = startup_action(0, 120.);
+    assert_eq!(x, startup_bottom(y) - y - h);
+}
+
 impl Desktop {
     /// Bind an interactive production window to its own endpoint.
     pub(super) fn connect(
@@ -280,6 +301,9 @@ impl Desktop {
     }
     /// Apply one status, log or failure in feed order.
     fn receive(&mut self, event: Reading, cx: &mut Context<Self>) {
+        if matches!(event, Reading::Unreachable(_)) && self.running {
+            self.disconnected();
+        }
         let Some(l) = self.live.as_mut() else { return };
         match event {
             Reading::Status { at, status } => {
@@ -289,7 +313,11 @@ impl Desktop {
                 self.running = true;
                 let changed = l.monitor.update(at, *status);
                 if changed {
-                    self.sync_active();
+                    self.map_active();
+                    self.reset_activity();
+                }
+                if self.page == SAVED {
+                    self.go(0);
                 }
                 self.sync_reader(cx);
             }
@@ -321,6 +349,7 @@ impl Desktop {
     }
     /// Complete the stop before reading the next endpoint.
     fn stopped(&mut self, restart: bool, cx: &mut Context<Self>) {
+        self.disconnected();
         if let Some(l) = &mut self.live {
             l.run = ServerRun::Stopped;
             self.running = false;
@@ -336,6 +365,13 @@ impl Desktop {
     }
     /// Report launch errors in the same window that requested the action.
     fn start_local(&mut self, cx: &mut Context<Self>) {
+        if self.saved.busy {
+            self.message = Some("Wait for the saved-state operation to finish.".into());
+            return;
+        }
+        if self.page == SAVED {
+            self.go(0);
+        }
         if let Some(l) = &mut self.live
             && let Err(err) = l.launch(cx)
         {
@@ -371,9 +407,7 @@ impl Desktop {
         } else if !self.stop_armed {
             self.stop_armed = true
         } else {
-            self.running = false;
-            self.stop_armed = false;
-            self.confirm = false;
+            self.disconnected();
             self.message = Some("Simulation stopped".into())
         }
     }
@@ -393,38 +427,43 @@ impl Desktop {
     }
     /// Connection state and checks keep Settings and Library available offline.
     pub(super) fn offline(&self, f: Frame, cx: &Context<Self>) -> (Div, f32) {
-        let l = self.live.as_ref().expect("connected app");
+        let l = self.live.as_ref();
         let m = ui();
         let full = f.w;
-        let width = full - 2. * m.inset;
-        let mut y = m.inset;
+        let width = full - 2. * m.margin;
+        let mut y = m.margin;
         let mut body = widgets::group().child(strong(
-            [m.inset, y, width, m.row],
-            l.label(),
+            [m.margin, y, width, m.row],
+            l.map_or("Stopped", Live::label),
             m.title,
             self.colors.ink,
         ));
         y += m.row;
-        if let Some(error) = &l.problem {
+        if let Some(error) = l.and_then(|l| l.problem.as_ref()) {
             body = body.child(text(
-                [m.inset, y, width, m.row],
+                [m.margin, y, width, m.row],
                 error.clone(),
                 m.body,
                 self.colors.error,
             ));
             y += m.row;
         }
-        for c in &l.checks {
+        for c in l.into_iter().flat_map(|l| &l.checks) {
             body = body
-                .child(self.colors.rule(m.inset, y, width))
+                .child(self.colors.rule(m.margin, y, width))
                 .child(strong(
-                    [m.inset, y, width * 0.31, m.row],
+                    [m.margin, y, width * CHECK_TITLE, m.row],
                     c.title.clone(),
                     m.body,
                     self.colors.ink,
                 ))
                 .child(text(
-                    [m.inset + width * 0.31, y, width * 0.69, m.row],
+                    [
+                        m.margin + width * CHECK_TITLE,
+                        y,
+                        width * (1. - CHECK_TITLE),
+                        m.row,
+                    ],
                     c.detail.clone(),
                     m.caption,
                     if c.passed {
@@ -439,7 +478,7 @@ impl Desktop {
         for (i, name) in [
             "Settings",
             "Library",
-            if l.show_log {
+            if l.is_some_and(|l| l.show_log) {
                 "Hide log"
             } else {
                 "Startup log"
@@ -449,18 +488,13 @@ impl Desktop {
         .enumerate()
         {
             body = body.child(self.button(
-                [
-                    m.inset + i as f32 * (m.control * 4. + m.gap),
-                    y,
-                    m.control * 4.,
-                    m.control,
-                ],
+                startup_action(i, y),
                 ("offline", i),
                 name,
                 false,
                 move |s, _| match i {
                     0 => s.go(SETTINGS),
-                    1 => s.go(4),
+                    1 => s.go(LIBRARY),
                     _ => {
                         if let Some(l) = &mut s.live {
                             l.show_log = !l.show_log
@@ -470,11 +504,24 @@ impl Desktop {
                 cx,
             ));
         }
-        y += m.band;
-        if l.show_log {
+        if self.saved_available() {
+            body = body.child(self.button(
+                startup_action(3, y),
+                ("offline", 3),
+                "Saved states",
+                false,
+                |s, cx| {
+                    s.go(SAVED);
+                    s.refresh_saved(cx)
+                },
+                cx,
+            ));
+        }
+        y = startup_bottom(y);
+        if let Some(l) = l.filter(|l| l.show_log) {
             for line in server_run::read_last_lines(&l.log, 200).into_iter().rev() {
                 body = body.child(text(
-                    [m.inset, y, width, m.line],
+                    [m.margin, y, width, m.line],
                     line,
                     m.caption,
                     self.colors.sub,
@@ -482,6 +529,11 @@ impl Desktop {
                 y += m.line;
             }
         }
-        (self.card([0., 0., full, y]).child(body), y)
+        (
+            self.card([0., 0., full, y])
+                .children(replay::watch("startup-card"))
+                .child(body),
+            y,
+        )
     }
 }

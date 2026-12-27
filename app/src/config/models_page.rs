@@ -315,6 +315,16 @@ fn read_checkpoint_context(folder: &str) -> Option<u64> {
         .filter(|&tokens| tokens > 0)
 }
 
+/// Parent directories can contain unrelated family names.
+fn checkpoint_name(folder: &str) -> String {
+    folder
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
 /// Infers a model's default request `id` from its served status, entry keys,
 /// or checkpoint folder name, matching the server's family defaults.
 fn infer_default_model_id(
@@ -328,7 +338,7 @@ fn infer_default_model_id(
     {
         return served.id.clone();
     }
-    let lower = folder.to_ascii_lowercase();
+    let lower = checkpoint_name(folder);
     if entry.contains_key("audio_vae") || served.is_some_and(|s| s.kind == Kind::Video) {
         return "minimax-h3-video".to_string();
     }
@@ -344,12 +354,7 @@ fn infer_default_model_id(
     if lower.contains("qwen4") {
         return "qwen4-35b-a3b".to_string();
     }
-    let trimmed = folder.trim_end_matches('/');
-    trimmed
-        .rsplit('/')
-        .next()
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase()
+    lower
 }
 
 /// Returns the effective default boolean for a model switch setting (`key`),
@@ -393,7 +398,7 @@ pub fn resolve_model_default(
             .unwrap_or_else(|| spec.default.to_string()),
         "lookup" => {
             let is_audio = served.is_some_and(|s| s.kind == Kind::Transcription)
-                || folder.to_ascii_lowercase().contains("nemotron");
+                || checkpoint_name(folder).contains("nemotron");
             if is_audio {
                 "off".to_string()
             } else {
@@ -407,7 +412,7 @@ pub fn resolve_model_default(
             {
                 return served.context_length.to_string();
             }
-            let lower = folder.to_ascii_lowercase();
+            let lower = checkpoint_name(folder);
             let is_media = served.is_some_and(|s| matches!(s.kind, Kind::Image | Kind::Video))
                 || entry.contains_key("dit");
             if is_media {
@@ -447,7 +452,7 @@ pub fn resolve_model_max_drafts(folder: &str, served: Option<&ServedModel>) -> u
     if let Some(limit) = served.map(|model| model.max_drafts).filter(|&n| n > 0) {
         return limit;
     }
-    let lower = folder.to_ascii_lowercase();
+    let lower = checkpoint_name(folder);
     if served.is_some_and(|model| model.kind == Kind::Transcription) || lower.contains("nemotron") {
         return MAX_NEMOTRON_DRAFTS;
     }
@@ -518,6 +523,22 @@ mod tests {
             let has_row = MODEL_SETTINGS.iter().any(|spec| spec.key == key);
             assert!(has_row, "{key} has no row");
         }
+    }
+
+    /// A vendor directory is independent of the selected model's family.
+    #[test]
+    fn parent_folders_do_not_determine_the_model_id() {
+        let spec = MODEL_SETTINGS.iter().find(|spec| spec.key == "id").unwrap();
+        assert_eq!(
+            resolve_model_default(
+                spec,
+                "vendor/deepseek/d1-2B",
+                &Map::new(),
+                &Map::new(),
+                None
+            ),
+            "d1-2b"
+        );
     }
 
     #[test]

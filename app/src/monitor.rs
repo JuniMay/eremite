@@ -9,6 +9,22 @@ use eremite_core::view::{
     status::Activity,
 };
 
+/// A progress bar uses measured token counts independently of the display text.
+#[derive(Deserialize)]
+pub(super) struct RequestRow {
+    /// Server request number.
+    pub id: String,
+    /// Model name used by the client.
+    pub model: String,
+    /// Short stage label.
+    pub stage: String,
+    /// Reading for this stage, including units.
+    pub detail: String,
+    /// Fraction of prompt tokens already processed or reused.
+    #[serde(default)]
+    pub prefill: Option<f32>,
+}
+
 /// Readings belong to one server start and one ordering of model IDs.
 #[derive(Default)]
 pub(super) struct Monitor {
@@ -19,22 +35,39 @@ pub(super) struct Monitor {
     /// Newest log entries first.
     pub log: Vec<[String; 3]>,
     /// Active requests followed by recently completed ones.
-    pub requests: Vec<[String; 4]>,
+    pub requests: Vec<RequestRow>,
     /// Number of active or waiting rows at the front.
     pub active: usize,
 }
-/// Seconds requested by the three controls, bounded by actual retained history.
-pub fn periods(windows: Windows) -> [f64; 3] {
-    [windows.now, windows.recent, windows.history]
+/// Each reported time span gets one control, ordered from short to long.
+pub fn periods(windows: Windows) -> Vec<f64> {
+    let mut spans = vec![windows.now, windows.recent, windows.history];
+    spans.sort_by(f64::total_cmp);
+    spans.dedup();
+    spans
+}
+/// Clamp outgoing panels when a reconnect changes the number of choices.
+pub fn period_seconds(windows: Windows, index: usize) -> f64 {
+    let spans = periods(windows);
+    spans[index.min(spans.len() - 1)]
+}
+/// Keep distinct intervals distinguishable even when they are not whole minutes.
+pub fn interval_label(seconds: f64) -> String {
+    if seconds % 3600. == 0. {
+        format!("{} h", seconds / 3600.)
+    } else if seconds % 60. == 0. {
+        format!("{} min", seconds / 60.)
+    } else {
+        format!("{seconds} s")
+    }
 }
 /// The metrics have the same order on the activity selector and in the plot.
-pub fn metrics(r: Rates) -> [Option<f64>; 6] {
+pub fn metrics(r: Rates) -> [Option<f64>; 5] {
     [
         r.decode_tokens_per_second,
         r.target_gpu_fraction.map(|v| v * 100.),
         r.expert_gb_per_second,
         r.draft_acceptance.map(|v| v * 100.),
-        r.prefill_tokens_per_second,
         r.lookup_acceptance.map(|v| v * 100.),
     ]
 }
@@ -52,6 +85,15 @@ pub fn kind(kind: Kind) -> &'static str {
         Kind::Transcription => "Audio",
         Kind::Other => "Other",
     }
+}
+/// Count cache reuse once. Oversized and partial status frames cannot overfill the bar.
+pub(super) fn prompt_progress(request: &eremite_core::view::status::Request) -> (u64, u64, f32) {
+    let total = request.prompt_tokens;
+    let done = request
+        .prefilled_tokens
+        .saturating_add(request.reused_tokens)
+        .min(total);
+    (done, total, done as f32 / total.max(1) as f32)
 }
 impl Monitor {
     /// Reset history on a new process, reordered models or different sample windows.
@@ -85,13 +127,11 @@ impl Monitor {
                     Activity::Decoding => "Decoding",
                     Activity::Generating => "Generating",
                 };
+                let (done, total, portion) = prompt_progress(request);
+                let prefill = matches!(request.status, Activity::Prefill).then_some(portion);
                 let progress = match request.status {
                     Activity::Waiting => format!("{} tokens", request.prompt_tokens),
-                    Activity::Prefill => format!(
-                        "{} / {}",
-                        request.prefilled_tokens + request.reused_tokens,
-                        request.prompt_tokens
-                    ),
+                    Activity::Prefill => format!("{done} / {total}"),
                     Activity::Decoding => history.find_request_speed(request.id).map_or_else(
                         || format!("{} tokens", request.generated_tokens),
                         |v| format!("{v:.1} tok/s"),
@@ -102,23 +142,28 @@ impl Monitor {
                         request.images_requested + request.videos_requested
                     ),
                 };
-                rows.push([
-                    request.id.to_string(),
-                    model.id.clone(),
-                    stage.into(),
-                    progress,
-                ]);
+                rows.push(RequestRow {
+                    id: request.id.to_string(),
+                    model: model.id.clone(),
+                    stage: stage.into(),
+                    detail: progress,
+                    prefill,
+                });
             }
         }
         self.active = rows.len();
         // Keep only a bounded tail of finished requests and never cut off active ones.
-        let mut ids: HashSet<_> = rows.iter().map(|r| (r[0].clone(), r[1].clone())).collect();
+        let mut ids: HashSet<_> = rows
+            .iter()
+            .map(|r| (r.id.clone(), r.model.clone()))
+            .collect();
         for mut row in self.requests.drain(..) {
             if rows.len() >= self.active + eremite_core::view::samples::CHART_COLUMNS {
                 break;
             }
-            if ids.insert((row[0].clone(), row[1].clone())) {
-                row[2] = "Done".into();
+            if ids.insert((row.id.clone(), row.model.clone())) {
+                row.stage = "Done".into();
+                row.prefill = None;
                 rows.push(row)
             }
         }
@@ -144,7 +189,7 @@ impl Monitor {
     pub fn rates(&self, period: usize) -> Rates {
         self.history.as_ref().map_or_else(
             || Measurements::default().rates(),
-            |h| h.rates(periods(h.windows)[period], None),
+            |h| h.rates(period_seconds(h.windows, period), None),
         )
     }
     /// Use a single vertical scale per metric and retain the time of each interval.
@@ -153,7 +198,7 @@ impl Monitor {
             return vec![];
         };
         let end = h.samples.back().map_or(0., |s| s.at);
-        let width = periods(h.windows)[period];
+        let width = period_seconds(h.windows, period);
         let count = h
             .windows
             .count_samples(width)
@@ -169,7 +214,7 @@ impl Monitor {
 }
 impl Desktop {
     /// Resolve model IDs independently of the order of folders in the library.
-    pub(super) fn sync_active(&mut self) {
+    pub(super) fn map_active(&mut self) {
         let Some(live) = &self.live else { return };
         self.active.clear();
         for model in &live.monitor.status.models {
@@ -198,6 +243,9 @@ impl Desktop {
             item.drafts = model.max_drafts;
             self.active.push(index)
         }
+    }
+    /// A new server run invalidates the selected session. Reordering the disk list does not.
+    pub(super) fn reset_activity(&mut self) {
         self.tabs.open = false;
         self.model = 0;
         self.session = 0;
@@ -207,6 +255,9 @@ impl Desktop {
     }
     /// The selected inventory index need not be the index in the server response.
     pub(super) fn served(&self, index: usize) -> Option<&ServedModel> {
+        if !self.running {
+            return None;
+        }
         let slot = self.active.iter().position(|&i| i == index)?;
         self.live.as_ref()?.monitor.status.models.get(slot)
     }
@@ -217,7 +268,7 @@ impl Desktop {
             .map_or_else(|| data().log.as_slice(), |l| l.monitor.log.as_slice())
     }
     /// Keep request history separate from the live queue.
-    pub(super) fn request_rows(&self, history: bool) -> &[[String; 4]] {
+    pub(super) fn request_rows(&self, history: bool) -> &[RequestRow] {
         if let Some(l) = &self.live {
             let m = &l.monitor;
             if history {
@@ -235,6 +286,54 @@ impl Desktop {
 mod tests {
     use super::*;
     use eremite_app::feed::Windows as Reported;
+    /// Equal server windows may only produce one selector each.
+    #[test]
+    fn repeated_history_windows_are_one_choice() {
+        let p = periods(Windows {
+            now: 5.,
+            recent: 60.,
+            history: 60.,
+        });
+        assert!(p.windows(2).all(|pair| pair[0] < pair[1]), "{p:?}");
+        assert_eq!(p.last(), Some(&60.));
+    }
+    /// Prefill reports prompt progress and cannot add a speed trace to the chart.
+    #[test]
+    fn progress_is_separate_from_throughput() {
+        let rates = Rates {
+            prefill_tokens_per_second: Some(850.),
+            ..Default::default()
+        };
+        assert!(metrics(rates).iter().all(Option::is_none));
+    }
+    /// Reused tokens count once, a missing denominator stays finite and completion clears the bar.
+    #[test]
+    fn prefill_has_a_bounded_progress_fraction() {
+        let mut feed = Monitor::default();
+        let mut status = ServerStatus {
+            models: vec![ServedModel::default()],
+            ..Default::default()
+        };
+        for (i, (done, cached, total, want)) in
+            [(0, 0, 0, 0.), (25, 15, 100, 0.4), (u64::MAX, 1, 100, 1.)]
+                .into_iter()
+                .enumerate()
+        {
+            status.models[0].status.requests = vec![eremite_core::view::status::Request {
+                status: Activity::Prefill,
+                prompt_tokens: total,
+                reused_tokens: cached,
+                prefilled_tokens: done,
+                ..Default::default()
+            }];
+            feed.update(i as f64, status.clone());
+            assert_eq!(feed.requests[0].prefill, Some(want));
+        }
+        status.models[0].status.requests.clear();
+        feed.update(4., status);
+        assert!(feed.requests[0].prefill.is_none());
+        assert_ne!(interval_label(61.), interval_label(60.));
+    }
     /// Each tab must use the reported interval, including short retention windows.
     #[test]
     fn reported_windows_drive_chart_scales() {
@@ -269,7 +368,7 @@ mod tests {
         first.models[0].status.requests.clear();
         feed.update(2., first.clone());
         assert_eq!(feed.active, 0);
-        assert_eq!(feed.requests[0][2], "Done");
+        assert_eq!(feed.requests[0].stage, "Done");
         first.started = 2;
         assert!(feed.update(3., first));
         assert!(feed.requests.is_empty() && feed.log.is_empty());

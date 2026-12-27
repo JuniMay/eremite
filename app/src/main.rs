@@ -1,7 +1,11 @@
 //! Eremite desktop. The HTTP client and native shell share one window.
+/// Visual preferences owned by each window.
+mod appearance;
 mod chrome;
 mod controls;
 mod dashboard;
+/// Saved desktop preferences, independent of server settings.
+mod desktop;
 /// Local expert playback.
 mod experts;
 mod layout;
@@ -9,6 +13,9 @@ mod library;
 mod live;
 /// Unified memory and the simulated allocation breakdown.
 mod memory;
+/// Isolated desktop interactions on the in-memory test platform.
+#[cfg(all(test, feature = "snapshots"))]
+mod mock;
 mod model_tabs;
 mod monitor;
 mod native;
@@ -36,13 +43,16 @@ mod replay {
         build()
     }
 }
+/// Locked, offline inventory of persisted KV states.
+mod saved;
 mod settings;
 /// Simulated state branches and session selection.
 mod states;
 mod transfers;
 mod visual;
+use eremite_gpui::viewport::{Divider, Pane, ScrollEdge};
 use eremite_gpui::{
-    Axis, Design, Finish, Paint, Rect, Style, Theme, Transitions, field::TextField, motion::Cues,
+    Axis, Design, Paint, Rect, Style, Theme, Transitions, field::TextField, motion::Cues,
     navigation::Wheel, place, surface::blend, widgets,
 };
 use gpui::{
@@ -83,12 +93,16 @@ struct Layout {
     sidebar: f32,
     /// Spacing unit for the grid.
     space: f32,
+    /// Fitted inner corner at the standard window margin, in points.
+    window_inset_corner: f32,
+    /// Default ratio of background visible through the expanded sidebar.
+    sidebar_transparency: f32,
     /// Width of a detail pane.
     detail: f32,
     /// Offline time series.
     series: Vec<Vec<f32>>,
     /// Request fixtures.
-    requests: Vec<[String; 4]>,
+    requests: Vec<monitor::RequestRow>,
     /// Log fixtures.
     log: Vec<[String; 3]>,
     /// Accessible labels shared by overview items and detail panes.
@@ -136,26 +150,64 @@ fn design() -> Design {
             .expect("control reference")
     })
 }
-/// First five tabs sit inside the server page. The remaining tabs belong to Settings.
-const PAGES: [&str; 9] = [
-    "Overview", "Memory", "History", "Models", "Library", "Server", "Models", "Tools", "Clients",
+/// Stable page identifiers are shared by navigation, shortcuts and window actions.
+const PAGES: [&str; 11] = [
+    "Overview",
+    "Memory",
+    "History",
+    "Models",
+    "Library",
+    "Server",
+    "Models",
+    "Tools",
+    "Clients",
+    "Saved states",
+    "Appearance",
 ];
-/// First settings page.
+/// Activity and session views for running models.
+const MODELS: usize = 3;
+/// Inventory and the selected checkpoint share one navigation entry.
+const LIBRARY: usize = 4;
+/// Per-model form within Library.
+const MODEL_FORM: usize = 6;
+/// First server settings page.
 const SETTINGS: usize = 5;
+/// Result ranking and external search settings.
+const TOOLS: usize = 7;
+/// Client setup and launcher settings.
+const CLIENTS: usize = 8;
+/// Local disk inventory, available only after the server stops.
+const SAVED: usize = 9;
+/// Local preferences are independent of the server settings.
+const APPEARANCE: usize = 10;
+/// Settings destinations in display order, shared by layout and navigation.
+const SETTINGS_PAGES: [usize; 5] = [SETTINGS, LIBRARY, TOOLS, CLIENTS, APPEARANCE];
+/// Return the owning page for nested model settings.
+fn destination(page: usize) -> usize {
+    if page == MODEL_FORM { LIBRARY } else { page }
+}
 /// Stable feedback identifier.
 type Id = (&'static str, usize);
 /// State owned by one desktop window.
 struct Desktop {
     /// Absent for isolated replays.
     live: Option<live::Live>,
+    /// Only attached to a window with its own preferences file.
+    store: Option<desktop::Store>,
     /// Active downloads survive page switches.
     downloads: transfers::Downloads,
+    /// Saved state management is independent of the live transcript.
+    saved: saved::Saved,
     /// Responses for the selected model and cache entry.
     session_data: states::Selection,
     /// Shared style and theme.
     d: Design,
     /// Chart and label colors for the same appearance.
     colors: Colors,
+    /// Window-only display preferences.
+    appearance: appearance::Appearance,
+    /// Shared type roles and physical glyph measurements.
+    typography: Typography,
     /// Per-window control rendering.
     paint: Paint,
     /// Hover and press animations.
@@ -172,8 +224,16 @@ struct Desktop {
     page: usize,
     /// Last server tab before entering settings.
     previous: usize,
-    /// Last section rendered on the outgoing settings rail.
-    last_settings: usize,
+    /// Secondary navigation expands above the footer without replacing the top group.
+    settings_open: bool,
+    /// Dragged and automatic widths.
+    widths: Widths,
+    /// Independently scrolling Library columns.
+    inventory: Pane,
+    /// Detail content for the selected checkpoint.
+    model_form: Pane,
+    /// Remember offsets by checkpoint and Files or Settings tab while sliding.
+    detail_offsets: HashMap<(usize, usize), f32>,
     /// Current tile detail.
     detail: Option<usize>,
     /// Keep the last panel available during its exit.
@@ -204,10 +264,16 @@ struct Desktop {
     library: Library,
     /// One model strip with overflow search.
     tabs: model_tabs::ModelTabs,
+    /// Family groups explicitly folded by the user.
+    folded_families: HashSet<String>,
+    /// Window-local source list displayed in the detail column.
+    folders_open: bool,
     /// Selected inventory entry.
     selected: Option<usize>,
     /// Inventory category.
     filter: usize,
+    /// Hovered or keyboard-selected choice while the Library filter is open.
+    filter_cursor: Option<usize>,
     /// Simulated transfer progress by part or model.
     transfers: HashMap<String, pages::Transfer>,
     /// Ordered inventory indices active in this simulated run.
@@ -247,6 +313,7 @@ impl Desktop {
     /// Start on the overview, with all changes confined to the example.
     fn new(library: Library, replay: bool, win: &mut Window, cx: &mut Context<Self>) -> Self {
         let d = design();
+        let typography = Typography::new(win);
         let focus = cx.focus_handle();
         win.focus(&focus, cx);
         // Transient controls may disappear on use. Keep Escape and keyboard traversal available.
@@ -256,13 +323,16 @@ impl Desktop {
             let f = cx.new(|cx| TextField::new("", hint, cx));
             cx.observe(&f, |s, _, cx| {
                 s.scroll = Wheel::default();
+                if matches!(s.page, LIBRARY | MODEL_FORM) {
+                    s.inventory = Pane::default();
+                }
                 cx.notify()
             })
             .detach();
             f
         };
         let query = search("Search log");
-        let search = search("Find a model");
+        let search = search("Search");
         let active = data()
             .models
             .iter()
@@ -277,6 +347,8 @@ impl Desktop {
         cx.observe_window_activation(win, |s, w, cx| {
             if !w.is_window_active() {
                 s.release_pointer();
+                s.filter_cursor = None;
+                s.tabs.open = false;
                 s.cues.clear();
                 cx.notify()
             }
@@ -284,9 +356,12 @@ impl Desktop {
         .detach();
         Self {
             live: None,
+            store: None,
             downloads: Default::default(),
+            saved: Default::default(),
             session_data: Default::default(),
             d,
+            appearance: appearance::Appearance::new(cx),
             colors: Colors::new(d),
             paint: Paint::default(),
             cues: Cues::default(),
@@ -296,7 +371,11 @@ impl Desktop {
             collapsed: None,
             page: 0,
             previous: 0,
-            last_settings: SETTINGS,
+            settings_open: false,
+            widths: Widths::default(),
+            inventory: Pane::default(),
+            model_form: Pane::default(),
+            detail_offsets: HashMap::new(),
             detail: None,
             drawer: None,
             scroll: Wheel::default(),
@@ -313,8 +392,11 @@ impl Desktop {
             library,
             chooser: Default::default(),
             tabs: model_tabs::ModelTabs::new(cx),
+            folded_families: HashSet::new(),
+            folders_open: false,
             selected: None,
             filter: 0,
+            filter_cursor: None,
             transfers: HashMap::new(),
             model: 0,
             experts: false,
@@ -325,7 +407,8 @@ impl Desktop {
             deleted: HashSet::new(),
             confirm: false,
             raw: false,
-            reader: reader::Reader::new(win),
+            reader: reader::Reader::new(&typography),
+            typography,
             replay_copy: replay.then(String::new),
             copied_until: None,
             configured,
@@ -335,6 +418,13 @@ impl Desktop {
     }
     /// End capture on mouse up, focus loss or navigation.
     fn release_pointer(&mut self) {
+        if self.appearance.slider.down() {
+            self.appearance.slider.cancel();
+        }
+        self.widths.dragging = None;
+        self.scroll.drag = None;
+        self.inventory.scroll.drag = None;
+        self.model_form.scroll.drag = None;
         self.reader.release();
         self.tabs.results.drag = None;
         self.tabs.scroll.drag = None;
@@ -356,17 +446,34 @@ impl Desktop {
         self.copied_until = Some(Instant::now() + std::time::Duration::from_secs(1));
         cx.notify()
     }
-    /// Switch pages without touching the host's running processes.
+    /// Activity pages cannot be entered by a shortcut, a menu action or a stale click while stopped.
     fn go(&mut self, page: usize) {
-        if self.page < SETTINGS {
-            self.previous = self.page
+        if page == SAVED && !self.saved_available() {
+            return;
+        }
+        self.filter_cursor = None;
+        self.saved.cancel();
+        if !self.running && matches!(page, 1..=MODELS) {
+            return;
+        }
+        if self.page < LIBRARY {
+            self.previous = self.page;
         }
         self.tabs.open = false;
-        if page >= SETTINGS {
-            self.last_settings = page;
+        if SETTINGS_PAGES.contains(&destination(page)) {
+            self.settings_open = true;
+        }
+        if page == MODEL_FORM {
+            self.selected = self.configured;
+        }
+        if self.page != page && matches!(page, LIBRARY | MODEL_FORM) {
+            self.restore_detail(page);
+            self.folders_open = false;
         }
         if self.page != page {
             self.release_pointer();
+            self.inventory.scroll.cancel();
+            self.model_form.scroll.cancel();
             // A hidden wheel no longer advances its fade deadline.
             self.tabs.scroll.cancel();
             self.tabs.results.cancel();
@@ -381,8 +488,44 @@ impl Desktop {
         self.confirm = false;
         self.message = None;
     }
+    /// Leave live views immediately on a lost connection. Draft settings and scans remain valid.
+    fn disconnected(&mut self) {
+        self.running = false;
+        self.stop_armed = false;
+        self.detail = None;
+        self.drawer = None;
+        if matches!(self.page, 1..=MODELS) {
+            self.go(0);
+        }
+        if matches!(self.previous, 1..=MODELS) {
+            self.previous = 0;
+        }
+        self.canvas = Default::default();
+        self.invalidate_session();
+    }
+    /// Resize from captured coordinates, independent of the current interpolated width.
+    fn resize(&mut self, x: f32, f: Frame) -> bool {
+        match self.widths.dragging {
+            Some(Resize::Sidebar(drag)) => {
+                self.collapsed = Some(self.widths.resize_rail(drag.at(x)))
+            }
+            Some(Resize::Reader(drag)) => {
+                let usable = f.w - data().space;
+                self.widths.tree = Some((drag.at(x) / usable).clamp(0., 1.));
+            }
+            None => return false,
+        }
+        true
+    }
     /// Close the most local surface first.
     fn escape(&mut self) {
+        if self.appearance.slider.down() {
+            self.appearance.slider.cancel();
+            return;
+        }
+        if self.page == SAVED && self.saved.cancel_armed() {
+            return;
+        }
         if self.canvas.reader_open && !self.confirm {
             self.close_reader();
             return;
@@ -398,7 +541,11 @@ impl Desktop {
         if self.message.take().is_some() {
             return;
         }
-        if self.page >= SETTINGS {
+        if self.page == SAVED || self.page == MODEL_FORM {
+            self.go(if self.page == MODEL_FORM { LIBRARY } else { 0 })
+        } else if self.page == LIBRARY && self.folders_open {
+            self.folders_open = false;
+        } else if self.page >= LIBRARY {
             self.go(self.previous)
         } else if self.page != 0 {
             self.go(0)
@@ -408,24 +555,36 @@ impl Desktop {
 impl Render for Desktop {
     /// Schedule frames during motion and simulated transfers, and sleep while idle.
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(all(test, feature = "snapshots"))]
+        let now = self.last + std::time::Duration::from_secs_f32(1. / 60.);
+        #[cfg(not(all(test, feature = "snapshots")))]
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32();
         self.last = now;
         self.copied_until = self.copied_until.filter(|t| *t > now);
         let size = w.viewport_size();
+        self.typography.measure(w);
+        self.reader.set_fonts(&self.typography);
+        self.motion.begin_with_appearance(&mut self.d, now);
         let mut running = self.cues.advance(self.d, now);
+        self.appearance.slider.design = self.d;
+        self.appearance.slider.update(now);
+        running |= self.appearance.slider.moving();
         running |= self.canvas.advance(self.d, dt);
-        self.motion.begin(self.d, now);
-        self.d.dark_mix = self.motion.disclosure("appearance", self.d.dark()).fraction;
         self.colors = Colors::new(self.d);
         let detail = self
             .motion
             .disclosure("drawer", self.detail.is_some() && self.page == 0);
+        let auto = Frame::narrow(size.width.as_f32());
+        if auto && !self.widths.was_narrow {
+            self.collapsed = None;
+        }
+        self.widths.was_narrow = auto;
         let folded = self
             .collapsed
             .unwrap_or_else(|| Frame::narrow(size.width.as_f32()));
         let narrow = self.motion.disclosure("rail-width", folded);
-        let f = Frame::animated(
+        let f = Frame::sized(
             size.width.as_f32().max(data().minimum[0]),
             size.height.as_f32().max(data().minimum[1]),
             if self.page == 0 {
@@ -434,6 +593,7 @@ impl Render for Desktop {
                 eremite_gpui::Disclosure { fraction: 0. }
             },
             narrow.fraction,
+            self.widths.rail(size.width.as_f32()),
         );
         if self.detail.is_some() || detail.fraction == 0. {
             self.drawer = self.detail;
@@ -442,44 +602,54 @@ impl Render for Desktop {
             running |= progress.advance(dt);
         }
         let playing = self.live.is_none()
-            && self.page == 3
+            && self.page == MODELS
             && self.running
             && self.experts
             && w.is_visible()
             && !self.d.reduced;
         self.routes.advance(now, playing);
-        if self.page == 3 {
+        if matches!(self.page, LIBRARY | MODEL_FORM) {
+            running |= self.inventory.advance(dt, self.d, now);
+            running |= self.model_form.advance(dt, self.d, now);
+        }
+        if self.page == MODELS {
             running |= self
                 .tabs
                 .advance(f, self.tab_count(), self.model, self.d, dt, now);
-        } else if self.page == 7 {
+        } else if matches!(self.page, TOOLS | APPEARANCE | LIBRARY) {
             running |= self.tabs.advance_results(f, self.d, dt, now);
         }
         let room = ui().model_room(f.h);
         let active = self.model_source(self.model);
         let chat = active.is_some_and(|i| self.library.entries[i].kind == "Chat");
-        let rect = states::text_rect(f.w, room - if chat { ui().band } else { 0. });
-        if let Some(model) = active
+        let rect = self
+            .widths
+            .text_rect(f.w, room - if chat { ui().band } else { 0. });
+        if active.is_some()
             && chat
             && self.running
-            && self.page == 3
+            && self.page == MODELS
             && self.canvas.reader_open
             && !self.experts
         {
             self.sync_reader(cx);
             if self.live.is_none() || self.session_data.ready {
-                self.reader.prepare(model, self.session, rect);
+                self.reader.prepare(self.model, self.session, rect, w);
             }
         }
         running |= self.reader.advance(now, dt, self.d);
         self.paint.begin(self.d);
+        if cfg!(target_os = "macos") && !w.is_fullscreen() {
+            self.paint.align_cards(ui().window_inset(self.d));
+        }
         let mut root = div()
             .id("server-window")
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(self.d.paper()))
+            .child(place(f.side, 0., f.width - f.side, f.height).bg(rgb(self.d.paper())))
             .track_focus(&self.focus)
+            .font_family(self.typography.interface.clone())
             .text_size(px(ui().body))
             .line_height(px(self.d.content()))
             .text_color(rgb(self.colors.ink))
@@ -507,8 +677,12 @@ impl Render for Desktop {
             .on_action(|_: &Previous, w, cx| w.focus_prev(cx))
             .capture_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
                 let k = &e.keystroke;
+                if s.filter_key(k.key.as_str(), cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if s.tabs.open {
-                    if s.picker_key(k.key.as_str()) {
+                    if s.picker_key(k.key.as_str(), cx) {
                         if !s.tabs.open {
                             w.focus(&s.focus, cx)
                         }
@@ -517,14 +691,22 @@ impl Render for Desktop {
                     }
                     return;
                 }
-                if chat && s.page == 3 && s.running && !s.experts && s.canvas.key(k.key.as_str()) {
+                if chat
+                    && s.page == MODELS
+                    && s.running
+                    && !s.experts
+                    && s.canvas.key(k.key.as_str())
+                {
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 if k.key == "escape" {
+                    let dragging = s.appearance.slider.down();
                     s.escape();
-                    w.focus(&s.focus, cx);
+                    if !dragging {
+                        w.focus(&s.focus, cx);
+                    }
                     cx.stop_propagation();
                     cx.notify()
                 }
@@ -532,7 +714,7 @@ impl Render for Desktop {
                     if chat
                         && s.canvas.reader_open
                         && s.running
-                        && s.page == 3
+                        && s.page == MODELS
                         && !s.experts
                         && !k.modifiers.alt
                         && !k.modifiers.shift
@@ -558,6 +740,25 @@ impl Render for Desktop {
                 }
             }))
             .on_mouse_move(cx.listener(move |s, e: &gpui::MouseMoveEvent, _, cx| {
+                if s.appearance.drag(e.position.x.as_f32()) {
+                    cx.notify();
+                    return;
+                }
+                if let Some(grab) = s.scroll.drag {
+                    let top = e.position.y.as_f32() - grab;
+                    let ratio = (f.h + s.scroll.max) / f.h;
+                    s.scroll.axis =
+                        eremite_gpui::motion::Spring::at((top * ratio).clamp(0., s.scroll.max));
+                    cx.notify();
+                    return;
+                }
+                if s.resize(e.position.x.as_f32(), f)
+                    || s.inventory.drag(e.position.y.as_f32(), s.d)
+                    || s.model_form.drag(e.position.y.as_f32(), s.d)
+                {
+                    cx.notify();
+                    return;
+                }
                 if s.tabs.pan(e.position.x.as_f32()) {
                     cx.notify();
                     return;
@@ -571,8 +772,17 @@ impl Render for Desktop {
                     cx.notify()
                 }
             }))
-            .capture_any_mouse_up(cx.listener(|s, _, _, cx| {
-                if s.tabs.scroll.drag.is_some() {
+            .capture_any_mouse_up(cx.listener(|s, e: &gpui::MouseUpEvent, _, cx| {
+                if s.appearance.release(e.position.x.as_f32()) {
+                    s.save_appearance();
+                    cx.notify();
+                }
+                if s.tabs.scroll.drag.is_some()
+                    || s.scroll.drag.is_some()
+                    || s.inventory.scroll.drag.is_some()
+                    || s.model_form.scroll.drag.is_some()
+                    || s.tabs.results.drag.is_some()
+                {
                     cx.notify()
                 }
                 s.release_pointer()
@@ -582,20 +792,34 @@ impl Render for Desktop {
                 cx.listener(|s, _, _, _| s.release_pointer()),
             )
             .child(self.rail(f, cx))
-            .child(self.header(f, cx));
-        let panels = self.motion.panels("navigation", Axis::Vertical, self.page);
+            .child(Divider::handle(
+                [f.side - ui().unit, 0., 2. * ui().unit, f.height],
+                "Resize sidebar",
+                move |s, x| s.widths.dragging = Some(Resize::Sidebar(Divider::grab(x, f.side))),
+                cx,
+            ))
+            .child(self.header(f, w.scale_factor(), cx));
+        let destination = destination(self.page);
+        let panels = self
+            .motion
+            .panels("navigation", Axis::Vertical, destination);
         let mut height = 0.;
-        let pages = panels.paint([0., 0., f.w, f.h], |key| {
+        // The top and bottom insets move with the page. The viewport begins at the divider.
+        let m = ui();
+        let viewport_height = f.height - m.nav_top;
+        let pages = panels.paint([0., 0., f.w, viewport_height], |key| {
             let (content, full) = match key {
-                0..=3 if self.live.is_some() && !self.running => self.offline(f, cx),
+                0..=MODELS if !self.running => self.offline(f, cx),
                 0 => self.overview(f, cx),
                 1 => replay::measure(f, || self.memory(f.w, f.h, w, cx)),
                 2 => self.history_page(f.w, w, cx),
-                3 => self.models(f.w, f.h, cx),
-                4 => replay::time_library(|| self.catalog(f.w, w, cx)),
-                _ => self.settings(key, f.w, w, cx),
+                MODELS => self.models(f.w, f.h, cx),
+                LIBRARY => replay::time_library(|| self.catalog(f.w, f.h, w, cx)),
+                APPEARANCE => self.appearance_page(f, w, cx),
+                SAVED => self.saved_page(f, cx),
+                _ => self.settings(key, None, f.w, w, cx),
             };
-            let offset = if key == self.page {
+            let offset = if key == destination {
                 height = full;
                 running |= self
                     .scroll
@@ -604,12 +828,14 @@ impl Render for Desktop {
             } else {
                 self.offsets[key]
             };
-            place(0., -offset, f.w, full.max(f.h)).child(content)
+            place(0., m.margin - offset, f.w, full.max(f.h)).child(content)
         });
         if let Some(at) = self
             .scroll
             .wake_up()
             .into_iter()
+            .chain(self.inventory.scroll.wake_up())
+            .chain(self.model_form.scroll.wake_up())
             .chain(self.routes.next)
             .chain(self.tabs.scroll.wake_up())
             .chain(self.tabs.results.wake_up())
@@ -634,8 +860,8 @@ impl Render for Desktop {
             .detach()
         }
         root = root.child(
-            place(f.x, f.y, f.w, f.h)
-                .children(replay::watch("frame-end"))
+            place(f.x, m.nav_top, f.w, viewport_height)
+                .child(place(0., m.margin, f.w, f.h).children(replay::watch("frame-end")))
                 .id("page")
                 .overflow_hidden()
                 .child(pages)
@@ -646,6 +872,19 @@ impl Render for Desktop {
                     cx.notify()
                 })),
         );
+        if self.scroll.position() > 0. && self.appearance.edge != ScrollEdge::Line {
+            root = root.child(
+                self.appearance
+                    .edge
+                    .paint(
+                        [f.side, m.nav_top, f.width - f.side, m.edge_depth()],
+                        self.d.paper(),
+                        self.colors.rule_color,
+                        w.scale_factor(),
+                    )
+                    .children(replay::watch("page-edge")),
+            );
+        }
         if self.scroll.max > 0. {
             let h = f.h * f.h / height;
             let width = ui().unit;
@@ -655,17 +894,31 @@ impl Render for Desktop {
             } else {
                 f.width
             };
-            root = root.child(
-                place(
-                    end + (right - end - width) / 2.,
-                    f.y + (f.h - h) * self.scroll.position() / self.scroll.max,
-                    width,
-                    h,
-                )
-                .rounded_full()
-                .bg(rgb(self.colors.faint))
-                .opacity(0.27 + 0.48 * self.scroll.thumb.value.clamp(0., 1.)),
-            );
+            let x = end + (right - end - width) / 2.;
+            root = root.child(eremite_gpui::viewport::edge(
+                [x, f.y, width, f.h],
+                |s| &mut s.scroll,
+                cx,
+            ));
+            let opacity = self.scroll.indicator();
+            if opacity > 0. {
+                let y = (f.h - h) * self.scroll.position() / self.scroll.max;
+                root = root.child(
+                    place(x, f.y + y, width, h)
+                        .rounded_full()
+                        .bg(rgb(self.colors.faint))
+                        .opacity(eremite_gpui::viewport::THUMB_OPACITY * opacity)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                                s.scroll.drag = Some(e.position.y.as_f32() - y);
+                                cx.stop_propagation();
+                                cx.notify()
+                            }),
+                        ),
+                );
+            }
         }
         if let Some(id) = self
             .drawer
@@ -675,14 +928,17 @@ impl Render for Desktop {
         }
         if let Some(message) = &self.message {
             let m = ui();
-            let width =
-                (text_width(w, message, m.body, FontWeight::NORMAL) + 2. * m.inset).min(f.w);
+            let width = (self
+                .typography
+                .width(w, message, m.body, FontWeight::NORMAL)
+                + 2. * m.margin)
+                .min(f.w);
             let notice = self
                 .paint
                 .wash(
                     [
                         f.x + (f.w - width) / 2.,
-                        f.height - m.group_header - m.inset,
+                        f.height - m.group_header - m.margin,
                         width,
                         m.group_header,
                     ],
@@ -701,7 +957,7 @@ impl Render for Desktop {
                 );
             root = root.child(self.hit(notice, ("notice", 0), "Dismiss message", |_, _| {}, cx));
         }
-        if matches!(self.page, 3 | 7) {
+        if matches!(self.page, MODELS | TOOLS | APPEARANCE | LIBRARY) {
             root = root.child(self.model_picker(f, w, cx));
         }
         root = root.child(self.footer_tip(f, w));
@@ -720,6 +976,14 @@ fn sync_appearance(cx: &App, dark: bool) {
     } else {
         gpui::WindowAppearance::Light
     }));
+}
+/// Native backdrop for the translucent portion of the window.
+fn window_background() -> gpui::WindowBackgroundAppearance {
+    if cfg!(target_os = "macos") {
+        gpui::WindowBackgroundAppearance::Blurred
+    } else {
+        gpui::WindowBackgroundAppearance::Opaque
+    }
 }
 /// Use the whole content area, retaining the native controls and a system window name.
 fn window_chrome() -> TitlebarOptions {
@@ -781,12 +1045,21 @@ fn main() -> std::process::ExitCode {
             }
         }
     };
+    let store = live
+        .as_ref()
+        .filter(|_| !check)
+        .map(|live| desktop::Store::open(live.path.with_file_name("desktop.json")));
+    let explicit = eremite_app::catalog::find_models_argument(&args).is_some();
     let library = if empty {
         Library {
+            index: Default::default(),
+            folders: vec![path.clone()],
             root: path,
             entries: Vec::new(),
             error: None,
         }
+    } else if let Some(Ok(store)) = &store {
+        store.library(path, explicit)
     } else {
         Library::open(path)
     };
@@ -824,7 +1097,7 @@ fn main() -> std::process::ExitCode {
         let opening = cx.open_window(
             WindowOptions {
                 titlebar: Some(window_chrome()),
-                window_background: gpui::WindowBackgroundAppearance::Transparent,
+                window_background: window_background(),
                 app_owns_titlebar_drag: true,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(data().minimum[0]), px(data().minimum[1]))),
@@ -834,12 +1107,15 @@ fn main() -> std::process::ExitCode {
             move |w, cx| {
                 let view = cx.new(|cx| {
                     let mut desktop = Desktop::new(library, smoke || check, w, cx);
+                    if let Some(settings) = store {
+                        desktop.attach_store(settings, w, cx);
+                    }
                     if let Some(l) = live {
                         desktop.connect(l, w, cx, check)
                     }
                     if many && !smoke {
                         desktop.tabs.samples = true;
-                        desktop.go(3);
+                        desktop.go(MODELS);
                     }
                     desktop
                 });
