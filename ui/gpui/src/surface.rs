@@ -467,6 +467,8 @@ struct Layer {
     design: Design,
     /// Properties of the cached pixels.
     key: Key,
+    /// Symmetric padding for pixels outside a selected row's face.
+    margin: f32,
     /// Image uploaded to the renderer.
     image: Arc<RenderImage>,
 }
@@ -824,10 +826,10 @@ impl Paint {
         let mut s = self.0.borrow_mut();
         let d = s.last.expect("paint pass");
         let r = key.extent.min(w.min(h) / 2.);
-        let mut base = place(x, y, w, h).rounded(px(r));
+        let mut base = place(x, y, w, h);
         let shadow = renderer::shadows(key, d);
         if !shadow.is_empty() {
-            base = base.shadow(shadow);
+            base = base.rounded(px(r)).shadow(shadow);
         }
         let slot = s.slot;
         s.slot += 1;
@@ -856,17 +858,27 @@ impl Paint {
             .is_none_or(|layer| layer.key != identity || layer.design != d)
         {
             RASTERS.with(|r| r.set(r.get() + 1));
-            let image = sprite(renderer::raster(key, d));
+            let (pixels, margin) = renderer::sprite_pixels(key, d);
+            let image = sprite(pixels);
             if let Some(old) = s.layers[slot].replace(Layer {
                 design: d,
                 key: identity,
+                margin,
                 image,
             }) {
                 s.retired.push(old.image)
             }
         }
-        let pixels = s.layers[slot].as_ref().unwrap().image.clone();
-        base.child(img(pixels).absolute().inset_0().size_full())
+        let layer = s.layers[slot].as_ref().unwrap();
+        let pad = layer.margin;
+        base.child(
+            img(layer.image.clone())
+                .absolute()
+                .left(px(-pad))
+                .top(px(-pad))
+                .w(px(w + 2. * pad))
+                .h(px(h + 2. * pad)),
+        )
     }
 }
 /// Render a test handle at the track’s current position.
@@ -884,6 +896,19 @@ fn render(k: Key, d: Design) -> RgbaImage {
 mod tests {
     use super::*;
     /// Flat to cap is continuous.
+    /// Moving a selection reuses the silhouette and the matching shadow together.
+    #[test]
+    fn geometry_moving_row_only_rasterizes_once() {
+        let d = Design::default().with_corner_reference(Some(28.)).unwrap();
+        let paint = Paint::default();
+        let first = raster_count();
+        for frame in 0..20 {
+            paint.begin(d);
+            let _ = crate::list::selection(&paint, d, [12., frame as f32 * 0.5, 128., 26.]);
+        }
+        assert_eq!(raster_count() - first, 1);
+    }
+
     #[test]
     fn flat_to_cap_is_continuous() {
         let d = Design::default();

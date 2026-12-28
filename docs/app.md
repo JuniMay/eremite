@@ -51,8 +51,10 @@ and the main page are opaque. Drag the right edge to resize the sidebar.
 Drag past the fold threshold to switch to icons, or use the sidebar button.
 The gear expands Server, Library, Tools, Clients and Appearance above the footer.
 The sun or moon switches between light and dark. Hover over the status
-dot for the address. Scrolling content reaches the bottom of the fixed
-title bar. Choose the treatment at this boundary in Appearance.
+dot for the address. The title bar and bottom action row stay in place
+while the page scrolls. Start or stop the server at the bottom right.
+Library and Saved states keep Refresh at the top. Choose the title bar
+scroll treatment in Appearance.
 
 Command-1 through Command-4 select Overview, Memory, History and Models.
 Command-5 opens **Settings → Library**. Offline, Command-1 selects Startup
@@ -65,6 +67,10 @@ and Command-5 still opens Library. The other three shortcuts are inactive.
   its readings on the right or follow its link to a full page.
 - **Memory** shows a card for each model, plus Server, System and Free.
   Each model card groups its weights, experts, workspace and states.
+  When an allocation is too small to label, a color key above the map
+  combines the small allocations of that kind. On short windows the readings
+  move beside the server button to preserve the height of the map. Hover a
+  tile for its own size.
   Server includes the guard pool. System includes other programs and the
   file cache. Free includes the reserve. Wired and swap are separate counters.
 - **History** shows the distinct time windows reported by the server.
@@ -112,14 +118,30 @@ size and how the grid handles overlaps.
 
 Open **Saved states** from Startup or the sidebar. The app uses the saved
 state directory in the last loaded server settings. A pending change to the
-folder does not redirect removal. The list shows disk IDs, a short checkpoint
-fingerprint, token and snapshot counts, shared files and reclaimable size.
-These disk IDs are independent of live session numbers. Reading a transcript
-or unloading a resident session still needs the server.
+folder does not redirect removal.
 
-**Remove** asks for confirmation on the same row. Escape cancels. The app
+Startup and **Models → States** use one model switcher, branch tree and
+conversation reader. Select a model, then a branch. Drag the divider to
+resize the reader. Search with Command-F and use Enter or Command-G for the
+next match. **Formatted** and **Raw** both support selection and **Copy**.
+**Details** shows snapshots and storage usage. Experts and unloading need
+a running model.
+
+The desktop decodes the selected index with an installed tokenizer and
+checks the token mapping recorded at save time. It does not load weights.
+An older state has no recorded model name or token mapping. Use **Choose
+tokenizer** to select the installed model for viewing. A manual choice
+cannot establish the original model or enable cache reuse. No conversation
+is copied into desktop preferences. A missing or mismatched tokenizer
+leaves the state intact.
+
+The same disk ID in the same directory can follow the selection across a
+restart. Live session numbers are temporary. An in-memory session that was
+never saved is unavailable after shutdown.
+
+**Delete state** requires confirmation in the reader. Escape cancels. The app
 takes the server's exclusive directory lock for the scan and reacquires it
-before removal. It checks version 2 index checksums and file references,
+before removal. It checks index checksums and file references,
 then removes the confirmed index and files that no other index references.
 It leaves other states and unrelated files alone. If a lock is held, a file
 is missing, a link replaces a file or an index has an unknown format, the
@@ -128,7 +150,8 @@ app stops without attempting repairs. Refresh after resolving the problem.
 ## Settings
 
 Click the gear to expand the settings list or press Command-comma to open
-Server settings. Choose **Save** to write changes. **Restart** saves before
+Server settings. Use the bottom row to save, reset or restart.
+Choose **Save** to write changes. **Restart** saves before
 restarting the server. While stopped, **Start server** in Settings saves the
 changes before launching. **Reset defaults** clears optional overrides on the
 current page while preserving required paths, port and authentication settings.
@@ -177,10 +200,31 @@ transaction.
 
 Eremite automatically saves appearance, model folders and the download
 destination in `desktop.json` beside the selected server configuration.
-The default is `~/.eremite/desktop.json`. A missing file uses defaults.
+The default is `~/.eremite/desktop.json`. Changing Library folders writes
+`folders` and `destination` together. A default inferred on launch does
+not create a preference file.
 Changing these preferences never requires restarting the server. The app
 checks the file for outside edits before replacing it. If the file is
 invalid, correct the reported issue and reopen the app to load it.
+
+### KV cache tags
+
+Open **Settings → Library → Models**, choose a checkpoint and open
+**Settings**. **Cache tag** shows the name the server will use after
+you save and restart. Automatic names follow the checkpoint folder
+and selected experts. Changing **Name in requests** leaves the tag alone.
+
+**Sharing across quantizations can change answers.** To share compatible
+states, enter the same tag for each variant. For example, save
+`qwen4-35b-a3b` when using FP8 and again when switching to NVFP4. Keep
+**FP8 state compression** the same on both. A custom tag stays in place
+when switching between native and GGUF experts.
+
+The hint lists installed variants with the same name. If automatic names
+collide, choose **Use tag** to adopt the displayed name explicitly or
+enter a different name. **Reset** removes the override. If the previous
+configuration contains `state_sharing`, reset or edit the tag before saving.
+See [saved state matching](server.md#sessions) for layout requirements.
 
 ## Library
 
@@ -206,7 +250,8 @@ destination reuses the directories already in memory.
 
 Without saved folders, the app uses a recognized catalog entry from
 `models.json` or falls back to `~/.eremite/models`. Use `--models` to
-set the launch destination. The catalog lists available downloads. The
+set the launch destination. The `--inventory` command uses the same folders
+and does not start the server. The catalog lists available downloads. The
 scanner reads filenames, sizes, model metadata and shard indexes. It can
 recognize local revisions outside the catalog.
 File presence does not guarantee loadability or verify file digests.
@@ -233,7 +278,10 @@ stay in the models file.
 Keep the native checkpoint. Under **Files**, local GGUF sets appear as
 auxiliary files. The list groups numbered shards and reports file counts.
 **Use experts** fills the path to the single file or first shard in the draft.
-Check the revision before saving. **Use native** clears the override. You
+The cache tag hint lists sets with an available first file. A missing
+shard can contain only unused tensors. The engine checks the required
+tensors when loading. Check the revision before saving. **Use native**
+clears the override. You
 can also choose a file directly under **Settings**. Unassigned files have
 their own GGUF group. The app does not infer tensor compatibility or create
 download recipes from filenames. See [GGUF validation](server.md#deepseek-gguf-experts)

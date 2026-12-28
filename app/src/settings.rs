@@ -119,6 +119,19 @@ impl FieldRow {
         let m = ui();
         let mut editor = editor_rect(width, top, row, digit, limit);
         let mut height = row_height(row);
+        // A cache name can contain the full checkpoint name and its quantization.
+        let tag = row[3] == "state_tag";
+        if tag {
+            let left = label_width.ceil() + 2. * m.margin;
+            let available = width - m.margin - left;
+            if available >= m.long_action() {
+                editor[0] = left;
+                editor[2] = available;
+            } else {
+                editor[0] = m.margin;
+                editor[2] = (width - 2. * m.margin).max(0.);
+            }
+        }
         let space = editor[0] - 2. * m.margin;
         let label = if space >= label_width + label_indent(row) {
             [m.margin, top, space, height]
@@ -128,6 +141,9 @@ impl FieldRow {
             height = 2. * m.margin + label_h + m.small + editor[3];
             [m.margin, top + m.margin, width - 2. * m.margin, label_h]
         };
+        if tag {
+            height += m.small + m.line;
+        }
         Self {
             top,
             label,
@@ -695,6 +711,14 @@ impl Desktop {
             for (&(idx, row), layout) in part.iter().zip(plan) {
                 if layout.top > m.group_header {
                     card = card.child(self.colors.rule(edge, layout.top, content - 2. * edge));
+                }
+                if row[3] == "state_tag"
+                    && let Some(model) = index
+                {
+                    card = card
+                        .child(text(layout.label, row[2].clone(), m.label, self.colors.ink))
+                        .child(self.cache_tag_editor(model, layout.editor, win, cx));
+                    continue;
                 }
                 let editor = self.editor((page, index), row, idx, &layout, win, cx);
                 let invalid = self

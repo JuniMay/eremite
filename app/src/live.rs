@@ -1,7 +1,6 @@
 //! Status subscription and lifecycle of the server paired with this window.
 use super::*;
 use eremite_app::{
-    catalog,
     connection::{self, ServerSettings},
     feed::{self, Reading},
     preflight,
@@ -42,20 +41,13 @@ pub(super) struct Live {
 }
 impl Live {
     /// Load the requested settings. Only initialize files on a default first launch.
-    pub fn open(args: &[String]) -> Result<(Self, PathBuf), String> {
+    pub fn open(args: &[String]) -> Result<Self, String> {
         let path = connection::find_settings_path(args).ok_or("Missing --config path or HOME")?;
         let log = server_run::find_log_path(args).ok_or("Missing --log path or HOME")?;
         if !connection::names_settings_file(args) {
             connection::make_first_settings(&path)?;
         }
-        let root = eremite_app::config::read_settings_file(&path).ok();
-        let default = catalog::find_models_folder(
-            catalog::find_models_argument(args),
-            root.as_ref(),
-            &catalog::read_catalog()?,
-        );
-        let models = default.ok_or("Select a models directory with --models")?;
-        Ok((Self::unconnected(path, log), models))
+        Ok(Self::unconnected(path, log))
     }
     /// Construct a feed owner before subscribing or opening any file.
     pub(super) fn unconnected(path: PathBuf, log: PathBuf) -> Self {
@@ -300,10 +292,11 @@ impl Desktop {
         }
     }
     /// Apply one status, log or failure in feed order.
-    fn receive(&mut self, event: Reading, cx: &mut Context<Self>) {
+    pub(super) fn receive(&mut self, event: Reading, cx: &mut Context<Self>) {
         if matches!(event, Reading::Unreachable(_)) && self.running {
             self.disconnected();
         }
+        let selected = self.selected_disk().or(self.saved.resume);
         let Some(l) = self.live.as_mut() else { return };
         match event {
             Reading::Status { at, status } => {
@@ -316,8 +309,32 @@ impl Desktop {
                     self.map_active();
                     self.reset_activity();
                 }
-                if self.page == SAVED {
-                    self.go(0);
+                if self.page == SAVED || self.saved.resume.is_some() {
+                    let restore = self.live.as_ref().and_then(|l| {
+                        l.monitor
+                            .status
+                            .models
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, m)| {
+                                if !self.same_store(&m.status) {
+                                    return None;
+                                }
+                                let id = selected?;
+                                m.status
+                                    .sessions
+                                    .iter()
+                                    .position(|s| s.saved_id == Some(id))
+                                    .map(|j| (i, j))
+                            })
+                    });
+                    self.go(MODELS);
+                    self.saved.resume = None;
+                    if let Some((i, j)) = restore {
+                        self.model = i;
+                        self.session = j;
+                        self.canvas.reader_open = true;
+                    }
                 }
                 self.sync_reader(cx);
             }
@@ -346,6 +363,7 @@ impl Desktop {
                 }
             }
         }
+        self.resume_saved(cx);
     }
     /// Complete the stop before reading the next endpoint.
     fn stopped(&mut self, restart: bool, cx: &mut Context<Self>) {
@@ -361,6 +379,7 @@ impl Desktop {
                 l.follow(settings, cx)
             }
         }
+        self.resume_saved(cx);
         cx.notify()
     }
     /// Report launch errors in the same window that requested the action.
@@ -370,7 +389,7 @@ impl Desktop {
             return;
         }
         if self.page == SAVED {
-            self.go(0);
+            self.saved.resume = self.selected_disk();
         }
         if let Some(l) = &mut self.live
             && let Err(err) = l.launch(cx)
@@ -403,7 +422,14 @@ impl Desktop {
                 _ => self.start_local(cx),
             }
         } else if !self.running {
-            self.restart(cx)
+            let selection = (self.model, self.session, self.canvas.reader_open);
+            self.restart(cx);
+            if self.running && self.page == SAVED {
+                self.go(MODELS);
+                if selection.0 < self.active.len() {
+                    (self.model, self.session, self.canvas.reader_open) = selection;
+                }
+            }
         } else if !self.stop_armed {
             self.stop_armed = true
         } else {

@@ -301,7 +301,7 @@ impl Desktop {
     }
 }
 impl Desktop {
-    /// Keep lifecycle actions in one place for every page.
+    /// Keep titles and navigation in the draggable header.
     pub(super) fn header(&self, f: Frame, scale: f32, cx: &Context<Self>) -> Div {
         let m = ui();
         let [x, y, side, h] = f.sidebar_button();
@@ -340,16 +340,10 @@ impl Desktop {
             .aria_expanded(!folded),
         );
         let page = self.page;
-        let action_width = m.action_width();
-        let save = self.live.is_some() && matches!(page, SETTINGS | MODEL_FORM | TOOLS | CLIENTS);
-        let actions = if matches!(page, SAVED | APPEARANCE) {
-            m.wide_action()
-        } else if save {
-            3. * (action_width + m.gap)
-        } else if page >= LIBRARY {
-            2. * (action_width + m.gap)
-        } else {
-            action_width
+        let actions = match page {
+            LIBRARY => 2. * (m.action_width() + m.gap),
+            SAVED => m.wide_action(),
+            _ => 0.,
         };
         let title_key = destination(page);
         let tabs = if title_key == LIBRARY {
@@ -357,7 +351,8 @@ impl Desktop {
         } else {
             0.
         };
-        let available = w - actions - m.margin - tabs;
+        let trailing = if actions > 0. { actions + m.margin } else { 0. };
+        let available = w - trailing - tabs;
         let compact_title = available < m.wide_action();
         let titles = self.motion.panels("header", Axis::Vertical, title_key);
         let title = titles.paint([start, 0., available, m.nav_top], |tab| {
@@ -407,7 +402,7 @@ impl Desktop {
                     }
                 })
         });
-        let mut actions = self.header_actions(page, w, action_width, save, cx);
+        let mut actions = self.header_actions(w, cx);
         if title_key == LIBRARY {
             let r = [available, m.margin, tabs, m.shell];
             actions = actions
@@ -438,20 +433,62 @@ impl Desktop {
                 ))
             })
     }
-    /// Lifecycle actions stay fixed in the header, outside the moving title viewport.
-    fn header_actions(
-        &self,
-        page: usize,
-        w: f32,
-        action_width: f32,
-        save: bool,
-        cx: &Context<Self>,
-    ) -> Div {
+    /// Folder selection and refresh stay beside the relevant page title.
+    fn header_actions(&self, w: f32, cx: &Context<Self>) -> Div {
         let m = ui();
-        let mut actions_area = widgets::group();
-        if page == APPEARANCE {
-            return actions_area.child(self.button(
+        let width = m.action_width();
+        let row = widgets::group();
+        match self.page {
+            LIBRARY => row
+                .child(self.button(
+                    m.header_action(w - width - m.gap, width + m.gap),
+                    ("models-folder", 0),
+                    "Add folder…",
+                    false,
+                    |s, cx| s.choose_path(paths::Target::Library, cx),
+                    cx,
+                ))
+                .child(self.button(
+                    m.header_action(w, width),
+                    ("refresh", 0),
+                    if self.chooser.busy {
+                        "Scanning…"
+                    } else {
+                        "Refresh"
+                    },
+                    false,
+                    |s, cx| s.scan_folder(s.library.root.clone(), cx),
+                    cx,
+                )),
+            SAVED => row.child(self.button(
                 m.header_action(w, m.wide_action()),
+                ("saved-refresh", 0),
+                "Refresh",
+                false,
+                Self::refresh_saved,
+                cx,
+            )),
+            _ => row,
+        }
+    }
+
+    /// Page commands have a separate, stationary layer below the scroll viewport.
+    pub(super) fn page_actions(&self, f: Frame, scale: f32, cx: &Context<Self>) -> Div {
+        let m = ui();
+        let width = f.width - f.side;
+        let end = width - m.margin;
+        let mut right = end;
+        let mut next = |span: f32| {
+            let rect = m.footer_action(right, span);
+            right = rect[0] - m.gap;
+            rect
+        };
+        let mut row = place(f.side, f.content_bottom(), width, m.action_band())
+            .child(place(0., -1. / scale, width, 1. / scale).bg(rgb(self.colors.rule_color)));
+        let last = next(m.wide_action());
+        if self.page == APPEARANCE {
+            return row.child(self.button(
+                last,
                 ("reset-appearance", 0),
                 "Reset defaults",
                 false,
@@ -463,40 +500,31 @@ impl Desktop {
                 cx,
             ));
         }
-        if page == SAVED {
-            return actions_area.child(self.button(
-                m.header_action(w, m.wide_action()),
-                ("saved-refresh", 0),
-                "Refresh",
-                false,
-                Self::refresh_saved,
-                cx,
-            ));
-        }
-        if save {
-            actions_area = actions_area.child(self.button(
-                m.header_action(w - 2. * (action_width + m.gap) - m.gap, action_width),
-                ("save", 0),
-                "Save",
-                false,
-                |s, cx| {
-                    s.save_forms(cx);
-                },
-                cx,
-            ));
-        }
-        if page >= SETTINGS {
-            actions_area = actions_area
+        if matches!(self.page, SETTINGS | TOOLS | MODEL_FORM | CLIENTS) {
+            let defaults = next(m.wide_action());
+            if self.live.is_some() {
+                row = row.child(self.button(
+                    next(m.short_action()),
+                    ("save", 0),
+                    "Save",
+                    false,
+                    |s, cx| {
+                        s.save_forms(cx);
+                    },
+                    cx,
+                ));
+            }
+            return row
                 .child(self.button(
-                    m.header_action(w - action_width - m.gap, action_width + m.gap),
+                    defaults,
                     ("defaults", 0),
                     "Reset defaults",
                     false,
-                    |s, cx| s.reset_settings(cx),
+                    Self::reset_settings,
                     cx,
                 ))
                 .child(self.button(
-                    m.header_action(w, action_width),
+                    last,
                     ("restart", 0),
                     if self.running {
                         "Restart"
@@ -504,49 +532,26 @@ impl Desktop {
                         "Start server"
                     },
                     true,
-                    |s, cx| s.restart(cx),
+                    Self::restart,
                     cx,
                 ));
-        } else if page == LIBRARY {
-            actions_area = actions_area.child(self.button(
-                m.header_action(w - action_width - m.gap, action_width + m.gap),
-                ("models-folder", 0),
-                "Add folder…",
-                false,
-                |s, cx| s.choose_path(paths::Target::Library, cx),
-                cx,
-            ));
-            actions_area = actions_area.child(self.button(
-                m.header_action(w, action_width),
-                ("refresh", 0),
-                if self.chooser.busy {
-                    "Scanning…"
-                } else {
-                    "Refresh"
-                },
-                false,
-                |s, cx| s.scan_folder(s.library.root.clone(), cx),
-                cx,
-            ))
-        } else {
-            let t = if self.stop_armed {
-                "Confirm stop"
-            } else if let Some(l) = &self.live {
-                l.action()
-            } else if self.running {
-                "Stop server"
-            } else {
-                "Start server"
-            };
-            actions_area = actions_area.child(self.button(
-                m.header_action(w, action_width),
-                ("power", 0),
-                t,
-                !self.running || self.stop_armed,
-                Self::power,
-                cx,
-            ));
         }
-        actions_area
+        let label = if self.stop_armed {
+            "Confirm stop"
+        } else if let Some(l) = &self.live {
+            l.action()
+        } else if self.running {
+            "Stop server"
+        } else {
+            "Start server"
+        };
+        row.child(self.button(
+            last,
+            ("power", 0),
+            label,
+            !self.running || self.stop_armed,
+            Self::power,
+            cx,
+        ))
     }
 }

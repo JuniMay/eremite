@@ -229,9 +229,17 @@ fn cells(
     [x, y, w, h]: Rect,
     gap: f32,
 ) -> impl Iterator<Item = (&MemoryTile, Rect)> {
-    let areas: Vec<_> = items.iter().map(|t| t.bytes).collect();
+    pack_cells(items.iter(), [x, y, w, h], gap)
+}
+/// Pack an allocation subset without copying headers or their nested allocations.
+fn pack_cells<'a>(
+    items: impl Iterator<Item = &'a MemoryTile> + Clone,
+    [x, y, w, h]: Rect,
+    gap: f32,
+) -> impl Iterator<Item = (&'a MemoryTile, Rect)> {
+    let areas: Vec<_> = items.clone().map(|t| t.bytes).collect();
     let boxes = lay_out_squarified(&areas, (w + gap) as f64, (h + gap) as f64);
-    items.iter().zip(boxes).filter_map(move |(item, b)| {
+    items.zip(boxes).filter_map(move |(item, b)| {
         let (width, height) = (b.width as f32 - gap, b.height as f32 - gap);
         (width > 0. && height > 0.)
             .then_some((item, [x + b.x as f32, y + b.y as f32, width, height]))
@@ -253,8 +261,7 @@ fn map_groups(items: &[MemoryTile], [x, y, w, h]: Rect, gap: f32) -> Vec<(&Memor
         .chain(cells(other, [x + divider, y, w - divider, h], gap))
         .collect()
 }
-/// In a narrow Free group a vertical split can leave the reserved share too
-/// thin to label. Stack both shares if each can keep a full caption line.
+/// Keep the same byte fractions when a horizontal band gives labels more room.
 fn group_cells<'a>(
     typography: &Typography,
     item: &'a MemoryTile,
@@ -264,10 +271,37 @@ fn group_cells<'a>(
 ) -> Vec<(&'a MemoryTile, Rect)> {
     let [x, y, w, h] = inside;
     let tiles: Vec<_> = cells(&item.parts, inside, gap).collect();
+    let m = ui();
+    if item.kind == TileKind::Model && item.parts.len() > 1 {
+        let main = item
+            .parts
+            .iter()
+            .max_by_key(|p| p.bytes)
+            .expect("multiple parts");
+        let rest = item.parts.iter().filter(|p| p.kind != main.kind);
+        let second = rest
+            .clone()
+            .max_by_key(|p| p.bytes)
+            .expect("distinct parts");
+        let split = (h + gap) * main.bytes as f32 / item.bytes as f32;
+        let strip = h - split;
+        let span = |cells: &[(&MemoryTile, Rect)]| {
+            cells
+                .iter()
+                .find(|(p, _)| p.kind == second.kind)
+                .map_or(0., |(_, r)| r[2])
+        };
+        if split - gap >= m.line && strip >= m.line && span(&tiles) < m.short_action() {
+            let mut rows = vec![(main, [x, y, w, split - gap])];
+            rows.extend(pack_cells(rest, [x, y + split, w, strip], gap));
+            if rows.len() == item.parts.len() && span(&rows) > span(&tiles) {
+                return rows;
+            }
+        }
+    }
     if item.kind != TileKind::Free || item.parts.len() != 2 {
         return tiles;
     }
-    let m = ui();
     let shortest = |p: &MemoryTile| {
         if p.kind == TileKind::Reserve {
             "Reserve"
@@ -337,7 +371,7 @@ impl Desktop {
         key: Id,
         win: &Window,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> (Div, Option<String>) {
         let m = ui();
         let [_, _, w, h] = r;
         let (color, ink) = colors(part.kind, self.colors);
@@ -359,6 +393,8 @@ impl Desktop {
         if let Some(first) = label.get_mut(..1) {
             first.make_ascii_uppercase()
         }
+        let full_name = label.clone();
+        let mut complete = false;
         let hot = self.cues.values(key).0;
         let corners = exterior(r, group);
         let mut tile = self
@@ -382,78 +418,62 @@ impl Desktop {
                 .filter_map(|_| replay::watch("tile-round")),
             )
             .children(replay::watch("allocation"));
-        let pad = if w < m.control * 2. || h < m.line {
-            m.unit
-        } else {
-            m.small
-        };
+        // A narrow tile keeps its inset when switching between one and two lines.
+        let pad = if w < m.control * 2. { m.unit } else { m.small };
         let width = w - 2. * pad;
-        // Match the actual glyph advances. A narrow tile should show a full
-        // name at caption size before falling back to just its amount.
-        let fits = |s: &str, size: f32, weight: FontWeight| {
-            self.typography.width(win, s, size, weight) <= width
-        };
-        if part.kind == TileKind::ReclaimableFileCache
-            && !fits(&label, m.meta, FontWeight::SEMIBOLD)
-        {
-            label = "Cache".to_owned();
+        let measure = |s: &str, size: f32, weight| self.typography.width(win, s, size, weight);
+        if measure(&label, m.meta, FontWeight::SEMIBOLD) > width && part.parts.is_empty() {
+            label = match part.kind {
+                TileKind::ReclaimableFileCache => "Cache",
+                TileKind::OtherServer => "Other",
+                TileKind::States => "KV",
+                _ => &label,
+            }
+            .to_owned();
         }
-        let label_size = [m.body, m.caption, m.meta]
-            .into_iter()
-            .find(|&size| fits(&label, size, FontWeight::SEMIBOLD));
-        let value_size = [m.caption, m.meta].into_iter().find(|&size| {
-            self.typography
-                .width(win, &amount, size, FontWeight::NORMAL)
-                <= width
+        let label_size = [m.body, m.caption, m.meta].into_iter().find(|&size| {
+            measure(&label, size, FontWeight::SEMIBOLD) <= width && size + m.unit <= h
         });
-        let line = m.line.min((h - pad) / 2.);
-        if let (Some(sz), Some(v)) = (label_size, value_size)
-            && line >= m.caption + m.unit
-        {
-            tile = tile
-                .child(
-                    strong([pad, pad / 2., width, line], label, sz, ink)
-                        .when(part.kind == TileKind::GuardPool, |row| {
-                            row.children(replay::watch("guard-label"))
-                        })
-                        .when(part.kind == TileKind::Reserve, |row| {
-                            row.children(replay::watch("reserve-label"))
-                        }),
-                )
-                .child(text(
-                    [pad, pad / 2. + line, width, line],
-                    amount.clone(),
-                    v,
-                    ink,
-                ));
-        } else if h >= m.meta + m.unit {
-            let rect = [pad, 0., width, h];
-            if part.kind == TileKind::OtherServer && !fits(&label, m.meta, FontWeight::NORMAL) {
-                label = "Other".to_owned();
+        let value_size = [m.caption, m.meta].into_iter().find(|&size| {
+            measure(&amount, size, FontWeight::NORMAL) <= width && size + m.unit <= h
+        });
+        if let Some(size) = label_size {
+            let stacked = value_size.is_some() && h >= 2. * m.line + pad;
+            let mut name_width = width;
+            let (y, line) = if stacked { (pad, m.line) } else { (0., h) };
+            if let Some(v) = value_size {
+                let n = measure(&amount, v, FontWeight::NORMAL);
+                if stacked {
+                    complete = true;
+                    tile = tile.child(text([pad, y + line, width, line], amount.clone(), v, ink));
+                } else if measure(&label, size, FontWeight::SEMIBOLD) + m.gap + n <= width {
+                    complete = true;
+                    name_width -= m.gap + n;
+                    tile = tile.child(right([w - pad - n, 0., n, h], amount.clone(), v, ink));
+                }
             }
-            if fits(&label, m.meta, FontWeight::NORMAL) {
-                tile = tile.child(
-                    text(rect, label, m.meta, ink)
-                        .when(part.kind == TileKind::GuardPool, |row| {
-                            row.children(replay::watch("guard-label"))
-                        })
-                        .when(part.kind == TileKind::Reserve, |row| {
-                            row.children(replay::watch("reserve-label"))
-                        }),
-                );
-            } else if let Some(sz) = value_size {
-                tile = tile.child(text(rect, amount.clone(), sz, ink));
-            }
+            tile = tile.child(
+                strong([pad, y, name_width, line], label, size, ink)
+                    .when(part.kind == TileKind::GuardPool, |row| {
+                        row.children(replay::watch("guard-label"))
+                    })
+                    .when(part.kind == TileKind::Reserve, |row| {
+                        row.children(replay::watch("reserve-label"))
+                    }),
+            );
+        } else if let Some(v) = value_size {
+            tile = tile.child(text([pad, 0., width, h], amount.clone(), v, ink));
         }
-        widgets::group().child(eremite_gpui::motion::feedback(
+        let tile = widgets::group().child(eremite_gpui::motion::feedback(
             tile.id(key).aria_label(format!("{name} {amount}")),
             key,
             |s| &mut s.cues,
             cx,
-        ))
+        ));
+        (tile, (!complete).then_some(full_name))
     }
     /// Use the available page height for a single, nested allocation map.
-    pub fn memory(&self, w: f32, h: f32, win: &Window, cx: &Context<Self>) -> (Div, f32) {
+    pub fn memory(&self, w: f32, h: f32, win: &Window, cx: &Context<Self>) -> (Div, Option<Div>) {
         let m = ui();
         let tiles = self.allocations();
         let model_bytes: u64 = tiles
@@ -461,11 +481,33 @@ impl Desktop {
             .filter(|t| t.model.is_some())
             .map(|t| t.bytes)
             .sum();
-        let mut caption = format!("{} in models", format_tile_gib(model_bytes));
-        let mut root = widgets::group().children(replay::watch("memory"));
+        let mut caption = None;
+        let root = widgets::group().children(replay::watch("memory"));
         let mut index = 0;
+        let mut keys: Vec<(String, u32, u64)> = Vec::new();
+        let mut part_view = |cell, group, part: &MemoryTile, owner: Option<&str>| {
+            let key = ("allocation", index);
+            index += 1;
+            if self.cues.hot(key) {
+                let prefix = owner.map_or_else(String::new, |s| format!("{s}    "));
+                caption = Some(format!(
+                    "{prefix}{}    {}",
+                    part.name,
+                    format_tile_gib(part.bytes)
+                ));
+            }
+            let (tile, missing) = self.memory_part(cell, group, part, key, win, cx);
+            if let Some(name) = missing {
+                if let Some((_, _, bytes)) = keys.iter_mut().find(|(label, _, _)| label == &name) {
+                    *bytes += part.bytes;
+                } else {
+                    keys.push((name, colors(part.kind, self.colors).0, part.bytes));
+                }
+            }
+            tile
+        };
         let mut area = widgets::group();
-        let top = m.memory_top();
+        let top = m.memory_top(h);
         let map = [0., top, w, h - top];
         for (item, rect) in map_groups(&tiles, map, m.gap) {
             let [_, _, width, height] = rect;
@@ -474,12 +516,7 @@ impl Desktop {
             let header = (height - pad - m.content).min(m.content + 2. * pad);
             let line_top = (header - m.content) / 2.;
             if header < m.meta + m.unit || width < 2. * m.control {
-                let key = ("allocation", index);
-                index += 1;
-                if self.cues.hot(key) {
-                    caption = format!("{}    {}", item.name, format_tile_gib(item.bytes))
-                }
-                area = area.child(self.memory_part(rect, rect, item, key, win, cx));
+                area = area.child(part_view(rect, rect, item, None));
                 continue;
             }
             let mut group = self.card(rect);
@@ -531,17 +568,7 @@ impl Desktop {
             }
             let inside = [pad, header, width - 2. * pad, height - header - pad];
             for (part, cell) in group_cells(&self.typography, item, inside, m.unit, win) {
-                let key = ("allocation", index);
-                index += 1;
-                if self.cues.hot(key) {
-                    caption = format!(
-                        "{}    {}    {}",
-                        item.name,
-                        part.name,
-                        format_tile_gib(part.bytes)
-                    );
-                }
-                group = group.child(self.memory_part(cell, inside, part, key, win, cx));
+                group = group.child(part_view(cell, inside, part, Some(&item.name)));
             }
             area = area.child(group);
         }
@@ -571,18 +598,27 @@ impl Desktop {
             )
         };
         let free = Usage::from_groups(&tiles).free();
+        let compact = top == 0.;
+        let (line, space, readings) = if compact {
+            (m.content + m.unit, m.gap, w - m.wide_action() - m.margin)
+        } else {
+            (m.line, m.margin, w)
+        };
         let installed = format!("{capacity:.0} GiB installed");
-        let trailing = self
-            .typography
-            .width(win, &installed, m.body, FontWeight::NORMAL)
-            .min(w);
-        let mut summary = place(0., m.line, w, m.line)
+        let mut summary = place(0., line, readings, line)
+            .children(replay::watch("memory-readings"))
             .flex()
             .items_center()
-            .gap(px(m.margin))
+            .gap(px(space))
             .text_size(px(m.caption))
             .text_color(rgb(self.colors.sub))
             .overflow_hidden();
+        if compact {
+            summary = summary.child(visual::caption(
+                format!("{capacity:.0} total"),
+                self.colors.sub,
+            ));
+        }
         for (label, amount) in [
             ("Free", free),
             ("incl. reserve", reserve),
@@ -599,22 +635,75 @@ impl Desktop {
                     .child(div().child(format!("{amount:.1}"))),
             );
         }
-        root = root
-            .child(summary.child("GiB"))
-            .child(text(
-                [0., 0., w - trailing - m.small, m.line],
-                caption,
+        let trailing = if compact {
+            0.
+        } else {
+            self.typography
+                .width(win, &installed, m.body, FontWeight::NORMAL)
+                + m.small
+        };
+        let heading = [0., 0., (readings - trailing).max(0.), line];
+        let header = if !keys.is_empty() && caption.is_none() {
+            let mut row = place(0., 0., heading[2], line)
+                .flex()
+                .items_center()
+                .gap(px(space))
+                .overflow_hidden()
+                .text_size(px(m.caption));
+            for (name, color, bytes) in keys {
+                row = row.child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(m.gap))
+                        .children(replay::watch("allocation-key"))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(m.small))
+                                .rounded_full()
+                                .bg(rgb(color)),
+                        )
+                        .child(visual::caption(name, self.colors.ink))
+                        .child(visual::caption(format_tile_gib(bytes), self.colors.sub)),
+                );
+            }
+            row
+        } else {
+            text(
+                heading,
+                caption.unwrap_or_else(|| format!("{} in models", format_tile_gib(model_bytes))),
                 m.body,
                 self.colors.ink,
-            ))
-            .child(right(
-                [w - trailing, 0., trailing, m.line],
-                installed,
-                m.body,
-                self.colors.sub,
-            ))
-            .child(area);
-        (root, h)
+            )
+        };
+        let root = root.child(area);
+        let report = place(
+            if compact { m.margin } else { 0. },
+            if compact {
+                m.action_band() / 2. - line
+            } else {
+                0.
+            },
+            readings,
+            2. * line,
+        )
+        .child(summary.child("GiB"))
+        .child(header);
+        if compact {
+            (root, Some(report))
+        } else {
+            (
+                root.child(report).child(right(
+                    [w - trailing, 0., trailing, line],
+                    installed,
+                    m.body,
+                    self.colors.sub,
+                )),
+                None,
+            )
+        }
     }
 }
 
@@ -622,6 +711,47 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// An expert-heavy model needs room to identify the weights alongside it.
+    #[cfg(feature = "snapshots")]
+    #[test]
+    fn startup_weights_have_a_readable_span() {
+        let parts: Vec<_> = TileKind::PARTS
+            .into_iter()
+            .zip([76, 801, 9, 2])
+            .map(|(kind, bytes)| MemoryTile {
+                name: kind.name().into(),
+                model: Some(0),
+                kind,
+                bytes,
+                title_bytes: bytes,
+                parts: vec![],
+            })
+            .collect();
+        let model = MemoryTile {
+            name: "deepseek-v4.1-flash".into(),
+            kind: TileKind::Model,
+            bytes: 888,
+            title_bytes: 888,
+            parts,
+            model: Some(0),
+        };
+        crate::mock::preview(|view, cx, _| {
+            view.update_in(cx, |s, win, _| {
+                for area in [[0., 0., 461., 403.], [0., 0., 336., 327.]] {
+                    let rects = group_cells(&s.typography, &model, area, ui().unit, win);
+                    let (_, r) = rects
+                        .iter()
+                        .find(|(p, _)| p.kind == TileKind::Weights)
+                        .unwrap();
+                    assert!(
+                        r[2] >= ui().short_action() && r[3] >= ui().line,
+                        "weights too narrow {r:?}"
+                    );
+                }
+            })
+        })
+    }
+
     /// At the compact window size with labels open, the System header has
     /// 136 points for a 48-point name and a 44-point total.
     #[test]
@@ -733,7 +863,7 @@ mod tests {
         for [w, h] in [data().window, data().compact, data().minimum] {
             let f = Frame::new(w, h, false);
             let gap = ui().gap;
-            let area = [0., 0., f.w, f.h - ui().memory_top()];
+            let area = [0., 0., f.w, f.h - ui().memory_top(f.h)];
             let rects = map_groups(&groups, area, gap);
             assert_eq!(rects.len(), groups.len());
             for (tile, [_, _, width, height]) in rects {

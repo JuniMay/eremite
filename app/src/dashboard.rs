@@ -547,7 +547,10 @@ impl Desktop {
                 .child(match id {
                     THROUGHPUT => self.speed(w, h),
                     MEMORY => self.memory_tile(w, h, reflow),
-                    REQUESTS => self.requests(content, 4),
+                    REQUESTS => self.requests(
+                        content,
+                        ((content[3] - m.line) / m.row).floor().max(0.) as usize,
+                    ),
                     LOG => self.log(content, ""),
                     _ => unreachable!(),
                 })

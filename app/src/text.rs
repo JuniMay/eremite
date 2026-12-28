@@ -55,9 +55,9 @@ mod tests {
         assert_eq!(format_count(999.4), "999");
     }
 
-    /// Shares read as whole percents; bytes read in GiB.
+    /// Format percentage and memory readings for the desktop.
     #[test]
-    fn figures_read_as_the_terminal_ui_writes_them() {
+    fn shares_use_whole_percents_and_memory_uses_gib() {
         assert_eq!(format_percent(0.874), "87%");
         assert_eq!(format_gib(3 << 29), "1.5");
     }

@@ -297,7 +297,7 @@ impl Reader {
                     doc.drag = None;
                 }
             }
-            let max = (doc.lines.len() as f32 * (ui().caption + ui().gap) - rect[3]).max(0.);
+            let max = (doc.lines.len() as f32 * (ui().reader_line()) - rect[3]).max(0.);
             if reflow.is_none() && doc.wheel.max == max {
                 continue;
             }
@@ -331,6 +331,26 @@ impl Reader {
             doc.drag = None;
         }
     }
+    /// Select the next match in the unwrapped text and reveal its line.
+    fn find(&mut self, raw: bool, needle: &str) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        let doc = &mut self.documents[usize::from(raw)];
+        let at = doc.range().end;
+        let Some(start) = doc.source[at..]
+            .find(needle)
+            .map(|n| n + at)
+            .or_else(|| doc.source.find(needle))
+        else {
+            return false;
+        };
+        doc.selection = [start, start + needle.len()];
+        let row = doc.lines.partition_point(|(r, _)| r.end <= start);
+        doc.wheel
+            .reveal((row as f32 * ui().reader_line()).min(doc.wheel.max));
+        true
+    }
     /// Select the current presentation without changing the scroll offset.
     pub fn select_all(&mut self, raw: bool) {
         let doc = &mut self.documents[usize::from(raw)];
@@ -357,7 +377,7 @@ impl Reader {
             }
             let y = pos.y.as_f32();
             if let Some(delta) = doc.wheel.drag {
-                let (travel, _) = scroll_thumb(h, ui().caption + ui().gap, doc.lines.len());
+                let (travel, _) = scroll_thumb(h, ui().reader_line(), doc.lines.len());
                 if travel > 0. {
                     let next = ((y - delta) / travel).clamp(0., 1.) * doc.wheel.max;
                     doc.wheel.axis = Spring::at(next);
@@ -378,7 +398,7 @@ impl Reader {
     ) -> Div {
         let m = ui();
         let doc = &self.documents[index];
-        let step = m.caption + m.gap;
+        let step = m.reader_line();
         let offset = doc.wheel.position();
         let first = (offset / step).floor() as usize;
         let last = ((offset + h) / step).ceil() as usize;
@@ -509,6 +529,17 @@ impl Reader {
             area = area.child(grip);
         }
         widgets::group().child(area)
+    }
+}
+
+impl Desktop {
+    /// Find in the displayed representation of either local or live text.
+    pub(super) fn find_next(&mut self, cx: &mut Context<Self>) {
+        let query = &self.find_text.read(cx).edit.text;
+        if !query.is_empty() && self.text_ready() {
+            self.message = (!self.reader.find(self.raw, query))
+                .then(|| "No match in this conversation".to_owned());
+        }
     }
 }
 

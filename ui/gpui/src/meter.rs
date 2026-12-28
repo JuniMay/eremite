@@ -5,39 +5,92 @@ use crate::metrics::meter as gauge;
 use crate::surface::{Finish, Paint};
 use gpui::{PathBuilder, canvas, point};
 
-/// Paint a segmented track with two rounded ends. Clipping one full-width
-/// shape per span keeps narrow segments from rounding their internal joins.
+/// Paint cumulative, rounded fills back to front. Each colored end overlaps
+/// the next layer, keeping the measured boundary on the track's centerline.
 pub fn paint_distribution(
     win: &mut Window,
     bounds: gpui::Bounds<gpui::Pixels>,
     parts: &[(f32, u32)],
     empty: u32,
 ) {
-    let radius = bounds.size.height.min(bounds.size.width) / 2.;
-    if radius <= px(0.) {
+    distribution_layers(bounds, parts, empty, |rect, ink| {
+        let radius = rect.size.height / 2.;
+        win.paint_quad(gpui::fill(rect, rgb(ink)).corner_radii(radius));
+    })
+}
+
+/// Each prefix lies inside the next one, including when it is shorter than
+/// the track is tall. A very short fill starts as a dot at the left tip.
+fn distribution_layers(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    parts: &[(f32, u32)],
+    empty: u32,
+    mut paint: impl FnMut(gpui::Bounds<gpui::Pixels>, u32),
+) {
+    let width = bounds.size.width;
+    let height = bounds.size.height;
+    if width <= px(0.) || height <= px(0.) {
         return;
     }
-    let draw =
-        |w: &mut Window, ink: u32| w.paint_quad(gpui::fill(bounds, rgb(ink)).corner_radii(radius));
-    let mut end = parts
-        .iter()
-        .map(|(fraction, _)| fraction.max(0.))
-        .sum::<f32>();
-    if end < 1. {
-        draw(win, empty);
-    }
-    // Paint from the trailing end towards the leading edge. Adjacent spans
-    // share one cutoff. The layer below fills any partial boundary pixel.
-    for &(fraction, ink) in parts.iter().rev() {
-        if fraction <= 0. {
-            continue;
+    let mut fill = |end: f32, ink| {
+        let w = width * end.min(1.);
+        let h = height.min(w);
+        if w > px(0.) {
+            paint(
+                gpui::Bounds::new(
+                    point(bounds.left(), bounds.center().y - h / 2.),
+                    gpui::size(w, h),
+                ),
+                ink,
+            );
         }
-        let mut mask = bounds;
-        mask.size.width *= end.clamp(0., 1.);
+    };
+    let visible = parts
+        .iter()
+        .copied()
+        .filter(|(f, _)| f.is_finite() && *f > 0.);
+    let mut end = visible.clone().map(|(fraction, _)| fraction).sum::<f32>();
+    if end < 1. {
+        fill(1., empty);
+    }
+    for (fraction, ink) in visible.rev() {
+        fill(end, ink);
         end -= fraction;
-        win.with_content_mask(Some(gpui::ContentMask { bounds: mask }), |win| {
-            draw(win, ink)
-        });
+    }
+}
+
+/// Geometry of a distribution is independent of its palette or host page.
+#[cfg(test)]
+mod distribution_tests {
+    use super::*;
+
+    /// Keep endpoints exact at partial fills, overfull data and tiny positive shares.
+    #[test]
+    fn geometry_progress_endpoints_and_caps() {
+        let bounds = gpui::Bounds::new(point(px(8.), px(3.)), gpui::size(px(200.), px(16.)));
+        let layers = |parts: &[(f32, u32)]| {
+            let mut result = Vec::new();
+            distribution_layers(bounds, parts, 0, |rect, color| {
+                assert_eq!(rect.left(), bounds.left());
+                assert_eq!(rect.center().y, bounds.center().y);
+                assert!(rect.size.height <= rect.size.width);
+                assert!(rect.top() >= bounds.top() && rect.bottom() <= bounds.bottom());
+                result.push((rect.size.width.as_f32(), rect.size.height.as_f32(), color))
+            });
+            result
+        };
+        assert_eq!(layers(&[]), [(200., 16., 0)]);
+        assert_eq!(layers(&[(0., 1), (1., 2)]), [(200., 16., 2)]);
+        assert_eq!(
+            layers(&[(0.25, 1), (0.5, 2)]),
+            [(200., 16., 0), (150., 16., 2), (50., 16., 1)]
+        );
+        assert_eq!(
+            layers(&[(0.5, 1), (0.75, 2)]),
+            [(200., 16., 2), (100., 16., 1)]
+        );
+        assert_eq!(layers(&[(0.01, 1)]), [(200., 16., 0), (2., 2., 1)]);
+        assert_eq!(layers(&[(f32::NAN, 1), (-1., 2)]), [(200., 16., 0)]);
     }
 }
 

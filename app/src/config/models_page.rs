@@ -36,6 +36,14 @@ pub static MODEL_SETTINGS: [SettingSpec; 24] = [
         kind: SettingKind::Path(PathPick::File),
     },
     SettingSpec {
+        group: "Model",
+        key: "state_tag",
+        label: "Cache tag",
+        unit: "",
+        default: "Automatic",
+        kind: SettingKind::Text,
+    },
+    SettingSpec {
         group: "Memory",
         key: "memory",
         label: "Its own memory, 0 for none",
@@ -77,14 +85,6 @@ pub static MODEL_SETTINGS: [SettingSpec; 24] = [
             least: 1.0,
             most: MOST_TOKENS,
         },
-    },
-    SettingSpec {
-        group: "Memory",
-        key: "state_tag",
-        label: "Share saved states under this name",
-        unit: "",
-        default: "none",
-        kind: SettingKind::Text,
     },
     SettingSpec {
         group: "Memory",
@@ -526,6 +526,20 @@ mod tests {
     }
 
     /// A vendor directory is independent of the selected model's family.
+    /// Reset restores naming from the weights, independent of the serving ID.
+    #[test]
+    fn cache_tag_reset_describes_automatic_naming() {
+        let tag = MODEL_SETTINGS
+            .iter()
+            .find(|s| s.key == "state_tag")
+            .unwrap();
+        assert_eq!(tag.default, "Automatic");
+        assert_eq!(
+            super::super::format_reset_tip(tag.default, tag.unit).as_ref(),
+            "Reset to default (Automatic)"
+        );
+    }
+
     #[test]
     fn parent_folders_do_not_determine_the_model_id() {
         let spec = MODEL_SETTINGS.iter().find(|spec| spec.key == "id").unwrap();

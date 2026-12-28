@@ -35,7 +35,7 @@ mod replay {
         None
     }
     /// Render the normal tree without a timing sample.
-    pub fn measure(_: Frame, build: impl FnOnce() -> (Div, f32)) -> (Div, f32) {
+    pub fn measure<T>(_: Frame, build: impl FnOnce() -> T) -> T {
         build()
     }
     /// Render the normal inventory.
@@ -43,6 +43,7 @@ mod replay {
         build()
     }
 }
+mod cache_tag;
 /// Locked, offline inventory of persisted KV states.
 mod saved;
 mod settings;
@@ -93,8 +94,6 @@ struct Layout {
     sidebar: f32,
     /// Spacing unit for the grid.
     space: f32,
-    /// Fitted inner corner at the standard window margin, in points.
-    window_inset_corner: f32,
     /// Default ratio of background visible through the expanded sidebar.
     sidebar_transparency: f32,
     /// Width of a detail pane.
@@ -256,6 +255,8 @@ struct Desktop {
     logs: bool,
     /// Log query editor.
     query: Entity<TextField>,
+    /// Search within either presentation of the selected session.
+    find_text: Entity<TextField>,
     /// Model query editor.
     search: Entity<TextField>,
     /// User-initiated path and inventory choices.
@@ -333,6 +334,7 @@ impl Desktop {
         };
         let query = search("Search log");
         let search = search("Search");
+        let find_text = cx.new(|cx| TextField::new("", "Find in conversation", cx));
         let active = data()
             .models
             .iter()
@@ -387,6 +389,7 @@ impl Desktop {
             history: 0,
             logs: false,
             query,
+            find_text,
             search,
             active,
             library,
@@ -432,7 +435,7 @@ impl Desktop {
     }
     /// Respond only to an explicit copy command in the visible session.
     fn copy_session(&mut self, whole: bool, cx: &mut Context<Self>) {
-        if self.live.is_some() && !self.session_data.ready {
+        if !self.text_ready() {
             return;
         }
         let Some(value) = self.reader.copy(self.raw, whole) else {
@@ -481,6 +484,13 @@ impl Desktop {
             self.copied_until = None;
             self.offsets[self.page] = self.scroll.position();
             self.scroll = Wheel::default();
+            if self.page == SAVED || page == SAVED {
+                self.model = 0;
+                self.session = 0;
+                self.experts = false;
+                self.saved.choosing = false;
+                self.invalidate_session();
+            }
             self.page = page;
         }
         self.detail = None;
@@ -490,6 +500,7 @@ impl Desktop {
     }
     /// Leave live views immediately on a lost connection. Draft settings and scans remain valid.
     fn disconnected(&mut self) {
+        self.saved.resume = self.selected_disk().or(self.saved.resume);
         self.running = false;
         self.stop_armed = false;
         self.detail = None;
@@ -594,7 +605,8 @@ impl Render for Desktop {
             },
             narrow.fraction,
             self.widths.rail(size.width.as_f32()),
-        );
+        )
+        .for_page(self.page);
         if self.detail.is_some() || detail.fraction == 0. {
             self.drawer = self.detail;
         }
@@ -612,7 +624,7 @@ impl Render for Desktop {
             running |= self.inventory.advance(dt, self.d, now);
             running |= self.model_form.advance(dt, self.d, now);
         }
-        if self.page == MODELS {
+        if matches!(self.page, MODELS | SAVED) {
             running |= self
                 .tabs
                 .advance(f, self.tab_count(), self.model, self.d, dt, now);
@@ -621,27 +633,23 @@ impl Render for Desktop {
         }
         let room = ui().model_room(f.h);
         let active = self.model_source(self.model);
-        let chat = active.is_some_and(|i| self.library.entries[i].kind == "Chat");
+        let chat =
+            self.page == SAVED || active.is_some_and(|i| self.library.entries[i].kind == "Chat");
         let rect = self
             .widths
             .text_rect(f.w, room - if chat { ui().band } else { 0. });
-        if active.is_some()
-            && chat
-            && self.running
-            && self.page == MODELS
-            && self.canvas.reader_open
-            && !self.experts
-        {
-            self.sync_reader(cx);
-            if self.live.is_none() || self.session_data.ready {
+        if chat && self.canvas.reader_open && !self.experts && matches!(self.page, MODELS | SAVED) {
+            if self.page == SAVED {
+                self.load_saved_text(cx)
+            } else {
+                self.sync_reader(cx)
+            }
+            if self.text_ready() {
                 self.reader.prepare(self.model, self.session, rect, w);
             }
         }
         running |= self.reader.advance(now, dt, self.d);
         self.paint.begin(self.d);
-        if cfg!(target_os = "macos") && !w.is_fullscreen() {
-            self.paint.align_cards(ui().window_inset(self.d));
-        }
         let mut root = div()
             .id("server-window")
             .relative()
@@ -691,10 +699,28 @@ impl Render for Desktop {
                     }
                     return;
                 }
-                if chat
-                    && s.page == MODELS
-                    && s.running
-                    && !s.experts
+                if s.canvas.reader_open && matches!(s.page, MODELS | SAVED) {
+                    let focused = s.find_text.read(cx).focus_handle(cx).is_focused(w);
+                    if (k.modifiers.platform || k.modifiers.control) && k.key == "f" {
+                        w.focus(&s.find_text.read(cx).focus_handle(cx), cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if (focused && k.key == "enter") || (k.modifiers.platform && k.key == "g") {
+                        s.find_next(cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if focused {
+                        if k.key == "escape" {
+                            w.focus(&s.focus, cx);
+                            cx.stop_propagation()
+                        }
+                        return;
+                    }
+                }
+                if ((chat && s.page == MODELS && s.running && !s.experts) || s.page == SAVED)
                     && s.canvas.key(k.key.as_str())
                 {
                     cx.stop_propagation();
@@ -713,8 +739,7 @@ impl Render for Desktop {
                 if k.modifiers.platform || k.modifiers.control {
                     if chat
                         && s.canvas.reader_open
-                        && s.running
-                        && s.page == MODELS
+                        && matches!(s.page, MODELS | SAVED)
                         && !s.experts
                         && !k.modifiers.alt
                         && !k.modifiers.shift
@@ -806,17 +831,23 @@ impl Render for Desktop {
         let mut height = 0.;
         // The top and bottom insets move with the page. The viewport begins at the divider.
         let m = ui();
-        let viewport_height = f.height - m.nav_top;
+        let viewport_height = f.content_bottom() - m.nav_top;
+        let mut readings = None;
         let pages = panels.paint([0., 0., f.w, viewport_height], |key| {
             let (content, full) = match key {
                 0..=MODELS if !self.running => self.offline(f, cx),
                 0 => self.overview(f, cx),
-                1 => replay::measure(f, || self.memory(f.w, f.h, w, cx)),
+                1 => {
+                    let (map, status) = replay::measure(f, || self.memory(f.w, f.h, w, cx));
+                    if key == destination {
+                        readings = status;
+                    }
+                    (map, f.h)
+                }
                 2 => self.history_page(f.w, w, cx),
-                MODELS => self.models(f.w, f.h, cx),
+                MODELS | SAVED => self.models(f.w, f.h, w, cx),
                 LIBRARY => replay::time_library(|| self.catalog(f.w, f.h, w, cx)),
                 APPEARANCE => self.appearance_page(f, w, cx),
-                SAVED => self.saved_page(f, cx),
                 _ => self.settings(key, None, f.w, w, cx),
             };
             let offset = if key == destination {
@@ -926,6 +957,12 @@ impl Render for Desktop {
         {
             root = root.child(self.inspector(f, id, detail.fraction, cx))
         }
+        if f.has_actions() {
+            root = root.child(
+                self.page_actions(f, w.scale_factor(), cx)
+                    .children(readings),
+            );
+        }
         if let Some(message) = &self.message {
             let m = ui();
             let width = (self
@@ -938,7 +975,7 @@ impl Render for Desktop {
                 .wash(
                     [
                         f.x + (f.w - width) / 2.,
-                        f.height - m.group_header - m.margin,
+                        f.content_bottom() - m.group_header - m.margin,
                         width,
                         m.group_header,
                     ],
@@ -957,7 +994,7 @@ impl Render for Desktop {
                 );
             root = root.child(self.hit(notice, ("notice", 0), "Dismiss message", |_, _| {}, cx));
         }
-        if matches!(self.page, MODELS | TOOLS | APPEARANCE | LIBRARY) {
+        if matches!(self.page, MODELS | SAVED | TOOLS | APPEARANCE | LIBRARY) {
             root = root.child(self.model_picker(f, w, cx));
         }
         root = root.child(self.footer_tip(f, w));
@@ -1029,26 +1066,33 @@ fn main() -> std::process::ExitCode {
         eprintln!("An isolated live check requires --config and --log");
         return std::process::ExitCode::FAILURE;
     }
-    let (live, path) = if isolated {
-        (
-            None,
-            eremite_app::catalog::find_models_argument(&args).unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("HOME").expect("pass --models DIR")).join("Models")
-            }),
-        )
+    let live = if isolated {
+        None
     } else {
         match live::Live::open(&args) {
-            Ok((l, path)) => (Some(l), path),
+            Ok(l) => Some(l),
             Err(e) => {
                 eprintln!("{e}");
                 return std::process::ExitCode::FAILURE;
             }
         }
     };
-    let store = live
-        .as_ref()
+    // Inventory uses the configured folders without first-run writes or a connection.
+    let config = if scan {
+        eremite_app::connection::find_settings_path(&args)
+    } else {
+        live.as_ref().map(|l| l.path.clone())
+    };
+    let path = match desktop::models_folder(&args, config.as_deref()) {
+        Ok(folder) => folder,
+        Err(e) => {
+            eprintln!("{e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let store = config
         .filter(|_| !check)
-        .map(|live| desktop::Store::open(live.path.with_file_name("desktop.json")));
+        .map(|path| desktop::Store::open(path.with_file_name("desktop.json")));
     let explicit = eremite_app::catalog::find_models_argument(&args).is_some();
     let library = if empty {
         Library {

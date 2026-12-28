@@ -88,9 +88,13 @@ Use `Paint::card` for a themed group of related controls. Its fill and
 outline use the four `card_surface` colors. The same vector path supports
 a stationary card and hover or press feedback. Derive all four corners
 from the same reference control and apply `outset` once with the panel
-inset. For a segmented progress
-bar, `meter::paint_distribution` clips full-width rounded tracks at their
-cumulative boundaries, keeping the interior seams square.
+inset. The selection in a list uses the same smooth outline for its face
+and its cached contact shadow.
+
+For a segmented progress bar, `meter::paint_distribution` paints rounded
+fills from the longest to the shortest. Each end overlaps the next color.
+Read the fractions along the horizontal centerline. A fill shorter than
+the track height starts as a dot that stays inside the track.
 
 To align the cards that meet a rounded window edge, call `Paint::align_cards`
 after `Paint::begin` with a `surface::WindowInset`. The host supplies the

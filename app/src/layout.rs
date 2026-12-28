@@ -171,17 +171,6 @@ impl Measures {
             bottom_right: curve,
         }
     }
-    /// Match the inner contour of the desktop window only where two insets meet.
-    pub fn window_inset(&self, d: Design) -> eremite_gpui::surface::WindowInset {
-        eremite_gpui::surface::WindowInset {
-            gap: self.margin,
-            corner: eremite_gpui::surface::Corner::new(
-                [self.control; 2],
-                data().window_inset_corner,
-                d,
-            ),
-        }
-    }
     /// Width for a reset, refresh or other longer title bar action.
     pub fn wide_action(&self) -> f32 {
         4. * self.control
@@ -210,7 +199,7 @@ impl Measures {
     pub fn library_tabs(&self) -> f32 {
         self.long_action()
     }
-    /// Ordinary title bar buttons and paired actions share this width.
+    /// Short commands that remain in the title bar.
     pub fn action_width(&self) -> f32 {
         3. * (self.row - self.unit)
     }
@@ -286,9 +275,23 @@ impl Measures {
     pub fn edge_depth(&self) -> f32 {
         self.content + self.unit
     }
-    /// Two lines of readings and one full gutter before the treemap.
-    pub fn memory_top(&self) -> f32 {
-        2. * self.line + self.margin
+    /// A fixed row of controls with a full vertical inset on each side.
+    pub fn action_band(&self) -> f32 {
+        self.control + 2. * self.margin
+    }
+    /// Give the memory map at least the height it had at the minimum window size
+    /// before reserving the action row. Shorter windows put readings beside Stop.
+    pub fn memory_top(&self, available: f32) -> f32 {
+        let minimum_body = data().minimum[1] - self.nav_top - 2. * self.margin;
+        if available < minimum_body {
+            0.
+        } else {
+            2. * self.line + self.margin
+        }
+    }
+    /// One pitch for wrapping, hit testing, scroll bounds and visible reader lines.
+    pub fn reader_line(&self) -> f32 {
+        self.caption + self.gap
     }
     /// Apply the same clearance on all four sides of a content region.
     pub fn inside(&self, [x, y, w, h]: Rect) -> Rect {
@@ -343,6 +346,10 @@ impl Measures {
     /// Anchor a corner control at equal distances from the top and trailing edges.
     pub fn corner(&self, width: f32, span: f32) -> Rect {
         [width - self.margin - span, self.margin, span, self.control]
+    }
+    /// Place the next footer control by its right edge.
+    pub fn footer_action(&self, right: f32, width: f32) -> Rect {
+        [right - width, self.margin, width, self.control]
     }
     /// Keep header action height independent of card controls.
     pub fn header_action(&self, right: f32, width: f32) -> Rect {
@@ -473,10 +480,12 @@ impl Dashboard {
         let columns = if paired { 4 } else { 2 };
         let lines = 4 / columns;
         let summary_h = (m.row + m.line + m.content) * lines as f32;
-        let table_min = m.group_header + 4. * m.row + m.line + m.small;
         let graph_min = 4. * m.control + m.line;
         let room = available - 2. * gap - summary_h;
-        // Bound the table's empty space and let its companion graphs grow.
+        // Keep only complete request rows visible when height is scarce.
+        let header = m.group_header + m.line + m.small;
+        let rows = ((room - graph_min - header) / m.row).floor().clamp(2., 4.);
+        let table_min = header + rows * m.row;
         let table_h = (room - 7. * m.control).clamp(table_min, table_min + m.row);
         let plot_h = (room - table_h).max(graph_min);
         let mut y = 0.;
@@ -550,9 +559,8 @@ impl Widths {
     pub(super) fn split(&self, w: f32) -> f32 {
         let m = ui();
         let room = w - m.margin;
-        let preferred = self
-            .tree
-            .map_or_else(|| (w * 0.44).min(m.control * 13.), |ratio| room * ratio);
+        let standard = (w * 0.44).min(m.control * 13.);
+        let preferred = self.tree.map_or(standard, |ratio| room * ratio);
         Divider::split(room, preferred, 8. * m.control, 10. * m.control)
     }
 }
@@ -668,6 +676,22 @@ impl Frame {
     ) -> Self {
         Self::sized(width, height, detail, compact, data().sidebar)
     }
+    /// Only the Library file list has no lifecycle or settings actions.
+    pub fn for_page(mut self, page: usize) -> Self {
+        let m = ui();
+        let actions = if page == LIBRARY { 0. } else { m.action_band() };
+        self.h = self.height - self.y - m.margin - actions;
+        self.drawer[3] = self.h;
+        self
+    }
+    /// Lower bound of the scrolling layer, including its trailing inset.
+    pub fn content_bottom(self) -> f32 {
+        self.y + self.h + ui().margin
+    }
+    /// A footer is present when the viewport stops above the window edge.
+    pub fn has_actions(self) -> bool {
+        self.content_bottom() < self.height
+    }
     /// Resolve every horizontal measurement from the same rail width.
     pub fn sized(
         width: f32,
@@ -685,7 +709,7 @@ impl Frame {
         let y = m.nav_top + m.margin;
         let split = !narrow && width - x - pad - data().detail - g >= m.dashboard_min();
         let ([_, _, w, h], drawer) = detail.trailing(
-            [x, y, width - x - pad, height - y - pad],
+            [x, y, width - x - pad, height - y - pad - m.action_band()],
             data().detail,
             g,
             split,
@@ -749,7 +773,7 @@ mod tests {
                     m.nav_top - y - button,
                     f.x - f.side,
                     w - f.x - f.w,
-                    h - f.y - f.h,
+                    h - m.action_band() - f.y - f.h,
                 ];
                 assert_eq!(gaps, [gap; 5], "window {w}, sidebar {}", f.side);
                 assert_eq!(m.nav_top, 50.);
@@ -788,7 +812,10 @@ mod tests {
         for [width, height] in [data().window, data().compact, [1200., 800.]] {
             let f = Frame::new(width, height, false);
             let grid = Dashboard::new(f.w, f.h);
-            assert_eq!(height - f.y - grid.height, data().space);
+            assert_eq!(
+                height - ui().action_band() - f.y - grid.height,
+                data().space
+            );
         }
     }
     /// Tightening the selected face must leave the frame and field heights alone.

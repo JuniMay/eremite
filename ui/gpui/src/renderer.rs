@@ -106,7 +106,7 @@ pub(super) fn shadows(k: Key, d: Design) -> Vec<gpui::BoxShadow> {
         Handle(track::Kind::Switch) if t.bevel_strength <= d.theme.switch.knob_shadow_threshold => {
             return Vec::new();
         }
-        Handle(_) | Button | Action | Primary | Toggle | Choice | RaisedRow | Close | Dial => {
+        Handle(_) | Button | Action | Primary | Toggle | Choice | Close | Dial => {
             t.control_shadow()
         }
         _ => return Vec::new(),
@@ -135,6 +135,49 @@ fn shade_channel(value: f32, delta: f32) -> f32 {
     } else {
         value + delta * available / (available + delta.abs())
     }
+}
+
+/// Cache a selected row and its shadow as one sprite. The shadow follows the
+/// same continuous contour as the face, even as the sidebar changes width.
+pub(super) fn sprite_pixels(key: Key, d: Design) -> (RgbaImage, f32) {
+    let face = raster(key, d);
+    if key.finish != Finish::RaisedRow {
+        return (face, 0.);
+    }
+    let palette = theme(d);
+    let [offset, blur, spread] = d.lighting().shadows[0];
+    let dy = offset * paper::relative(d, Depth);
+    let color: Color = palette.control_shadow()[0].color.into();
+    if color.a == 0. || key.wet >= 1. {
+        return (face, 0.);
+    }
+    // Three standard deviations include the visible tail of the blur.
+    let sigma = blur * SCALE / 2.;
+    let pad = ((dy.abs() + spread.max(0.)) * SCALE + 3. * sigma).ceil() as u32;
+    let margin = pad as f32 / SCALE;
+    let [_, _, w, h] = key.rect;
+    let shape = key.outline(d);
+    let mask =
+        image::GrayImage::from_fn(face.width() + 2 * pad, face.height() + 2 * pad, |i, j| {
+            let x = (i as f32 + 0.5) / SCALE - margin - w / 2.;
+            let y = (j as f32 + 0.5) / SCALE - margin - h / 2. - dy;
+            let distance = shape.at(x, y).0 + key.gap + spread;
+            let alpha = (0.5 + distance * SCALE).clamp(0., 1.);
+            image::Luma([(255. * alpha).round() as u8])
+        });
+    let shadow = if sigma > 0. {
+        image::imageops::blur(&mask, sigma)
+    } else {
+        mask
+    };
+    let ink = [color.r, color.g, color.b].map(|c| (c * 255.).round() as u8);
+    let opacity = color.a * (1. - key.wet);
+    let mut sprite = RgbaImage::from_fn(shadow.width(), shadow.height(), |x, y| {
+        let a = (shadow.get_pixel(x, y)[0] as f32 * opacity).round() as u8;
+        Rgba([ink[0], ink[1], ink[2], a])
+    });
+    image::imageops::overlay(&mut sprite, &face, i64::from(pad), i64::from(pad));
+    (sprite, margin)
 }
 
 /// Draw the theme gradients on concentric perimeters. Only latched
@@ -191,6 +234,37 @@ mod tests {
     use super::*;
 
     /// A selection tint changes the raised row's pixels at a fixed size.
+    /// Selected list rows use their actual silhouette for the contact shadow.
+    #[test]
+    fn geometry_selection_has_no_circular_box_shadow() {
+        let d = Design::default().with_corner_reference(Some(28.)).unwrap();
+        let mut key = Key::well([0., 0., 128., 26.], d, 26., 0.);
+        key.finish = Finish::RaisedRow;
+        key.gap = 0.;
+        key.cell = [0.; 2];
+        key.extent = d.list_radius();
+        assert!(
+            shadows(key, d).is_empty(),
+            "a circular GPUI shadow surrounds the continuous row"
+        );
+        for theme in [0., 1.] {
+            for width in [28., 64., 128.] {
+                key.rect[2] = width;
+                let mut design = d;
+                design.dark_mix = theme;
+                let (pixels, pad) = sprite_pixels(key, design);
+                assert!(pad > 0.);
+                let end = pixels.height() - (pad * SCALE) as u32;
+                let center = pixels.width() / 2;
+                let below = pixels.get_pixel(center, end)[3];
+                assert!(below > 0 && below < 255);
+                assert!(pixels.get_pixel((pad * SCALE) as u32, end)[3] < below);
+                assert_eq!(pixels.get_pixel(center, end - 2)[3], 255);
+                assert_eq!(pixels.get_pixel(0, 0)[3], 0);
+            }
+        }
+    }
+
     #[test]
     fn selected_tint_reaches_the_row() {
         let mut d = Design::default();

@@ -588,6 +588,7 @@ fn mock_gguf_path_and_folder_choices() {
     view.read_with(cx, |s, _| {
         assert_eq!(s.page, 6);
         assert_eq!(s.forms.get(key, ""), "extras/IQ1_M-00001-of-00002.gguf");
+        assert!(s.tag_peers(0, "flash-iq1_m").is_empty());
     });
     let m = ui();
     cx.simulate_click(
@@ -623,7 +624,7 @@ fn mock_gguf_path_and_folder_choices() {
 }
 
 /// Run an isolated, repeatable layout frame with an overflowing model tree.
-fn preview(run: impl FnOnce(Entity<Desktop>, &mut gpui::VisualTestContext, Frame)) {
+pub(super) fn preview(run: impl FnOnce(Entity<Desktop>, &mut gpui::VisualTestContext, Frame)) {
     let mut platform = gpui::TestAppContext::single();
     let (view, cx) = platform.add_window_view(|w, cx| {
         let mut lib = library();
@@ -657,12 +658,12 @@ fn first(marks: &[(&str, [f32; 2])], key: &str) -> [f32; 2] {
         .1
 }
 
-/// A single action stays parked at the trailing margin throughout the slide.
+/// A single action stays parked at the bottom margin throughout the slide.
 #[test]
-fn refinement_power_stays_in_the_titlebar() {
+fn geometry_power_stays_in_the_footer() {
     preview(|view, cx, f| {
-        let resting = first(&replay::mock_positions(cx), "header-action");
-        assert_eq!(resting[1], ui().margin);
+        let resting = first(&replay::mock_positions(cx), "page-action");
+        assert_eq!(f.height - resting[1] - ui().control, ui().margin);
         view.update(cx, |s, cx| {
             s.d.reduced = false;
             s.go(1);
@@ -672,13 +673,13 @@ fn refinement_power_stays_in_the_titlebar() {
             let marks = replay::mock_positions(cx);
             let all = marks
                 .iter()
-                .filter(|m| m.0 == "header-action")
+                .filter(|m| m.0 == "page-action")
                 .map(|m| m.1)
                 .collect::<Vec<_>>();
             assert_eq!(
                 all,
                 [resting],
-                "header moved in the {} point window",
+                "footer moved in the {} point window",
                 f.width
             );
         }
@@ -1102,7 +1103,7 @@ fn design_appearance_is_local_and_keyboard_accessible() {
         frame(cx);
         assert_eq!(percent(cx), 1.);
         cx.simulate_click(
-            point(px(f.x + f.w - m.row), px(m.nav_top / 2.)),
+            point(px(f.x + f.w - m.row), px(f.height - m.action_band() / 2.)),
             Default::default(),
         );
         frame(cx);
@@ -1201,7 +1202,11 @@ fn consistency_page_clips_at_header() {
         });
         let marks = replay::mock_positions(cx);
         let clip = first(&marks, "visible-clip");
-        assert_eq!(clip, [ui().nav_top, f.height], "scroll mask");
+        assert_eq!(
+            clip,
+            [ui().nav_top, f.height - ui().action_band()],
+            "scroll mask"
+        );
     });
 }
 /// Give every open picker the full window's outside-click behavior.
@@ -1323,38 +1328,44 @@ fn consistency_family_hover() {
     })
 }
 
-/// Compare the card's support at each normal against the supplied two-times-scale window edge.
+/// A native window must not override any of the four curves around a card's controls.
 #[test]
-fn consistency_window_corner_normal_clearance() {
-    let m = ui();
-    let normal = m.card_corners(design());
-    let [w, h] = data().window;
-    let frame = m.window_inset(design());
-    let edges = frame.fit(
-        [w / 2., h / 2., w / 2. - m.margin, h / 2. - m.margin],
-        [w, h],
-        normal,
+fn geometry_card_corners_do_not_depend_on_window_position() {
+    let host = include_str!("main.rs");
+    let profile = include_str!("../assets/layout.json");
+    assert!(
+        !host.contains("align_cards(") && !profile.contains("window_inset_corner"),
+        "the host still changes card shapes near the window edges"
     );
-    assert_eq!(edges.top_left, normal.top_left);
-    assert_eq!(edges.bottom_left, normal.bottom_left);
-    assert_eq!(edges.top_right, normal.top_right);
-    let curve = edges.bottom_right;
-    let outer = [0., 1.50, 2.71, 3.75, 4.57, 5.27, 5.86, 6.33, 6.64, 6.89];
-    for (step, edge) in outer.into_iter().enumerate() {
-        let (y, x) = (5. * step as f32).to_radians().sin_cos();
-        let closest = (0..=512)
-            .map(|i| {
-                let [a, b] = curve.boundary(i as f32 / 512.);
-                (a + m.margin) * x + (b + m.margin) * y - edge
-            })
-            .fold(f32::INFINITY, f32::min);
-        assert!(
-            (closest - m.margin).abs() <= 0.5,
-            "{} deg, clearance {closest}",
-            5 * step
-        );
+    let m = ui();
+    let d = design();
+    let curve = eremite_gpui::surface::Corner::new([m.control; 2], d.button_radius(m.control), d);
+    let card = m.card_corners(d);
+    for corner in [
+        card.top_left,
+        card.top_right,
+        card.bottom_left,
+        card.bottom_right,
+    ] {
+        for angle in 0..=90 {
+            let (ny, nx) = (angle as f32).to_radians().sin_cos();
+            let support = |shape: eremite_gpui::surface::Corner| {
+                (0..=512)
+                    .map(|i| {
+                        let [x, y] = shape.boundary(i as f32 / 512.);
+                        x * nx + y * ny
+                    })
+                    .fold(f32::INFINITY, f32::min)
+            };
+            let gap = m.margin * (nx + ny) + support(curve) - support(corner);
+            assert!(
+                (gap - m.margin).abs() < 0.01,
+                "clearance at {angle} degrees: {gap}"
+            );
+        }
     }
 }
+
 /// Model directories have their own tab. Choosing the download destination does not start a job.
 #[test]
 fn consistency_folders_are_explicit() {
@@ -1452,7 +1463,10 @@ fn consistency_font_picker_keyboard_and_reset() {
             assert!(!view.read_with(cx, |s, _| s.tabs.open));
         }
         cx.simulate_click(
-            point(px(f.width - ui().row), px(ui().nav_top / 2.)),
+            point(
+                px(f.width - ui().row),
+                px(f.height - ui().action_band() / 2.),
+            ),
             Default::default(),
         );
         frame(cx);
@@ -1472,6 +1486,7 @@ fn consistency_views_use_shared_style_measures() {
     }
     for (file, code) in views!(
         "appearance",
+        "cache_tag",
         "chrome",
         "controls",
         "dashboard",
@@ -1835,4 +1850,228 @@ fn polish_scrolled_checkpoint_exit() {
         let next = replay::mock_positions(cx);
         assert_eq!(next.iter().filter(|m| m.0 == "lookup-input").count(), 1);
     })
+}
+
+/// A narrow allocation still has a readable key, even when the map is crowded.
+#[test]
+fn startup_compact_allocations_have_a_key() {
+    preview(|view, cx, _| {
+        view.update(cx, |s, cx| {
+            s.active = (1..s.library.entries.len()).collect();
+            s.go(1);
+            cx.notify();
+        });
+        let [w, h] = data().compact;
+        cx.simulate_resize(size(px(w), px(h)));
+        let marks = replay::mock_positions(cx);
+        assert!(
+            marks.iter().any(|m| m.0 == "allocation-key"),
+            "no secondary key for small tiles"
+        );
+    })
+}
+
+/// The divider, action faces and lower card edge must have equal clearance.
+#[test]
+fn geometry_reader_actions_fit_the_footer() {
+    preview(|view, cx, _| {
+        view.update(cx, |s, cx| {
+            s.go(MODELS);
+            s.session = 1;
+            s.canvas.reader_open = true;
+            cx.notify()
+        });
+        for [w, h] in [data().window, data().compact] {
+            cx.simulate_resize(size(px(w), px(h)));
+            let marks = replay::mock_positions(cx);
+            let top = first(&marks, "reader-divider")[1];
+            let bottom = first(&marks, "page-end")[1];
+            let buttons = marks
+                .iter()
+                .filter(|m| m.0 == "reader-action")
+                .collect::<Vec<_>>();
+            assert!(buttons.len() >= 2);
+            for (_, p) in buttons {
+                assert_eq!([p[1] - top, bottom - p[1] - ui().control], [ui().margin; 2]);
+            }
+        }
+    });
+}
+/// The visible end of a partly filled bar is rounded at its actual value.
+#[test]
+fn geometry_expert_segments_have_rounded_internal_tails() {
+    preview(|view, cx, _| {
+        view.update(cx, |s, cx| {
+            s.go(MODELS);
+            s.experts = true;
+            cx.notify()
+        });
+        frame(cx);
+        let (scale, quads) = cx.update(|w, _| (w.scale_factor(), w.painted_quads()));
+        let full = 5. * ui().control;
+        let starts = quads
+            .iter()
+            .filter(|q| {
+                (q.bounds.size.width.as_f32() / scale - full).abs() < 0.5
+                    && q.bounds.size.height.as_f32() / scale < ui().control
+            })
+            .collect::<Vec<_>>();
+        assert!(!starts.is_empty());
+        let partial = quads.iter().any(|q| {
+            let b = q.bounds;
+            b.size.width.as_f32() / scale < full - 1.
+                && b.size.width > b.size.height
+                && starts
+                    .iter()
+                    .any(|s| s.bounds.origin == b.origin && s.bounds.size.height == b.size.height)
+                && q.content_mask.bounds.right() >= b.right()
+                && q.corner_radii.top_right.as_f32() >= b.size.height.as_f32() / 2. - 0.51
+        });
+        assert!(
+            partial,
+            "expert layers still end at straight clip boundaries"
+        );
+    });
+}
+/// Settings and lifecycle actions remain visible independently of the scroll offset.
+#[test]
+fn geometry_settings_and_server_actions_stay_above_the_bottom_inset() {
+    preview(|view, cx, f| {
+        for page in [
+            0, 1, 2, MODELS, SETTINGS, MODEL_FORM, TOOLS, CLIENTS, APPEARANCE,
+        ] {
+            view.update(cx, |s, cx| {
+                s.go(page);
+                cx.notify()
+            });
+            frame(cx);
+            view.update(cx, |s, cx| {
+                s.scroll.bump(800., true, s.d);
+                cx.notify()
+            });
+            let marks = replay::mock_positions(cx);
+            let ends = marks
+                .iter()
+                .filter(|m| m.0 == "action-end")
+                .collect::<Vec<_>>();
+            assert!(!ends.is_empty(), "page {page}");
+            for (_, p) in ends {
+                assert_eq!(f.height - p[1], ui().margin, "page {page}");
+            }
+        }
+    })
+}
+
+/// The map must keep labeled allocations legible when the fixed command row is visible.
+#[test]
+fn geometry_compact_memory_uses_the_area_next_to_stop() {
+    preview(|view, cx, _| {
+        view.update(cx, |s, cx| {
+            s.go(1);
+            cx.notify();
+        });
+        for [w, h] in [data().minimum, data().compact] {
+            cx.simulate_resize(size(px(w), px(h)));
+            let marks = replay::mock_positions(cx);
+            let f = Frame::new(w, h, false);
+            let [x, y] = first(&marks, "memory-readings");
+            let [right, bottom] = first(&marks, "memory-readings-end");
+            assert_eq!(x, f.x);
+            assert!(y >= f.content_bottom() && bottom <= f.height);
+            assert!(right + ui().margin <= first(&marks, "page-action")[0]);
+            assert_eq!(first(&marks, "memory-label")[1], f.y + ui().margin);
+        }
+    });
+}
+
+/// Retain active click targets through confirmation, Escape and a stopped startup page.
+#[test]
+fn geometry_footer_clicks_do_not_navigate_or_scroll() {
+    preview(|view, cx, _| {
+        let m = ui();
+        for [w, h] in [data().compact, data().window] {
+            cx.simulate_resize(size(px(w), px(h)));
+            view.update(cx, |s, cx| {
+                s.go(2);
+                cx.notify()
+            });
+            frame(cx);
+            let power = point(
+                px(w - m.margin - m.wide_action() / 2.),
+                px(h - m.action_band() / 2.),
+            );
+            let press = |cx: &mut gpui::VisualTestContext| {
+                cx.simulate_click(power, Default::default());
+                frame(cx);
+            };
+            press(cx);
+            view.read_with(cx, |s, _| assert!(s.running && s.stop_armed && s.page == 2));
+            cx.simulate_keystrokes("escape");
+            frame(cx);
+            view.read_with(cx, |s, _| {
+                assert!(s.running && !s.stop_armed && s.page == 2)
+            });
+            press(cx);
+            press(cx);
+            view.read_with(cx, |s, _| assert!(!s.running && s.page == 0));
+            press(cx);
+            view.read_with(cx, |s, _| {
+                assert!(s.running && s.page == 0 && s.live.is_none())
+            });
+        }
+    })
+}
+
+/// With no loaded configuration, Save and Restart both stop at validation before any I/O.
+#[test]
+fn geometry_settings_footer_keeps_save_reset_and_restart_separate() {
+    preview(|view, cx, f| {
+        view.update(cx, |s, cx| {
+            s.live = Some(live::Live::unconnected(
+                Default::default(),
+                Default::default(),
+            ));
+            s.go(SETTINGS);
+            cx.notify();
+        });
+        frame(cx);
+        let marks = replay::mock_positions(cx);
+        let mut faces: Vec<_> = marks
+            .iter()
+            .filter(|m| m.0 == "page-action")
+            .map(|m| m.1)
+            .collect();
+        faces.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_eq!(faces.len(), 3);
+        for (i, [x, y]) in faces.into_iter().enumerate() {
+            assert_eq!(y, f.height - ui().margin - ui().control);
+            cx.simulate_click(
+                point(px(x + ui().control), px(y + ui().control / 2.)),
+                Default::default(),
+            );
+            frame(cx);
+            view.read_with(cx, |s, _| {
+                let msg = s.message.as_deref().expect("button response");
+                assert!(
+                    msg.starts_with(if i == 1 {
+                        "Defaults selected"
+                    } else {
+                        "Settings could not be read"
+                    }),
+                    "{i} {msg}"
+                );
+                assert!(s.forms.loaded.is_none() && s.page == SETTINGS);
+            });
+        }
+    });
+}
+
+/// Changing quantization always leaves a visible inline reuse control.
+mod cache_tag;
+
+#[test]
+fn shared_states_use_identical_frame_before_start() {
+    let [w, h] = data().window;
+    let f = Frame::new(w, h, false);
+    assert_eq!(f.for_page(SAVED).h, f.for_page(MODELS).h);
 }

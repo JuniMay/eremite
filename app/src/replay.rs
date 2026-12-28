@@ -417,16 +417,31 @@ pub(super) fn smoke_step(
                 s.page == 0 && w.focused(cx).is_some(),
                 "return to fixed dashboard",
             );
-            click(end - 50., f.y / 2., w, cx);
+            click(
+                end - ui().wide_action() / 2.,
+                f.height - ui().action_band() / 2.,
+                w,
+                cx,
+            );
         }
         16 => {
             pass(s.stop_armed && s.running, "confirm stop");
-            click(end - 50., f.y / 2., w, cx);
+            click(
+                end - ui().wide_action() / 2.,
+                f.height - ui().action_band() / 2.,
+                w,
+                cx,
+            );
         }
         17 => {
             pass(!s.running, "simulate stop");
             shot("stopped", w);
-            click(end - 50., f.y / 2., w, cx);
+            click(
+                end - ui().wide_action() / 2.,
+                f.height - ui().action_band() / 2.,
+                w,
+                cx,
+            );
         }
         18 => {
             pass(s.running, "start preview");
@@ -449,7 +464,12 @@ pub(super) fn smoke_step(
         }
         21 => {
             shot("service", w);
-            click(end - 45., f.y / 2., w, cx);
+            click(
+                end - ui().wide_action() / 2.,
+                f.height - ui().action_band() / 2.,
+                w,
+                cx,
+            );
         }
         22 => {
             if let Some(configured) = s.configured {
@@ -535,6 +555,7 @@ pub(super) fn mock_positions(cx: &mut gpui::VisualTestContext) -> SamplesByContr
 fn measured_end(name: &str) -> Option<&'static str> {
     Some(match name {
         "library-tabs" => "library-tabs-end",
+        "memory-readings" => "memory-readings-end",
         "memory-label" => "memory-bottom",
         "lookup-input" => "lookup-end",
         "context-input" => "context-end",
@@ -550,6 +571,9 @@ fn measured_end(name: &str) -> Option<&'static str> {
         "settings-card" => "card-end",
         "library-edge" => "library-end",
         "entry-hover" => "hover-end",
+        "page-action" => "action-end",
+        "reset-tag" => "reset-tag-end",
+        "reader-action" => "reader-action-end",
         "header-action" => "header-end",
         "theme-action" => "theme-end",
         "status-dot" => "status-end",
@@ -1016,7 +1040,7 @@ thread_local! {
     static MEASURE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
 }
 /// Record construction time only during a resize replay and once per size change.
-pub(super) fn measure(f: Frame, build: impl FnOnce() -> (Div, f32)) -> (Div, f32) {
+pub(super) fn measure<T>(f: Frame, build: impl FnOnce() -> T) -> T {
     if !MEASURE.get() {
         return build();
     }
@@ -2527,12 +2551,13 @@ pub(super) fn edges(
                 f.compact > 0. || (f.side - x - m.shell - m.margin).abs() < 1.,
                 "trailing alignment",
             );
-            let [right, bottom] = last("header-end");
+            let [right, bottom] = last("action-end");
             let [rail_right, _] = last("status-end");
             let [_, foot] = last("settings-end");
             let margins = [
                 y,
-                m.nav_top - bottom,
+                f.height - bottom,
+                last("page-action")[1] - f.content_bottom(),
                 f.y - m.nav_top,
                 f.width - right,
                 last("go-settings")[0],
@@ -2540,7 +2565,7 @@ pub(super) fn edges(
                 f.height - foot,
                 last("frame-end")[0] - f.side,
                 f.width - last("page-end")[0],
-                f.height - last("page-end")[1],
+                f.content_bottom() - last("page-end")[1],
             ];
             println!("Outer margins {margins:?}");
             verify(

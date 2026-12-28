@@ -112,7 +112,7 @@ impl ModelTabs {
     pub fn new(cx: &mut Context<Desktop>) -> Self {
         let query = cx.new(|cx| TextField::new("", "Search", cx));
         cx.observe(&query, |s, field, cx| {
-            if s.tabs.open && matches!(s.page, MODELS | APPEARANCE) {
+            if s.tabs.open && matches!(s.page, MODELS | SAVED | APPEARANCE) {
                 s.filter_choices(&field.read(cx).edit.text);
                 cx.notify();
             }
@@ -175,6 +175,9 @@ impl ModelTabs {
     ) -> bool {
         let rail = Rail::new(frame.w, count, d);
         self.origin = frame.x;
+        if rail.max == 0. && self.rail.is_some_and(|previous| previous.max > 0.) {
+            self.open = false
+        }
         self.rail = Some(rail);
         let key = (model, count, frame.w);
         if self.previous != Some(key) {
@@ -182,9 +185,7 @@ impl ModelTabs {
                 .reveal(rail.reveal(model, self.scroll.position()));
             self.previous = Some(key);
         }
-        if rail.max == 0. {
-            self.open = false
-        }
+
         self.scroll.advance((0., rail.max), dt, d, now) | self.advance_results(frame, d, dt, now)
     }
     /// Apply the same reveal, scrolling and clipping to both model lists.
@@ -238,6 +239,9 @@ impl ModelTabs {
 impl Desktop {
     /// The stress preview shares the first active workload without changing the inventory.
     pub fn tab_count(&self) -> usize {
+        if self.page == SAVED {
+            return self.saved.count();
+        }
         self.active.len()
             + if self.tabs.samples && !self.active.is_empty() {
                 data().sample_tabs
@@ -247,7 +251,7 @@ impl Desktop {
     }
     /// Keep every simulated tab bound to a real active example.
     pub fn model_source(&self, slot: usize) -> Option<usize> {
-        if slot >= self.tab_count() {
+        if self.page == SAVED || slot >= self.tab_count() {
             return None;
         }
         self.active
@@ -257,6 +261,9 @@ impl Desktop {
     }
     /// A simulated alias stays distinct in the strip and in search results.
     fn tab_name(&self, slot: usize) -> String {
+        if self.page == SAVED {
+            return self.saved.label(slot);
+        }
         match self.active.get(slot) {
             Some(&i) => self.runtime_name(i),
             None => format!("Sample model {:02}", slot + 1 - self.active.len()),
@@ -265,7 +272,16 @@ impl Desktop {
     /// Match the displayed alias and the original checkpoint name.
     fn filter_choices(&mut self, query: &str) {
         let query = query.trim().to_lowercase();
-        let (rows, selected) = if self.page == APPEARANCE {
+        let (rows, selected) = if self.page == SAVED && self.saved.choosing {
+            let rows = self
+                .library
+                .installed()
+                .filter_map(|(i, m)| {
+                    (m.kind == "Chat" && m.name.to_lowercase().contains(&query)).then_some(i)
+                })
+                .collect();
+            (rows, None)
+        } else if self.page == APPEARANCE {
             let names = self.typography.names();
             let selected = self.typography.name(self.typography.role);
             let rows = names
@@ -278,12 +294,13 @@ impl Desktop {
             let rows = (0..self.tab_count())
                 .filter(|&i| {
                     self.tab_name(i).to_lowercase().contains(&query)
-                        || self.active.get(i).is_some_and(|&id| {
-                            self.library.entries[id]
-                                .name
-                                .to_lowercase()
-                                .contains(&query)
-                        })
+                        || self.page != SAVED
+                            && self.active.get(i).is_some_and(|&id| {
+                                self.library.entries[id]
+                                    .name
+                                    .to_lowercase()
+                                    .contains(&query)
+                            })
                 })
                 .collect();
             (rows, Some(self.model))
@@ -296,6 +313,11 @@ impl Desktop {
         self.open_choices(cx);
     }
     /// Open a filtered choice list at its current selection.
+    pub(super) fn open_tokenizers(&mut self, cx: &mut Context<Self>) {
+        self.saved.choosing = true;
+        self.open_choices(cx);
+    }
+    /// Use the same searchable list for model tabs and installed tokenizers.
     fn open_choices(&mut self, cx: &mut Context<Self>) {
         self.tabs.open = true;
         self.tabs.focus = true;
@@ -343,6 +365,7 @@ impl Desktop {
                 self.save_appearance();
             }
             TOOLS => self.rank_with(Some(index)),
+            SAVED if self.saved.choosing => self.choose_tokenizer(index, cx),
             _ => self.show_model(index),
         }
     }
@@ -442,7 +465,9 @@ impl Desktop {
             let ink = blend(self.colors.sub, self.d.paper(), selected);
             let mut face = self.paint.wash(rect, m.control / 2., fill, 1.);
             let center = (rail.pitch - m.gap) / 2. - m.unit * selected;
-            let kind = if i >= self.active.len() {
+            let kind = if self.page == SAVED {
+                "Chat"
+            } else if i >= self.active.len() {
                 "Sample"
             } else {
                 self.library.entries[self.active[i]].kind.as_str()
@@ -508,7 +533,7 @@ impl Desktop {
                 .clamp(0., 1.);
             let bar = place(0., m.control, width, m.band - m.control)
                 .id("tab-scrollbar")
-                .aria_label("Scroll running models")
+                .aria_label("Scroll models")
                 .child(self.paint.wash(
                     [0., m.unit, width, m.unit],
                     m.unit / 2.,
@@ -567,7 +592,10 @@ impl Desktop {
                 ("choose-model", 0),
                 &format!("All ({count})"),
                 false,
-                |s, cx| s.open_choices(cx),
+                |s, cx| {
+                    s.saved.choosing = false;
+                    s.open_choices(cx)
+                },
                 cx,
             ));
         }
@@ -577,8 +605,7 @@ impl Desktop {
     pub fn model_picker(&mut self, f: Frame, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let visible = self.motion.disclosure("models-list", self.tabs.open);
         if visible.fraction <= 0. {
-            if self.page == MODELS
-                && self.running
+            if matches!(self.page, MODELS | SAVED)
                 && !self.tabs.open
                 && let Some((i, x)) = self.tabs.tip.get()
                 && i < self.tab_count()
@@ -625,19 +652,28 @@ impl Desktop {
                     .unwrap_or_default(),
                 APPEARANCE => self.typography.names().get(i).cloned().unwrap_or_default(),
                 TOOLS => self.configured_name(i),
+                SAVED if self.saved.choosing => self
+                    .library
+                    .entries
+                    .get(i)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default(),
                 _ => self.tab_name(i),
             })
             .collect::<Vec<_>>();
         let pad = m.margin;
-        let searchable = matches!(self.page, MODELS | APPEARANCE);
-        let anchored = self.page != MODELS;
+        let searchable = matches!(self.page, MODELS | SAVED | APPEARANCE);
+        let chooser = self.page == SAVED && self.saved.choosing;
+        let anchored = !matches!(self.page, MODELS | SAVED);
         let [anchor_x, anchor_y, anchor_w, anchor_h] = self.tabs.anchor.get();
         let width = if anchored {
             anchor_w
         } else {
             m.popup_width().min(f.w)
         };
-        let left = if anchored {
+        let left = if chooser {
+            f.x
+        } else if anchored {
             anchor_x
         } else {
             f.x + f.w - width
@@ -649,8 +685,10 @@ impl Desktop {
             pad + m.control + m.small
         };
         let full = height + pad + body_top;
-        let top = if anchored {
-            (anchor_y + anchor_h + m.gap).clamp(f.y, (f.height - full - pad).max(f.y))
+        let top = if chooser {
+            f.y + 2. * m.band
+        } else if anchored {
+            (anchor_y + anchor_h + m.gap).clamp(f.y, (f.content_bottom() - full - pad).max(f.y))
         } else {
             f.y + m.band
         };

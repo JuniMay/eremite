@@ -620,7 +620,7 @@ impl Desktop {
             )
             .justify_start()
             .gap(px(u.margin));
-            if let Some(file) = set.first.as_ref().filter(|_| model.ready()) {
+            if let Some(file) = part.expert_entry().filter(|_| model.ready()) {
                 let name = file.display().to_string();
                 if name == override_path {
                     row = row.child(right(action, "Selected", u.caption, self.colors.on));
@@ -1064,7 +1064,11 @@ impl Desktop {
         self.experts = false;
         self.session = 0;
         self.invalidate_session();
-        self.go(MODELS);
+        if self.page == SAVED {
+            self.go(SAVED)
+        } else {
+            self.go(MODELS)
+        }
     }
     /// Historical charts and request rows share the dashboard's data source.
     pub fn history_page(&self, w: f32, win: &Window, cx: &mut Context<Self>) -> (Div, f32) {
@@ -1248,8 +1252,18 @@ impl Desktop {
 
 impl Desktop {
     /// Model tabs lead to sessions, expert routes and media jobs.
-    pub fn models(&self, w: f32, available: f32, cx: &Context<Self>) -> (Div, f32) {
-        if !self.running || self.active.is_empty() {
+    pub fn models(
+        &self,
+        w: f32,
+        available: f32,
+        win: &Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, f32) {
+        let offline = self.page == SAVED;
+        if offline && self.saved.count() == 0 {
+            return self.saved_status(w);
+        }
+        if !offline && (!self.running || self.active.is_empty()) {
             return (
                 text(
                     [0., 0., w, ui().row],
@@ -1268,10 +1282,10 @@ impl Desktop {
         let mut height = 0.;
         let room = ui().model_room(available);
         body = body.child(panes.paint([0., top, w, room], |model| {
-            let Some(idx) = self.model_source(model) else {
+            if model >= self.tab_count() {
                 return widgets::group();
-            };
-            let (view, h) = self.model_view(w, room, idx, cx);
+            }
+            let (view, h) = self.model_view(w, room, model, win, cx);
             if model == self.model {
                 height = h
             }
@@ -1280,10 +1294,21 @@ impl Desktop {
         (body, top + height)
     }
     /// Keep the model strip stationary while its content moves.
-    fn model_view(&self, w: f32, room: f32, i: usize, cx: &Context<Self>) -> (Div, f32) {
-        let chosen = &self.library.entries[i];
+    fn model_view(
+        &self,
+        w: f32,
+        room: f32,
+        slot: usize,
+        win: &Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, f32) {
+        let model = self.model_source(slot);
         let mut content = widgets::group();
-        if chosen.kind != "Chat" {
+        if let Some(i) = model
+            && self.library.entries[i].kind != "Chat"
+        {
+            #[cfg(feature = "snapshots")]
+            let chosen = &self.library.entries[i];
             if let Some(served) = self.served(i) {
                 return self.jobs(served, w, room);
             }
@@ -1306,30 +1331,73 @@ impl Desktop {
             #[cfg(not(feature = "snapshots"))]
             return (content, room);
         }
-        {
+        let m = ui();
+        if model.is_some() {
             content = content.child(self.options(
-                [0., 0., ui().section_tabs(), ui().control],
+                [0., 0., m.section_tabs(), m.control],
                 ("mode", 0),
                 &["States", "Experts"],
                 usize::from(self.experts),
                 |s, i| {
+                    s.close_reader();
                     s.canvas = Default::default();
                     s.experts = i == 1
                 },
                 cx,
             ));
+        } else if self.saved.needs_tokenizer(slot) || self.session_data.failed() {
+            content = content.child(self.button(
+                [0., 0., m.section_tabs(), m.control],
+                ("read-with", slot),
+                "Choose tokenizer…",
+                false,
+                Self::open_tokenizers,
+                cx,
+            ));
+        } else {
+            content = content.child(self.options(
+                [0., 0., m.wide_action(), m.control],
+                ("mode", 0),
+                &["States"],
+                0,
+                |_, _| {},
+                cx,
+            ));
         }
-        let top = ui().band;
-        let mode = usize::from(self.experts);
+        if self.canvas.reader_open && !self.experts && slot == self.model {
+            let next = m.short_action();
+            let field = (w - m.section_tabs() - 2. * m.gap - next).min(m.section_tabs());
+            content = content
+                .child(self.input(
+                    [w - next - m.gap - field, 0., field, m.control],
+                    self.find_text.clone(),
+                    true,
+                    None,
+                    win,
+                    cx,
+                ))
+                .child(self.button(
+                    [w - next, 0., next, m.control],
+                    ("find-next", slot),
+                    "Find next",
+                    false,
+                    Self::find_next,
+                    cx,
+                ));
+        }
+        let top = m.band;
+        let mode = usize::from(self.experts && model.is_some());
         let panes = self
             .motion
-            .panels(("model-mode", i), Axis::Horizontal, mode);
+            .panels(("model-mode", slot), Axis::Horizontal, mode);
         let height = room - top;
         content = content.child(panes.paint([0., top, w, height], |kind| {
-            if kind == 1 {
+            if let Some(i) = model
+                && kind == 1
+            {
                 self.expert_view(w, height, i, cx)
             } else {
-                self.sessions(w, height, i, cx)
+                self.session_split(w, height, model, slot, cx)
             }
         }));
         (content, room)

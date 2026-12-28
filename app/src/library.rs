@@ -32,6 +32,13 @@ pub struct Bundle {
     /// Fetch sources, shown without opening them.
     pub sources: Vec<String>,
 }
+impl Bundle {
+    /// The engine checks tensor coverage. A missing shard can hold only unused tensors.
+    pub fn expert_entry(&self) -> Option<&Path> {
+        self.experts.as_ref()?.first.as_deref()
+    }
+}
+
 /// File presence only. The runtime checks tensors and the user chooses the matching revision.
 #[derive(Clone, Debug)]
 pub struct ExpertFiles {
@@ -42,20 +49,7 @@ pub struct ExpertFiles {
     /// Declared shard count, or one for an unsplit file.
     pub total: usize,
 }
-/// Canonical stem and one-based position of a GGUF shard.
-fn shard(file: &str) -> Option<(&str, usize, usize)> {
-    let stem = file.strip_suffix(".gguf")?;
-    if let Some((prefix, total)) = stem.rsplit_once("-of-")
-        && let Some((base, index)) = prefix.rsplit_once('-')
-        && index.len() == 5
-        && total.len() == 5
-    {
-        let index = index.parse::<usize>().ok()?;
-        let total = total.parse::<usize>().ok()?;
-        return (index > 0 && index <= total).then_some((base, index, total));
-    }
-    Some((stem, 1, 1))
-}
+use eremite_core::saved::tag::shard;
 /// A four-digit checkpoint suffix distinguishes releases such as 1017 and 1214.
 fn revision(name: &str) -> Option<&str> {
     name.split(|c: char| !c.is_ascii_digit())

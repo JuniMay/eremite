@@ -20,6 +20,9 @@ fn parse(spec: &SettingSpec, value: &str, limit: usize) -> Result<Option<Value>,
     if v.is_empty() && !spec.takes_default() {
         return Err("required".into());
     }
+    if spec.key == "state_tag" && !v.is_empty() && !eremite_core::saved::tag::valid(v) {
+        return Err("Use a short, single-line label".into());
+    }
     match spec.kind {
         SettingKind::Switch { .. } => match v {
             "on" => Ok(Some(true.into())),
@@ -40,7 +43,7 @@ fn parse(spec: &SettingSpec, value: &str, limit: usize) -> Result<Option<Value>,
         _ if matches!(
             (spec.key, v),
             ("api_key_file", "EREMITE_API_KEY")
-                | ("state_tag", "none")
+                | ("state_tag", "")
                 | ("experts", "Checkpoint")
                 | ("lora", "None")
         ) =>
@@ -142,6 +145,17 @@ impl settings::Forms {
                 list.last_mut().unwrap().as_object_mut().unwrap()
             };
             self.patch(&prefix, &MODEL_SETTINGS, entry, Some(m))?;
+            // A formerly separate entry must be resolved by editing or resetting its tag.
+            if entry.contains_key("state_sharing") {
+                let key = format!("{prefix}state_tag");
+                if !self.reset.contains(&key) && self.values.get(&key) == self.baseline.get(&key) {
+                    return Err(format!(
+                        "{} uses the old cache setting. Reset its Cache tag for automatic naming or enter a tag to share.",
+                        m.name
+                    ));
+                }
+                entry.shift_remove("state_sharing");
+            }
         }
         // Keep settings outside this inventory intact, but never save a dangling reference
         // after disabling or renaming the decision model selected in this window.
@@ -187,6 +201,10 @@ impl Desktop {
                 let default = || {
                     if spec.key == "id" {
                         return m.default_id();
+                    }
+                    // An empty editor value follows the checkpoint and selected experts.
+                    if spec.key == "state_tag" {
+                        return String::new();
                     }
                     if spec.key == "lookup" && m.kind == "Audio" {
                         return "off".into();
@@ -467,6 +485,36 @@ impl Desktop {
 mod tests {
     use super::*;
     use serde_json::json;
+    /// Automatic tags are display values only, even after saving another model setting.
+    #[cfg(feature = "snapshots")]
+    #[test]
+    fn automatic_tag_stays_out_of_the_models_file() {
+        crate::mock::preview(|view, cx, _| {
+            view.update(cx, |s, _| {
+                let model = &s.library.entries[2];
+                let file =
+                    json!({"models":[{"model":s.library.root.join(&model.dir),"id":"alias"}]});
+                let root = file.as_object().unwrap();
+                let baseline = s.model_values(root);
+                let mut draft = settings::Forms {
+                    loaded: Some(root.clone()),
+                    values: baseline.clone(),
+                    baseline,
+                    ..Default::default()
+                };
+                draft
+                    .values
+                    .insert(format!("models/{}/ctx", model.dir), "8192".into());
+                let (saved, removed) = draft.merged(&s.library).unwrap();
+                assert!(!removed);
+                let entry = &saved["models"][0];
+                assert_eq!(entry["ctx"], 8192);
+                assert_eq!(entry["id"], "alias");
+                assert!(entry.get("state_tag").is_none());
+            });
+        });
+    }
+
     /// A real edit should not serialize display defaults or remove unknown settings.
     #[test]
     fn pending_server_changes_preserve_models_and_other_keys() {
@@ -591,6 +639,29 @@ mod tests {
             json!({"model":lib.root.join("local"),"draft":2,
                    "experts":"/tmp/q2.gguf"})
         );
+        let tag_key = "models/local/state_tag".to_owned();
+        form.values.insert(tag_key.clone(), "my chat".to_owned());
+        let (named, _) = form.merged(&lib).unwrap();
+        assert!(named["models"][0].get("state_sharing").is_none());
+        assert_eq!(named["models"][0]["state_tag"], "my chat");
+        let mut obsolete = named.clone();
+        obsolete["models"][0]["state_sharing"] = "separate".into();
+        form.loaded = Some(obsolete);
+        form.baseline.insert(tag_key.clone(), "my chat".into());
+        assert!(form.merged(&lib).unwrap_err().contains("Reset"));
+        form.reset.insert(tag_key.clone());
+        form.values.insert(tag_key.clone(), String::new());
+        let (reset, _) = form.merged(&lib).unwrap();
+        assert!(reset["models"][0].get("state_sharing").is_none());
+        assert!(reset["models"][0].get("state_tag").is_none());
+        form.reset.remove(&tag_key);
+        form.loaded = Some(named);
+        form.baseline.insert(tag_key.clone(), "my chat".into());
+        form.values.insert(tag_key.clone(), String::new());
+        let (automatic, _) = form.merged(&lib).unwrap();
+        assert!(automatic["models"][0].get("state_tag").is_none());
+        form.values.remove(&tag_key);
+        form.baseline.remove(&tag_key);
         form.loaded = Some(out);
         form.baseline
             .insert("models/local/experts".into(), "/tmp/q2.gguf".into());

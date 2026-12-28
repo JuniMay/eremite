@@ -173,11 +173,15 @@ impl Widths {
         let m = ui();
         let width = w - self.split(w) - m.margin;
         let top = 2. * m.band + m.gap;
+        // Balance the leftover space instead of clipping the top line at the end.
+        let available = (h - top - m.action_band() - m.margin).max(0.);
+        let line = m.reader_line();
+        let height = (available / line).floor() * line;
         [
             m.margin,
-            top,
+            top + (available - height) / 2.,
             width - 2. * m.margin,
-            h - top - m.band - m.margin,
+            height,
         ]
     }
 }
@@ -240,20 +244,25 @@ fn run(from: [f32; 2], to: [f32; 2], weight: f32, ink: u32, ssd: bool) -> impl I
 }
 impl Desktop {
     /// Model-scoped storage status for a stable leaf, even after its neighbors disappear.
-    fn saved(&self, model: usize, leaf: usize) -> bool {
+    fn on_disk(&self, model: usize, leaf: usize) -> bool {
         self.leaves(model)[leaf].place == Place::Ssd
             || self
                 .unloaded
                 .contains(&(self.library.entries[model].dir.clone(), leaf))
     }
     /// Project shared runs onto the token axis and end each at its selectable session.
-    fn tree(&self, width: f32, h: f32, model: usize, cx: &Context<Self>) -> Div {
+    fn tree(
+        &self,
+        width: f32,
+        h: f32,
+        model: Option<usize>,
+        leaves: &[Session],
+        cx: &Context<Self>,
+    ) -> Div {
         let m = ui();
-        let dir = &self.library.entries[model].dir;
-        let leaves = self.leaves(model);
         if leaves.is_empty() {
-            let msg = self
-                .served(model)
+            let msg = model
+                .and_then(|i| self.served(i))
                 .and_then(|m| m.status.load_error.as_deref())
                 .unwrap_or("No cached sessions");
             return self
@@ -272,10 +281,23 @@ impl Desktop {
                 ));
         }
         let indices: Vec<_> = (0..leaves.len())
-            .filter(|i| !self.deleted.contains(&(dir.clone(), *i)))
+            .filter(|i| {
+                model.is_none_or(|id| {
+                    !self
+                        .deleted
+                        .contains(&(self.library.entries[id].dir.clone(), *i))
+                })
+            })
             .collect();
-        let sessions = remaining(leaves, &indices);
-        let (nodes, rows) = canvas_tree(&sessions);
+        let visible;
+        let sessions = if indices.len() == leaves.len() {
+            leaves
+        } else {
+            visible = remaining(leaves, &indices);
+            &visible
+        };
+        let stored = |index| model.is_none_or(|i| self.on_disk(i, index));
+        let (nodes, rows) = canvas_tree(sessions);
         let mut card = self
             .card([0., 0., width, h])
             .children(replay::watch("tree-origin"));
@@ -332,7 +354,7 @@ impl Desktop {
         {
             left -= m.gap + span;
             let action = if id == 0 {
-                ("canvas", model)
+                ("canvas", model.unwrap_or_default())
             } else {
                 ("magnify", id)
             };
@@ -349,7 +371,11 @@ impl Desktop {
         }
         let (wide, show_scale) = m.tree_labels(width);
         let title = if wide {
-            format!("KV cache  ·  {} sessions", sessions.len())
+            format!(
+                "KV cache  ·  {} {}",
+                sessions.len(),
+                if model.is_some() { "sessions" } else { "saved" }
+            )
         } else {
             "KV cache".into()
         };
@@ -387,9 +413,14 @@ impl Desktop {
                 })
                 .unwrap_or_else(|| {
                     if self.canvas.reader_open {
-                        format!("Session {} · {} tokens", selected.number, selected.tokens)
+                        format!("#{} · {} tokens", selected.number, selected.tokens)
                     } else {
-                        "Select a session to read it".into()
+                        if model.is_some() {
+                            "Select a session to read it"
+                        } else {
+                            "Select a state to read it"
+                        }
+                        .into()
                     }
                 });
             card = card.child(right(
@@ -403,7 +434,7 @@ impl Desktop {
             let origin = node.parent.map_or(node.row, |p| nodes[p].row);
             let selected = self.canvas.reader_open
                 && node.sessions.clone().any(|j| indices[j] == self.session);
-            let ssd = node.sessions.clone().all(|j| self.saved(model, indices[j]));
+            let ssd = node.sessions.clone().all(|j| stored(indices[j]));
             let ink = if selected {
                 self.colors.ink
             } else if node.sessions.len() > 1 {
@@ -518,7 +549,9 @@ impl Desktop {
                             marker - m.small,
                             item_height / 2. + m.unit,
                         ],
-                        if self.saved(model, index) {
+                        if model.is_none() {
+                            format!("{} tok", s.tokens)
+                        } else if stored(index) {
                             "On SSD".into()
                         } else {
                             format_tile_gib(s.bytes)
@@ -533,11 +566,20 @@ impl Desktop {
                             place(left, top, (label_x + marker - left).max(0.), item_height)
                         },
                         key,
-                        format!("Session {}", s.number),
+                        format!(
+                            "{} {}",
+                            if model.is_none() {
+                                "Saved state"
+                            } else {
+                                "Session"
+                            },
+                            s.number
+                        ),
                         move |state, _| {
                             if state.canvas.moved {
                                 return;
                             }
+                            state.saved.cancel();
                             state.invalidate_session();
                             state.canvas.reader_open = true;
                             state.session = index;
@@ -596,6 +638,7 @@ impl Desktop {
     }
     /// Closing the transcript leaves the camera and active branch untouched.
     pub(super) fn close_reader(&mut self) {
+        self.saved.cancel();
         self.canvas.reader_open = false;
         if matches!(self.widths.dragging, Some(Resize::Reader(_))) {
             self.widths.dragging = None;
@@ -604,27 +647,79 @@ impl Desktop {
         self.copied_until = None;
         self.confirm = false;
     }
-    /// Session metadata and scrollable text use a shared selected leaf.
-    pub fn sessions(&self, w: f32, h: f32, model: usize, cx: &Context<Self>) -> Div {
+    /// Use the live session reader or the local metadata panel with the same canvas.
+    pub(super) fn session_split(
+        &self,
+        w: f32,
+        h: f32,
+        model: Option<usize>,
+        slot: usize,
+        cx: &Context<Self>,
+    ) -> Div {
         let m = ui();
         let reader = self
             .motion
-            .disclosure(("session-reader", model), self.canvas.reader_open);
+            .disclosure(("session-reader", slot), self.canvas.reader_open);
         let gap = super::data().space;
         let width = w - self.widths.split(w) - gap;
         let (plot, side) = reader.trailing([0., 0., w, h], width, gap, true);
-        let tree = self.tree(plot[2], h, model, cx);
-        if reader.fraction <= 0. {
-            return tree;
-        }
-        let pad = m.margin;
-        let n = self.session;
-        let Some(session) = self.leaves(model).get(n) else {
+        let saved;
+        let leaves = if let Some(i) = model {
+            self.leaves(i)
+        } else {
+            saved = self.saved.sessions(slot);
+            &saved
+        };
+        let tree = self.tree(plot[2], h, model, leaves, cx);
+        let Some(session) = leaves.get(self.session).filter(|_| reader.fraction > 0.) else {
             return tree;
         };
-        let capacity = self
-            .served(model)
-            .map_or_else(|| data().context, |m| m.context_length as u64);
+        let panel = self.session_panel(side, w, model, session, cx);
+        let boundary = plot[2];
+        let mut both = widgets::group()
+            .child(tree)
+            .child(panel.opacity(reader.fraction));
+        if reader.fraction == 1. && self.canvas.reader_open {
+            let grip = place(
+                boundary + (gap - m.unit) / 2.,
+                (h - m.band) / 2.,
+                m.unit,
+                m.band,
+            )
+            .rounded_full()
+            .bg(rgb(self.colors.rule_color));
+            both = both.child(grip).child(Divider::handle(
+                [boundary, 0., gap, h],
+                "Resize session viewer",
+                move |s, x| s.widths.dragging = Some(Resize::Reader(Divider::grab(x, boundary))),
+                cx,
+            ));
+        }
+        both
+    }
+
+    /// Storage actions vary by source. Both sources share the transcript and its controls.
+    fn session_panel(
+        &self,
+        side: Rect,
+        w: f32,
+        model: Option<usize>,
+        session: &Session,
+        cx: &Context<Self>,
+    ) -> Div {
+        let m = ui();
+        let [_, _, width, h] = side;
+        let pad = m.margin;
+        let n = self.session;
+        let local = model.is_none();
+        let capacity = model.map_or_else(
+            || self.saved.capacity(self.model, n),
+            |i| {
+                self.served(i)
+                    .map_or_else(|| data().context, |m| m.context_length as u64)
+            },
+        );
+        let model = model.unwrap_or(self.model);
         let number = session.number;
         let close = m.corner(width, m.control);
         let choices = m.long_action().min(width - 2. * m.margin - m.wide_action());
@@ -673,13 +768,19 @@ impl Desktop {
                 m.caption,
                 self.colors.sub,
             ))
-            .child(self.bar(
-                [pad, m.band + m.line + m.unit, width - 2. * pad, m.gap],
-                &[(
-                    (session.tokens as f32 / capacity.max(session.tokens).max(1) as f32).min(1.),
-                    self.colors.ink,
-                )],
-            ));
+            .when(capacity > 0, |panel| {
+                panel.child(
+                    self.bar(
+                        [pad, m.band + m.line + m.unit, width - 2. * pad, m.gap],
+                        &[(
+                            (session.tokens as f32 / capacity.max(session.tokens).max(1) as f32)
+                                .min(1.),
+                            self.colors.ink,
+                        )],
+                    )
+                    .children(replay::watch("context-meter")),
+                )
+            });
         let rect = self.widths.text_rect(w, h);
         let panels = self.motion.panels(
             ("transcript", model),
@@ -687,7 +788,7 @@ impl Desktop {
             usize::from(self.raw),
         );
         panel = panel.child(panels.paint(rect, |index| {
-            if self.live.is_some() && !self.session_data.ready {
+            if !self.text_ready() {
                 return text(
                     [0., 0., rect[2], m.row],
                     self.session_data
@@ -717,7 +818,11 @@ impl Desktop {
             |s, cx| s.copy_session(true, cx),
             cx,
         ));
-        panel = panel.child(self.colors.rule(pad, bottom - m.gap, width - 2. * pad));
+        panel = panel.child(
+            self.colors
+                .rule(pad, h - m.action_band(), width - 2. * pad)
+                .children(replay::watch("reader-divider")),
+        );
         if session.busy {
             panel = panel
                 .child(dot(
@@ -733,19 +838,30 @@ impl Desktop {
                     self.colors.ink,
                 ));
         } else {
-            let dir = self.library.entries[model].dir.clone();
-            if self.saved(model, n) {
-                panel = panel.child(text(
-                    [
-                        pad,
-                        bottom,
-                        (copy_x - pad - m.gap).min(m.short_action()),
-                        m.control,
-                    ],
-                    "On SSD",
-                    m.body,
-                    self.colors.sub,
-                ));
+            let dir = if local {
+                String::new()
+            } else {
+                self.library.entries[model].dir.clone()
+            };
+            if local || self.on_disk(model, n) {
+                let r = [
+                    pad,
+                    bottom,
+                    (copy_x - pad - m.gap).min(m.short_action()),
+                    m.control,
+                ];
+                panel = if local {
+                    panel.child(self.button(
+                        r,
+                        ("storage-info", n),
+                        "Details",
+                        false,
+                        |s, _| s.message = Some(s.storage_caption()),
+                        cx,
+                    ))
+                } else {
+                    panel.child(text(r, "On SSD", m.body, self.colors.sub))
+                };
             } else {
                 let path = dir.clone();
                 panel = panel.child(self.button(
@@ -770,16 +886,25 @@ impl Desktop {
                 ));
             }
 
+            let confirm = if local {
+                self.removal_pending(number)
+            } else {
+                self.confirm
+            };
             panel = panel.child(self.button(
                 [width - pad - remove, bottom, remove, m.control],
                 ("delete", n),
-                if self.confirm {
+                if confirm {
                     "Confirm delete"
                 } else {
                     "Delete state"
                 },
-                self.confirm,
+                confirm,
                 move |s, cx| {
+                    if local {
+                        s.remove_saved(number, cx);
+                        return;
+                    }
                     if s.confirm {
                         if s.live.is_some() {
                             s.change_state(model, number, true, cx);
@@ -793,27 +918,7 @@ impl Desktop {
                 cx,
             ))
         }
-        let boundary = plot[2];
-        let mut both = widgets::group()
-            .child(tree)
-            .child(panel.opacity(reader.fraction));
-        if reader.fraction == 1. && self.canvas.reader_open {
-            let grip = place(
-                boundary + (gap - m.unit) / 2.,
-                (h - m.band) / 2.,
-                m.unit,
-                m.band,
-            )
-            .rounded_full()
-            .bg(rgb(self.colors.rule_color));
-            both = both.child(grip).child(Divider::handle(
-                [boundary, 0., gap, h],
-                "Resize session viewer",
-                move |s, x| s.widths.dragging = Some(Resize::Reader(Divider::grab(x, boundary))),
-                cx,
-            ));
-        }
-        both
+        panel
     }
 }
 
@@ -839,6 +944,24 @@ mod tests {
                 assert!((width - (x + m.margin + rect[0] + rect[2] + m.margin)).abs() < 0.001);
                 prior = x;
             }
+        }
+    }
+    /// At rest, neither end of the reader should expose clipped glyphs.
+    #[test]
+    fn geometry_reader_starts_and_ends_on_whole_lines() {
+        let m = ui();
+        for [w, h] in [
+            super::super::data().window,
+            super::super::data().compact,
+            super::super::data().minimum,
+        ] {
+            let f = Frame::new(w, h, false);
+            let room = m.model_room(f.h) - m.band;
+            let [_, top, _, height] = Widths::default().text_rect(f.w, room);
+            let step = m.caption + m.gap;
+            let gap = room - m.action_band() - top - height;
+            assert_eq!(height % step, 0.);
+            assert!(gap >= m.margin && gap < m.margin + step);
         }
     }
     /// Camera transforms preserve the point under the cursor.
@@ -898,7 +1021,25 @@ pub(super) struct Selection {
     /// Whether copy and text selection have real content.
     pub ready: bool,
 }
+impl Selection {
+    /// An invalid or missing vocabulary allows choosing a different local decoder.
+    pub(super) fn failed(&self) -> bool {
+        self.error.is_some()
+    }
+    /// Do not dispatch repeated reads on redraw or on a persistent error.
+    pub(super) fn started(&self) -> bool {
+        self.key.is_some() || self.error.is_some() || self.ready
+    }
+    /// Keep a failed decode visible until the token source or state changes.
+    pub(super) fn failure(&mut self, message: &str) {
+        self.error = Some(message.into());
+    }
+}
 impl Desktop {
+    /// Only the explicit live simulation supplies a generated fallback conversation.
+    pub(super) fn text_ready(&self) -> bool {
+        self.session_data.ready || (self.live.is_none() && self.page == MODELS)
+    }
     /// Resolve the leaf set for this panel, including outgoing panels.
     fn leaves(&self, model: usize) -> &[Session] {
         if self.live.is_some() {
@@ -946,12 +1087,24 @@ impl Desktop {
             return;
         };
         let id = model.id.clone();
-        self.session_data.tokens = leaf.tokens;
+        let tokens = leaf.tokens;
         let key = (id.clone(), number);
-        self.session_data.key = Some(key.clone());
         let job = cx.background_spawn(async move {
             eremite_app::feed::ask_session_text(&settings, &id, number)
         });
+        self.fetch_text(key, tokens, job, cx);
+    }
+    /// Deliver either source through one cancellable, selection-bound request.
+    pub(super) fn fetch_text(
+        &mut self,
+        key: (String, u64),
+        tokens: u64,
+        job: gpui::Task<Result<eremite_core::view::session::SessionText, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let number = key.1;
+        self.session_data.tokens = tokens;
+        self.session_data.key = Some(key.clone());
         self.session_data.pending = Some(cx.spawn(async move |weak, cx| {
             let result = job.await;
             let _ = weak.update(cx, |s, cx| {

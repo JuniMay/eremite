@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 # Shared status JSON types and history sampling (without native engine libs).
-eremite-core = { path = "../core" }
+eremite-core = { path = "../core", features = ["saved"] }
 # The channel that carries the feed's readings to the window.
 futures = "0.3"
 # The server's settings file and its status. preserve_order: the settings

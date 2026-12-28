@@ -53,6 +53,7 @@ impl Desktop {
         )
         .text_size(px(ui().caption));
         let node = match id {
+            ("reset-tag", _) => node.children(replay::watch("reset-tag")),
             ("models-folder", 0) => node.children(replay::watch("add-folder")),
             ("offline", 0) => node.children(replay::watch("startup-action")),
             ("download" | "remove-saved" | "use-gguf", _) => {
@@ -62,7 +63,14 @@ impl Desktop {
         };
         let node = if id.0 == "canvas" {
             node.children(replay::watch("tree-action"))
-        } else if matches!(id.0, "power" | "refresh" | "restart") {
+        } else if matches!(
+            id.0,
+            "power" | "save" | "defaults" | "restart" | "reset-appearance"
+        ) {
+            node.children(replay::watch("page-action"))
+        } else if matches!(id.0, "copy" | "unload" | "delete") {
+            node.children(replay::watch("reader-action"))
+        } else if id.0 == "refresh" {
             node.children(replay::watch("header-action"))
         } else {
             node

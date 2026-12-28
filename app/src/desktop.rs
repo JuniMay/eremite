@@ -3,6 +3,15 @@ use super::*;
 use serde::Serialize;
 use std::{fs, io::Write, path::Path};
 
+/// Resolve the model root used at startup and during a command-line inventory.
+pub(super) fn models_folder(args: &[String], config: Option<&Path>) -> Result<PathBuf, String> {
+    use eremite_app::{catalog, config::read_settings_file};
+    let named = catalog::find_models_argument(args);
+    let root = config.and_then(|p| read_settings_file(p).ok());
+    catalog::find_models_folder(named, root.as_ref(), &catalog::read_catalog()?)
+        .ok_or_else(|| "Select a models directory with --models".into())
+}
+
 /// Only user choices are persisted. Missing fields follow the current defaults.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -180,6 +189,29 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A standalone inventory must find the same catalog as the desktop without connecting.
+    #[test]
+    fn startup_inventory_obeys_the_selected_profile() {
+        let fixture = Fixture::new("inventory");
+        let config = fixture.0.join("server.json");
+        let library = fixture.0.join("local");
+        let catalog = eremite_app::catalog::read_catalog().unwrap();
+        let checkpoint = library.join(catalog.families[0].parts[0].folder.as_ref().unwrap());
+        fs::write(&config, "{}").unwrap();
+        fs::write(
+            fixture.0.join("models.json"),
+            serde_json::json!({"models":[{"model":checkpoint}]}).to_string(),
+        )
+        .unwrap();
+        let mut args = vec!["--inventory".to_string()];
+        assert_eq!(models_folder(&args, Some(&config)).unwrap(), library);
+        args.extend([
+            "--models".to_owned(),
+            fixture.0.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(models_folder(&args, Some(&config)).unwrap(), fixture.0);
+        assert!(!fixture.file().exists());
+    }
     /// Own the fixture even if a check exits early.
     struct Fixture(PathBuf);
     impl Fixture {

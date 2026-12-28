@@ -10,15 +10,20 @@ the core engine feature out of the window process.
   attaches the macOS menus and handles Dock activation.
 - [live.rs](live.rs) follows the server and controls its lifecycle.
   [monitor.rs](monitor.rs) uses the [core samplers](../../core/src/view/samples.rs)
-  for rates. [states.rs](states.rs) associates the reader with a stable
-  session identity. The window never performs inference.
+  for rates. [states.rs](states.rs) renders the tree and session reader
+  whether the server is online or offline. [saved.rs](saved.rs) manages
+  offline selection. [saved/store.rs](saved/store.rs) checks the directory
+  lock, verifies saved files and protects rows used by other sessions.
+  The [index reader](../../core/src/saved/index.rs) and
+  [token decoder](../../core/src/decoding.rs) run without inference.
 - [library.rs](library.rs) combines local metadata with the shared
   [catalog](catalog.rs) and [recognized model types](../assets/registry.json).
   Update the latter when the engine adds a family. [transfers.rs](transfers.rs)
   binds library actions to the verified [downloader](download.rs).
 - [preferences.rs](preferences.rs) validates pending changes with the
-  [configuration schema](config.rs) before saving. [clients.rs](clients.rs)
-  handles Codex and shell configuration separately.
+  [configuration schema](config.rs) before saving. The [tag editor](cache_tag.rs)
+  and server use the [same naming rules](../../core/src/saved/tag.rs).
+  [clients.rs](clients.rs) handles Codex and shell configuration separately.
 
 ## Layout
 
@@ -26,16 +31,20 @@ the core engine feature out of the window process.
 [layout.json](../assets/layout.json) and [style.json](../assets/style.json).
 A 26-point header control and two 12-point margins make a 50-point
 header. The controls retain 32-point pointer targets. A 28-point reference
-and a corner fraction of 0.2 give a 5.6-point corner. The selected tab
-inset is one fourteenth of the control height. Nested panels follow offset
-curves so the gap stays even at the corners.
+and a corner fraction of 0.28 give a 7.84-point corner. The selected tab
+inset is one fourteenth of the control height. All four card corners use
+the same offset from the control curve at every window position.
+
+Server and settings actions occupy a fixed row below the scrolling page.
+The row shares the state reader’s 28-point controls and 12-point top and
+bottom insets. The sidebar selection casts a shadow from its own outline.
 
 ## Test windows
 
 Build the snapshot feature to enable the self-closing checks and the
 isolated fixture gallery. `--many-models` shows the overflow case with
-48 additional simulated names. UI replays read metadata from `~/Models`
-or the folder named by `--models`. They do not connect to an existing
+48 additional simulated names. Pass `--models` to point a replay at its
+fixtures. The fallback is `~/.eremite/models`. They do not connect to an existing
 server or use the clipboard. Fixture model tests expect the chat, media
 and decision checkpoints named by [samples.json](../assets/samples.json).
 The production executable excludes the replay runner, sample data and
