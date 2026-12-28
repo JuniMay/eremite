@@ -1,6 +1,4 @@
-//! Shared status-reading and history-sampling models used by both the server's
-//! terminal UI and the desktop app so both render identical figures from the
-//! same `/v1/status` JSON.
+//! Shared data and calculations for the server's HTTP status and the desktop.
 
 /// Memory tiles and size formatting for the unified-memory map.
 pub mod memory;

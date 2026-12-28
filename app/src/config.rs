@@ -729,12 +729,12 @@ mod tests {
             std::env::temp_dir().join(format!("eremite-settings-test-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("server.json");
-        std::fs::write(&path, r#"{"port": 8010, "reserve": 10, "tui": true}"#).unwrap();
+        std::fs::write(&path, r#"{"port": 8010, "reserve": 10, "progress_log": 1}"#).unwrap();
         let models = folder.join(MODELS_FILE);
         std::fs::write(&models, r#"{"models": [{"model": "a"}]}"#).unwrap();
         let root = SettingPlace::Root;
         save_setting(&path, &root, "reserve", Some(Value::from(12))).unwrap();
-        save_setting(&path, &root, "tui", None).unwrap();
+        save_setting(&path, &root, "progress_log", None).unwrap();
         save_setting(&path, &root, "state_disk", Some(Value::from(64))).unwrap();
         let settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let models_text = std::fs::read_to_string(&models).unwrap();

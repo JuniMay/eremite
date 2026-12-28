@@ -4,7 +4,10 @@
 
 use serde_json::{Value, json};
 
-use crate::ui::samples::Windows;
+use eremite_core::view::samples::Windows;
+
+/// Keep this many recent expert routes per decoding request in the status response.
+pub const EXPERT_HISTORY_TOKENS: usize = 12;
 
 /// What a served model does, as GET /v1/status names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

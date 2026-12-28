@@ -10,7 +10,6 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 use crate::engine;
-use crate::ui::terminal::ThemeChoice;
 
 /// Default token spacing between periodic interval snapshots when enabled.
 const DEFAULT_SNAPSHOT_INTERVAL: usize = 8192;
@@ -451,24 +450,6 @@ pub struct Server {
     /// The id of the served decision model that ranks each query's search
     /// results (codex/search.rs); None: the results keep SearXNG's order.
     pub search_ranking_model: Option<String>,
-    /// Whether the terminal UI (ui/) shows on stderr's terminal instead of the
-    /// log.
-    pub tui: bool,
-    /// How the terminal UI chooses its colors.
-    pub tui_theme: ThemeChoice,
-    /// The seconds that the terminal UI waits for the terminal's answer about
-    /// its background color.
-    pub tui_background_answer_wait_s: f64,
-    /// The seconds that the terminal UI's "now" figures average.
-    pub tui_now_window_s: f64,
-    /// The seconds that the terminal UI's "recent" figures average.
-    pub tui_recent_window_s: f64,
-    /// The seconds that the terminal UI's history charts span, one sample a
-    /// column.
-    pub tui_history_window_s: f64,
-    /// The latest tokens of a decoding request whose experts the terminal
-    /// UI's expert map shows.
-    pub tui_expert_map_tokens: usize,
 }
 
 impl Default for Server {
@@ -488,13 +469,6 @@ impl Default for Server {
             searxng_idle_s: 600.0,
             search_session_idle_s: 7200.0,
             search_ranking_model: None,
-            tui: false,
-            tui_theme: ThemeChoice::Auto,
-            tui_background_answer_wait_s: 1.0,
-            tui_now_window_s: 5.0,
-            tui_recent_window_s: 60.0,
-            tui_history_window_s: 60.0,
-            tui_expert_map_tokens: 12,
         }
     }
 }
@@ -566,32 +540,11 @@ impl Server {
             "searxng_dir" => self.searxng_dir = Some(text()?.into()),
             "searxng_socket" => self.searxng_socket = Some(text()?.into()),
             "search_ranking_model" => self.search_ranking_model = Some(text()?.into()),
-            "tui" => self.tui = value.as_bool().ok_or("tui takes true or false")?,
-            "tui_theme" => {
-                self.tui_theme = match value.as_str() {
-                    Some("auto") => ThemeChoice::Auto,
-                    Some("light") => ThemeChoice::Light,
-                    Some("dark") => ThemeChoice::Dark,
-                    _ => return Err("tui_theme takes auto, light or dark".into()),
-                }
-            }
-            "tui_expert_map_tokens" => {
-                self.tui_expert_map_tokens = value
-                    .as_u64()
-                    .filter(|tokens| (1..=MAX_COUNT as u64).contains(tokens))
-                    .ok_or(format!(
-                        "tui_expert_map_tokens takes 1 to {MAX_COUNT} tokens"
-                    ))? as usize
-            }
             "http_timeout"
             | "keepalive"
             | "search_timeout"
             | "searxng_idle"
-            | "search_session_idle"
-            | "tui_background_answer_wait"
-            | "tui_now_window"
-            | "tui_recent_window"
-            | "tui_history_window" => {
+            | "search_session_idle" => {
                 let seconds = value
                     .as_f64()
                     .filter(|seconds| *seconds > 0.0 && *seconds <= MAX_SECONDS)
@@ -603,11 +556,7 @@ impl Server {
                     "keepalive" => &mut self.keepalive_s,
                     "search_timeout" => &mut self.search_timeout_s,
                     "searxng_idle" => &mut self.searxng_idle_s,
-                    "search_session_idle" => &mut self.search_session_idle_s,
-                    "tui_background_answer_wait" => &mut self.tui_background_answer_wait_s,
-                    "tui_now_window" => &mut self.tui_now_window_s,
-                    "tui_recent_window" => &mut self.tui_recent_window_s,
-                    _ => &mut self.tui_history_window_s,
+                    _ => &mut self.search_session_idle_s,
                 } = seconds;
             }
             _ => return Err(format!("no server setting {name}")),
@@ -877,6 +826,17 @@ pub fn read(path: &Path) -> Result<Config, String> {
     })
 }
 
+/// Legacy root keys are tolerated only on file input. They never configure the server.
+const RETIRED_KEYS: &[&str] = &[
+    "tui",
+    "tui_theme",
+    "tui_background_answer_wait",
+    "tui_now_window",
+    "tui_recent_window",
+    "tui_history_window",
+    "tui_expert_map_tokens",
+];
+
 /// Parses the server settings and the models they serve from the JSON object
 /// `root`. Returns an error for an unknown setting, an invalid value or a
 /// missing model list.
@@ -913,15 +873,9 @@ pub fn parse(root: &Value) -> Result<Config, String> {
             "searxng_idle",
             "search_session_idle",
             "search_ranking_model",
-            "tui",
-            "tui_theme",
-            "tui_background_answer_wait",
-            "tui_now_window",
-            "tui_recent_window",
-            "tui_history_window",
-            "tui_expert_map_tokens",
         ]
         .contains(&key.as_str())
+            && !RETIRED_KEYS.contains(&key.as_str())
     }) {
         return Err(format!("no server setting {key}"));
     }
@@ -960,13 +914,6 @@ pub fn parse(root: &Value) -> Result<Config, String> {
         "searxng_idle",
         "search_session_idle",
         "search_ranking_model",
-        "tui",
-        "tui_theme",
-        "tui_background_answer_wait",
-        "tui_now_window",
-        "tui_recent_window",
-        "tui_history_window",
-        "tui_expert_map_tokens",
     ] {
         if let Some(value) = object.get(name) {
             server.set(name, value)?;
@@ -1171,6 +1118,33 @@ mod tests {
         }
     }
 
+    /// Old configuration files must behave as if none of the retired keys were present.
+    #[test]
+    fn retired_terminal_keys_have_no_effect() {
+        let mut old = json!({"models":[{"model":"example"}]});
+        let expected = parse(&old).unwrap();
+        let retired = json!({
+            "tui":true, "tui_theme":"dark", "tui_background_answer_wait":2,
+            "tui_now_window":13, "tui_recent_window":23,
+            "tui_history_window":90, "tui_expert_map_tokens":42
+        });
+        old.as_object_mut()
+            .unwrap()
+            .extend(retired.as_object().unwrap().clone());
+        assert!(
+            parse(&old).unwrap() == expected,
+            "terminal options still influence the server"
+        );
+        for (key, value) in retired.as_object().unwrap() {
+            assert!(
+                Server::default().set(key, value).is_err(),
+                "{key} is still configurable"
+            );
+        }
+        old["tui_misspelling"] = json!(true);
+        assert!(parse(&old).is_err());
+    }
+
     #[test]
     fn server_settings_take_values_in_their_range_only() {
         let mut config = parse(
@@ -1239,35 +1213,6 @@ mod tests {
         ] {
             assert!(config.server.set(name, &value).is_err(), "{name} {value}");
         }
-        // the terminal UI's settings
-        let mut config = parse(&json!({"tui": true, "tui_theme": "dark",
-            "tui_history_window": 120, "models": [{"model": "/models/deepseek"}]}))
-        .unwrap();
-        assert_eq!(
-            (
-                config.server.tui,
-                config.server.tui_theme,
-                config.server.tui_history_window_s
-            ),
-            (true, ThemeChoice::Dark, 120.0)
-        );
-        assert_eq!(
-            (
-                config.server.tui_background_answer_wait_s,
-                config.server.tui_now_window_s,
-                config.server.tui_recent_window_s
-            ),
-            (1.0, 5.0, 60.0)
-        );
-        config.server.set("tui", &json!(false)).unwrap();
-        config
-            .server
-            .set("tui_expert_map_tokens", &json!(20))
-            .unwrap();
-        assert_eq!(
-            (config.server.tui, config.server.tui_expert_map_tokens),
-            (false, 20)
-        );
     }
 
     #[test]

@@ -1,7 +1,4 @@
-//! The server's settings that the app needs, read from the server's own
-//! settings file: where the server listens, its API key, how long a request
-//! may take, and the history window that sets how often the app reads the
-//! server's status.
+//! Connection details for the desktop HTTP client.
 
 use std::io::{Read, Write};
 use std::ops::RangeInclusive;
@@ -21,9 +18,6 @@ const ANY_HOST: &str = "0.0.0.0";
 /// The seconds that a request may take when the settings name none: the
 /// server's own default for http_timeout.
 const DEFAULT_HTTP_TIMEOUT_SECONDS: f64 = 60.0;
-/// The seconds that the history charts span when the settings name none: the
-/// server's own default for tui_history_window.
-const DEFAULT_HISTORY_WINDOW_SECONDS: f64 = 60.0;
 /// The environment variable that holds the API key when the settings name no
 /// key file, as the server reads it.
 pub const KEY_VARIABLE: &str = "EREMITE_API_KEY";
@@ -65,8 +59,6 @@ struct SettingsFile {
     /// The seconds that a request's head, each part of its body and a stalled
     /// write may take.
     http_timeout: Option<f64>,
-    /// The seconds that the history charts span.
-    tui_history_window: Option<f64>,
 }
 
 /// What the app needs to read the server's status.
@@ -82,9 +74,6 @@ pub struct ServerSettings {
     /// How long one request may take before the app counts the server as
     /// unreachable: the server's own http_timeout.
     pub request_timeout: Duration,
-    /// The seconds that the history charts span, until the server answers
-    /// with its own.
-    pub history_window: f64,
 }
 
 /// Returns the settings file that the app reads: the one that `arguments`
@@ -198,9 +187,6 @@ pub fn read_server_settings(path: &Path) -> Result<ServerSettings, String> {
         request_timeout: Duration::from_secs_f64(
             file.http_timeout.unwrap_or(DEFAULT_HTTP_TIMEOUT_SECONDS),
         ),
-        history_window: file
-            .tui_history_window
-            .unwrap_or(DEFAULT_HISTORY_WINDOW_SECONDS),
     })
 }
 
@@ -268,6 +254,24 @@ mod tests {
         );
     }
 
+    /// Older history preferences cannot change how the desktop connects.
+    #[test]
+    fn retired_terminal_keys_have_no_effect() {
+        let path =
+            std::env::temp_dir().join(format!("eremite-poll-settings-{}.json", std::process::id()));
+        let read = |json: &str| {
+            std::fs::write(&path, json).unwrap();
+            read_server_settings(&path)
+        };
+        let regular = read(r#"{"port":8123}"#);
+        let legacy = read(r#"{"port":8123,"tui_history_window":90}"#);
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            regular.is_ok() && regular == legacy,
+            "desktop connection still reads a terminal preference"
+        );
+    }
+
     /// The settings give the address, the key from its file, and the server's
     /// own defaults for what they leave out; a server on every address is
     /// reached on the loopback address.
@@ -292,6 +296,5 @@ mod tests {
             settings.request_timeout,
             Duration::from_secs_f64(DEFAULT_HTTP_TIMEOUT_SECONDS)
         );
-        assert_eq!(settings.history_window, DEFAULT_HISTORY_WINDOW_SECONDS);
     }
 }

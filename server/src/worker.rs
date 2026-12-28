@@ -423,8 +423,7 @@ pub struct ModelSettings {
     pub default_size: Option<(i32, i32)>,
 }
 
-/// What the views of the server's status ask of the worker: the terminal UI
-/// and the desktop app. The default asks for nothing.
+/// Expert history and model logging for the HTTP status endpoints.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ViewOptions {
     /// The number of tokens whose experts the status keeps for each decoding
@@ -436,8 +435,7 @@ pub struct ViewOptions {
 }
 
 impl ViewOptions {
-    /// Writes `line`, a line about the model at `model_index`, to the terminal
-    /// UI's hook. Without the hook, it writes the line to the log.
+    /// Forward a line to the model log or fall back to the engine log.
     fn write_model_line(&self, model_index: usize, line: &str) {
         match self.on_model_log {
             Some(hook) => hook(model_index, line),
@@ -477,14 +475,11 @@ struct Queue {
     last_request_id: u64,
     /// The yield and resume control.
     control: Control,
-    /// The changes to sessions' states that the terminal UI or the desktop app
-    /// asked for, each with its session's model index and number, the oldest
-    /// first.
+    /// Pending session changes in request order, keyed by model and session.
     state_changes: Vec<(usize, u64, StateChange)>,
 }
 
-/// A change to a session's state that the terminal UI or the desktop app asks
-/// for.
+/// A session operation requested through the control API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateChange {
     /// Deletes the state from memory without saving it to the SSD, or the
@@ -923,7 +918,7 @@ struct Shared {
     status_published: tokio::sync::Notify,
     /// The worker's long operations running now (LongOperation).
     long_operations: AtomicUsize,
-    /// What the terminal UI asks of the worker.
+    /// Status and log collection for this worker.
     view: ViewOptions,
     /// Pending per-request session token lookups answered at the next state
     /// publish.
@@ -1236,7 +1231,7 @@ fn check_default_size(
 }
 
 /// Starts the engine thread. The thread registers each model without loading
-/// its weights. `view` holds what the terminal UI asks of the worker. This call
+/// its weights. `view` controls status and log collection. This call
 /// returns true once the worker takes requests. It returns false when the
 /// engine cannot start or a model's settings are invalid. The log says why a
 /// model's settings are invalid.
@@ -2243,7 +2238,7 @@ struct WorkerModel {
     /// The experts that a decoded row chooses in all layers together. It is 0
     /// for a model without routed experts.
     experts_per_row: usize,
-    /// What the terminal UI asks of the worker.
+    /// Status and log collection for this worker.
     view: ViewOptions,
     /// When the model last had a request. The idle unload counts from then.
     last_used_at: Instant,
@@ -7366,7 +7361,7 @@ mod tests {
     /// The lines that the test's hook for model lines received.
     static MODEL_LINES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
-    /// Keeps a line about a model, as the terminal UI's hook does.
+    /// Collect a model log line in the test.
     fn keep_model_line(model_index: usize, line: &str) {
         MODEL_LINES
             .lock()
@@ -7769,7 +7764,7 @@ mod tests {
         assert_eq!(shared, Some(60));
     }
 
-    /// The terminal UI's d key deletes an idle session's state from memory.
+    /// A delete request removes an idle session's state from memory.
     /// A session that a request runs in keeps its state. A session of another
     /// model is not found.
     #[test]

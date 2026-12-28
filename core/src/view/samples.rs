@@ -1,14 +1,10 @@
-//! What the terminal UI keeps of the history window: one sample of every
-//! model's status for each column of the history charts. The samples live in
-//! the view's memory only. Windowed rates use totals over measured intervals.
+//! Rates over measured intervals from consecutive model status samples.
 
 use std::collections::{HashMap, VecDeque};
 
 use crate::view::status::{Activity, ModelStatus, Speculation, Timing};
 
-/// The columns of the history charts. Each column shows one sample. 120
-/// columns fit beside the charts' scale and labels on a terminal of 160
-/// columns.
+/// Number of equally spaced samples in one history chart.
 pub const CHART_COLUMNS: usize = 120;
 
 /// The bytes of one GB, for the reads from the SSD.
@@ -18,7 +14,7 @@ const MB: f64 = 1e6;
 /// The milliseconds of one second.
 const MILLISECONDS_PER_SECOND: f64 = 1e3;
 
-/// The windows of the figures, in seconds. Each one is a setting.
+/// Time windows in seconds reported by the server.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Windows {
     /// The seconds that the "now" figures average.
@@ -27,6 +23,17 @@ pub struct Windows {
     pub recent: f64,
     /// The seconds that the history charts span.
     pub history: f64,
+}
+
+impl Default for Windows {
+    /// Use a short interval for current activity and a minute for both recent and historical rates.
+    fn default() -> Self {
+        Self {
+            now: 5.0,
+            recent: 60.0,
+            history: 60.0,
+        }
+    }
 }
 
 impl Windows {

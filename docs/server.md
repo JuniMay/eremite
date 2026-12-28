@@ -117,17 +117,14 @@ For installation, access rules and moving saved counters, see
 | `search_session_idle` | 7,200 | Expire cached page references after this much inactivity. |
 | `search_ranking_model` | Unset | Served decision model ID for reranking. Otherwise keep SearXNG order. |
 
-#### Monitoring settings
+#### Monitoring
 
-| Key | Default | Purpose |
-| --- | --- | --- |
-| `tui` | `false` | Show the terminal UI on stderr. Press `q` to stop. |
-| `tui_theme` | `"auto"` | Detect the background or choose `"light"` or `"dark"`. |
-| `tui_background_answer_wait` | 1 | Wait for the terminal's background color. |
-| `tui_now_window` | 5 | Current averaging window. |
-| `tui_recent_window` | 60 | Recent averaging window. |
-| `tui_history_window` | 60 | Chart history across 120 samples. |
-| `tui_expert_map_tokens` | 12 | Recent tokens per request in expert maps. |
+The server runs without a terminal interface. Monitor it through the
+desktop app or HTTP. Status reports use a five-second current window,
+a one-minute recent window and one minute of chart history. Expert maps
+retain the last 12 tokens per request. The server ignores the seven
+retired terminal settings in older configuration files. Other unknown
+keys still cause an error.
 
 ### Model settings
 
@@ -377,7 +374,7 @@ Drafting requires `model-mtp-fp8.safetensors`. See the
 
 Each model's `status.throughput` gives rates since startup. A missing
 denominator gives `null`. For one request, take idle readings before
-and after it. Subtract the counters first, then divide. The terminal
+and after it. Subtract the counters first, then divide. The desktop
 and server share the [rate calculations](../core/src/view/samples.rs).
 
 | Rate | Numerator | Denominator |

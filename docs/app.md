@@ -9,7 +9,7 @@ For development, `make app` builds the desktop separately from `make server`.
 Keep the two programs in the same directory so the app can start the server.
 The [GPUI library](../ui/gpui/README.md) supplies controls, geometry and motion.
 The desktop reads the server over HTTP. It shares [view data](../core/src/view/)
-with the terminal interface and links no inference engine.
+with the server and links no inference engine.
 
 ## Startup and connection
 

@@ -34,5 +34,5 @@ pub mod traits;
 /// Safe Rust wrappers over the AVFoundation video and audio shim.
 #[cfg(feature = "engine")]
 pub mod video;
-/// Shared status-reading and history-sampling models for the TUI and app.
+/// Shared HTTP status, history and session view data.
 pub mod view;

@@ -28,8 +28,7 @@ fn the_status_route_answers_over_http() {
         .expect("a free port")
         .port();
     let key = format!("status-test-{}-{port}-key", std::process::id());
-    // No saved states: the test writes nothing to the SSD. The history window
-    // is not the default, so the answer shows that it follows the setting.
+    // A retired setting in an existing file must not change the HTTP sample interval.
     let config = build_config(
         port,
         json!({"memory": 56, "state_disk": 0, "tui_history_window": 90}),
@@ -46,8 +45,8 @@ fn the_status_route_answers_over_http() {
             .as_u64()
             .is_some_and(|started| started > 0)
     );
-    assert_eq!(status["windows"]["history"], 90.0, "{status}");
-    assert!(status["sample_seconds"].as_f64().is_some_and(|s| s > 0.0));
+    assert_eq!(status["windows"]["history"], 60.0, "{status}");
+    assert_eq!(status["sample_seconds"], 0.5, "{status}");
     assert_eq!(status["control"]["state"], "running", "{status}");
     let models = status["models"].as_array().expect("a list of models");
     assert_eq!(models.len(), 1, "{status}");

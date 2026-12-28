@@ -30,7 +30,7 @@ pub(super) struct RequestRow {
 pub(super) struct Monitor {
     /// Latest status including session trees and routes.
     pub status: ServerStatus,
-    /// History shared with the terminal interface.
+    /// Readings retained for the desktop charts.
     pub history: Option<Samples>,
     /// Newest log entries first.
     pub log: Vec<[String; 3]>,

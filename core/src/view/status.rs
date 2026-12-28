@@ -1,6 +1,4 @@
-//! What the terminal UI reads of a model's status: the parts of the JSON of
-//! worker::build_model_status_json that its views show. The memory of the
-//! system and of all models is the same in every model's status.
+//! Model status and system memory reported by the server.
 
 use std::collections::BTreeMap;
 

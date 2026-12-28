@@ -11,14 +11,12 @@
 //!   replies.
 //! - A decision model's prompt (decision/) renders its questions and reads its
 //!   answers.
-//! - With the setting tui, the terminal UI (ui/) shows the server's status, its
-//!   requests, its memory and its log on stderr's terminal instead of the log.
 //!
 //! The settings file and the models file beside it (config.rs) hold every
 //! setting. The command line names only the settings file.
 
 use eremite_server::{
-    audio, chat, codex, config, control, decision, engine, http, image, status, ui, video, worker,
+    audio, chat, codex, config, control, decision, engine, http, image, log, status, video, worker,
 };
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -26,7 +24,7 @@ use std::path::PathBuf;
 use std::process::exit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
@@ -131,9 +129,6 @@ struct Shared {
     /// The time between the comment lines of a streamed response that waits for
     /// its first event.
     keepalive: Duration,
-    /// The seconds that the desktop app's figures and charts span, from the
-    /// terminal UI's settings.
-    windows: ui::samples::Windows,
 }
 
 /// Returns whether `model` generates text: whether it answers the chat
@@ -499,13 +494,13 @@ fn find_model_kind(format: &Format) -> status::ModelKind {
 /// after=N, which leaves out the first N lines logged since the start.
 async fn report_log(State(shared): App, RawQuery(query): RawQuery) -> Response {
     let seen = query.as_deref().and_then(find_after).unwrap_or(0);
-    let (lines, logged) = ui::log::copy_lines_after(seen);
+    let (lines, logged) = log::copy_lines_after(seen);
     let ids: Vec<&str> = shared
         .models
         .iter()
         .map(|model| model.id.as_str())
         .collect();
-    build_json_response(ui::log::build_log_json(&lines, logged, &ids).to_string())
+    build_json_response(log::build_log_json(&lines, logged, &ids).to_string())
 }
 
 /// Returns the number that `query`, the query of a URL, gives after "after=".
@@ -537,7 +532,7 @@ async fn report_server_status(State(shared): App) -> Response {
         .collect();
     let answer = status::build_server_status(
         shared.started,
-        &shared.windows,
+        &eremite_core::view::samples::Windows::default(),
         worker::build_control_status_json(),
         models,
     );
@@ -1702,7 +1697,6 @@ async fn refuse_other_than_get_or_delete() -> Response {
 /// Starts the server: it reads the settings, listens, starts the worker with
 /// the models, and serves the routes until the stop.
 fn main() {
-    let started = Instant::now();
     let path = Arguments::parse()
         .config
         .unwrap_or_else(|| config::default_path().unwrap_or_else(|error| die(&error)));
@@ -1827,33 +1821,10 @@ fn main() {
                 .or_else(config::default_state_dir)
         })
         .flatten();
-    // The terminal UI takes the terminal before the engine starts to log.
     let settings = &configuration.server;
-    let opened = if settings.tui {
-        let wait = Duration::from_secs_f64(settings.tui_background_answer_wait_s);
-        let opened = ui::terminal::enter(settings.tui_theme, wait);
-        if opened.is_none() {
-            engine::log("tui: stderr is not a terminal that can show the terminal UI");
-        }
-        opened
-    } else {
-        None
-    };
-    /// Stops any active SearXNG child and restores the terminal before a fatal exit.
-    extern "C" fn cleanup_with_terminal_on_die() {
-        codex::search::stop_searxng_on_die();
-        ui::terminal::leave_before_fatal_error();
-    }
-
-    // The log keeps its lines, each with its model, for GET /v1/log with the
-    // terminal UI or without it; without it, each line also goes to stderr.
-    let on_die: Option<extern "C" fn()> = Some(if opened.is_some() {
-        cleanup_with_terminal_on_die
-    } else {
-        codex::search::stop_searxng_on_die
-    });
-    let on_log = Some(ui::log::ENGINE_LOG_HOOK);
-    let view_options = make_view_options(settings);
+    let on_die: Option<extern "C" fn()> = Some(codex::search::stop_searxng_on_die);
+    let on_log = Some(log::ENGINE_LOG_HOOK);
+    let view_options = make_view_options();
     if !worker::start(
         served.clone(),
         configuration.budgets.clone(),
@@ -1862,7 +1833,6 @@ fn main() {
         on_die,
         view_options,
     ) {
-        // The exit gives the terminal back first, as enter() arranged.
         exit(2);
     }
     let loaded = worker::list_models();
@@ -1951,42 +1921,6 @@ fn main() {
         }),
         _ => None,
     });
-    let view = opened.map(|opened| {
-        let models = served_models
-            .iter()
-            .zip(&families)
-            .map(|(model, family)| ui::view::ViewModel {
-                info: ui::frame::ModelInfo {
-                    name: model.id.clone(),
-                    kind: match family {
-                        Family::DeepSeek | Family::Qwen4 | Family::NemotronTranscribe => {
-                            ui::frame::Kind::Llm
-                        }
-                        Family::D1 => ui::frame::Kind::Decision,
-                        Family::MinimaxH3Image => ui::frame::Kind::Image,
-                        Family::MinimaxH3Video => ui::frame::Kind::Video,
-                    },
-                },
-                tokenizer: model.tokenizer,
-                find_role: match family {
-                    Family::DeepSeek => deepseek::find_role_of_token,
-                    Family::Qwen4 => qwen4::find_role_of_token,
-                    // Decision, image, video and audio models keep no
-                    // role-delimited chat transcripts for the view.
-                    Family::D1
-                    | Family::MinimaxH3Image
-                    | Family::MinimaxH3Video
-                    | Family::NemotronTranscribe => |_| None,
-                },
-            })
-            .collect();
-        let windows = ui::samples::Windows {
-            now: settings.tui_now_window_s,
-            recent: settings.tui_recent_window_s,
-            history: settings.tui_history_window_s,
-        };
-        ui::view::start_view(opened, models, format!("{host}:{port}"), started, windows)
-    });
     if !host.is_loopback() {
         engine::log(&format!(
             "warning: plain HTTP on {host}: keys and conversations cross the network unencrypted"
@@ -2044,11 +1978,6 @@ fn main() {
             ..http::DEFAULT_LIMITS
         },
         keepalive: Duration::from_secs_f64(configuration.server.keepalive_s),
-        windows: ui::samples::Windows {
-            now: settings.tui_now_window_s,
-            recent: settings.tui_recent_window_s,
-            history: settings.tui_history_window_s,
-        },
     });
     let (stopper, limits) = (shared.clone(), shared.limits);
     let app = Router::new()
@@ -2233,33 +2162,23 @@ fn main() {
     });
     stopper.search.stop_searxng();
     worker::stop();
-    if let Some(view) = view {
-        view.finish();
-    }
 }
-
-/// Returns what the views of the server's status ask of the worker, with the
-/// server's `settings`: the experts of each decoding request's latest tokens,
-/// for the expert maps, and the lines of the log about each model.
-fn make_view_options(settings: &config::Server) -> worker::ViewOptions {
+/// Supply the status endpoint with recent expert choices and model logs.
+fn make_view_options() -> worker::ViewOptions {
     worker::ViewOptions {
-        kept_route_tokens: settings.tui_expert_map_tokens,
-        on_model_log: Some(ui::log::keep_model_line),
+        kept_route_tokens: status::EXPERT_HISTORY_TOKENS,
+        on_model_log: Some(log::keep_model_line),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The status keeps the experts of each decoding request's latest tokens
-    /// without the terminal UI too, for the desktop app's Experts view.
+    /// The desktop always has recent routes and a per-model log stream.
     #[test]
-    fn the_status_keeps_experts_without_the_terminal_ui() {
-        let settings = config::Server::default();
-        assert!(!settings.tui);
-        let options = make_view_options(&settings);
-        assert_eq!(options.kept_route_tokens, settings.tui_expert_map_tokens);
+    fn status_retains_expert_routes_and_logs() {
+        let options = make_view_options();
+        assert_eq!(options.kept_route_tokens, 12);
+        assert!(options.on_model_log.is_some());
     }
 
     /// A session transcript lookup blocked by a long worker operation answers

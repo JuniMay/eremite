@@ -1,12 +1,9 @@
-//! The reading of the server's status and log: a thread asks GET /v1/status
-//! once a sample of the history charts, as the terminal UI does, then
-//! GET /v1/log for the log lines that it has not read, and sends each answer,
-//! or the reason it got none, to the window.
+//! Poll the HTTP status endpoint, then request new log lines after each successful response.
 
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eremite_core::view::samples::CHART_COLUMNS;
+use eremite_core::view::samples;
 use eremite_core::view::session::SessionText;
 use eremite_core::view::status::{Activity, ModelStatus};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -210,9 +207,8 @@ fn read_statuses(settings: ServerSettings, sender: UnboundedSender<Reading>) {
         .build()
         .into();
     let started = Instant::now();
-    // Until the server answers with its own sample time, a sample is the
-    // history window over the charts' columns.
-    let mut sample = Duration::from_secs_f64(settings.history_window / CHART_COLUMNS as f64);
+    // Use the shared initial cadence until the first status reports a sample interval.
+    let mut sample = Duration::from_secs_f64(samples::Windows::default().sample_seconds());
     let mut next = Instant::now();
     // The log lines that the feed has seen, of those logged since the
     // server's start, and whether it has asked for any yet.
