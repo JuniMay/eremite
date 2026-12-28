@@ -10,7 +10,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 /// Byte range within the unwrapped document and its optional role heading.
 type Line = (Range<usize>, bool);
 /// Reflow at whole graphemes. A visual wrap never adds a copied newline.
-fn wrap(
+pub(super) fn wrap(
     text: &str,
     width: f32,
     headings: &[usize],

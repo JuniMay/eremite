@@ -107,12 +107,19 @@ impl Desktop {
     }
     /// Include both state and endpoint when the status indicator is inspected.
     fn service_label(&self) -> String {
-        if let Some(l) = &self.live {
-            return format!("{}  {}", l.label(), l.address());
+        let (state, address) = self.service_info();
+        format!("{state} {address}").trim_end().to_owned()
+    }
+
+    /// Keep the endpoint separate so it is measured in the code font.
+    fn service_info(&self) -> (&'static str, String) {
+        if let Some(live) = &self.live {
+            return (live.label(), live.address().to_owned());
         }
         let state = if self.running { "Serving" } else { "Stopped" };
-        format!("{state}  {}", self.forms.address())
+        (state, self.forms.address())
     }
+
     /// Keep the footer compact and display one label at a time.
     pub(super) fn footer_tip(&self, f: Frame, w: &Window) -> Div {
         let targets = ["settings", "appearance-toggle", "service"];
@@ -123,11 +130,11 @@ impl Desktop {
         else {
             return widgets::group();
         };
-        let label = match targets[i] {
-            "settings" if self.settings_open => "Collapse settings".into(),
-            "settings" => "Settings".into(),
-            "appearance-toggle" => self.appearance_action().into(),
-            _ => self.service_label(),
+        let (label, detail) = match targets[i] {
+            "settings" if self.settings_open => ("Collapse settings", String::new()),
+            "settings" => ("Settings", String::new()),
+            "appearance-toggle" => (self.appearance_action(), String::new()),
+            _ => self.service_info(),
         };
         let [_, y, _, _] = f.footer()[i];
         let origin = if f.compact == 0. && targets[i] != "service" {
@@ -135,7 +142,7 @@ impl Desktop {
         } else {
             [f.side + ui().gap, y]
         };
-        self.tooltip(label, origin, alpha[i], w)
+        self.tooltip(label, &detail, origin, alpha[i], w)
             .children(replay::watch(if targets[i] == "service" {
                 "service-address"
             } else {
@@ -145,32 +152,47 @@ impl Desktop {
     /// Measure the actual text before painting its continuous background.
     pub(super) fn tooltip(
         &self,
-        value: String,
+        label: &str,
+        literal: &str,
         [left, top]: [f32; 2],
         alpha: f32,
         w: &Window,
     ) -> Div {
         let m = ui();
         let screen = w.viewport_size().width.as_f32();
-        let width = (self
+        let gap = if label.is_empty() || literal.is_empty() {
+            0.
+        } else {
+            m.gap
+        };
+        let title = self
             .typography
-            .width(w, &value, m.caption, FontWeight::NORMAL)
-            + 2. * m.small)
-            .min(screen - 2. * m.small);
+            .width(w, label, m.caption, FontWeight::NORMAL);
+        let detail = self.typography.literal_width(w, literal);
+        let width = (title + gap + detail + 2. * m.small).min(screen - 2. * m.small);
         let left = left.min(screen - width - m.small).max(m.small);
-        self.paint
-            .wash(
-                [left, top, width, m.control],
-                self.d.radius(m.control),
-                self.colors.ink,
-                1.,
-            )
-            .child(text(
-                [m.small, 0., width - 2. * m.small, m.control],
-                value,
-                m.caption,
-                self.colors.surface,
-            ))
+        let panel = self.paint.wash(
+            [left, top, width, m.control],
+            self.d.radius(m.control),
+            self.colors.ink,
+            1.,
+        );
+        let content = width - 2. * m.small;
+        panel
+            .when(!label.is_empty(), |p| {
+                p.child(note(
+                    [m.small, 0., title.min(content), m.control],
+                    label.to_owned(),
+                    self.colors.surface,
+                ))
+            })
+            .when(!literal.is_empty(), |p| {
+                p.child(self.typography.literal(
+                    [m.small + title + gap, 0., content - title - gap, m.control],
+                    literal.to_owned(),
+                    self.colors.surface,
+                ))
+            })
             .opacity(alpha)
     }
     /// Stable application rail. Settings occupies the full body of the window.

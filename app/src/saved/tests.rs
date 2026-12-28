@@ -258,7 +258,7 @@ fn shared_states_verified_tokenizer_is_required() {
             s.running = false;
             s.go(crate::SAVED);
             s.canvas.reader_open = true;
-            assert_eq!(s.saved.label(0), "Test chat · work");
+            assert_eq!(s.saved.label(0), "Test chat (work)");
             s.load_saved_text(cx);
         });
         cx.run_until_parked();

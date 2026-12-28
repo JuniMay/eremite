@@ -744,9 +744,9 @@ pub fn describe_pace(bytes: u64, done: u64, elapsed: Duration) -> Option<String>
     let speed = done as f64 / seconds;
     let left = bytes.saturating_sub(done) as f64 / speed;
     Some(format!(
-        "{}/s · {} left",
-        format_disk_bytes(speed as u64),
-        format_duration(left as u64)
+        "{} left at {}/s",
+        format_duration(left as u64),
+        format_disk_bytes(speed as u64)
     ))
 }
 
@@ -1427,7 +1427,7 @@ mod tests {
         assert_eq!(describe_pace(4_000_000_000, 0, elapsed), None);
         assert_eq!(
             describe_pace(4_000_000_000, 1_000_000_000, elapsed).as_deref(),
-            Some("100 MB/s · 30 s left")
+            Some("30 s left at 100 MB/s")
         );
     }
 

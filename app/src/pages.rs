@@ -204,6 +204,7 @@ impl Desktop {
     }
     /// Change one selection without moving the neighboring column.
     pub(super) fn choose_entry(&mut self, index: usize) {
+        self.tabs.open = false;
         let ready = self.library.entries[index].ready();
         self.selected = Some(index);
         self.folders_open = false;
@@ -1412,7 +1413,8 @@ impl Desktop {
         let m = ui();
         let label = monitor::kind(served.kind);
         let mut rows = vec![
-            ("Phase", format!("{:?} · {:.1} s", s.phase, s.phase_seconds)),
+            ("Phase", format!("{:?}", s.phase)),
+            ("Time in phase", format!("{:.1} s", s.phase_seconds)),
             ("Requests", s.totals.requests.to_string()),
             ("Prompt tokens", s.totals.prompt_tokens.to_string()),
         ];
@@ -1428,10 +1430,8 @@ impl Desktop {
             _ => None,
         };
         if let Some((step, total, elapsed)) = steps {
-            rows.push((
-                "Generation",
-                format!("{step} of {total} steps · {elapsed:.1} s"),
-            ));
+            rows.push(("Generation", format!("{step} of {total} steps")));
+            rows.push(("Generation time", format!("{elapsed:.1} s")));
         }
         if let Some(e) = &s.load_error {
             rows.push(("Load failed", e.clone()))
@@ -1439,6 +1439,7 @@ impl Desktop {
         let height = 2. * m.band + (rows.len() + s.requests.len()) as f32 * m.row;
         let pad = m.margin;
         let inner = w - 2. * pad;
+        let title_width = m.model_label().min(inner / 2.);
         let mut panel = self
             .card([0., 0., w, height])
             .children(replay::watch(if label == "Decision" {
@@ -1447,11 +1448,25 @@ impl Desktop {
                 "jobs"
             }))
             .child(strong(
-                [pad, m.margin, inner, m.control],
-                format!("{label} · {}", served.id),
+                [pad, m.margin, title_width, m.control],
+                label,
                 m.heading,
                 self.colors.ink,
-            ));
+            ))
+            .child(
+                self.typography
+                    .literal(
+                        [
+                            pad + title_width + m.gap,
+                            m.margin,
+                            inner - title_width - m.gap,
+                            m.control,
+                        ],
+                        served.id.clone(),
+                        self.colors.sub,
+                    )
+                    .justify_end(),
+            );
         let mut y = m.band;
         for (key, value) in rows {
             panel = panel

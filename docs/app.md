@@ -26,8 +26,10 @@ When no file is named, the client reads `EREMITE_API_KEY`. The key stays
 out of rendered content. The client uses loopback for a server listening on
 `0.0.0.0`. See the [server guide](server.md#configuration-files) for formats.
 
-When the server is offline, **Startup** checks the executable, configuration,
-key and model folders. **Startup log** shows the last local startup output.
+When the server is offline, **Startup** shows the server program, settings
+file and address separately. It checks the API key length and reports how
+many configured model folders exist. **Startup log** shows the last local
+startup output.
 You can browse Library, change settings and inspect saved states while
 stopped. Memory, History and active Models require a connection. If the
 server stops on one of those pages, the app returns to Startup.
@@ -190,8 +192,8 @@ transaction.
   The default is 16%. Use the arrow keys for one percentage point or
   Shift and an arrow for ten. Home and End select 0% and 100%.
   Choose the interface and fixed-width fonts independently. Both follow
-  the system by default. The fixed-width face applies to paths, commands
-  and raw messages. **Scroll edge** offers **Fade** (the default) and
+  the system by default. The fixed-width face applies to paths, addresses,
+  cache tags, request IDs, commands and raw messages. **Scroll edge** offers **Fade** (the default) and
   **Line** for the fixed header and the independently scrolling Library
   columns. Profiles that previously selected Shadow open with Fade.
   **Reset defaults** resets the fonts, transparency and scroll edge.
@@ -214,16 +216,26 @@ Open **Settings → Library → Models**, choose a checkpoint and open
 you save and restart. Automatic names follow the checkpoint folder
 and selected experts. Changing **Name in requests** leaves the tag alone.
 
-**Sharing across quantizations can change answers.** To share compatible
-states, enter the same tag for each variant. For example, save
-`qwen4-35b-a3b` when using FP8 and again when switching to NVFP4. Keep
-**FP8 state compression** the same on both. A custom tag stays in place
-when switching between native and GGUF experts.
+Open the arrow in **Cache tag**. Search by tag, model ID, checkpoint
+or expert filename. Select a result or enter a new name. The list includes
+tags from `models.json` even for checkpoints outside the Library, along
+with pending edits. A name appears once, and case matters. **Automatic**
+or **Reset** restores naming from the selected weights.
 
-The hint lists installed variants with the same name. If automatic names
-collide, choose **Use tag** to adopt the displayed name explicitly or
-enter a different name. **Reset** removes the override. If the previous
-configuration contains `state_sharing`, reset or edit the tag before saving.
+When several models use a tag, the field lists the checkpoints and their
+selected experts. **Saved** means the assignment is in the configuration.
+**Pending** means it is an edit in this window. These labels describe the
+settings. They do not report cache hits. The picker never reads saved
+conversations.
+
+**Sharing across quantizations can change answers.** For example, select
+`qwen4-35b-a3b` for both Qwen4 FP8 and NVFP4, keeping **FP8 state
+compression** the same on both. A custom tag stays in place when switching
+between native and GGUF experts. Incompatible states are skipped.
+
+If automatic names collide, choose **Use tag** to adopt the displayed
+name explicitly or enter a different name. For configurations containing
+the retired `state_sharing` option, reset or edit the tag before saving.
 See [saved state matching](server.md#sessions) for layout requirements.
 
 ## Library
@@ -278,8 +290,8 @@ stay in the models file.
 Keep the native checkpoint. Under **Files**, local GGUF sets appear as
 auxiliary files. The list groups numbered shards and reports file counts.
 **Use experts** fills the path to the single file or first shard in the draft.
-The cache tag hint lists sets with an available first file. A missing
-shard can contain only unused tensors. The engine checks the required
+The Files tab can offer a set with an available first shard even if
+another shard is missing. That shard may contain only unused tensors. The engine checks the required
 tensors when loading. Check the revision before saving. **Use native**
 clears the override. You
 can also choose a file directly under **Settings**. Unassigned files have

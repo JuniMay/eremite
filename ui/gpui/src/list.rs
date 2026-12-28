@@ -276,6 +276,23 @@ impl SelectList<'_> {
         select: fn(&mut V, usize, &mut Context<V>),
         cx: &Context<V>,
     ) -> gpui::Stateful<gpui::Div> {
+        self.render_with(
+            scroll,
+            cues,
+            select,
+            |_, name, row| row.child(name.to_owned()),
+            cx,
+        )
+    }
+    /// Customize row content while keeping one selection track, focus behavior and scroll area.
+    pub fn render_with<V: 'static>(
+        &self,
+        scroll: fn(&mut V) -> &mut Wheel,
+        cues: fn(&mut V) -> &mut Cues,
+        select: fn(&mut V, usize, &mut Context<V>),
+        content: impl Fn(usize, &str, gpui::Div) -> gpui::Div,
+        cx: &Context<V>,
+    ) -> gpui::Stateful<gpui::Div> {
         let d = self.design;
         let row = d.list_row();
         let pad = d.inset();
@@ -323,8 +340,8 @@ impl SelectList<'_> {
                 .pl(px(d.pad()))
                 .items_center()
                 .font_weight(d.weight())
-                .text_color(rgb(tint))
-                .child(name.clone());
+                .text_color(rgb(tint));
+            let item = content(i, name, item);
             list = list.child(
                 widgets::action(
                     d,

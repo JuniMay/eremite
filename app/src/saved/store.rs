@@ -88,7 +88,7 @@ pub(super) struct Locked {
 }
 /// Reject symlinks, hard links and special files before reading any contents.
 fn regular(path: &Path) -> Result<Stamp, String> {
-    let m = fs::symlink_metadata(path).map_err(|e| format!("Missing cache file · {e}"))?;
+    let m = fs::symlink_metadata(path).map_err(|e| format!("Missing cache file ({e})"))?;
     if !m.is_file() || m.nlink() != 1 {
         return Err("A saved-state file is a link or special file".into());
     }
@@ -121,7 +121,7 @@ impl Locked {
             return Err("Use an absolute saved-state folder".into());
         }
         let m =
-            fs::symlink_metadata(path).map_err(|e| format!("Cannot inspect saved states · {e}"))?;
+            fs::symlink_metadata(path).map_err(|e| format!("Cannot inspect saved states ({e})"))?;
         if !m.is_dir() || m.mode() & 0o022 != 0 {
             return Err("The saved-state folder must be a private directory".into());
         }
@@ -165,8 +165,8 @@ impl Locked {
                 .ok()
                 .filter(|id| stem.len() <= 19 && id.to_string() == stem)
                 .ok_or("Unexpected saved-state name. No files changed.")?;
-            let (entry, ids) = read_index(&self.dir, id)
-                .map_err(|e| format!("State {id} is incomplete or unsupported · {e}"))?;
+            let (entry, ids) =
+                read_index(&self.dir, id).map_err(|e| format!("Cannot read state {id}. {e}"))?;
             for path in entry.files.keys() {
                 *references.entry(path.clone()).or_insert(0usize) += 1;
             }
@@ -214,8 +214,7 @@ impl Locked {
             }
         }
         // Removing the index first keeps every other committed state usable if interrupted.
-        fs::remove_file(self.dir.join(&index))
-            .map_err(|e| format!("Could not remove index · {e}"))?;
+        fs::remove_file(self.dir.join(&index)).map_err(|e| format!("Cannot remove index ({e})"))?;
         for (name, stamp) in &expected.files {
             if name == &index || expected.shared.contains(name) {
                 continue;

@@ -185,6 +185,16 @@ impl Typography {
     pub fn technical(&self, label: Div) -> Div {
         label.font_family(self.code.clone())
     }
+    /// Identifiers and technical input use the code face. Human-readable values use the interface face.
+    pub fn setting(&self, node: Div, key: &str, kind: &str) -> Div {
+        if matches!(kind, "file" | "folder" | "host" | "port")
+            || matches!(key, "state_tag" | "id" | "model" | "search_ranking_model")
+        {
+            self.technical(node)
+        } else {
+            node
+        }
+    }
     /// Render a path or a command in the fixed-width face.
     pub fn literal(&self, r: Rect, value: impl Into<SharedString>, ink: u32) -> Div {
         self.technical(text(r, value, ui().caption, ink))
@@ -240,8 +250,38 @@ impl Colors {
 impl Typography {
     /// Measure a label with the same typeface that will draw it.
     pub fn width(&self, win: &Window, s: &str, size: f32, weight: FontWeight) -> f32 {
+        self.measure_family(win, s, size, weight, &self.interface)
+    }
+    /// Width of the exact fixed-width face used for an identifier or endpoint.
+    pub fn literal_width(&self, win: &Window, s: &str) -> f32 {
+        self.measure_family(win, s, ui().caption, FontWeight::NORMAL, &self.code)
+    }
+    /// Wrap long technical values at character boundaries using the configured code font.
+    pub(super) fn literal_lines(&self, win: &Window, value: &str, width: f32) -> Vec<String> {
+        if self.literal_width(win, value) <= width {
+            return vec![value.to_owned()];
+        }
+        let mut widths = HashMap::new();
+        reader::wrap(value, width, &[], |g, _| {
+            *widths
+                .entry(g.to_owned())
+                .or_insert_with(|| self.literal_width(win, g))
+        })
+        .into_iter()
+        .map(|(range, _)| value[range].to_owned())
+        .collect()
+    }
+    /// Keep drawing and measurement on the same font and scale.
+    fn measure_family(
+        &self,
+        win: &Window,
+        s: &str,
+        size: f32,
+        weight: FontWeight,
+        family: &SharedString,
+    ) -> f32 {
         let mut font = win.text_style().font();
-        font.family = self.interface.clone();
+        font.family = family.clone();
         font.weight = weight;
         let run = gpui::TextRun {
             len: s.len(),

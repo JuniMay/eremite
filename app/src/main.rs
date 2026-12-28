@@ -628,7 +628,7 @@ impl Render for Desktop {
             running |= self
                 .tabs
                 .advance(f, self.tab_count(), self.model, self.d, dt, now);
-        } else if matches!(self.page, TOOLS | APPEARANCE | LIBRARY) {
+        } else if matches!(self.page, TOOLS | APPEARANCE | LIBRARY | MODEL_FORM) {
             running |= self.tabs.advance_results(f, self.d, dt, now);
         }
         let room = ui().model_room(f.h);
@@ -835,7 +835,7 @@ impl Render for Desktop {
         let mut readings = None;
         let pages = panels.paint([0., 0., f.w, viewport_height], |key| {
             let (content, full) = match key {
-                0..=MODELS if !self.running => self.offline(f, cx),
+                0..=MODELS if !self.running => self.offline(f, w, cx),
                 0 => self.overview(f, cx),
                 1 => {
                     let (map, status) = replay::measure(f, || self.memory(f.w, f.h, w, cx));
@@ -994,7 +994,10 @@ impl Render for Desktop {
                 );
             root = root.child(self.hit(notice, ("notice", 0), "Dismiss message", |_, _| {}, cx));
         }
-        if matches!(self.page, MODELS | SAVED | TOOLS | APPEARANCE | LIBRARY) {
+        if matches!(
+            self.page,
+            MODELS | SAVED | TOOLS | APPEARANCE | LIBRARY | MODEL_FORM
+        ) {
             root = root.child(self.model_picker(f, w, cx));
         }
         root = root.child(self.footer_tip(f, w));

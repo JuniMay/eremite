@@ -90,6 +90,10 @@ pub(super) struct ModelTabs {
     pub anchor: std::rc::Rc<std::cell::Cell<Rect>>,
     /// Local query, independent of the Library filter.
     pub query: Entity<TextField>,
+    /// Filtered actions of the model settings tag picker.
+    tags: Vec<cache_tag::TagChoice>,
+    /// Return focus to the editable field when starting a new tag.
+    edit_tag: Option<FocusHandle>,
     /// Indexes into the current list of models, folders or fonts.
     rows: Vec<usize>,
     /// Highlighted result for keyboard input.
@@ -112,7 +116,7 @@ impl ModelTabs {
     pub fn new(cx: &mut Context<Desktop>) -> Self {
         let query = cx.new(|cx| TextField::new("", "Search", cx));
         cx.observe(&query, |s, field, cx| {
-            if s.tabs.open && matches!(s.page, MODELS | SAVED | APPEARANCE) {
+            if s.tabs.open && matches!(s.page, MODELS | SAVED | APPEARANCE | MODEL_FORM) {
                 s.filter_choices(&field.read(cx).edit.text);
                 cx.notify();
             }
@@ -120,6 +124,8 @@ impl ModelTabs {
         .detach();
         Self {
             query,
+            tags: Vec::new(),
+            edit_tag: None,
             samples: false,
             open: false,
             rows: vec![],
@@ -271,6 +277,16 @@ impl Desktop {
     }
     /// Match the displayed alias and the original checkpoint name.
     fn filter_choices(&mut self, query: &str) {
+        if self.page == MODEL_FORM {
+            let (tags, selected) = self.tag_options(query);
+            self.tabs.tags = tags;
+            self.tabs.set_rows(
+                (0..self.tabs.tags.len()).collect(),
+                selected,
+                self.d.list_row(),
+            );
+            return;
+        }
         let query = query.trim().to_lowercase();
         let (rows, selected) = if self.page == SAVED && self.saved.choosing {
             let rows = self
@@ -307,6 +323,39 @@ impl Desktop {
         };
         self.tabs.set_rows(rows, selected, self.d.list_row());
     }
+    /// Open a tag menu only for the visible checkpoint, never for a departing pane.
+    pub(super) fn open_tags(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.page == MODEL_FORM && self.configured == Some(index) {
+            self.open_choices(cx);
+        }
+    }
+    /// Apply a selection to the draft. Only Save persists the change.
+    fn choose_tag(&mut self, index: usize, cx: &mut Context<Self>) {
+        use cache_tag::TagChoice;
+        let Some(model) = self.configured else {
+            return;
+        };
+        let tag = match self.tabs.tags.get(index) {
+            Some(TagChoice::Automatic) => String::new(),
+            Some(TagChoice::Existing(g)) => g.name.clone(),
+            Some(TagChoice::Create(text)) if !text.is_empty() => text.clone(),
+            Some(TagChoice::Create(_)) => {
+                let key = self.scope(MODEL_FORM) + "state_tag";
+                if let Some(field) = self.forms.fields.get(&key) {
+                    self.tabs.edit_tag = Some(field.focus_handle(cx));
+                    field.update(cx, |v, cx| {
+                        v.edit.move_to(0);
+                        v.edit.select_to(v.edit.text.len());
+                        cx.notify();
+                    });
+                }
+                return;
+            }
+            None => return,
+        };
+        self.set_cache_tag(model, &tag);
+    }
+
     /// Clear the last query and focus the search field after it is attached.
     pub fn open_fonts(&mut self, role: FontRole, cx: &mut Context<Self>) {
         self.typography.role = role;
@@ -365,6 +414,7 @@ impl Desktop {
                 self.save_appearance();
             }
             TOOLS => self.rank_with(Some(index)),
+            MODEL_FORM => self.choose_tag(index, cx),
             SAVED if self.saved.choosing => self.choose_tokenizer(index, cx),
             _ => self.show_model(index),
         }
@@ -603,6 +653,11 @@ impl Desktop {
     }
     /// A searchable overlay anchored to the all-models button.
     pub fn model_picker(&mut self, f: Frame, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        if let Some(focus) = self.tabs.edit_tag.take()
+            && self.page == MODEL_FORM
+        {
+            w.focus(&focus, cx);
+        }
         let visible = self.motion.disclosure("models-list", self.tabs.open);
         if visible.fraction <= 0. {
             if matches!(self.page, MODELS | SAVED)
@@ -612,15 +667,11 @@ impl Desktop {
             {
                 let alpha = self.cues.values(("model-tab", i)).0;
                 let label = self.tab_name(i);
-                let start = x
-                    - self
-                        .typography
-                        .width(w, &label, ui().caption, FontWeight::NORMAL)
-                        / 2.
-                    - ui().small;
+                let start = x - self.typography.literal_width(w, &label) / 2. - ui().small;
                 return self
                     .tooltip(
-                        label,
+                        "",
+                        &label,
                         [f.x + start, f.y + ui().control + ui().small],
                         alpha,
                         w,
@@ -651,7 +702,8 @@ impl Desktop {
                     .map(|p| p.display().to_string())
                     .unwrap_or_default(),
                 APPEARANCE => self.typography.names().get(i).cloned().unwrap_or_default(),
-                TOOLS => self.configured_name(i),
+                MODEL_FORM => self.tabs.tags.get(i).map(|t| t.title()).unwrap_or_default(),
+                TOOLS if i < self.library.entries.len() => self.configured_name(i),
                 SAVED if self.saved.choosing => self
                     .library
                     .entries
@@ -662,11 +714,13 @@ impl Desktop {
             })
             .collect::<Vec<_>>();
         let pad = m.margin;
-        let searchable = matches!(self.page, MODELS | SAVED | APPEARANCE);
+        let searchable = matches!(self.page, MODELS | SAVED | APPEARANCE | MODEL_FORM);
         let chooser = self.page == SAVED && self.saved.choosing;
         let anchored = !matches!(self.page, MODELS | SAVED);
         let [anchor_x, anchor_y, anchor_w, anchor_h] = self.tabs.anchor.get();
-        let width = if anchored {
+        let width = if self.page == MODEL_FORM {
+            anchor_w.max(m.popup_width()).min(f.w)
+        } else if anchored {
             anchor_w
         } else {
             m.popup_width().min(f.w)
@@ -674,7 +728,7 @@ impl Desktop {
         let left = if chooser {
             f.x
         } else if anchored {
-            anchor_x
+            (anchor_x + anchor_w - width).clamp(f.x, (f.x + f.w - width).max(f.x))
         } else {
             f.x + f.w - width
         };
@@ -710,6 +764,7 @@ impl Desktop {
                 match self.page {
                     LIBRARY => "Add a model folder",
                     TOOLS => "Enable a decision model in Library",
+                    MODEL_FORM => "Enter a shorter tag",
                     APPEARANCE => "No matching fonts",
                     _ => "No matching models",
                 },
@@ -731,16 +786,38 @@ impl Desktop {
                 paint: &self.paint,
                 cues: &self.cues,
             };
-            panel = panel.child(list.render(
+            panel = panel.child(list.render_with(
                 |s| &mut s.tabs.results,
                 |s| &mut s.cues,
                 |s, i, cx| {
                     s.choose_result(i, cx);
                     cx.notify()
                 },
+                |row, name, node| {
+                    if self.page == MODEL_FORM
+                        && let Some(item) = self.tabs.tags.get(self.tabs.rows[row])
+                    {
+                        return item.row(
+                            node,
+                            name,
+                            &self.typography,
+                            self.is_current_tag(item),
+                            self.colors.sub,
+                        );
+                    }
+                    let label = div().min_w_0().truncate().child(name.to_owned());
+                    node.child(if matches!(self.page, LIBRARY | TOOLS | SAVED | MODELS) {
+                        self.typography.technical(label).text_size(px(m.caption))
+                    } else {
+                        label
+                    })
+                },
                 cx,
             ));
         }
+        let panel = panel.when(self.page == MODEL_FORM, |p| {
+            p.children(replay::watch("tag-menu"))
+        });
         let popup = visible
             .clip([left, top, width, full], panel)
             .id("models-picker")

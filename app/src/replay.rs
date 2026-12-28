@@ -573,6 +573,12 @@ fn measured_end(name: &str) -> Option<&'static str> {
         "entry-hover" => "hover-end",
         "page-action" => "action-end",
         "reset-tag" => "reset-tag-end",
+        "tag-card" => "tag-card-end",
+        "tag-details" => "tag-details-end",
+        "tag-picker" => "tag-picker-end",
+        "tag-menu" => "tag-menu-end",
+        "tag-option" => "tag-option-end",
+        "tag-owner" => "tag-owner-end",
         "reader-action" => "reader-action-end",
         "header-action" => "header-end",
         "theme-action" => "theme-end",
@@ -615,6 +621,9 @@ pub(super) fn watch(name: &'static str) -> Option<impl IntoElement> {
                             name,
                             "transcript"
                                 | "dashboard-number"
+                                | "cache-tag"
+                                | "tag-owner"
+                                | "tag-hint"
                                 | "path-value"
                                 | "lookup-input"
                                 | "context-input"

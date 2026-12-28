@@ -91,7 +91,7 @@ impl settings::Forms {
             }
             let field = current.map_or("", String::as_str);
             match parse(spec, field, model.map_or(0, |m| m.drafts))
-                .map_err(|reason| format!("{} · {reason}", spec.label))?
+                .map_err(|reason| format!("{} ({reason})", spec.label))?
             {
                 Some(value) => {
                     if let Some(m) = model

@@ -123,6 +123,7 @@ pub fn ui() -> &'static Measures {
         let row = d.outer() + unit;
         let shell = control - unit / 2.;
         let band = control + space;
+        let title = body + unit / 2.;
         let group_header = row + unit;
         let part_row = control + 2. * space;
         let inventory_row = part_row + 2. * space;
@@ -131,7 +132,7 @@ pub fn ui() -> &'static Measures {
             shell,
             gap: space * 0.5,
             unit,
-            page_title: body + unit / 2.,
+            page_title: title,
             number: line,
             meta: body - 2.,
             small: unit * 2.,
@@ -150,8 +151,8 @@ pub fn ui() -> &'static Measures {
             caption: body - 1.,
             body,
             label: body,
-            heading: body + 2.,
-            title: body + 4.,
+            heading: body,
+            title,
             symbol: d[eremite_gpui::Param::Icon] - unit / 2.,
         }
     })

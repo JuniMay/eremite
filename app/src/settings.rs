@@ -281,10 +281,7 @@ impl Desktop {
         self.experts = false;
         self.confirm = false;
         self.running = true;
-        self.message = Some(format!(
-            "Simulated restart complete · {} models",
-            self.active.len()
-        ));
+        self.message = Some(format!("Restarted {} simulated models", self.active.len()));
     }
     /// Short request name in the simulated runtime.
     pub fn runtime_name(&self, i: usize) -> String {
@@ -640,12 +637,10 @@ impl Desktop {
             _ => None,
         };
         group = group.child(
-            self.input(input, field, valid, suffix, win, cx)
+            self.typography
+                .setting(self.input(input, field, valid, suffix, win, cx), key, kind)
                 .text_size(px(ui().caption))
                 .line_height(px(self.d.content()))
-                .when(matches!(kind.as_str(), "file" | "folder"), |n| {
-                    self.typography.technical(n)
-                })
                 .children(replay::watch(match key.as_str() {
                     "ctx" => "context-input",
                     "lookup" => "lookup-input",
@@ -683,6 +678,9 @@ impl Desktop {
             .enumerate()
             .filter(|(_, r)| self.visible(page, index, &r[0], &r[3]))
             .collect();
+        let tags = index
+            .filter(|_| visible.iter().any(|(_, f)| f[3] == "state_tag"))
+            .map(|i| self.tag_report(i, content, win));
         for part in visible.chunk_by(|a, b| a.1[1] == b.1[1]) {
             let name = &part[0].1[1];
             let max = index.map_or(0, |i| self.library.entries[i].drafts);
@@ -693,8 +691,13 @@ impl Desktop {
                     let label = self
                         .typography
                         .width(win, &field[2], m.label, FontWeight::NORMAL);
-                    let row =
+                    let mut row =
                         FieldRow::new(content, card_h, field, self.typography.digit, max, label);
+                    if field[3] == "state_tag"
+                        && let Some(tags) = &tags
+                    {
+                        row.height += tags.detail_height;
+                    }
                     card_h += row.height;
                     row
                 })
@@ -708,16 +711,22 @@ impl Desktop {
             if name == "Serving" {
                 card = card.children(replay::watch("settings-card"));
             }
+            if page == MODEL_FORM && name == "Memory" {
+                card = card.children(replay::watch("after-tag"));
+            }
+            if page == MODEL_FORM && name == "Model" {
+                card = card.children(replay::watch("tag-card"));
+            }
             for (&(idx, row), layout) in part.iter().zip(plan) {
                 if layout.top > m.group_header {
                     card = card.child(self.colors.rule(edge, layout.top, content - 2. * edge));
                 }
                 if row[3] == "state_tag"
-                    && let Some(model) = index
+                    && let (Some(model), Some(report)) = (index, &tags)
                 {
                     card = card
                         .child(text(layout.label, row[2].clone(), m.label, self.colors.ink))
-                        .child(self.cache_tag_editor(model, layout.editor, win, cx));
+                        .child(self.cache_tag_editor(model, report, layout.editor, win, cx));
                     continue;
                 }
                 let editor = self.editor((page, index), row, idx, &layout, win, cx);
@@ -738,7 +747,7 @@ impl Desktop {
                     if self.ranking_selection().is_some() {
                         id.to_owned()
                     } else if !id.is_empty() {
-                        format!("Unavailable · {id}")
+                        format!("{id} unavailable")
                     } else if (0..self.library.entries.len()).any(|i| self.eligible_decision(i)) {
                         String::new()
                     } else {

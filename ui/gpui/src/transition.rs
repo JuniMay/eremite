@@ -8,8 +8,10 @@ use crate::{
 };
 use gpui::{Div, ElementId, Window, prelude::*};
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     collections::HashMap,
+    rc::Rc,
     time::Instant,
 };
 
@@ -207,6 +209,8 @@ struct Entry {
 enum State {
     /// Selection or expansion progress.
     Value(Spring),
+    /// Outgoing display values and their opacity springs, typed by the caller's key.
+    Fade(Box<dyn Any>),
     /// Ordered content.
     Pages(Slide),
     /// Sliding controls share a timed selection track.
@@ -279,6 +283,52 @@ impl Transitions {
             fraction: self.selection(id, f32::from(open)).clamp(0., 1.),
         }
     }
+    /// Retain outgoing values during a crossfade. The first layer is the current
+    /// value and should own any interaction. Reversing reuses the original layer.
+    pub fn crossfade<T: PartialEq + 'static>(
+        &self,
+        id: impl Into<ElementId>,
+        value: T,
+    ) -> Vec<(Rc<T>, f32)> {
+        type Layers<T> = Vec<(Rc<T>, Spring)>;
+        self.sample(
+            id.into(),
+            || State::Fade(Box::new(Layers::<T>::new())),
+            |state, dt| {
+                let State::Fade(layers) = state else {
+                    panic!("each transition needs a distinct ID")
+                };
+                let layers = layers
+                    .downcast_mut::<Layers<T>>()
+                    .expect("a crossfade key must keep the same value type");
+                // Do not apply time spent on the previous value to the new fade.
+                let dt = if layers.first().is_some_and(|(v, _)| **v == value) {
+                    dt
+                } else {
+                    0.
+                };
+                if let Some(index) = layers.iter().position(|(v, _)| **v == value) {
+                    layers.swap(0, index);
+                } else {
+                    let initial = f32::from(layers.is_empty());
+                    layers.insert(0, (Rc::new(value), Spring::at(initial)));
+                }
+                let mut moving = false;
+                for (index, (_, opacity)) in layers.iter_mut().enumerate() {
+                    moving |= opacity.reveal(index == 0, self.design, dt);
+                }
+                layers.retain(|(_, opacity)| opacity.value > 0. || opacity.goal > 0.);
+                // Further changes may arrive while earlier layers are still fading.
+                let sum = layers.iter().map(|(_, opacity)| opacity.value).sum::<f32>();
+                let result = layers
+                    .iter()
+                    .map(|(v, opacity)| (v.clone(), opacity.value / sum))
+                    .collect();
+                (result, moving)
+            },
+        )
+    }
+
     /// Slide the selected panel along the specified axis, independent of the number of skipped tabs.
     pub fn panels(&self, id: impl Into<ElementId>, axis: Axis, selected: usize) -> Panels {
         let id = id.into();
@@ -482,6 +532,40 @@ mod tests {
         assert_eq!(slide.slots, [(3, 0.)]);
         assert!(!slide.position.moving());
     }
+    /// Interruption keeps the previous weights, even when a third label appears.
+    #[test]
+    fn crossfade_preserves_an_interrupted_frame_and_drops_stale_layers() {
+        let mut motion = Transitions::default();
+        let mut design = Design::default();
+        let start = Instant::now();
+        motion.begin(design, start);
+        assert_eq!(motion.crossfade("item", "a"), vec![(Rc::new("a"), 1.)]);
+        assert!(!motion.moving());
+        let draw = |motion: &mut Transitions, ms, key: &'static str| {
+            motion.begin(design, start + std::time::Duration::from_millis(ms));
+            let weights = motion.crossfade("item", key);
+            assert_eq!(weights, motion.crossfade("item", key));
+            assert_eq!(*weights[0].0, key);
+            assert!((weights.iter().map(|(_, w)| w).sum::<f32>() - 1.).abs() < 1e-5);
+            weights
+        };
+        assert_eq!(draw(&mut motion, 1000, "b")[0].1, 0.);
+        let mid = draw(&mut motion, 1050, "b");
+        assert!(mid[0].1 > 0. && mid[0].1 < 1.);
+        let reversed = draw(&mut motion, 1067, "a");
+        assert_eq!(mid[0], reversed[1]);
+        for i in 0..60 {
+            let key = ["a", "b", "c"][i % 3];
+            draw(&mut motion, 1100 + i as u64 * 16, key);
+        }
+        assert_eq!(draw(&mut motion, 3100, "c"), vec![(Rc::new("c"), 1.)]);
+        assert!(!motion.moving());
+        design.reduced = true;
+        motion.begin(design, start + std::time::Duration::from_secs(4));
+        assert_eq!(motion.crossfade("item", "d"), vec![(Rc::new("d"), 1.)]);
+        assert!(!motion.moving());
+    }
+
     /// A disclosure's clip and indicator reverse together and settle without overshoot.
     #[test]
     fn disclosure_is_continuous_and_independent_of_other_controls() {

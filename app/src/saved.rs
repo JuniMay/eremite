@@ -56,10 +56,10 @@ impl Saved {
             if p.model == p.tag {
                 return p.model.clone();
             }
-            return format!("{} · {}", p.model, p.tag);
+            return format!("{} ({})", p.model, p.tag);
         }
         self.choice(slot)
-            .map(|(_, _, name)| format!("{name} · manual"))
+            .map(|(_, _, name)| format!("{name} (manual)"))
             .unwrap_or_else(|| format!("Unidentified {}", slot + 1))
     }
     /// Only a named record knows the original context capacity.
@@ -402,10 +402,10 @@ impl Desktop {
             return String::new();
         };
         format!(
-            "{} snapshots  ·  {} shared files  ·  {} reclaimable",
+            "{} reclaimable ({} snapshots, {} shared files)",
+            eremite_app::catalog::format_disk_bytes(entry.exclusive()),
             entry.snapshots.len(),
-            entry.shared.len(),
-            eremite_app::catalog::format_disk_bytes(entry.exclusive())
+            entry.shared.len()
         )
     }
     /// Never infer a deletion target from a runtime session number.

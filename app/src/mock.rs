@@ -588,7 +588,7 @@ fn mock_gguf_path_and_folder_choices() {
     view.read_with(cx, |s, _| {
         assert_eq!(s.page, 6);
         assert_eq!(s.forms.get(key, ""), "extras/IQ1_M-00001-of-00002.gguf");
-        assert!(s.tag_peers(0, "flash-iq1_m").is_empty());
+        assert!(s.tag_peers(0, &s.tag_group("flash-iq1_m")).is_empty());
     });
     let m = ui();
     cx.simulate_click(
@@ -1137,7 +1137,7 @@ fn design_optional_number_modes_keep_columns_and_values() {
                 let context = at("context-end")[0] - at("context-input")[0];
                 assert!(
                     context > lookup + 2. * m.margin,
-                    "{w} · context {context}, lookup {lookup}"
+                    "width {w}, context {context}, lookup {lookup}"
                 );
                 for key in ["lookup-input", "context-input"] {
                     assert!(

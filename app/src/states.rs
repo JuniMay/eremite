@@ -371,13 +371,9 @@ impl Desktop {
         }
         let (wide, show_scale) = m.tree_labels(width);
         let title = if wide {
-            format!(
-                "KV cache  ·  {} {}",
-                sessions.len(),
-                if model.is_some() { "sessions" } else { "saved" }
-            )
+            format!("KV cache ({})", sessions.len())
         } else {
-            "KV cache".into()
+            "KV cache".to_owned()
         };
         card = card.child(strong(
             [m.margin, fit[1], left - m.margin - m.gap, m.control],
@@ -413,14 +409,11 @@ impl Desktop {
                 })
                 .unwrap_or_else(|| {
                     if self.canvas.reader_open {
-                        format!("#{} · {} tokens", selected.number, selected.tokens)
+                        format!("Session {} ({} tokens)", selected.number, selected.tokens)
+                    } else if model.is_some() {
+                        "Select a session".into()
                     } else {
-                        if model.is_some() {
-                            "Select a session to read it"
-                        } else {
-                            "Select a state to read it"
-                        }
-                        .into()
+                        "Select a saved state".into()
                     }
                 });
             card = card.child(right(
@@ -1153,7 +1146,7 @@ impl Desktop {
                 s.message = Some(match result {
                     Ok(()) if delete => "Deletion requested".into(),
                     Ok(()) => "Unload requested".into(),
-                    Err(reason) => format!("State unchanged · {reason}"),
+                    Err(reason) => format!("State unchanged. {reason}"),
                 });
                 cx.notify()
             });

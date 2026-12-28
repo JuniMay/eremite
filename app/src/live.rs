@@ -198,7 +198,7 @@ impl Live {
                         server_run::signal_terminate(child.id());
                     } else if pid.is_none() {
                         live.run = ServerRun::Serving;
-                        ui.message = Some(format!("Stop failed · {err}"));
+                        ui.message = Some(format!("Could not stop the server. {err}"));
                     }
                     cx.notify();
                 });
@@ -452,7 +452,7 @@ impl Desktop {
         }
     }
     /// Connection state and checks keep Settings and Library available offline.
-    pub(super) fn offline(&self, f: Frame, cx: &Context<Self>) -> (Div, f32) {
+    pub(super) fn offline(&self, f: Frame, win: &Window, cx: &Context<Self>) -> (Div, f32) {
         let l = self.live.as_ref();
         let m = ui();
         let full = f.w;
@@ -474,30 +474,42 @@ impl Desktop {
             ));
             y += m.row;
         }
+        let title = width * CHECK_TITLE;
         for c in l.into_iter().flat_map(|l| &l.checks) {
-            body = body
-                .child(self.colors.rule(m.margin, y, width))
-                .child(strong(
-                    [m.margin, y, width * CHECK_TITLE, m.row],
-                    c.title.clone(),
-                    m.body,
-                    self.colors.ink,
-                ))
-                .child(text(
-                    [
-                        m.margin + width * CHECK_TITLE,
-                        y,
-                        width * (1. - CHECK_TITLE),
-                        m.row,
-                    ],
-                    c.detail.clone(),
-                    m.caption,
-                    if c.passed {
-                        self.colors.sub
-                    } else {
-                        self.colors.wait
-                    },
-                ));
+            let x = m.margin + title;
+            let available = width - title;
+            let lines = if c.is_literal() {
+                self.typography.literal_lines(win, &c.detail, available)
+            } else {
+                vec![c.detail.clone()]
+            };
+            body = body.child(self.colors.rule(m.margin, y, width)).child(text(
+                [m.margin, y, title - m.gap, m.row],
+                c.title.clone(),
+                m.body,
+                self.colors.ink,
+            ));
+            let start = y;
+            for (i, line) in lines.into_iter().enumerate() {
+                let r = [x, start + i as f32 * m.content, available, m.row];
+                body = body.child(if c.is_literal() {
+                    self.typography.literal(r, line, self.colors.sub)
+                } else {
+                    text(
+                        r,
+                        line,
+                        m.body,
+                        if c.passed {
+                            self.colors.sub
+                        } else {
+                            self.colors.wait
+                        },
+                    )
+                });
+                if i > 0 {
+                    y += m.content;
+                }
+            }
             y += m.row;
         }
         y += m.small;
@@ -546,10 +558,9 @@ impl Desktop {
         y = startup_bottom(y);
         if let Some(l) = l.filter(|l| l.show_log) {
             for line in server_run::read_last_lines(&l.log, 200).into_iter().rev() {
-                body = body.child(text(
+                body = body.child(self.typography.literal(
                     [m.margin, y, width, m.line],
                     line,
-                    m.caption,
                     self.colors.sub,
                 ));
                 y += m.line;

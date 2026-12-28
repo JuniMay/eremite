@@ -411,7 +411,7 @@ impl Disk {
                     if let Some(shards) = self.shards(&key) {
                         files.extend(shards)
                     } else {
-                        missing.push(format!("Invalid index · {key}"))
+                        missing.push(format!("Invalid index {key}"))
                     }
                 }
                 for f in files {
@@ -473,8 +473,7 @@ impl Disk {
         let revision = dir.rsplit('-').next().filter(|r| {
             r.len() == 4 && r.bytes().all(|c| c.is_ascii_digit()) && !recipe.name.contains(*r)
         });
-        let name =
-            revision.map_or_else(|| recipe.name.clone(), |r| format!("{} · {r}", recipe.name));
+        let name = revision.map_or_else(|| recipe.name.clone(), |r| format!("{} {r}", recipe.name));
         Model {
             name,
             dir,
