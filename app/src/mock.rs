@@ -468,7 +468,7 @@ fn desktop_smoke_uses_no_native_resources() {
             let mut item = lib.entries[0].clone();
             lib.entries.clear();
             for (i, kind) in ["Chat", "Image", "Decision"].into_iter().enumerate() {
-                item.name = data().models[i].clone();
+                item.name = simulation::samples().models[i].clone();
                 item.kind = kind.into();
                 item.dir = item.name.clone();
                 item.model_type = Some(["qwen4_moe", "minimax_h3_image", "lfm3_vl"][i].into());
@@ -1562,12 +1562,13 @@ fn consistency_font_reset_is_local() {
         s.typography.mock_fonts();
         let original = s.typography.interface.clone();
         let rect = [0., 0., 340., 240.];
-        s.reader.prepare(0, 0, rect, win);
+        s.reader.set_transcript(simulation::transcript(0));
+        s.reader.prepare(0, rect, win);
         s.reader.select_all(false);
         let copied = s.reader.copy(false, false).unwrap().to_owned();
         s.typography.select(1);
         s.reader.set_fonts(&s.typography);
-        s.reader.prepare(0, 0, rect, win);
+        s.reader.prepare(0, rect, win);
         assert_eq!(s.reader.copy(false, false).unwrap(), copied);
         s.go(APPEARANCE);
         s.open_fonts(FontRole::Interface, cx);

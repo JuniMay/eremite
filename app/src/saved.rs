@@ -12,6 +12,16 @@ use std::{
 };
 use store::{Entry, Locked};
 
+/// A local vocabulary chosen for viewing, independent of saved cache ownership.
+struct Tokenizer {
+    /// Installed checkpoint folder, stable across inventory reordering.
+    folder: PathBuf,
+    /// Model family for older indexes without a recorded layout.
+    family: String,
+    /// Same name as the entry in the model picker.
+    name: String,
+}
+
 /// The offline list never contains token IDs or transcript text.
 #[derive(Default)]
 pub(super) struct Saved {
@@ -21,8 +31,8 @@ pub(super) struct Saved {
     folder: Option<PathBuf>,
     /// Valid committed entries under the last lock.
     entries: Vec<Entry>,
-    /// Explicit viewing choice for an older group, kept only in memory.
-    choices: HashMap<String, (PathBuf, String, String)>,
+    /// Viewing overrides keyed by saved group, kept only in memory.
+    choices: HashMap<String, Tokenizer>,
     /// The common model picker is choosing a local tokenizer.
     pub(super) choosing: bool,
     /// One explicit confirmation bound to that inventory.
@@ -46,10 +56,6 @@ impl Saved {
     pub(super) fn count(&self) -> usize {
         self.groups().count()
     }
-    /// A manually chosen tokenizer is scoped to the current local identity.
-    fn choice(&self, slot: usize) -> Option<&(PathBuf, String, String)> {
-        self.choices.get(&self.group(slot).first()?.identity)
-    }
     /// Show the model name when known, and a stable distinct label otherwise.
     pub(super) fn label(&self, slot: usize) -> String {
         if let Some(p) = self.group(slot).first().and_then(|s| s.profile.as_ref()) {
@@ -58,9 +64,7 @@ impl Saved {
             }
             return format!("{} ({})", p.model, p.tag);
         }
-        self.choice(slot)
-            .map(|(_, _, name)| format!("{name} (manual)"))
-            .unwrap_or_else(|| format!("Unidentified {}", slot + 1))
+        format!("Unidentified {}", slot + 1)
     }
     /// Only a named record knows the original context capacity.
     pub(super) fn capacity(&self, model: usize, session: usize) -> u64 {
@@ -69,11 +73,19 @@ impl Saved {
             .and_then(|e| e.profile.as_ref())
             .map_or(0, |p| p.context_length)
     }
-    /// Legacy groups need a local model choice. Verified groups already name their decoder.
-    pub(super) fn needs_tokenizer(&self, slot: usize) -> bool {
-        self.group(slot)
-            .first()
-            .is_some_and(|e| e.profile.is_none())
+    /// The decoder belongs to the viewing control. It never renames the saved group.
+    pub(super) fn picker_label(&self, slot: usize, failed: bool) -> Option<&str> {
+        let entry = self.group(slot).first()?;
+        self.choices
+            .get(&entry.identity)
+            .map(|choice| choice.name.as_str())
+            .or_else(|| (entry.profile.is_none() || failed).then_some("Choose tokenizer…"))
+    }
+
+    /// Match the chosen folder even if the inventory order has changed.
+    pub(super) fn chosen_folder(&self, slot: usize) -> Option<&Path> {
+        let entry = self.group(slot).first()?;
+        Some(&self.choices.get(&entry.identity)?.folder)
     }
     /// Project local records onto the same model sessions as the status endpoint.
     pub(super) fn sessions(&self, slot: usize) -> Vec<Session> {
@@ -145,7 +157,7 @@ impl Desktop {
             .clone()
             .or_else(|| self.saved_folder().ok())
         else {
-            return self.replay_copy.is_some();
+            return false;
         };
         status
             .state_disk
@@ -209,10 +221,6 @@ impl Desktop {
             self.saved.resume = self.selected_disk().or(self.saved.resume);
         }
         self.reset_saved_canvas();
-        if self.live.is_none() || self.replay_copy.is_some() {
-            self.restore_disk_selection();
-            return;
-        }
         let folder = match self.saved_folder() {
             Ok(dir) => dir,
             Err(e) => {
@@ -332,14 +340,34 @@ impl Desktop {
         };
         self.saved.choices.insert(
             entry.identity.clone(),
-            (
-                self.library.root.join(&item.dir),
-                item.model_type.clone().unwrap_or_default(),
-                self.forms.model_id(item),
-            ),
+            Tokenizer {
+                folder: self.library.root.join(&item.dir),
+                family: item.model_type.clone().unwrap_or_default(),
+                name: item.name.clone(),
+            },
         );
         self.invalidate_session();
         self.load_saved_text(cx)
+    }
+
+    /// Prefer the chosen vocabulary. A recorded family always determines the role syntax.
+    fn decoder(&self, entry: &Entry) -> Option<(PathBuf, String)> {
+        let profile = entry.profile.as_ref();
+        if let Some(choice) = self.saved.choices.get(&entry.identity) {
+            let family = profile.map_or(&choice.family, |p| &p.layout.family);
+            return Some((choice.folder.clone(), family.clone()));
+        }
+        let p = profile?;
+        let (_, model) = self
+            .library
+            .installed()
+            .find(|(_, m)| self.library.root.join(&m.dir) == Path::new(&p.checkpoint))
+            .or_else(|| {
+                self.library
+                    .installed()
+                    .find(|(_, m)| self.forms.model_id(m) == p.model)
+            })?;
+        Some((self.library.root.join(&model.dir), p.layout.family.clone()))
     }
 
     /// Verify the selected file under the lock, then decode off the window thread.
@@ -352,25 +380,8 @@ impl Desktop {
         };
         let id = entry.id;
         let digest = entry.digest;
-        let profile = entry.profile.clone();
-        let selected = self
-            .saved
-            .choice(self.model)
-            .map(|(p, f, _)| (p.clone(), f.clone()));
-        let source = selected.or_else(|| {
-            let p = profile.as_ref()?;
-            let (_, m) = self
-                .library
-                .installed()
-                .find(|(_, m)| self.library.root.join(&m.dir) == Path::new(&p.checkpoint))
-                .or_else(|| {
-                    self.library
-                        .installed()
-                        .find(|(_, m)| self.forms.model_id(m) == p.model)
-                })?;
-            Some((self.library.root.join(&m.dir), p.layout.family.clone()))
-        });
-        let Some((path, family)) = source else {
+        let mapping = entry.profile.as_ref().map(|profile| profile.token_map);
+        let Some((path, family)) = self.decoder(entry) else {
             self.session_data
                 .failure("Choose an installed tokenizer to view this state.");
             return;
@@ -381,18 +392,10 @@ impl Desktop {
         let task = cx.background_spawn(async move {
             let ids = Locked::acquire(&folder)?.tokens(id, digest)?;
             let vocab = Vocabulary::open(&path)?;
-            if let Some(p) = &profile
-                && p.token_map != vocab.mapping()
-            {
+            if mapping.is_some_and(|expected| expected != vocab.mapping()) {
                 return Err("Token mapping differs. Choose a matching tokenizer.".into());
             }
-            vocab.read(
-                id,
-                &ids,
-                profile
-                    .as_ref()
-                    .map_or(family.as_str(), |p| p.layout.family.as_str()),
-            )
+            vocab.read(id, &ids, &family)
         });
         self.fetch_text((entry.identity.clone(), id), entry.tokens, task, cx);
     }

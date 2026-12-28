@@ -15,8 +15,10 @@ pub struct Sessions {
     /// Recorded dimensions, simulated text.
     pub sessions: Vec<Session>,
     /// Common messages in reading order.
+    #[cfg(any(test, feature = "snapshots"))]
     pub conversation: Vec<[String; 2]>,
     /// A distinct final exchange for each selectable leaf.
+    #[cfg(any(test, feature = "snapshots"))]
     pub endings: Vec<[String; 2]>,
 }
 /// One immutable set of transcripts and state metadata.
@@ -782,14 +784,21 @@ impl Desktop {
         );
         panel = panel.child(panels.paint(rect, |index| {
             if !self.text_ready() {
-                return text(
-                    [0., 0., rect[2], m.row],
-                    self.session_data
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "Reading session…".into()),
-                    m.body,
-                    self.colors.sub,
+                let status = self
+                    .session_data
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Reading session…".into());
+                return widgets::group().child(
+                    text(
+                        [0., 0., rect[2], m.row],
+                        status.clone(),
+                        m.body,
+                        self.colors.sub,
+                    )
+                    .id("reader-status")
+                    .role(gpui::Role::Label)
+                    .aria_label(status),
                 );
             }
             self.reader.view(self.colors, index, rect[2], rect[3], cx)
@@ -831,11 +840,6 @@ impl Desktop {
                     self.colors.ink,
                 ));
         } else {
-            let dir = if local {
-                String::new()
-            } else {
-                self.library.entries[model].dir.clone()
-            };
             if local || self.on_disk(model, n) {
                 let r = [
                     pad,
@@ -856,7 +860,6 @@ impl Desktop {
                     panel.child(text(r, "On SSD", m.body, self.colors.sub))
                 };
             } else {
-                let path = dir.clone();
                 panel = panel.child(self.button(
                     [
                         pad,
@@ -867,14 +870,7 @@ impl Desktop {
                     ("unload", n),
                     "Unload",
                     false,
-                    move |s, cx| {
-                        if s.live.is_some() {
-                            s.change_state(model, number, false, cx);
-                            return;
-                        }
-                        s.unloaded.insert((path.clone(), n));
-                        s.confirm = false;
-                    },
+                    move |s, cx| s.change_state(model, number, false, cx),
                     cx,
                 ));
             }
@@ -899,14 +895,10 @@ impl Desktop {
                         return;
                     }
                     if s.confirm {
-                        if s.live.is_some() {
-                            s.change_state(model, number, true, cx);
-                            return;
-                        }
-                        s.deleted.insert((dir.clone(), n));
-                        s.session = 0;
+                        s.change_state(model, number, true, cx)
+                    } else {
+                        s.confirm = true;
                     }
-                    s.confirm = !s.confirm;
                 },
                 cx,
             ))
@@ -1029,9 +1021,9 @@ impl Selection {
     }
 }
 impl Desktop {
-    /// Only the explicit live simulation supplies a generated fallback conversation.
+    /// A transcript is available only after the selected source supplied it.
     pub(super) fn text_ready(&self) -> bool {
-        self.session_data.ready || (self.live.is_none() && self.page == MODELS)
+        self.session_data.ready
     }
     /// Resolve the leaf set for this panel, including outgoing panels.
     fn leaves(&self, model: usize) -> &[Session] {
@@ -1053,7 +1045,15 @@ impl Desktop {
         if !self.canvas.reader_open || self.page != 3 || !self.running {
             return;
         }
-        let Some(l) = &self.live else { return };
+        let Some(l) = &self.live else {
+            #[cfg(any(test, feature = "snapshots"))]
+            if !self.session_data.ready {
+                self.reader
+                    .set_transcript(simulation::transcript(self.session));
+                self.session_data.ready = true;
+            }
+            return;
+        };
         let Some(model) = l.monitor.status.models.get(self.model) else {
             return;
         };
@@ -1124,6 +1124,17 @@ impl Desktop {
     /// Send the ID of the painted row, and wait for the server to confirm the change.
     fn change_state(&mut self, model: usize, number: u64, delete: bool, cx: &mut Context<Self>) {
         self.confirm = false;
+        #[cfg(any(test, feature = "snapshots"))]
+        if self.live.is_none() {
+            let key = (self.library.entries[model].dir.clone(), self.session);
+            if delete {
+                self.deleted.insert(key);
+                self.session = 0;
+            } else {
+                self.unloaded.insert(key);
+            }
+            return;
+        }
         let Some(id) = self.served(model).map(|m| m.id.clone()) else {
             return;
         };

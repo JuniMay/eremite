@@ -1,8 +1,10 @@
 //! Expert routes grouped by layer and by the source of each weight.
 use super::*;
+#[cfg(any(test, feature = "snapshots"))]
 use std::time::Duration;
 
 /// Resolution and pacing of the simulated sample.
+#[cfg(any(test, feature = "snapshots"))]
 #[derive(Default, Deserialize)]
 pub struct Simulation {
     /// Sampled transformer layers.
@@ -48,6 +50,7 @@ impl Route {
         }
     }
 }
+#[cfg(any(test, feature = "snapshots"))]
 impl Simulation {
     /// Vary the phase and stride across layers while keeping exactly the requested number of picks.
     fn frame(&self, token: usize) -> Vec<Route> {
@@ -79,12 +82,15 @@ impl Simulation {
 #[derive(Default)]
 pub struct Playback {
     /// Number of steps since entering the simulation.
+    #[cfg(any(test, feature = "snapshots"))]
     pub step: usize,
     /// Explicit pause state.
+    #[cfg(any(test, feature = "snapshots"))]
     pub paused: bool,
     /// When the active view should wake for its next sample.
     pub next: Option<Instant>,
 }
+#[cfg(any(test, feature = "snapshots"))]
 impl Playback {
     /// Only the visible, unpaused expert view owns a deadline.
     pub fn advance(&mut self, now: Instant, playing: bool) {
@@ -97,7 +103,7 @@ impl Playback {
             self.next = None
         }
         self.next
-            .get_or_insert(now + Duration::from_millis(data().experts.interval_ms));
+            .get_or_insert(now + Duration::from_millis(simulation::samples().experts.interval_ms));
     }
 }
 /// Sources in wire order, separate from idle cells and older trails.
@@ -128,6 +134,7 @@ impl Snapshot {
         })
     }
     /// Mock frames show the source of the current token only.
+    #[cfg(any(test, feature = "snapshots"))]
     fn sample(sim: &Simulation, token: usize) -> Self {
         let cells = sim.frame(token);
         let layers = cells
@@ -209,21 +216,26 @@ impl Desktop {
                 layers,
                 columns,
                 snapshot(&status.requests, layers, columns, picks),
-                Vec::new(),
+                Vec::<Route>::new(),
                 1.,
             )
         } else {
-            let sim = &data().experts;
-            let token = sim.first_token + self.routes.step;
-            let goal = f32::from(self.routes.step % 2 == 1);
-            let progress = self.motion.selection("route-sample", goal);
-            (
-                sim.layers,
-                sim.columns,
-                Snapshot::sample(sim, token),
-                sim.frame(token.saturating_sub(1)),
-                1. - (goal - progress).abs(),
-            )
+            #[cfg(any(test, feature = "snapshots"))]
+            {
+                let sim = &simulation::samples().experts;
+                let token = sim.first_token + self.routes.step;
+                let goal = f32::from(self.routes.step % 2 == 1);
+                let progress = self.motion.selection("route-sample", goal);
+                (
+                    sim.layers,
+                    sim.columns,
+                    Snapshot::sample(sim, token),
+                    sim.frame(token.saturating_sub(1)),
+                    1. - (goal - progress).abs(),
+                )
+            }
+            #[cfg(not(any(test, feature = "snapshots")))]
+            return self.card([0., 0., w, h]);
         };
         let counts = picture.counts();
         let [hit, ahead, late, _, _] = counts;
@@ -233,21 +245,28 @@ impl Desktop {
             layers: bars,
             tokens,
         } = picture;
-        let paused = self.routes.paused || self.d.reduced;
+        let title = "Expert routes".to_owned();
+        #[cfg(any(test, feature = "snapshots"))]
+        let title = if measured.is_some() {
+            title
+        } else {
+            format!(
+                "Token {}",
+                simulation::samples().experts.first_token + self.routes.step
+            )
+        };
         let mut root = self
             .card([0., 0., w, h])
             .children(replay::watch("experts"))
             .child(strong(
                 [pad, m.margin, m.expert_title(w), m.control],
-                if measured.is_some() {
-                    "Expert routes".to_owned()
-                } else {
-                    format!("Token {}", data().experts.first_token + self.routes.step)
-                },
+                title,
                 m.heading,
                 self.colors.ink,
             ));
+        #[cfg(any(test, feature = "snapshots"))]
         if measured.is_none() {
+            let paused = self.routes.paused || self.d.reduced;
             let button = m.short_action();
             let right = m.corner(w, button)[0];
             if !self.d.reduced {
@@ -565,7 +584,7 @@ mod tests {
     /// Counts in the legend come from the same routes as the grid.
     #[test]
     fn each_frame_has_distinct_routes_per_layer() {
-        let sample = &data().experts;
+        let sample = &simulation::samples().experts;
         for step in 0..sample.columns {
             let frame = sample.frame(sample.first_token + step);
             assert!(frame != sample.frame(sample.first_token + step + 1));

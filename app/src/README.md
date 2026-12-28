@@ -41,43 +41,51 @@ bottom insets. The sidebar selection casts a shadow from its own outline.
 
 ## Test windows
 
-Build the snapshot feature to enable the self-closing checks and the
-isolated fixture gallery. `--many-models` shows the overflow case with
-48 additional simulated names. Pass `--models` to point a replay at its
+Use the [disk fixture](../../docs/app.md#inspect-the-same-fixture-manually)
+to demonstrate Saved states in the normal app. The separate window-checks
+example runs isolated interaction regressions with test data.
+`--many-models` shows the overflow case with 48 additional simulated names. Pass `--models` to point a replay at its
 fixtures. The fallback is `~/.eremite/models`. They do not connect to an existing
 server or use the clipboard. Fixture model tests expect the chat, media
 and decision checkpoints named by [samples.json](../assets/samples.json).
-The production executable excludes the replay runner, sample data and
-[fixture transcripts](../assets/sessions.json).
+Only tests and the window-checks example compile the [simulated responses](simulation.rs).
+The production target rejects the snapshots feature.
+
+`make app-wired-test` verifies the ordinary release inputs and inventory,
+then runs the Saved states scenario in a self-closing native window. The
+launcher supplies the files. The [Rust replay](replay/saved_states.rs)
+clicks painted controls inside GPUI and checks the resulting text and
+pixels. It uses no external GUI automation. The native replay shares the
+desktop source with the production target and requires a graphical session.
 
 ## Verification
 
 ```sh
-cargo test --locked --offline --release -p eremite-app
-cargo build --locked --offline --release -p eremite-app --features snapshots
-./build/cargo/release/eremite-app --smoke
-./build/cargo/release/eremite-app --smoke --compact
-./build/cargo/release/eremite-app --motion-check
-./build/cargo/release/eremite-app --motion-check --compact
-./build/cargo/release/eremite-app --review-check
-./build/cargo/release/eremite-app --review-check --compact
-./build/cargo/release/eremite-app --empty-check
-./build/cargo/release/eremite-app --edges-check
-./build/cargo/release/eremite-app --edges-check --compact
-./build/cargo/release/eremite-app --layout-check
-./build/cargo/release/eremite-app --layout-check --compact
-./build/cargo/release/eremite-app --choice-check
-./build/cargo/release/eremite-app --choice-check --compact
-./build/cargo/release/eremite-app --visual-check
-./build/cargo/release/eremite-app --visual-check --compact
-./build/cargo/release/eremite-app --resize-check
-./build/cargo/release/eremite-app --sidebar-check
-./build/cargo/release/eremite-app --sidebar-check --compact
-./build/cargo/release/eremite-app --library-check
-./build/cargo/release/eremite-app --scale-check
-./build/cargo/release/eremite-app --scale-check --compact
-./build/cargo/release/eremite-app --kv-check
-./build/cargo/release/eremite-app --kv-check --compact
+make app-test
+cargo build --locked --offline --release -p eremite-app --example window-checks --features snapshots
+./build/cargo/release/examples/window-checks --smoke
+./build/cargo/release/examples/window-checks --smoke --compact
+./build/cargo/release/examples/window-checks --motion-check
+./build/cargo/release/examples/window-checks --motion-check --compact
+./build/cargo/release/examples/window-checks --review-check
+./build/cargo/release/examples/window-checks --review-check --compact
+./build/cargo/release/examples/window-checks --empty-check
+./build/cargo/release/examples/window-checks --edges-check
+./build/cargo/release/examples/window-checks --edges-check --compact
+./build/cargo/release/examples/window-checks --layout-check
+./build/cargo/release/examples/window-checks --layout-check --compact
+./build/cargo/release/examples/window-checks --choice-check
+./build/cargo/release/examples/window-checks --choice-check --compact
+./build/cargo/release/examples/window-checks --visual-check
+./build/cargo/release/examples/window-checks --visual-check --compact
+./build/cargo/release/examples/window-checks --resize-check
+./build/cargo/release/examples/window-checks --sidebar-check
+./build/cargo/release/examples/window-checks --sidebar-check --compact
+./build/cargo/release/examples/window-checks --library-check
+./build/cargo/release/examples/window-checks --scale-check
+./build/cargo/release/examples/window-checks --scale-check --compact
+./build/cargo/release/examples/window-checks --kv-check
+./build/cargo/release/examples/window-checks --kv-check --compact
 ```
 
 The replays dispatch events inside a test window and close it automatically.

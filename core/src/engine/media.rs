@@ -8,6 +8,7 @@ use core::ffi::{c_int, c_void};
 use core::ptr;
 
 use crate::memory::{MemorySlot, memory_host_alloc_required, memory_host_free};
+use crate::view::session::MEDIA_KEY_MASK;
 
 /// First right shift in the splitmix64 mixing finalizer.
 const MIX_SHIFT_A: u32 = 30;
@@ -19,8 +20,6 @@ const MIX_SHIFT_C: u32 = 31;
 const MIX_MULT_A: u64 = 0xbf58_476d_1ce4_e5b9;
 /// Second odd multiplier in the splitmix64 mixing finalizer.
 const MIX_MULT_B: u64 = 0x94d0_49bb_1331_11eb;
-/// Bit mask keeping derived negative keys inside `[-1_073_741_824, -1]`.
-const KEY_MASK: u64 = 0x3fff_ffff;
 
 /// Image patches or mono audio waveform in a prompt, plus its encoded feature rows.
 #[repr(C)]
@@ -85,7 +84,7 @@ const fn mix(mut x: u64) -> u64 {
 /// Writes deterministic negative span keys derived from `hash` into `keys`.
 pub fn write_span_keys(hash: u64, keys: &mut [c_int]) {
     for (j, slot) in keys.iter_mut().enumerate() {
-        let offset = (mix(hash.wrapping_add(j as u64)) & KEY_MASK) as c_int;
+        let offset = (mix(hash.wrapping_add(j as u64)) & MEDIA_KEY_MASK) as c_int;
         *slot = -1 - offset;
     }
 }

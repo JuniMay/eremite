@@ -2,6 +2,7 @@
 # All Rust artifacts live under build/cargo (configured in .cargo/config.toml).
 
 CARGO ?= cargo
+PYTHON ?= python3
 BUILD := build
 THREADS ?= gcd
 ifneq ($(filter-out gcd pthread,$(THREADS)),)
@@ -14,7 +15,7 @@ APP_VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml)
 ICON_SIZES := 16 32 128 256 512
 BUNDLE_STAGE := $(BUILD)/bundle/eremite.app
 
-.PHONY: all build cli server app bundle test guard-test gpu-test server-test searxng-check app-test clippy format format-check clean
+.PHONY: all build cli server app bundle test guard-test gpu-test server-test searxng-check app-test app-wired-test clippy format format-check clean
 
 all: build
 
@@ -70,8 +71,18 @@ searxng-check:
 		codex::search::tests::build_searxng_command_wraps_with_watcher_when_venv_python_exists \
 		codex::search::tests::searxng_answers_after_its_start_and_not_after_its_stop
 
+# Verify the actual release inputs, then exercise the same controls from disk.
 app-test:
+	$(PYTHON) -I -B scripts/check-saved-states.py --cargo "$(CARGO)"
 	$(CARGO) test --release --locked -p eremite-app
+	EREMITE_TEST_PYTHON="$(PYTHON)" $(CARGO) test --release --locked -p eremite-app --features snapshots --bin eremite-app
+
+# Use the normal release inventory, then dispatch events inside the native replay window.
+app-wired-test:
+	$(PYTHON) -I -B scripts/check-saved-states.py --cargo "$(CARGO)"
+	$(PYTHON) -I -B scripts/saved-states-fixture.py --check --binary "$(BUILD)/cargo/release/eremite-app"
+	$(CARGO) build --release --locked -p eremite-app --example window-checks --features snapshots
+	$(PYTHON) -I -B scripts/saved-states-fixture.py --replay --binary "$(BUILD)/cargo/release/examples/window-checks"
 
 clippy:
 	EREMITE_THREADS=$(THREADS) $(CARGO) clippy --workspace --release --locked --all-targets -- -D warnings

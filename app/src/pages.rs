@@ -2,25 +2,15 @@
 use super::*;
 use library::Model;
 
-/// A demonstration of the download controls, independent of file presence.
+/// Current progress for a Library download.
 #[derive(Default)]
 pub struct Transfer {
     /// Progress, ETA or failure reported by the worker.
     pub(super) note: Option<String>,
-    /// Simulated progress in unit fractions.
+    /// Completed fraction of the transfer.
     pub(super) fraction: f32,
     /// Whether to advance at the next frame.
     pub(super) active: bool,
-}
-impl Transfer {
-    /// The replay timer advances only in isolated UI checks.
-    pub fn advance(&mut self, dt: f32) -> bool {
-        if self.active {
-            self.fraction = (self.fraction + dt.min(0.1) / 8.).min(1.);
-            self.active = self.fraction < 1.;
-        }
-        self.active
-    }
 }
 /// Size measured from directory entries.
 fn amount(bytes: u64) -> String {
@@ -651,6 +641,7 @@ impl Desktop {
             } else {
                 match progress {
                     Some(p) if p.active => "Pause",
+                    #[cfg(any(test, feature = "snapshots"))]
                     Some(p) if p.fraction >= 1. && self.live.is_none() => "Replay",
                     Some(_) => "Resume",
                     None if part.state == Presence::Partial => "Resume",
@@ -1346,15 +1337,16 @@ impl Desktop {
                 },
                 cx,
             ));
-        } else if self.saved.needs_tokenizer(slot) || self.session_data.failed() {
-            content = content.child(self.button(
-                [0., 0., m.section_tabs(), m.control],
-                ("read-with", slot),
-                "Choose tokenizer…",
-                false,
-                Self::open_tokenizers,
-                cx,
-            ));
+        } else if let Some(name) = self.saved.picker_label(slot, self.session_data.failed()) {
+            let key = ("read-with", slot);
+            let open = self.tabs.open && self.saved.choosing && self.model == slot;
+            let trigger =
+                self.picker_button(key, [0., 0., m.section_tabs(), m.control], name, open);
+            content = content.child(
+                self.hit(trigger, key, name.to_owned(), Self::open_tokenizers, cx)
+                    .aria_expanded(open)
+                    .aria_description("Tokenizer for viewing this saved state"),
+            );
         } else {
             content = content.child(self.options(
                 [0., 0., m.wide_action(), m.control],

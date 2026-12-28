@@ -313,12 +313,14 @@ fn shared_states_survive_reconnection() {
             ));
             s.live.as_mut().unwrap().run = eremite_app::server_run::ServerRun::Stopped;
             s.active.clear();
+            s.forms.loaded = Some(serde_json::Map::from_iter([("state_dir".into(), serde_json::json!(dir.0))]));
+            s.saved.folder = Some(dir.0.clone());
             s.saved.entries = entries;
             s.go(crate::SAVED);
             s.canvas.reader_open = true;
             let status = serde_json::from_value(serde_json::json!({
                 "models":[{"id":"mock-model","kind":"chat","folder":"example/model-0",
-                "status":{"sessions":[{"session":42,"saved_id":1,"place":"ssd","tokens":1}]}}]
+                "status":{"state_disk":{"dir":dir.0},"sessions":[{"session":42,"saved_id":1,"place":"ssd","tokens":1}]}}]
             }))
             .unwrap();
             s.receive(Reading::Status { at: 1., status }, cx);
@@ -333,10 +335,15 @@ fn shared_states_survive_reconnection() {
                 }),
                 cx,
             );
+            assert!(s.saved.busy);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |s, _| {
             assert_eq!(
                 (s.page, s.session, s.canvas.reader_open),
                 (crate::SAVED, 0, true)
             );
+            assert_eq!(s.selected_disk(), Some(1));
         })
     })
 }
@@ -518,3 +525,6 @@ fn links_and_file_replacements_require_a_new_inventory() {
     assert_eq!(fs::read(kept).unwrap(), [1, 2, 3]);
     assert!(dir.0.join("1.state").exists());
 }
+
+#[cfg(feature = "snapshots")]
+mod disk;

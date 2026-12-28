@@ -2,13 +2,16 @@
 use super::*;
 use eremite_core::view::{
     memory::{MemoryTile, TileKind, format_tile_gib, list_memory_tiles},
-    status::{ModelMemory, ModelStatus},
     treemap::lay_out_squarified,
 };
+
+#[cfg(any(test, feature = "snapshots"))]
+use eremite_core::view::status::{ModelMemory, ModelStatus};
 
 /// One binary gibibyte.
 pub(super) const GIB: f64 = (1u64 << 30) as f64;
 /// Allocation for each example workload in GiB.
+#[cfg(any(test, feature = "snapshots"))]
 #[derive(Default, Deserialize)]
 pub struct Allocation {
     /// Simulated device capacity.
@@ -21,6 +24,7 @@ pub struct Allocation {
     parts: HashMap<String, [f64; 4]>,
 }
 /// In-memory fixture in GiB. Wired and swap are counters, never extra partitions.
+#[cfg(any(test, feature = "snapshots"))]
 #[derive(Default, Deserialize)]
 struct System {
     /// OS and other applications, including wired pages.
@@ -37,6 +41,7 @@ struct System {
     swap: f64,
 }
 /// Server-owned allocations are released when the simulated process stops.
+#[cfg(any(test, feature = "snapshots"))]
 #[derive(Default, Deserialize)]
 struct Server {
     /// Releasable guard pool.
@@ -114,8 +119,9 @@ impl Usage {
 }
 impl Desktop {
     /// Derive model budgets from the selected workloads. Scale only if their sum exceeds capacity.
+    #[cfg(any(test, feature = "snapshots"))]
     fn profiles(&self) -> impl Iterator<Item = (usize, [f64; 4])> + '_ {
-        let plan = &data().allocation;
+        let plan = &simulation::samples().allocation;
         let profiles = self
             .active
             .iter()
@@ -145,13 +151,22 @@ impl Desktop {
     pub fn usage(&self) -> Usage {
         Usage::from_groups(&self.allocations())
     }
-    /// Project the simulation into the same memory groups used by the connected app.
+    /// Use only reported memory outside the isolated test harness.
     pub(super) fn allocations(&self) -> Vec<MemoryTile> {
         if let Some(l) = &self.live {
             return l.monitor.status.models.first().map_or_else(Vec::new, |m| {
                 group_allocations(list_memory_tiles(&m.status))
             });
         }
+        #[cfg(any(test, feature = "snapshots"))]
+        return self.sample_allocations();
+        #[cfg(not(any(test, feature = "snapshots")))]
+        Vec::new()
+    }
+
+    /// Produce in-memory sample counters for the same grouping code as a live feed.
+    #[cfg(any(test, feature = "snapshots"))]
+    fn sample_allocations(&self) -> Vec<MemoryTile> {
         let mut status = ModelStatus::default();
         for (i, profile) in self.profiles() {
             let [weights, experts, workspace, states] = profile.map(|v| (v * GIB).round() as u64);
@@ -163,20 +178,20 @@ impl Desktop {
                 states,
             });
         }
-        let sys = &data().allocation.system;
+        let sys = &simulation::samples().allocation.system;
         status.reserve_gib = sys.reserve;
         let memory = &mut status.engine_counters.memory;
         let bytes = |gib: f64| (gib * GIB).round() as u64;
         memory.file = bytes(sys.files);
         memory.file_kept = bytes(sys.kept);
         let overhead = if self.running {
-            let server = &data().allocation.server;
+            let server = &simulation::samples().allocation.server;
             memory.occupied = bytes(server.guard);
             bytes(server.overhead) + memory.occupied
         } else {
             0
         };
-        memory.total = (data().allocation.capacity * GIB) as u64;
+        memory.total = (simulation::samples().allocation.capacity * GIB) as u64;
         memory.footprint = status
             .model_memory
             .iter()
@@ -585,17 +600,22 @@ impl Desktop {
                 m.swap_used as f64 / GIB,
                 m.total as f64 / GIB,
             )
-        } else if self.live.is_some() {
-            (0., 0., 0., 0., 0.)
         } else {
-            let plan = &data().allocation;
-            (
-                plan.system.reserve,
-                plan.system.files,
-                plan.system.wired,
-                plan.system.swap,
-                plan.capacity,
-            )
+            #[cfg(any(test, feature = "snapshots"))]
+            if self.live.is_none() {
+                let plan = &simulation::samples().allocation;
+                (
+                    plan.system.reserve,
+                    plan.system.files,
+                    plan.system.wired,
+                    plan.system.swap,
+                    plan.capacity,
+                )
+            } else {
+                (0., 0., 0., 0., 0.)
+            }
+            #[cfg(not(any(test, feature = "snapshots")))]
+            (0., 0., 0., 0., 0.)
         };
         let free = Usage::from_groups(&tiles).free();
         let compact = top == 0.;
@@ -932,5 +952,5 @@ mod tests {
 /// The decision workload has no retained state between requests.
 #[test]
 fn decisions_do_not_own_session_memory() {
-    assert_eq!(data().allocation.parts["Decision"][3], 0.);
+    assert_eq!(simulation::samples().allocation.parts["Decision"][3], 0.);
 }

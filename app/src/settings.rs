@@ -42,7 +42,7 @@ fn spec(row: &Row) -> Option<&'static eremite_app::config::SettingSpec> {
     fields.iter().find(|s| s.key == row[3])
 }
 /// Controls use the same lower and upper bounds as the JSON reader.
-fn valid_value(row: &Row, value: &str, max: usize) -> bool {
+pub(super) fn valid_value(row: &Row, value: &str, max: usize) -> bool {
     if off_value(row).is_some() && row[3] != "draft" {
         return spec(row).is_some_and(|s| {
             eremite_app::config::read_setting_text(s.kind, value).is_ok_and(|v| v.is_some())
@@ -193,7 +193,10 @@ impl Forms {
     }
     /// Pending switches affect the served list at the next start.
     pub(super) fn served(&self, model: &library::Model) -> bool {
-        let fallback = if data().models.contains(&model.name) {
+        #[cfg(not(any(test, feature = "snapshots")))]
+        let fallback = "off";
+        #[cfg(any(test, feature = "snapshots"))]
+        let fallback = if simulation::samples().models.contains(&model.name) {
             "on"
         } else {
             "off"
@@ -244,61 +247,22 @@ impl Forms {
     }
 }
 impl Desktop {
-    /// Apply the preview's model list without opening any checkpoint.
+    /// Restart the server after saving its settings.
     pub fn restart(&mut self, cx: &mut Context<Self>) {
-        if self.live.is_some() {
-            self.restart_local(cx);
-            return;
+        #[cfg(any(test, feature = "snapshots"))]
+        if self.live.is_none() {
+            return self.simulate_restart(cx);
         }
-        for (path, field) in &self.forms.fields {
-            if let Some(row) = rows()
-                .iter()
-                .find(|r| path.ends_with(&format!("/{}", r[3])))
-            {
-                let cap = self
-                    .library
-                    .entries
-                    .iter()
-                    .find(|m| path == &format!("models/{}/draft", m.dir))
-                    .map_or(0, |m| m.drafts);
-                if !valid_value(row, field.read(cx).edit.text.trim(), cap) {
-                    self.message = Some(format!("Check {} in Settings before restarting.", row[2]));
-                    return;
-                }
-            }
-        }
-        let entries = &self.library.entries;
-        let mut next = Vec::new();
-        for i in self.active.iter().copied().chain(0..entries.len()) {
-            let m = &entries[i];
-            if self.forms.served(m) && !next.contains(&i) {
-                next.push(i);
-            }
-        }
-        self.active = next;
-        self.model = 0;
-        self.session = 0;
-        self.experts = false;
-        self.confirm = false;
-        self.running = true;
-        self.message = Some(format!("Restarted {} simulated models", self.active.len()));
+        self.restart_local(cx)
     }
-    /// Short request name in the simulated runtime.
+    /// Prefer the name the server reports over the installed directory name.
     pub fn runtime_name(&self, i: usize) -> String {
-        let m = &self.library.entries[i];
-        if self.live.is_some() {
-            return self
-                .served(i)
-                .map_or_else(|| m.short().into(), |v| v.id.clone());
+        #[cfg(any(test, feature = "snapshots"))]
+        if self.live.is_none() {
+            return self.sample_name(i);
         }
-        let label = match m.name.as_str() {
-            "Qwen4-35B-A3B-NVFP4" => "Qwen4-35B-A3B",
-            "MiniMax-H3-Image" => "MiniMax-H3",
-            _ => m.short(),
-        };
-        self.forms
-            .get(&format!("models/{}/id", m.dir), label)
-            .to_owned()
+        self.served(i)
+            .map_or_else(|| self.library.entries[i].short().into(), |v| v.id.clone())
     }
     /// Initial client choice follows the same eligible set as the model editor.
     pub(super) fn client_default(&self) -> String {
@@ -326,24 +290,11 @@ impl Desktop {
     }
     /// Reset only the selected page or model.
     pub fn reset_settings(&mut self, _cx: &mut Context<Self>) {
-        if self.live.is_some() {
-            self.reset_page();
-            return;
+        #[cfg(any(test, feature = "snapshots"))]
+        if self.live.is_none() {
+            return self.simulate_reset();
         }
-        let prefix = self.scope(self.page);
-        if prefix.is_empty() {
-            return;
-        }
-        let reset = |s: &String| {
-            !s.starts_with(&prefix)
-                || s == "server/port"
-                || s == "server/api_key_file"
-                || s == &format!("{prefix}serve")
-        };
-        self.forms.enabled.retain(|k, _| reset(k));
-        self.forms.fields.retain(|k, _| reset(k));
-        self.forms.values.retain(|k, _| reset(k));
-        self.message = Some("Defaults restored in the preview".into());
+        self.reset_page()
     }
     /// Use the server's settings list when available and checkpoint metadata otherwise.
     pub(super) fn visible(
@@ -427,7 +378,8 @@ impl Desktop {
         let base = if let Some(model) = current {
             match key.as_str() {
                 "id" => &model.name,
-                "serve" if data().models.contains(&model.name) => "on",
+                #[cfg(any(test, feature = "snapshots"))]
+                "serve" if simulation::samples().models.contains(&model.name) => "on",
                 _ => model.entry[key].as_str().unwrap_or(default),
             }
         } else if key == "model" && page == CLIENTS {

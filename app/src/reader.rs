@@ -1,6 +1,6 @@
 //! An independent, virtualized transcript with two views of the same messages.
 use super::*;
-use eremite_core::view::session::{Message, Part, SessionText};
+use eremite_core::view::session::{Part, SessionText};
 use eremite_gpui::{list::scroll_thumb, motion::Spring};
 use gpui::{MouseButton, MouseDownEvent};
 use unicode_segmentation::UnicodeSegmentation;
@@ -69,32 +69,6 @@ fn text_run(
         underline: None,
         strikethrough: None,
     }
-}
-/// Both presentations use the shared desktop session representation.
-fn transcript(index: usize) -> SessionText {
-    let source = super::states::data();
-    let session = &source.sessions[index];
-    let mut text = SessionText {
-        session: session.number,
-        tokens: session.tokens,
-        context_length: source.context,
-        ..Default::default()
-    };
-    let end = &source.endings[index];
-    for (role, body) in source
-        .conversation
-        .iter()
-        .map(|[role, body]| (role.as_str(), body.as_str()))
-        .chain([("user", end[0].as_str()), ("assistant", end[1].as_str())])
-    {
-        text.messages.push(Message {
-            role: role.into(),
-            role_token: format!("<|im_start|>{role}\n"),
-            parts: vec![Part::Text(body.into()), Part::Tag("<|im_end|>\n".into())],
-            ..Default::default()
-        });
-    }
-    text
 }
 /// Keep the underlying text independent of wrapping and the viewport.
 fn source(text: &SessionText, raw: bool) -> (String, Vec<usize>) {
@@ -200,8 +174,8 @@ impl Document {
 }
 /// The two formats keep independent scroll positions.
 pub struct Reader {
-    /// Fetched only for the selected session of a connected window.
-    remote: Option<SessionText>,
+    /// The selected session from disk or the server.
+    transcript: Option<SessionText>,
     /// Formatted and raw text use their respective families.
     families: [SharedString; 2],
     /// Checkpoint and conversation currently in the reader.
@@ -217,7 +191,7 @@ impl Reader {
         Self {
             families: [fonts.interface.clone(), fonts.code.clone()],
             selected: None,
-            remote: None,
+            transcript: None,
             width: 0.,
             documents: Default::default(),
         }
@@ -226,11 +200,11 @@ impl Reader {
     pub fn clear(&mut self) {
         self.selected = None;
         self.documents = Default::default();
-        self.remote = None;
+        self.transcript = None;
     }
     /// Replace the response and rewrap it on the next draw.
     pub fn set_transcript(&mut self, text: SessionText) {
-        self.remote = Some(text);
+        self.transcript = Some(text);
         self.width = 0.;
     }
     /// The fallback font may use wider glyphs even inside a monospaced run.
@@ -242,10 +216,10 @@ impl Reader {
         }
     }
     /// Wrap both documents with the face that paints each glyph.
-    pub fn prepare(&mut self, model: usize, session: usize, rect: Rect, win: &Window) {
+    pub fn prepare(&mut self, model: usize, rect: Rect, win: &Window) {
         let families = self.families.clone();
         let mut widths = HashMap::new();
-        self.reflow(model, session, rect, |g, header, format| {
+        self.reflow(model, rect, |g, header, format| {
             let cache = widths
                 .entry((format, header))
                 .or_insert_with(HashMap::<String, f32>::new);
@@ -266,27 +240,24 @@ impl Reader {
     fn reflow(
         &mut self,
         model: usize,
-        session: usize,
         rect: Rect,
         mut advance: impl FnMut(&str, bool, usize) -> f32,
     ) {
         // A feed update can move a session to another row while preserving its number.
-        let identity = self.remote.as_ref().map_or(session as u64, |t| t.session);
+        let Some(text) = self.transcript.as_ref() else {
+            return;
+        };
+        let identity = text.session;
         let changed = self.selected != Some((model, identity));
         let width = (rect[2] - data().space).max(1.);
-        let reflow = (changed || width != self.width).then(|| {
-            self.remote.as_ref().map_or_else(
-                || std::borrow::Cow::Owned(transcript(session)),
-                std::borrow::Cow::Borrowed,
-            )
-        });
+        let reflow = (changed || width != self.width).then_some(text);
         for (format, doc) in self.documents.iter_mut().enumerate() {
             let position = if changed || doc.wheel.max == 0. {
                 1.
             } else {
                 doc.wheel.position() / doc.wheel.max
             };
-            if let Some(text) = &reflow {
+            if let Some(text) = reflow {
                 let (body, headings) = source(text, format == 1);
                 doc.lines = wrap(&body, width, &headings, |g, h| advance(g, h, format));
                 let replaced = !body.starts_with(&doc.source);
@@ -409,6 +380,10 @@ impl Reader {
         let selected = doc.range();
         for (j, (range, header)) in doc.lines.iter().enumerate().take(last).skip(first) {
             let value = SharedString::from(doc.source[range.clone()].to_owned());
+            let line = place(0., j as f32 * step, width - data().space, step)
+                .id(("reader-line", j))
+                .role(gpui::Role::Label)
+                .aria_label(value.clone());
             let ink = if *header { colors.sub } else { colors.ink };
             let header = *header;
             let family = self.families[index].clone();
@@ -450,7 +425,7 @@ impl Reader {
             )
             .absolute()
             .inset_0();
-            body = body.child(place(0., j as f32 * step, width - data().space, step).child(row))
+            body = body.child(line.child(row))
         }
         let mut area = place(0., 0., width, h)
             .id(("scroll-text", index))
@@ -547,10 +522,14 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simulation::transcript;
     impl Reader {
         /// Simulate a fixed advance without calling a platform text service.
         fn fixed(&mut self, model: usize, session: usize, rect: Rect) {
-            self.reflow(model, session, rect, |_, _, _| 7.);
+            if self.transcript.is_none() {
+                self.set_transcript(transcript(session));
+            }
+            self.reflow(model, rect, |_, _, _| 7.);
         }
     }
     /// Double-width glyphs must fit the same text box as narrow Latin text.
@@ -576,7 +555,7 @@ mod tests {
         let mut reader = Reader {
             families: ["system".into(), "monospace".into()],
             selected: None,
-            remote: None,
+            transcript: None,
             width: 0.,
             documents: Default::default(),
         };
@@ -594,7 +573,7 @@ mod tests {
         let mut reader = Reader {
             families: ["system".into(), "monospace".into()],
             selected: None,
-            remote: None,
+            transcript: None,
             width: 0.,
             documents: Default::default(),
         };
@@ -608,6 +587,7 @@ mod tests {
             reader.fixed(0, 0, [0., 0., 190., 190.]);
             assert_eq!(reader.copy(raw, false), Some(&expected[..end]));
         }
+        reader.set_transcript(transcript(1));
         reader.fixed(0, 1, [0., 0., 310., 190.]);
         assert!(reader.copy(false, false).is_none() && reader.copy(true, false).is_none());
     }
@@ -617,7 +597,7 @@ mod tests {
         let mut reader = Reader {
             families: ["system".into(), "monospace".into()],
             selected: None,
-            remote: None,
+            transcript: None,
             width: 0.,
             documents: Default::default(),
         };

@@ -421,20 +421,9 @@ impl Desktop {
                 },
                 _ => self.start_local(cx),
             }
-        } else if !self.running {
-            let selection = (self.model, self.session, self.canvas.reader_open);
-            self.restart(cx);
-            if self.running && self.page == SAVED {
-                self.go(MODELS);
-                if selection.0 < self.active.len() {
-                    (self.model, self.session, self.canvas.reader_open) = selection;
-                }
-            }
-        } else if !self.stop_armed {
-            self.stop_armed = true
         } else {
-            self.disconnected();
-            self.message = Some("Simulation stopped".into())
+            #[cfg(any(test, feature = "snapshots"))]
+            self.simulate_power(cx);
         }
     }
     /// Use the previous address for shutdown and new settings only for startup.

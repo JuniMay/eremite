@@ -6,6 +6,14 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The writer stores each media position as -1 minus a 30-bit offset.
+pub(crate) const MEDIA_KEY_MASK: u64 = 0x3fff_ffff;
+
+/// Only reserved negative keys represent media positions.
+pub(crate) fn is_media_key(token: i32) -> bool {
+    (-1 - MEDIA_KEY_MASK as i32..=-1).contains(&token)
+}
+
 /// A part of a message.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,6 +95,14 @@ pub fn split_session_text<'a>(
         }
     };
     for (position, &token) in tokens.iter().enumerate() {
+        // Adjacent keys have no recorded item boundaries. Keep the original
+        // positions for message ranges and render one marker for the whole run.
+        if is_media_key(token) {
+            if position == 0 || !is_media_key(tokens[position - 1]) {
+                bytes.extend_from_slice(b"[Media]");
+            }
+            continue;
+        }
         let (piece, special) = token_text(token);
         if !special {
             bytes.extend_from_slice(piece);
@@ -150,6 +166,33 @@ mod tests {
     fn token_text(id: i32) -> (&'static [u8], bool) {
         let (text, special) = TOKENS[id as usize];
         (text.as_bytes(), special)
+    }
+
+    /// Media runs at either edge and between words never enter the vocabulary.
+    #[test]
+    fn media_ranges_are_text_in_both_views_without_tokenizer_lookup() {
+        let messages = split_session_text(
+            &[-1, -1_073_741_824, 1, 2, -12, -13, 3, -2],
+            token_text,
+            find_role,
+        );
+        let session = SessionText {
+            messages,
+            ..SessionText::default()
+        };
+        assert_eq!(
+            session.write_raw_text(),
+            "[Media]<user>Read the note [Media]and list the jobs.[Media]"
+        );
+        assert_eq!(session.messages[1].role, "user");
+        assert_eq!(session.messages[1].start, 2);
+        assert_eq!(session.messages[1].end, 8);
+        assert!(
+            session.messages[1]
+                .parts
+                .iter()
+                .all(|part| matches!(part, Part::Text(_)))
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Interaction checks stay inside one preview window.
 use super::*;
+pub(super) mod saved_states;
 use gpui::{Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
 
 /// Dispatch one isolated replay. No check uses the live endpoint.
@@ -63,10 +64,14 @@ fn click(x: f32, y: f32, w: &mut Window, cx: &mut App) {
 }
 /// Exercise keyboard cancellation.
 fn escape(w: &mut Window, cx: &mut App) {
+    key_down("escape", w, cx);
+}
+/// Route an unmodified key through the focused element.
+fn key_down(key: &str, w: &mut Window, cx: &mut App) {
     w.dispatch_event(
         PlatformInput::KeyDown(KeyDownEvent {
             keystroke: Keystroke {
-                key: "escape".into(),
+                key: key.into(),
                 key_char: None,
                 modifiers: Default::default(),
             },
@@ -233,7 +238,10 @@ fn snapshot(name: &str, small: bool, w: &Window) {
     }
     if name == "logs" {
         // The last record must have a visible timestamp, even on the smaller viewport.
-        let last = f.y + m.band + m.group_header + (data().log.len() as f32 - 0.5) * m.control;
+        let last = f.y
+            + m.band
+            + m.group_header
+            + (simulation::samples().log.len() as f32 - 0.5) * m.control;
         let start = f.x + m.margin;
         let visible = (at(last)..at(last + m.small))
             .any(|y| (at(start)..at(start + 2. * m.control)).any(|x| im.get_pixel(x, y)[1] < 190));
@@ -591,10 +599,14 @@ fn measured_end(name: &str) -> Option<&'static str> {
 
 /// A transparent measurement of the element's on-screen position.
 pub(super) fn watch(name: &'static str) -> Option<impl IntoElement> {
-    OBSERVED.with(|v| v.borrow().is_some()).then(|| {
+    let document = name == "transcript" && saved_states::recording();
+    (document || OBSERVED.with_borrow(Option::is_some)).then(|| {
         gpui::canvas(
             |_, _, _| (),
             move |b, _, window, _| {
+                if document {
+                    saved_states::record(("transcript", 0), SharedString::default(), b);
+                }
                 OBSERVED.with(|v| {
                     if let Some(entries) = v.borrow_mut().as_mut() {
                         // A one-point witness inherits the text's alpha in synthetic windows.

@@ -56,10 +56,10 @@ impl Desktop {
         match id {
             MEMORY => (format!("{:.1}", self.usage().used()), "GiB"),
             STATES => (format!("{:.1}", self.usage().parts[3]), "GiB"),
-            BUSY => ("76".into(), "%"),
-            DISK => ("2.42".into(), "GB/s"),
-            DRAFT => ("68.2".into(), "%"),
-            _ => ("58.4".into(), "tok/s"),
+            #[cfg(any(test, feature = "snapshots"))]
+            _ => simulation::reading(id),
+            #[cfg(not(any(test, feature = "snapshots")))]
+            _ => (monitor::value(None), ""),
         }
     }
     /// Show additional context rather than repeating the current reading.
@@ -125,51 +125,26 @@ impl Desktop {
                 _ => vec![],
             };
         }
-        let rows = match id {
-            MEMORY => {
-                let u = self.usage();
-                return [
-                    "Model weights",
-                    "Experts",
-                    "Workspace",
-                    "States",
-                    "Server",
-                    "System",
-                    "Free",
-                ]
-                .into_iter()
-                .zip(u.parts.into_iter().chain([u.server, u.system, u.free()]))
-                .map(|(name, n)| (name, format!("{n:.1} GiB")))
-                .collect();
-            }
-            STATES => {
-                let sessions = &states::data().sessions;
-                return vec![
-                    ("Sessions", sessions.len().to_string()),
-                    (
-                        "Snapshots",
-                        sessions
-                            .iter()
-                            .map(|s| s.snapshots.len())
-                            .sum::<usize>()
-                            .to_string(),
-                    ),
-                ];
-            }
-            THROUGHPUT => vec![("30s average", "56.7 tok/s"), ("This run", "49.8 tok/s")],
-            BUSY => vec![("Recent", "71%"), ("This run", "66%")],
-            DISK => vec![("Read wait", "4.2 ms/tok"), ("Expert hits", "89.5%")],
-            DRAFT => vec![
-                ("Accepted", "682"),
-                ("Proposed", "1,000"),
-                ("Kept per pass", "2.73"),
-                ("Lookup", "42%"),
-            ],
-            _ => vec![],
-        };
-        rows.into_iter()
-            .map(|(label, value)| (label, value.into()))
-            .collect()
+        if id == MEMORY {
+            let u = self.usage();
+            return [
+                "Model weights",
+                "Experts",
+                "Workspace",
+                "States",
+                "Server",
+                "System",
+                "Free",
+            ]
+            .into_iter()
+            .zip(u.parts.into_iter().chain([u.server, u.system, u.free()]))
+            .map(|(name, n)| (name, format!("{n:.1} GiB")))
+            .collect();
+        }
+        #[cfg(any(test, feature = "snapshots"))]
+        return simulation::breakdown(id);
+        #[cfg(not(any(test, feature = "snapshots")))]
+        Vec::new()
     }
     /// Show just the current value in the strip. The full trace lives in the detail pane.
     fn value(&self, id: usize, rect: Rect) -> Div {

@@ -129,13 +129,20 @@ next match. **Formatted** and **Raw** both support selection and **Copy**.
 **Details** shows snapshots and storage usage. Experts and unloading need
 a running model.
 
-The desktop decodes the selected index with an installed tokenizer and
-checks the token mapping recorded at save time. It does not load weights.
-An older state has no recorded model name or token mapping. Use **Choose
-tokenizer** to select the installed model for viewing. A manual choice
-cannot establish the original model or enable cache reuse. No conversation
-is copied into desktop preferences. A missing or mismatched tokenizer
-leaves the state intact.
+The desktop reads token IDs from the selected index and decodes them with the
+installed model's tokenizer. It checks the saved token mapping before showing
+text. It never loads weights. Each uninterrupted run of media positions
+appears as `[Media]` in both views. The index records positions, so the reader
+can preserve token counts and message boundaries but cannot recover the
+original media or distinguish adjacent items.
+
+Older states have no recorded model name or token mapping. In an
+**Unidentified** tab, use **Choose tokenizer…** to select a local model
+for viewing. The button shows your choice and the tab keeps its name.
+The window remembers that choice for the group. If a text token is missing
+or a recorded mapping differs, choose a matching model. This choice never
+reassigns a cache or enables reuse. The desktop saves no conversation text
+in preferences.
 
 The same disk ID in the same directory can follow the selection across a
 restart. Live session numbers are temporary. An in-memory session that was
@@ -148,6 +155,66 @@ then removes the confirmed index and files that no other index references.
 It leaves other states and unrelated files alone. If a lock is held, a file
 is missing, a link replaces a file or an index has an unknown format, the
 app stops without attempting repairs. Refresh after resolving the problem.
+
+### Verify the saved-state reader
+
+Run `make app-test` from the checkout with Python 3 available. The check
+builds the ordinary release app and inspects Cargo's features and source
+dependencies. It rejects test inputs and exercises the rejection with a
+deliberately altered dependency list in memory. Rust tests also check the
+shared disk path for replay shortcuts.
+
+The [GPUI test](../app/src/saved/tests/disk.rs) starts with a fresh folder.
+It clicks the normal controls and checks the labels and text in the rendered
+accessibility tree. It replaces a saved index, clicks **Refresh**, and checks
+that the reply changes. It runs without a native window or a server.
+
+Run `make app-wired-test` on a Mac with a graphical session. This first
+checks the normal release executable's inputs and model discovery. It then
+opens the [native replay](../app/src/replay/saved_states.rs) in a separate
+`window-checks` executable built from the same desktop source. Rust sends
+events directly to that GPUI window and compares its own rendered frames
+in memory. It needs no macOS Accessibility or screen recording permission.
+
+Both runs use the same sequence of actions. They check the model tabs,
+tokenizer selection and cancellation, recovery from decoding errors, both
+text formats and a changed reply after **Refresh**. Closing the
+window before the last check fails the run. Use the manual command below to
+inspect the ordinary release executable interactively.
+
+### Inspect the same fixture manually
+
+After `make app-test`, open the release executable on synthetic data.
+
+```sh
+python3 -I -B scripts/saved-states-fixture.py --binary build/cargo/release/eremite-app
+```
+
+Omit `--binary` to inspect a previously built local bundle instead. The
+[launcher](../scripts/saved-states-fixture.py) prints the process ID and the
+settings path. Match that path on Startup if another instance is open.
+The temporary home contains private settings, tokenizers, indexes and
+placeholder files. Startup reports a missing `offline-test-key` in this
+temporary home. The fixture deliberately omits the key so the client
+stays offline without polling any server. The placeholder files support
+discovery and reading state. Leave the fixture server stopped.
+
+1. Open **Saved states** and select state 2 in **Unidentified 1**.
+   Choose **Beta**. Its vocabulary lacks a text token. The button should
+   read **Beta** and the tab should still read **Unidentified 1**.
+2. Choose **Alpha**. Both **Formatted** and **Raw** should show one
+   `[Media]` marker for the 994 media positions and “Saved text is visible.”
+   Reopen the picker to check the selection.
+3. Open state 4 in **Beta (mismatch)**. The recorded mapping differs.
+   Choose **Alpha** to recover without changing the tab.
+4. Open state 3 in **Alpha (fixture)**. The matching model should decode
+   the conversation automatically.
+
+Quit the window with Command-Q or press Control-C in the launcher's
+terminal. The launcher removes its temporary files on exit. Use `--changed`
+to replace the synthetic reply with “Saved text is updated.” Use
+`--check` to compare two generated folders and verify discovery without
+opening a window.
 
 ## Settings
 

@@ -426,13 +426,12 @@ impl Desktop {
         let values = if let Some(l) = &self.live {
             l.monitor.series(series, span)
         } else {
-            let samples = &data().series[series];
-            (0..samples.len())
-                .map(|i| {
-                    let take = (span * 2 + 1).min(i + 1);
-                    samples[i + 1 - take..=i].iter().sum::<f32>() / take as f32
-                })
-                .collect()
+            #[cfg(any(test, feature = "snapshots"))]
+            {
+                simulation::series(series, span)
+            }
+            #[cfg(not(any(test, feature = "snapshots")))]
+            Vec::new()
         };
         let n = values.len();
         if n < 2 {

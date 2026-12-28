@@ -10,6 +10,9 @@ impl Desktop {
         run: impl Fn(&mut Self, &mut Context<Self>) + Clone + 'static,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let label = label.into();
+        #[cfg(feature = "snapshots")]
+        let node = node.children(replay::saved_states::observe(key, label.clone()));
         widgets::action(
             self.d,
             node,

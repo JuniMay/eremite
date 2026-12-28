@@ -1,6 +1,14 @@
-//! Eremite desktop. The HTTP client and native shell share one window.
+// Eremite desktop. The HTTP client and native shell share one window.
+// Keep the regression runner in its own Cargo target.
+#[cfg(all(feature = "snapshots", not(test)))]
+const _: () = assert!(
+    matches!(env!("CARGO_BIN_NAME").as_bytes(), b"window-checks"),
+    "Use the window-checks example for replay tests. Build eremite-app without snapshots."
+);
 /// Visual preferences owned by each window.
 mod appearance;
+#[cfg(test)]
+mod boundary;
 mod chrome;
 mod controls;
 mod dashboard;
@@ -47,7 +55,9 @@ mod cache_tag;
 /// Locked, offline inventory of persisted KV states.
 mod saved;
 mod settings;
-/// Simulated state branches and session selection.
+#[cfg(any(test, feature = "snapshots"))]
+mod simulation;
+/// Shared state branches and session selection.
 mod states;
 mod transfers;
 mod visual;
@@ -74,7 +84,7 @@ use std::{
 use visual::*;
 actions!(server_window, [Exit, Hide, OpenSettings, Next, Previous]);
 
-/// Shared layout configuration. Only snapshot builds load test data.
+/// Window layout shared by every desktop build.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Layout {
@@ -98,38 +108,14 @@ struct Layout {
     sidebar_transparency: f32,
     /// Width of a detail pane.
     detail: f32,
-    /// Offline time series.
-    series: Vec<Vec<f32>>,
-    /// Request fixtures.
-    requests: Vec<monitor::RequestRow>,
-    /// Log fixtures.
-    log: Vec<[String; 3]>,
     /// Accessible labels shared by overview items and detail panes.
     tiles: [String; LOG + 1],
-    /// Simulated route sampling parameters.
-    experts: experts::Simulation,
-    /// Illustrative memory budget in GiB, separate from the host machine.
-    allocation: memory::Allocation,
-    /// Number of extra model names for the optional overflow demonstration.
-    sample_tabs: usize,
-    /// Example running models.
-    models: Vec<String>,
 }
 /// Load window geometry once and keep example data out of the shipping binary.
 fn data() -> &'static Layout {
     static LAYOUT: OnceLock<Layout> = OnceLock::new();
     LAYOUT.get_or_init(|| {
-        let layout: serde_json::Value =
-            serde_json::from_str(include_str!("../assets/layout.json")).expect("window layout");
-        #[cfg(any(test, feature = "snapshots"))]
-        let layout = {
-            let mut settings = layout;
-            let samples: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_str(include_str!("../assets/samples.json")).expect("test samples");
-            settings.as_object_mut().unwrap().extend(samples);
-            settings
-        };
-        serde_json::from_value(layout).expect("window layout")
+        serde_json::from_str(include_str!("../assets/layout.json")).expect("window layout")
     })
 }
 /// Shared server appearance for controls and page measurements.
@@ -300,6 +286,7 @@ struct Desktop {
     /// Per-format scroll positions and wrapped messages.
     reader: reader::Reader,
     /// Replays store the most recent copy locally and never touch the system clipboard.
+    #[cfg(any(test, feature = "snapshots"))]
     replay_copy: Option<String>,
     /// Show a short acknowledgement on the button itself.
     copied_until: Option<Instant>,
@@ -313,6 +300,8 @@ struct Desktop {
 impl Desktop {
     /// Start on the overview, with all changes confined to the example.
     fn new(library: Library, replay: bool, win: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(not(any(test, feature = "snapshots")))]
+        assert!(!replay);
         let d = design();
         let typography = Typography::new(win);
         let focus = cx.focus_handle();
@@ -335,7 +324,10 @@ impl Desktop {
         let query = search("Search log");
         let search = search("Search");
         let find_text = cx.new(|cx| TextField::new("", "Find in conversation", cx));
-        let active = data()
+        #[cfg(not(any(test, feature = "snapshots")))]
+        let active = Vec::<usize>::new();
+        #[cfg(any(test, feature = "snapshots"))]
+        let active = simulation::samples()
             .models
             .iter()
             .filter_map(|name| {
@@ -412,6 +404,7 @@ impl Desktop {
             raw: false,
             reader: reader::Reader::new(&typography),
             typography,
+            #[cfg(any(test, feature = "snapshots"))]
             replay_copy: replay.then(String::new),
             copied_until: None,
             configured,
@@ -441,13 +434,18 @@ impl Desktop {
         let Some(value) = self.reader.copy(self.raw, whole) else {
             return;
         };
-        if let Some(test) = &mut self.replay_copy {
-            value.clone_into(test)
-        } else {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.to_owned()));
-        }
+        self.copy_text(value.to_owned(), cx);
         self.copied_until = Some(Instant::now() + std::time::Duration::from_secs(1));
         cx.notify()
+    }
+    /// Test windows keep copies in memory. Other windows use the system clipboard.
+    fn copy_text(&mut self, value: String, cx: &mut Context<Self>) {
+        #[cfg(any(test, feature = "snapshots"))]
+        if let Some(test) = &mut self.replay_copy {
+            *test = value;
+            return;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(value));
     }
     /// Activity pages cannot be entered by a shortcut, a menu action or a stale click while stopped.
     fn go(&mut self, page: usize) {
@@ -610,16 +608,20 @@ impl Render for Desktop {
         if self.detail.is_some() || detail.fraction == 0. {
             self.drawer = self.detail;
         }
+        #[cfg(any(test, feature = "snapshots"))]
         for progress in self.transfers.values_mut().filter(|_| self.live.is_none()) {
             running |= progress.advance(dt);
         }
-        let playing = self.live.is_none()
-            && self.page == MODELS
-            && self.running
-            && self.experts
-            && w.is_visible()
-            && !self.d.reduced;
-        self.routes.advance(now, playing);
+        #[cfg(any(test, feature = "snapshots"))]
+        {
+            let playing = self.live.is_none()
+                && self.page == MODELS
+                && self.running
+                && self.experts
+                && w.is_visible()
+                && !self.d.reduced;
+            self.routes.advance(now, playing);
+        }
         if matches!(self.page, LIBRARY | MODEL_FORM) {
             running |= self.inventory.advance(dt, self.d, now);
             running |= self.model_form.advance(dt, self.d, now);
@@ -645,7 +647,7 @@ impl Render for Desktop {
                 self.sync_reader(cx)
             }
             if self.text_ready() {
-                self.reader.prepare(self.model, self.session, rect, w);
+                self.reader.prepare(self.model, rect, w);
             }
         }
         running |= self.reader.advance(now, dt, self.d);
@@ -1059,7 +1061,13 @@ fn main() -> std::process::ExitCode {
         eprintln!("Window checks require a snapshots build.");
         return std::process::ExitCode::FAILURE;
     }
-    let check = mode == "--live-check";
+    let saved_check = mode == "--saved-states-check";
+    #[cfg(feature = "snapshots")]
+    if saved_check && !replay::saved_states::isolated(&args) {
+        eprintln!("Use make app-wired-test with a private fixture directory.");
+        return std::process::ExitCode::FAILURE;
+    }
+    let check = mode == "--live-check" || saved_check;
     let many = mode == "--many-models";
     let empty = mode == "--empty-check";
     let timing = mode == "--library-check";
@@ -1160,6 +1168,7 @@ fn main() -> std::process::ExitCode {
                     if let Some(l) = live {
                         desktop.connect(l, w, cx, check)
                     }
+                    #[cfg(any(test, feature = "snapshots"))]
                     if many && !smoke {
                         desktop.tabs.samples = true;
                         desktop.go(MODELS);
@@ -1168,7 +1177,11 @@ fn main() -> std::process::ExitCode {
                 });
                 if check {
                     #[cfg(feature = "snapshots")]
-                    replay::live_check(view.clone(), w, cx);
+                    if saved_check {
+                        replay::saved_states::start(view.clone(), w);
+                    } else {
+                        replay::live_check(view.clone(), w, cx);
+                    }
                 } else if !isolated {
                     native::configure(&view, w, cx);
                 }
@@ -1192,5 +1205,10 @@ fn main() -> std::process::ExitCode {
         })
         .detach();
     });
+    #[cfg(feature = "snapshots")]
+    if saved_check && !replay::saved_states::completed() {
+        eprintln!("Saved states replay did not complete.");
+        return std::process::ExitCode::FAILURE;
+    }
     std::process::ExitCode::SUCCESS
 }

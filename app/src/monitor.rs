@@ -263,9 +263,13 @@ impl Desktop {
     }
     /// Use the live log or an explicit replay fixture.
     pub(super) fn log_rows(&self) -> &[[String; 3]] {
-        self.live
-            .as_ref()
-            .map_or_else(|| data().log.as_slice(), |l| l.monitor.log.as_slice())
+        if let Some(l) = &self.live {
+            return &l.monitor.log;
+        }
+        #[cfg(any(test, feature = "snapshots"))]
+        return &simulation::samples().log;
+        #[cfg(not(any(test, feature = "snapshots")))]
+        &[]
     }
     /// Keep request history separate from the live queue.
     pub(super) fn request_rows(&self, history: bool) -> &[RequestRow] {
@@ -277,7 +281,10 @@ impl Desktop {
                 &m.requests[..m.active]
             }
         } else {
-            &data().requests
+            #[cfg(any(test, feature = "snapshots"))]
+            return &simulation::samples().requests;
+            #[cfg(not(any(test, feature = "snapshots")))]
+            &[]
         }
     }
 }

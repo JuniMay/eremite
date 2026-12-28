@@ -37,10 +37,14 @@ ureq = { version = "3", default-features = false }
 eremite-gpui = { path = "../ui/gpui" }
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland"] }
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 
 [features]
-snapshots = ["eremite-gpui/snapshots", "gpui_platform/test-support", "dep:image"]
+snapshots = []
+
+[[example]]
+name = "window-checks"
+path = "src/window_checks.rs"
+required-features = ["snapshots"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The menu bar item and its menu, the window's hiding and the Dock's icon:
@@ -71,3 +75,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 ] }
 # The window's AppKit view, through which the app hides the window.
 raw-window-handle = "0.6"
+
+[dev-dependencies]
+# Native replay and GPUI test backends never enter the shipping app.
+gpui_platform = { version = "=0.3.0", features = ["test-support"] }
+eremite-gpui = { path = "../ui/gpui", features = ["snapshots"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Inspect the Rust syntax of the shared disk reader, including conditional branches.
+syn = { version = "2", features = ["full", "visit"] }

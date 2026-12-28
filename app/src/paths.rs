@@ -36,8 +36,10 @@ pub(super) struct Chooser {
     /// Prevent overlapping scans and late results.
     pub busy: bool,
     /// Only consumed by self-closing replays. Cancellation is the default.
+    #[cfg(any(test, feature = "snapshots"))]
     pub answer: Option<Result<Option<PathBuf>, ()>>,
     /// The kind of chooser requested during a replay.
+    #[cfg(any(test, feature = "snapshots"))]
     pub asked_for_file: Option<bool>,
 }
 impl Desktop {
@@ -47,6 +49,7 @@ impl Desktop {
             return;
         }
         let options = target.options();
+        #[cfg(any(test, feature = "snapshots"))]
         if self.replay_copy.is_some() {
             self.chooser.asked_for_file = Some(options.files);
             let response = self.chooser.answer.take().unwrap_or(Ok(None));
@@ -135,6 +138,7 @@ impl Desktop {
             self.message = Some("Pause active downloads before changing folders.".into());
             return;
         }
+        #[cfg(any(test, feature = "snapshots"))]
         if self.replay_copy.is_some() {
             self.use_library(Library {
                 root,

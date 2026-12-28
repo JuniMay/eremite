@@ -1,5 +1,5 @@
 //! Decode persisted token IDs without registering a model or loading its weights.
-use crate::view::session::{SessionText, split_session_text};
+use crate::view::session::{SessionText, is_media_key, split_session_text};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -279,8 +279,11 @@ impl Vocabulary {
     }
     /// Only an explicitly selected or verified tokenizer can decode an index.
     pub fn read(&self, id: u64, ids: &[i32], family: &str) -> Result<SessionText, String> {
-        if ids.iter().any(|&n| self.piece(n).0.is_empty()) {
-            return Err("The selected tokenizer does not contain every saved token.".into());
+        if ids
+            .iter()
+            .any(|&n| !is_media_key(n) && self.piece(n).0.is_empty())
+        {
+            return Err("A text token is missing. Try another tokenizer.".into());
         }
         let role: fn(&str) -> Option<&'static str> = match family {
             "deepseek_v41" | "DeepSeek V4.1" => deepseek_role,
@@ -299,6 +302,36 @@ fn document(file: &Path) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A long saved conversation with one media span keeps its original role offsets.
+    #[test]
+    fn saved_media_preserves_the_original_token_positions() {
+        let vocab = Vocabulary::json(&serde_json::json!({
+            "model": {"vocab": {"x": 0, "y": 2}},
+            "added_tokens": [{"id": 3, "content": "<｜Assistant｜>"}]
+        }))
+        .unwrap();
+        // Match the length and media span of a long saved conversation with synthetic IDs.
+        const MEDIA_POSITIONS: usize = 994;
+        let assistant = 1 + MEDIA_POSITIONS;
+        let mut ids = vec![0; 122_815];
+        for (index, token) in ids[1..assistant].iter_mut().enumerate() {
+            *token = -1 - index as i32;
+        }
+        ids[assistant] = 3;
+        let text = vocab.read(2, &ids, "deepseek_v41").unwrap();
+        assert_eq!(text.tokens, 122_815);
+        assert_eq!(text.messages.len(), 2);
+        assert_eq!(text.messages[0].end, assistant as u64);
+        assert_eq!(text.messages[1].start, assistant as u64);
+        assert_eq!(text.messages[1].end, text.tokens);
+        let raw = text.write_raw_text();
+        assert!(raw.starts_with("x[Media]<｜Assistant｜>x"));
+        assert_eq!(raw.matches("[Media]").count(), 1);
+        for missing in [1, 4, -1_073_741_825, i32::MIN] {
+            assert!(vocab.read(2, &[-1, missing], "deepseek_v41").is_err());
+        }
+    }
+
     /// A character split across three tokens must survive both views.
     #[test]
     fn shared_states_formats_and_unicode() {

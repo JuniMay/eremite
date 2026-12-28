@@ -79,6 +79,7 @@ impl Rail {
 /// The strip and picker share the active model index, with separate scrolling.
 pub(super) struct ModelTabs {
     /// The optional stress preview adds named aliases only on the Models page.
+    #[cfg(any(test, feature = "snapshots"))]
     pub samples: bool,
     /// Visible horizontal section.
     pub scroll: Wheel,
@@ -126,6 +127,7 @@ impl ModelTabs {
             query,
             tags: Vec::new(),
             edit_tag: None,
+            #[cfg(any(test, feature = "snapshots"))]
             samples: false,
             open: false,
             rows: vec![],
@@ -248,12 +250,11 @@ impl Desktop {
         if self.page == SAVED {
             return self.saved.count();
         }
+        #[cfg(any(test, feature = "snapshots"))]
+        if self.tabs.samples && !self.active.is_empty() {
+            return self.active.len() + simulation::samples().sample_tabs;
+        }
         self.active.len()
-            + if self.tabs.samples && !self.active.is_empty() {
-                data().sample_tabs
-            } else {
-                0
-            }
     }
     /// Keep every simulated tab bound to a real active example.
     pub fn model_source(&self, slot: usize) -> Option<usize> {
@@ -296,7 +297,13 @@ impl Desktop {
                     (m.kind == "Chat" && m.name.to_lowercase().contains(&query)).then_some(i)
                 })
                 .collect();
-            (rows, None)
+            let selected = self.saved.chosen_folder(self.model).and_then(|path| {
+                self.library
+                    .installed()
+                    .find(|(_, m)| self.library.root.join(&m.dir) == path)
+                    .map(|(index, _)| index)
+            });
+            (rows, selected)
         } else if self.page == APPEARANCE {
             let names = self.typography.names();
             let selected = self.typography.name(self.typography.role);

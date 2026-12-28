@@ -20,12 +20,9 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let progress = self.transfers.entry(key.clone()).or_default();
+        #[cfg(any(test, feature = "snapshots"))]
         if self.live.is_none() {
-            if progress.fraction >= 1. {
-                progress.fraction = 0.
-            }
-            progress.active = !progress.active;
-            return;
+            return progress.simulate_toggle();
         }
         if let Some(mut worker) = self.downloads.remove(&key) {
             worker.process.stop();

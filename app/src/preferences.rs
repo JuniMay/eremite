@@ -464,11 +464,7 @@ impl Desktop {
                 move |s, cx| {
                     s.message = Some(if i == 1 {
                         let value = s.launcher();
-                        if let Some(out) = &mut s.replay_copy {
-                            *out = value
-                        } else {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(value))
-                        }
+                        s.copy_text(value, cx);
                         "Launcher copied".into()
                     } else {
                         s.apply_client(i == 2).unwrap_or_else(|e| e)
