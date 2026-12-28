@@ -60,11 +60,6 @@ struct MinimaxH3VaeHeads {
   float eps;
 };
 
-// Parameters for VAE bidirectional 16-head FlashAttention.
-struct MinimaxH3VaeAttend {
-  uint rows, padded;
-};
-
 // Converts m rows of k FP32 activations into FP16 rows padded to a multiple of
 // 64 rows (zeroing padded rows). k must be a multiple of 4.
 kernel void minimax_h3_x_f16(device const float4 *x [[buffer(0)]],
@@ -81,21 +76,77 @@ kernel void minimax_h3_x_f16(device const float4 *x [[buffer(0)]],
   y[row * k4 + col4] = half4(x[row * (p.lda / MINIMAX_H3_VEC4_WIDTH) + col4]);
 }
 
+// Dimensions for the decoder's padded half-precision normalization.
+struct MinimaxH3VaeNorm {
+  // Live rows before padding.
+  uint rows;
+  // Channels per row.
+  uint dim;
+  // Epsilon for inverse RMS.
+  float eps;
+};
+
+// Normalize in FP32 and round once to the same half input as a separate conversion.
+kernel void minimax_h3_vae_norm(device const float *x [[buffer(0)]],
+                                device const float *w [[buffer(1)]],
+                                device half *out [[buffer(2)]],
+                                constant MinimaxH3VaeNorm &p [[buffer(3)]],
+                                uint row [[threadgroup_position_in_grid]],
+                                uint t [[thread_index_in_threadgroup]],
+                                uint nt [[threads_per_threadgroup]]) {
+  threadgroup float tmp[MINIMAX_H3_TG_MAX_SGROUPS];
+  out += row * p.dim;
+  if (row >= p.rows) {
+    for (uint i = t; i < p.dim; i += nt) out[i] = half(0);
+    return;
+  }
+  x += row * p.dim;
+  float ss = 0.0f;
+  for (uint i = t; i < p.dim; i += nt) ss += x[i] * x[i];
+  float r = rsqrt(tg_sum(ss, tmp, t, nt) / float(p.dim) + p.eps);
+  for (uint i = t; i < p.dim; i += nt) out[i] = half(w[i] * (x[i] * r));
+}
+
+// Form the decoder's four-channel SwiGLU vectors before rounding to half.
+kernel void minimax_h3_vae_swiglu(device const float4 *x [[buffer(0)]],
+                                  device half4 *out [[buffer(1)]],
+                                  constant MinimaxH3F16X &p [[buffer(2)]],
+                                  uint2 i [[thread_position_in_grid]]) {
+  uint width = p.k / MINIMAX_H3_VEC4_WIDTH;
+  if (i.x >= width) return;
+  uint dst = i.y * width + i.x;
+  if (i.y >= p.m) {
+    out[dst] = half4(0);
+    return;
+  }
+  uint src = i.y * (p.lda / MINIMAX_H3_VEC4_WIDTH) + i.x;
+  float4 gate = x[src];
+  out[dst] = half4(gate / (1.0f + exp(-gate)) * x[src + width]);
+}
+
+// Apply the optional bias to live rows before storing the transposed product.
+template <typename Product>
+inline void minimax_h3_store_f16(thread Product &c, device float *y,
+                                 constant MinimaxH3F16MM &p, device const float *bias,
+                                 uint m0, uint n0) {
+  for (uint16_t i = 0; i < c.get_capacity(); i++)
+    if (c.is_valid_element(i)) {
+      auto at = c.get_multidimensional_index(i);
+      uint col = n0 + at[1], row = m0 + at[0];
+      if (col < p.n && row < p.m)
+        y[row * p.ldy + col] = c[i] + (p.has_bias ? bias[col] : 0.0f);
+    }
+}
+
 // Native FP16 matrix product accumulating in FP32, with optional FP32 bias.
-// xh must have rows padded to a multiple of 64; w must have rows padded to a
-// multiple of 64; k must be a multiple of 64. Each threadgroup of 128 threads
-// computes a 64x64 tile.
+// Both inputs have padded rows and a reduction width divisible by 64.
+// The final group can use fewer rows on the same 64-by-64 grid.
 kernel void minimax_h3_mm_f16(device const half *w [[buffer(0)]],
                               device const half *xh [[buffer(1)]],
                               device const float *bias [[buffer(2)]],
                               device float *y [[buffer(3)]],
                               constant MinimaxH3F16MM &p [[buffer(4)]],
                               uint2 tg [[threadgroup_position_in_grid]]) {
-  constexpr auto desc =
-      matmul2d_descriptor(MINIMAX_H3_VAE_TILE_M, MINIMAX_H3_TILE_N,
-                          static_cast<int>(dynamic_extent), false, true, false,
-                          matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroups<MINIMAX_H3_MM_SGROUPS>> op;
   uint padded_m = (p.m + MINIMAX_H3_VAE_TILE_M - 1u) / MINIMAX_H3_VAE_TILE_M *
                   MINIMAX_H3_VAE_TILE_M;
   uint padded_n = (p.n + MINIMAX_H3_TILE_N - 1u) / MINIMAX_H3_TILE_N *
@@ -107,16 +158,13 @@ kernel void minimax_h3_mm_f16(device const half *w [[buffer(0)]],
   uint m0 = tg.y * MINIMAX_H3_VAE_TILE_M, n0 = tg.x * MINIMAX_H3_TILE_N;
   auto a = tx.slice(0, m0);
   auto b = tw.slice(0, n0);
-  auto c = op.get_destination_cooperative_tensor<decltype(a), decltype(b),
-                                                 float>();
-  op.run(a, b, c);
-  for (uint16_t i = 0; i < c.get_capacity(); i++)
-    if (c.is_valid_element(i)) {
-      auto at = c.get_multidimensional_index(i);
-      uint col = n0 + at[0], row = m0 + at[1];
-      if (col < p.n && row < p.m)
-        y[row * p.ldy + col] = c[i] + (p.has_bias ? bias[col] : 0.0f);
-    }
+  if (m0 + MINIMAX_H3_SHORT_ROWS >= p.m) {
+    auto tail = minimax_h3_transposed_tile<MINIMAX_H3_SHORT_ROWS, float>(b, a);
+    minimax_h3_store_f16(tail, y, p, bias, m0, n0);
+  } else {
+    auto full = minimax_h3_transposed_tile<MINIMAX_H3_VAE_TILE_M, float>(b, a);
+    minimax_h3_store_f16(full, y, p, bias, m0, n0);
+  }
 }
 
 // Adds a channel-scaled residual in place: x[r, c] += scale[c] * y[r, c].
@@ -282,101 +330,18 @@ kernel void minimax_h3_vae_heads(device const float *qkv [[buffer(0)]],
   dst[lane + MINIMAX_H3_VAE_HALF_HEAD] = half(b);
 }
 
-// Bidirectional 16-head FlashAttention (head_dim = 64) for the VAE decoder.
-// Dispatched as a 1D head-coherent grid (ceil(rows / 64) * 16) using 4-simdgroup
-// cooperative 64x64 tiles and exact 16 KiB shared threadgroup memory.
+// Each threadgroup owns 32 query rows. The head stride stays padded to 64 keys.
 kernel void minimax_h3_vae_attend(device const half *qh [[buffer(0)]],
                                   device const half *kh [[buffer(1)]],
                                   device const half *vh [[buffer(2)]],
                                   device float *o [[buffer(3)]],
-                                  constant MinimaxH3VaeAttend &p [[buffer(4)]],
+                                  constant MinimaxH3Attend &p [[buffer(4)]],
                                   uint tg [[threadgroup_position_in_grid]],
                                   uint sg [[simdgroup_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint BQ = FLASH_ATTN_64_TILE, BK = FLASH_ATTN_64_TILE;
   threadgroup FlashAttn64Smem<half> smem;
-
-  uint nq = (p.rows + BQ - 1u) / BQ;
-  uint h = tg / nq;
-  uint q0 = (tg % nq) * BQ;
-  if (q0 >= p.rows) return;
-  bool full_q = q0 + BQ <= p.rows;
-  const float scale_log2 = rsqrt(float(MINIMAX_H3_VAE_HEAD_DIM)) * M_LOG2E_F;
-
-  constexpr auto sdesc =
-      matmul2d_descriptor(BQ, BK, MINIMAX_H3_VAE_HEAD_DIM, false, true, false,
-                          matmul2d_descriptor::mode::multiply);
-  constexpr auto odesc =
-      matmul2d_descriptor(BQ, MINIMAX_H3_VAE_HEAD_DIM, BK, false, false, false,
-                          matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<sdesc, execution_simdgroups<FLASH_ATTN_64_SGROUPS>> sop;
-  matmul2d<odesc, execution_simdgroups<FLASH_ATTN_64_SGROUPS>> oop;
-
-  ulong head_off = (ulong)h * p.padded * MINIMAX_H3_VAE_HEAD_DIM;
-  tensor<device half, dextents<int32_t, 2>, tensor_inline> tq(
-      (device half *)qh + head_off,
-      dextents<int32_t, 2>(MINIMAX_H3_VAE_HEAD_DIM, p.padded));
-  tensor<device half, dextents<int32_t, 2>, tensor_inline> tk(
-      (device half *)kh + head_off,
-      dextents<int32_t, 2>(MINIMAX_H3_VAE_HEAD_DIM, p.padded));
-  tensor<device half, dextents<int32_t, 2>, tensor_inline> tv(
-      (device half *)vh + head_off,
-      dextents<int32_t, 2>(MINIMAX_H3_VAE_HEAD_DIM, p.padded));
-  tensor<threadgroup half, extents<int32_t, BK, BQ>, tensor_inline> tp(
-      smem.st.probs, extents<int32_t, BK, BQ>());
-
-  auto qt = tq.slice(0, q0), vt0 = tv.slice(0, 0);
-  auto acc =
-      oop.get_destination_cooperative_tensor<decltype(tp), decltype(vt0),
-                                             float>();
-  for (uint16_t i = 0; i < acc.get_capacity(); i++)
-    if (acc.is_valid_element(i)) acc[i] = 0.0f;
-
-  float rmax = -INFINITY, rsum = 0.0f;
-  for (uint k0 = 0; k0 < p.rows; k0 += BK) {
-    auto kt = tk.slice(0, k0), vt = tv.slice(0, k0);
-    auto sc = sop.get_destination_cooperative_tensor<decltype(qt), decltype(kt),
-                                                     float>();
-    sop.run(qt, kt, sc);
-    bool full_tile = full_q && (k0 + BK <= p.rows);
-    if (full_tile) {
-      for (uint16_t i = 0; i < sc.get_capacity(); i++)
-        if (sc.is_valid_element(i)) {
-          auto at = sc.get_multidimensional_index(i);
-          smem.scores[at[1] * BK + at[0]] = sc[i] * scale_log2;
-        }
-    } else {
-      for (uint16_t i = 0; i < sc.get_capacity(); i++)
-        if (sc.is_valid_element(i)) {
-          auto at = sc.get_multidimensional_index(i);
-          bool seen = (q0 + at[1] < p.rows) && (k0 + at[0] < p.rows);
-          smem.scores[at[1] * BK + at[0]] =
-              seen ? sc[i] * scale_log2 : -INFINITY;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (flash_attn_64x64_softmax(smem, sg, lane, !full_tile, rmax, rsum)) {
-      for (uint16_t i = 0; i < acc.get_capacity(); i++)
-        if (acc.is_valid_element(i))
-          acc[i] *= smem.st.row_scale[acc.get_multidimensional_index(i)[1]];
-    }
-    oop.run(tp, vt, acc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  uint row = sg * FLASH_ATTN_64_ROWS_PER_SG + (lane >> 1u);
-  if ((lane & 1u) == 0u) smem.st.row_scale[row] = 1.0f / rsum;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint16_t i = 0; i < acc.get_capacity(); i++)
-    if (acc.is_valid_element(i)) {
-      auto at = acc.get_multidimensional_index(i);
-      uint out_row = q0 + at[1];
-      if (out_row < p.rows)
-        o[(ulong)out_row * MINIMAX_H3_VAE_DIM +
-          h * MINIMAX_H3_VAE_HEAD_DIM + at[0]] =
-            acc[i] * smem.st.row_scale[at[1]];
-    }
+  minimax_h3_attention<half, MINIMAX_H3_VAE_HEAD_DIM, MINIMAX_H3_VAE_DIM>(
+      qh, kh, vh, o, minimax_h3_full_attention(p), tg, smem, sg, lane);
 }
 
 // Parameters for fused NHWC GroupNorm + SiLU over a single-frame feature map.

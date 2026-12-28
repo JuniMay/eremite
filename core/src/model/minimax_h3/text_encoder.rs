@@ -29,10 +29,11 @@ use crate::memory::{
 };
 
 use super::quant::{
-    MINIMAX_H3_NVFP4_GROUP, MINIMAX_H3_POS_AXES, MINIMAX_H3_VEC4_WIDTH, MinimaxH3RunHooks,
-    c_alloc_zeroed, get_tensor, has_tensor, minimax_h3_gpu_wait, minimax_h3_gpu_wait_hooks,
-    minimax_h3_hooks_contended, minimax_h3_nvfp4_scales_add, minimax_h3_read_scalar_f32,
-    minimax_h3_should_stop, to_weight_tensor, vec_zeroed,
+    AttentionRows, Bf16XParam, MINIMAX_H3_NVFP4_GROUP, MINIMAX_H3_POS_AXES, MINIMAX_H3_VEC4_WIDTH,
+    MM_THREADS, MinimaxH3RunHooks, QUANT_TILE_M, TILE_M, TILE_N, c_alloc_zeroed, get_tensor,
+    has_tensor, minimax_h3_gpu_wait, minimax_h3_gpu_wait_hooks, minimax_h3_hooks_contended,
+    minimax_h3_nvfp4_scales_add, minimax_h3_read_scalar_f32, minimax_h3_should_stop,
+    to_weight_tensor, vec_zeroed,
 };
 
 /// Width of each output hidden-state vector (`hidden_size = 5120`).
@@ -110,17 +111,10 @@ const QWEN_RMS_EPS: f32 = 1e-6;
 /// MRoPE base frequency from Qwen3-VL-32B `config.json`.
 const QWEN_ROPE_THETA: f64 = 5_000_000.0;
 
-/// Row tile height matching `minimax_h3_quant.metal`.
-const TILE_M: u32 = 128;
-
-/// Output column tile width matching `minimax_h3_quant.metal`.
-const TILE_N: u32 = 64;
-
-/// Row padding multiple for attention head buffers matching `minimax_h3_qwen.metal`.
-const ATTN_PAD: u32 = 64;
-
-/// Threads per threadgroup for cooperative matrix multiplication and attention.
-const MM_THREADS: u32 = 128;
+/// Half-size tiles give the GPU more groups for short prompts without changing row padding.
+const NARROW_M: u32 = QUANT_TILE_M / 2;
+/// One 16-weight block per lane halves the number of columns covered by the group.
+const NARROW_N: u32 = TILE_N / 2;
 
 /// Threads per threadgroup for `minimax_h3_rmsnorm`.
 const NORM_THREADS: u32 = 256;
@@ -177,20 +171,6 @@ const VIDEO_EXTRA_TOKENS: [VideoExtraToken; 7] = [
     },
 ];
 
-/// Parameters passed to `minimax_h3_x_bf16`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Bf16XParam {
-    /// Active row count.
-    m: u32,
-    /// Inner width in floats.
-    k: u32,
-    /// Input row stride in floats.
-    lda: u32,
-    /// Non-zero when `pre_quant_scale` is applied.
-    has_scale: u32,
-}
-
 /// Parameters passed to `minimax_h3_mm_nvfp4`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -239,23 +219,11 @@ struct QwenHeadsParam {
     eps: f32,
 }
 
-/// Parameters passed to `minimax_h3_qwen_attend`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct QwenAttendParam {
-    /// Active sequence length in tokens.
-    rows: u32,
-    /// Padded head stride in rows.
-    padded: u32,
-}
-
 const _: () = {
-    assert!(size_of::<Bf16XParam>() == 16);
     assert!(size_of::<Nvfp4MMParam>() == 20);
     assert!(size_of::<RmsNormParam>() == 8);
     assert!(size_of::<AddIndexedParam>() == 8);
     assert!(size_of::<QwenHeadsParam>() == 12);
-    assert!(size_of::<QwenAttendParam>() == 8);
 };
 
 /// One NVFP4 plus optional AWQ `pre_quant_scale` linear projection.
@@ -369,6 +337,8 @@ pub struct MinimaxH3TextEncoder {
     k_x_bf16: c_int,
     /// Compiled `minimax_h3_mm_nvfp4` kernel index.
     k_mm_nvfp4: c_int,
+    /// Compiled 64-row, 32-column NVFP4 projection.
+    k_mm_nvfp4_narrow: c_int,
     /// Compiled `minimax_h3_qwen_heads` kernel index.
     k_heads: c_int,
     /// Compiled `minimax_h3_qwen_attend` kernel index.
@@ -474,6 +444,7 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_open(
         (*enc).k_add_indexed = gpu_find_kernel(gpu, c"minimax_h3_add_indexed".as_ptr());
         (*enc).k_x_bf16 = gpu_find_kernel(gpu, c"minimax_h3_x_bf16".as_ptr());
         (*enc).k_mm_nvfp4 = gpu_find_kernel(gpu, c"minimax_h3_mm_nvfp4".as_ptr());
+        (*enc).k_mm_nvfp4_narrow = gpu_find_kernel(gpu, c"minimax_h3_mm_nvfp4_narrow".as_ptr());
         (*enc).k_heads = gpu_find_kernel(gpu, c"minimax_h3_qwen_heads".as_ptr());
         (*enc).k_attend = gpu_find_kernel(gpu, c"minimax_h3_qwen_attend".as_ptr());
 
@@ -887,8 +858,8 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_workspace_bytes(
     visual_count: c_int,
 ) -> u64 {
     let seq = seq_len as u64;
-    let padded_m = seq.next_multiple_of(u64::from(TILE_M));
-    let padded_attn = seq.next_multiple_of(u64::from(ATTN_PAD));
+    let padded_m = seq.next_multiple_of(u64::from(QUANT_TILE_M));
+    let padded_attn = seq.next_multiple_of(u64::from(TILE_M));
     let int_b = size_of::<c_int>() as u64;
     let f32_b = size_of::<f32>() as u64;
     let bf16_b = size_of::<u16>() as u64;
@@ -922,8 +893,8 @@ unsafe fn alloc_workspace(
     unsafe {
         *ws = TextWorkspace::default();
         let seq = seq_len as usize;
-        let padded_m = (seq_len as u32).next_multiple_of(TILE_M) as usize;
-        let padded_attn = (seq_len as u32).next_multiple_of(ATTN_PAD) as usize;
+        let padded_m = (seq_len as u32).next_multiple_of(QUANT_TILE_M) as usize;
+        let padded_attn = (seq_len as u32).next_multiple_of(TILE_M) as usize;
         let gpu = (*enc).gpu;
         let slot = &raw mut (*enc).workspace_slot;
         (*ws).ids = gpu_try_alloc_required(gpu, slot, seq * size_of::<c_int>());
@@ -1006,7 +977,7 @@ unsafe fn stage_bf16_x(
 ) {
     // SAFETY: Caller supplies live buffers and an active command buffer.
     unsafe {
-        let padded_m = (seq_len as u32).next_multiple_of(TILE_M);
+        let padded_m = (seq_len as u32).next_multiple_of(QUANT_TILE_M);
         let k_u = (*lin).k as u32;
         let xp = Bf16XParam {
             m: seq_len as u32,
@@ -1065,7 +1036,16 @@ unsafe fn run_nvfp4_from_xb(
             ldy: n_u,
             scale2: (*lin).scale2,
         };
-        gpu_select_kernel(cmd, (*enc).k_mm_nvfp4);
+        // The smaller tile improves occupancy for one row tile. At two tiles the
+        // extra weight reads still pay off for projections from the hidden stream.
+        let narrow = seq_u <= QUANT_TILE_M
+            || (seq_u <= 2 * QUANT_TILE_M && k_u == MINIMAX_H3_TEXT_DIM as u32);
+        let (kernel, tile_m, tile_n) = if narrow {
+            ((*enc).k_mm_nvfp4_narrow, NARROW_M, NARROW_N)
+        } else {
+            ((*enc).k_mm_nvfp4, QUANT_TILE_M, TILE_N)
+        };
+        gpu_select_kernel(cmd, kernel);
         gpu_bind_buffer(cmd, 0, &raw const (*lin).w, 0);
         gpu_bind_buffer(cmd, 1, &raw const (*lin).scale, 0);
         gpu_bind_buffer(cmd, 2, xb, 0);
@@ -1078,8 +1058,8 @@ unsafe fn run_nvfp4_from_xb(
         );
         gpu_run_kernel(
             cmd,
-            n_u.div_ceil(TILE_N),
-            seq_u.div_ceil(TILE_M),
+            n_u.div_ceil(tile_n),
+            seq_u.div_ceil(tile_m),
             1,
             MM_THREADS,
             1,
@@ -1224,7 +1204,7 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_encode_tokens(
         }
 
         let seq_u = seq_len as u32;
-        let padded_attn = seq_u.next_multiple_of(ATTN_PAD);
+        let padded_attn = seq_u.next_multiple_of(TILE_M);
         let dim = MINIMAX_H3_TEXT_DIM as u32;
         let hidden_count = seq_u * dim;
         let ffn_count = seq_u * (QWEN_FFN_DIM as u32);
@@ -1346,29 +1326,16 @@ pub unsafe extern "C" fn minimax_h3_text_encoder_encode_tokens(
                 1,
             );
 
-            let ap = QwenAttendParam {
+            let attention = AttentionRows {
                 rows: seq_u,
                 padded: padded_attn,
             };
-            gpu_select_kernel(&raw mut cmd, (*enc).k_attend);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const ws.qh, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const ws.kh, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const ws.vh, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const ws.q, 0);
-            gpu_copy_bytes(
+            attention.encode(
                 &raw mut cmd,
-                4,
-                (&raw const ap).cast::<c_void>(),
-                size_of::<QwenAttendParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                seq_u.div_ceil(ATTN_PAD) * (QWEN_HEADS as u32),
-                1,
-                1,
-                MM_THREADS,
-                1,
-                1,
+                (*enc).k_attend,
+                [&raw const ws.qh, &raw const ws.kh, &raw const ws.vh],
+                &raw const ws.q,
+                QWEN_HEADS as u32,
             );
 
             stage_bf16_x(

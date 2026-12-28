@@ -21,8 +21,9 @@ use crate::gpu::{
 use crate::memory::MemoryAccount;
 
 use super::quant::{
-    MINIMAX_H3_QKV_PARTS, MINIMAX_H3_VEC4_WIDTH, PaddedBf16Param, bf16_to_f32, c_alloc_zeroed,
-    fill_padded_bf16, get_tensor, has_tensor, minimax_h3_read_tensor_bytes, to_weight_tensor,
+    Bf16MMParam, Bf16XParam, MINIMAX_H3_QKV_PARTS, MINIMAX_H3_VEC4_WIDTH, MM_THREADS,
+    PaddedBf16Param, TILE_M, TILE_N, bf16_to_f32, c_alloc_zeroed, fill_padded_bf16, get_tensor,
+    has_tensor, minimax_h3_read_tensor_bytes, to_weight_tensor,
 };
 
 /// Number of TokenRefiner blocks that a MiniMax-H3 LoRA may patch.
@@ -46,50 +47,11 @@ const LORA_FFN_DIM: c_int = 14336;
 /// SwiGLU fused gate-and-value projection width (`2 * LORA_FFN_DIM`).
 const LORA_FC1_WIDTH: c_int = 2 * LORA_FFN_DIM;
 
-/// Row tile height matching `minimax_h3_dit.metal` and `minimax_h3_quant.metal`.
-const TILE_M: u32 = 64;
-
-/// Output column tile width matching `minimax_h3_dit.metal`.
-const TILE_N: u32 = 64;
-
-/// Threads per threadgroup for cooperative BF16 matrix multiplication.
-const MM_THREADS: u32 = 128;
-
 /// Threads per threadgroup along X for `minimax_h3_x_bf16`.
 const GRID2D_THREADS: u32 = 32;
 
 /// Alignment of the LoRA rank dimension required by 64 by 64 BF16 matmul tiles.
 const RANK_ALIGN: usize = 64;
-
-/// Parameters passed to `minimax_h3_x_bf16`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct LoraBf16XParam {
-    /// Active row count.
-    m: u32,
-    /// Inner width in floats.
-    k: u32,
-    /// Input row stride in floats.
-    lda: u32,
-    /// Non-zero when a per-channel scale vector is active.
-    has_scale: u32,
-}
-
-/// Parameters passed to `minimax_h3_mm_bf16_out_bf16`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct LoraBf16MMParam {
-    /// Active row count.
-    m: u32,
-    /// Output column count.
-    n: u32,
-    /// Inner reduction width.
-    k: u32,
-    /// Output row stride in BF16 elements.
-    ldy: u32,
-    /// Non-zero when a bias vector is added.
-    has_bias: u32,
-}
 
 /// Parameters passed to `minimax_h3_mm_bf16_add`.
 #[repr(C)]
@@ -155,6 +117,8 @@ pub struct MinimaxH3Lora {
     max_rank: c_int,
     /// Global runtime adapter strength multiplier.
     strength: c_float,
+    /// Kernel that prepares INT8 and BF16 inputs for whole or sliced projections.
+    pub(super) k_adapter_input: c_int,
     /// Compiled `minimax_h3_x_bf16` kernel index.
     k_x_bf16: c_int,
     /// Compiled `minimax_h3_mm_bf16_out_bf16` kernel index.
@@ -165,8 +129,6 @@ pub struct MinimaxH3Lora {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<LoraBf16XParam>() == 16);
-    assert!(size_of::<LoraBf16MMParam>() == 20);
     assert!(size_of::<LoraBf16MMAddParam>() == 20);
     assert!(size_of::<MinimaxH3LoraTarget>() == 152);
     assert!(offset_of!(MinimaxH3LoraTarget, a) == 0);
@@ -381,6 +343,7 @@ pub unsafe extern "C" fn minimax_h3_lora_open(
         (*lora).tensors = tensor_index_open_file(path);
         (*lora).weights = weight_group_new(gpu, account, c"minimax-h3-dit-lora".as_ptr());
 
+        (*lora).k_adapter_input = gpu_find_kernel(gpu, c"minimax_h3_adapter_input".as_ptr());
         (*lora).k_x_bf16 = gpu_find_kernel(gpu, c"minimax_h3_x_bf16".as_ptr());
         (*lora).k_mm_bf16_out_bf16 = gpu_find_kernel(gpu, c"minimax_h3_mm_bf16_out_bf16".as_ptr());
         (*lora).k_mm_bf16_add = gpu_find_kernel(gpu, c"minimax_h3_mm_bf16_add".as_ptr());
@@ -580,7 +543,7 @@ pub unsafe extern "C" fn minimax_h3_lora_apply_at(
         let padded = rows_u.next_multiple_of(TILE_M);
 
         if xb_ready == 0 {
-            let xp = LoraBf16XParam {
+            let xp = Bf16XParam {
                 m: rows_u,
                 k: k_u,
                 lda: k_u,
@@ -594,7 +557,7 @@ pub unsafe extern "C" fn minimax_h3_lora_apply_at(
                 cmd,
                 3,
                 (&raw const xp).cast::<c_void>(),
-                size_of::<LoraBf16XParam>(),
+                size_of::<Bf16XParam>(),
             );
             gpu_run_kernel(
                 cmd,
@@ -607,7 +570,7 @@ pub unsafe extern "C" fn minimax_h3_lora_apply_at(
             );
         }
 
-        let ap = LoraBf16MMParam {
+        let ap = Bf16MMParam {
             m: rows_u,
             n: rank_u,
             k: k_u,
@@ -622,7 +585,7 @@ pub unsafe extern "C" fn minimax_h3_lora_apply_at(
             cmd,
             3,
             (&raw const ap).cast::<c_void>(),
-            size_of::<LoraBf16MMParam>(),
+            size_of::<Bf16MMParam>(),
         );
         gpu_run_kernel(
             cmd,

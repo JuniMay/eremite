@@ -262,11 +262,15 @@ mod image_vae_test {
     const REGISTERS: usize = 4;
     /// Total suffix tokens (4 registers plus 1 zero token).
     const SUFFIX: usize = REGISTERS + 1;
-    /// Row tile height for FP16 matrix and attention kernels.
+    /// Each attention group produces 32 queries and reads 64-key tiles.
+    const ATTN_GROUP_ROWS: u32 = 32;
+    /// Two lanes reduce each query row.
+    const ATTN_THREADS: u32 = 2 * ATTN_GROUP_ROWS;
+    /// Row tile height for FP16 matrices and attention padding.
     const TILE_M: usize = 64;
     /// Column tile width for FP16 matrix kernels.
     const TILE_N: usize = 64;
-    /// Threads per threadgroup for FP16 matrix and attention kernels.
+    /// Threads per threadgroup for FP16 matrix kernels.
     const MM_THREADS: u32 = 128;
     /// Threads per threadgroup for LayerNorm and GroupNorm kernels.
     const NORM_THREADS: u32 = 256;
@@ -498,11 +502,100 @@ mod image_vae_test {
         );
     }
 
+    /// Compares every half word, including the padding after a partial tile.
+    fn test_decoder_inputs(gpu: *mut Gpu, slot: *mut MemorySlot, failures: &mut usize) {
+        let rows = TILE_M + 1;
+        let padded = rows.next_multiple_of(TILE_M);
+        let mut rng = 42;
+        let convert = find_kernel(gpu, c"minimax_h3_x_f16");
+        for gated in [false, true] {
+            let dim = if gated { 4 * VAE_DIM } else { VAE_DIM };
+            let stride = if gated { dim * 2 } else { dim };
+            let (original, fused) = if gated {
+                (c"minimax_h3_swiglu_chunked", c"minimax_h3_vae_swiglu")
+            } else {
+                (c"minimax_h3_rmsnorm", c"minimax_h3_vae_norm")
+            };
+            let original = find_kernel(gpu, original);
+            let fused = find_kernel(gpu, fused);
+            let mut input = OwnedBuf::alloc(gpu, slot, rows * stride * size_of::<f32>());
+            let mut weight = OwnedBuf::alloc(gpu, slot, dim * size_of::<f32>());
+            let scratch = OwnedBuf::alloc(gpu, slot, rows * dim * size_of::<f32>());
+            let words = padded * dim;
+            let expected = OwnedBuf::alloc(gpu, slot, words * size_of::<u16>());
+            let mut actual = OwnedBuf::alloc(gpu, slot, words * size_of::<u16>());
+            actual.as_mut_slice::<u16>(words).fill(u16::MAX);
+            for value in input.as_mut_slice::<f32>(rows * stride) {
+                *value = rng_float(&mut rng);
+            }
+            for value in weight.as_mut_slice::<f32>(dim) {
+                *value = rng_float(&mut rng);
+            }
+            let width = dim as u32;
+            let count = rows as u32;
+            let padded = padded as u32;
+            let vectors = (width / 4).div_ceil(ELEM_THREADS);
+            // SAFETY: Both paths read the same live rows. Half buffers include every padding row.
+            unsafe {
+                let mut cmd = gpu_begin(gpu);
+                let cmd = &raw mut cmd;
+                gpu_select_kernel(cmd, original);
+                gpu_bind_buffer(cmd, 0, input.as_ptr(), 0);
+                if gated {
+                    gpu_bind_buffer(cmd, 1, scratch.as_ptr(), 0);
+                    copy_param(cmd, 2, &[count, width]);
+                    gpu_run_kernel(
+                        cmd,
+                        width.div_ceil(ELEM_THREADS),
+                        count,
+                        1,
+                        ELEM_THREADS,
+                        1,
+                        1,
+                    );
+                } else {
+                    gpu_bind_buffer(cmd, 1, weight.as_ptr(), 0);
+                    gpu_bind_buffer(cmd, 2, scratch.as_ptr(), 0);
+                    copy_param(cmd, 3, &[width, NORM_EPS.to_bits()]);
+                    gpu_run_kernel(cmd, count, 1, 1, NORM_THREADS, 1, 1);
+                }
+                gpu_select_kernel(cmd, convert);
+                gpu_bind_buffer(cmd, 0, scratch.as_ptr(), 0);
+                gpu_bind_buffer(cmd, 1, expected.as_ptr(), 0);
+                copy_param(cmd, 2, &[count, width, width]);
+                gpu_run_kernel(cmd, vectors, padded, 1, ELEM_THREADS, 1, 1);
+                gpu_select_kernel(cmd, fused);
+                gpu_bind_buffer(cmd, 0, input.as_ptr(), 0);
+                if gated {
+                    gpu_bind_buffer(cmd, 1, actual.as_ptr(), 0);
+                    copy_param(cmd, 2, &[count, width, stride as u32]);
+                    gpu_run_kernel(cmd, vectors, padded, 1, ELEM_THREADS, 1, 1);
+                } else {
+                    gpu_bind_buffer(cmd, 1, weight.as_ptr(), 0);
+                    gpu_bind_buffer(cmd, 2, actual.as_ptr(), 0);
+                    copy_param(cmd, 3, &[count, width, NORM_EPS.to_bits()]);
+                    gpu_run_kernel(cmd, padded, 1, 1, NORM_THREADS, 1, 1);
+                }
+                gpu_commit(cmd);
+                gpu_sync(gpu);
+            }
+            record_check(
+                failures,
+                actual.as_slice::<u16>(words) == expected.as_slice::<u16>(words),
+                if gated {
+                    "decoder SwiGLU matches FP32 then FP16"
+                } else {
+                    "decoder RMSNorm matches FP32 then FP16"
+                },
+            );
+        }
+    }
+
     /// Tests native FP16 matmul with and without bias.
     fn test_f16_matmul(gpu: *mut Gpu, slot: *mut MemorySlot, failures: &mut usize) {
         let k_xf16 = find_kernel(gpu, c"minimax_h3_x_f16");
         let k_mm = find_kernel(gpu, c"minimax_h3_mm_f16");
-        let ms = [1usize, 17, 65, 261];
+        let ms = [1usize, 16, 17, TILE_M, 65, 261];
         let k = 128usize;
         let n = 192usize;
         let mut rng = 0x1122_3344_u32;
@@ -902,10 +995,10 @@ mod image_vae_test {
             copy_param(&raw mut cmd, 4, &ap);
             gpu_run_kernel(
                 &raw mut cmd,
-                ((padded / TILE_M) * HEADS) as u32,
+                (seq as u32).div_ceil(ATTN_GROUP_ROWS) * HEADS as u32,
                 1,
                 1,
-                MM_THREADS,
+                ATTN_THREADS,
                 1,
                 1,
             );
@@ -1256,6 +1349,7 @@ mod image_vae_test {
     pub(super) fn run(gpu: *mut Gpu, slot: *mut MemorySlot) -> usize {
         let mut failures = 0usize;
         test_split_tiles(&mut failures);
+        test_decoder_inputs(gpu, slot, &mut failures);
         test_f16_matmul(gpu, slot, &mut failures);
         test_norms_and_embed(gpu, slot, &mut failures);
         test_vae_heads_and_attention(gpu, slot, &mut failures);
@@ -1613,13 +1707,17 @@ mod audio_vae_test {
     fn test_conv_transpose1d(gpu: *mut Gpu, slot: *mut MemorySlot, failures: &mut usize) {
         let k_ct = find_kernel(gpu, c"minimax_h3_audio_conv_transpose1d");
         let mut rng = 0x2030_4050_u32;
-        let configs = [(5usize, 9usize, 2usize), (2, 4, 1)];
+        // Include a single sample and channel counts on both sides of the tile boundary.
+        let configs = [
+            (5usize, 9usize, 2usize, 39usize, 37usize),
+            (2, 4, 1, 39, 37),
+            (5, 9, 2, 1, CONV_TILE_CO as usize),
+            (2, 4, 1, 2, CONV_TILE_CO as usize - 1),
+        ];
         let mut all_ok = true;
 
-        for (s, k, pad) in configs {
+        for (s, k, pad, li, co) in configs {
             let ci = 23usize;
-            let co = 37usize;
-            let li = 39usize;
             let lo = (li - 1) * s - 2 * pad + k;
 
             let mut bx = OwnedBuf::alloc(gpu, slot, ci * li * 4);
@@ -1692,7 +1790,7 @@ mod audio_vae_test {
             }
             if y.iter()
                 .zip(ref_out.iter())
-                .any(|(&yv, &rv)| (yv - rv).abs() > FP32_TOL)
+                .any(|(&yv, &rv)| !yv.is_finite() || (yv - rv).abs() > FP32_TOL)
             {
                 all_ok = false;
             }
@@ -2290,9 +2388,9 @@ mod video_vae_test {
     /// Padded row/column tile size.
     const TILE_M: usize = 64;
     /// Query rows processed per attention threadgroup.
-    const ATTN_GROUP_ROWS: u32 = 64;
+    const ATTN_GROUP_ROWS: u32 = 32;
     /// Threads per threadgroup for 32-head FlashAttention.
-    const ATTN_THREADS: u32 = 128;
+    const ATTN_THREADS: u32 = 2 * ATTN_GROUP_ROWS;
     /// Threads per threadgroup for 3D tile embedding.
     const EMBED_THREADS: u32 = 256;
     /// Threads per threadgroup for 3D head packing and RoPE.

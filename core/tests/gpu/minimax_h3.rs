@@ -438,7 +438,20 @@ mod quant_test {
     fn test_nvfp4_linear(gpu: *mut Gpu, slot: *mut MemorySlot, failures: &mut usize) {
         let k_x_bf16 = find_kernel(gpu, c"minimax_h3_x_bf16");
         let k_mm = find_kernel(gpu, c"minimax_h3_mm_nvfp4");
-        let ms = [1usize, 17, 65, 131];
+        let k_narrow = find_kernel(gpu, c"minimax_h3_mm_nvfp4_narrow");
+        let ms = [
+            1usize,
+            17,
+            65,
+            131,
+            16,
+            32,
+            33,
+            TILE_M / 2,
+            TILE_M,
+            TILE_M + 32,
+            2 * TILE_M,
+        ];
         let k = 256usize;
         let n = 192usize;
         let mut rng = 0x1234_5678_u32;
@@ -491,6 +504,30 @@ mod quant_test {
                     ldy: n as u32,
                     scale2,
                 };
+                let project = |cmd: *mut eremite_core::gpu::GpuCommandBuffer,
+                               kernel,
+                               dst: &OwnedBuf,
+                               tile_m,
+                               tile_n| {
+                    // SAFETY: Both outputs cover the live rows. The packed input includes its padding.
+                    unsafe {
+                        gpu_select_kernel(cmd, kernel);
+                        gpu_bind_buffer(cmd, 0, w_buf.as_ptr(), 0);
+                        gpu_bind_buffer(cmd, 1, s_buf.as_ptr(), 0);
+                        gpu_bind_buffer(cmd, 2, xb_buf.as_ptr(), 0);
+                        gpu_bind_buffer(cmd, 3, dst.as_ptr(), 0);
+                        copy_param(cmd, 4, &mp);
+                        gpu_run_kernel(
+                            cmd,
+                            n.div_ceil(tile_n) as u32,
+                            m.div_ceil(tile_m) as u32,
+                            1,
+                            MM_THREADS,
+                            1,
+                            1,
+                        );
+                    }
+                };
                 // SAFETY: Bound buffers cover all dispatched tiles and stay live through `gpu_sync`.
                 unsafe {
                     let mut cmd = gpu_begin(gpu);
@@ -509,23 +546,25 @@ mod quant_test {
                         1,
                     );
 
-                    gpu_select_kernel(&raw mut cmd, k_mm);
-                    gpu_bind_buffer(&raw mut cmd, 0, w_buf.as_ptr(), 0);
-                    gpu_bind_buffer(&raw mut cmd, 1, s_buf.as_ptr(), 0);
-                    gpu_bind_buffer(&raw mut cmd, 2, xb_buf.as_ptr(), 0);
-                    gpu_bind_buffer(&raw mut cmd, 3, y_buf.as_ptr(), 0);
-                    copy_param(&raw mut cmd, 4, &mp);
-                    gpu_run_kernel(
-                        &raw mut cmd,
-                        n.div_ceil(TILE_N) as u32,
-                        m.div_ceil(TILE_M) as u32,
-                        1,
-                        MM_THREADS,
-                        1,
-                        1,
-                    );
+                    project(&raw mut cmd, k_mm, &y_buf, TILE_M, TILE_N);
                     gpu_commit(&raw mut cmd);
                     gpu_sync(gpu);
+                }
+
+                // Compare both pipelines on the same live rows, including a short tail.
+                {
+                    let narrow = OwnedBuf::alloc(gpu, slot, padded_m * n * size_of::<f32>());
+                    // SAFETY: The activation buffer stays live until the command completes.
+                    unsafe {
+                        let mut cmd = gpu_begin(gpu);
+                        project(&raw mut cmd, k_narrow, &narrow, TILE_M / 2, TILE_N / 2);
+                        gpu_commit(&raw mut cmd);
+                        gpu_sync(gpu);
+                    }
+                    assert!(
+                        y_buf.as_slice::<u32>(m * n) == narrow.as_slice::<u32>(m * n),
+                        "narrow projection with {m} rows, scaled = {use_pre}"
+                    );
                 }
 
                 let y_got = y_buf.as_slice::<f32>(m * n);
@@ -572,6 +611,95 @@ mod quant_test {
         );
     }
 
+    /// Compares a fused projection with materializing it before the residual update.
+    fn check_residual(
+        gpu: *mut Gpu,
+        slot: *mut MemorySlot,
+        failures: &mut usize,
+        params: &Int8MMParam,
+        inputs: [&OwnedBuf; 5],
+        projected: &OwnedBuf,
+    ) {
+        let (m, n) = (params.m as usize, params.n as usize);
+        let gated = params.has_bias == 0;
+        let (add, product) = if gated {
+            (c"minimax_h3_dit_gate_add", c"minimax_h3_mm_int8_gated")
+        } else {
+            (c"minimax_h3_add_scaled", c"minimax_h3_mm_int8_scaled")
+        };
+        let mut rng = 42;
+        let mut scale = OwnedBuf::alloc(gpu, slot, 4 * n * size_of::<f32>());
+        let mut ids = OwnedBuf::alloc(gpu, slot, m * size_of::<u32>());
+        // Select the second half of one of two modulation rows.
+        let gate = [2 * params.n, params.n];
+        for x in scale.as_mut_slice::<f32>(4 * n) {
+            *x = rng_float(&mut rng);
+        }
+        for (i, x) in ids.as_mut_slice::<u32>(m).iter_mut().enumerate() {
+            *x = (i % 2) as u32;
+        }
+        let bytes = m * n * size_of::<f32>();
+        let mut expected = OwnedBuf::alloc(gpu, slot, bytes);
+        let mut actual = OwnedBuf::alloc(gpu, slot, bytes);
+        for v in expected.as_mut_slice::<f32>(m * n) {
+            *v = rng_float(&mut rng);
+        }
+        actual
+            .as_mut_slice::<f32>(m * n)
+            .copy_from_slice(expected.as_slice(m * n));
+        // SAFETY: Rows, scales, and both outputs remain valid until both passes complete.
+        unsafe {
+            let mut cmd = gpu_begin(gpu);
+            let cmd = &raw mut cmd;
+            gpu_select_kernel(cmd, find_kernel(gpu, add));
+            gpu_bind_buffer(cmd, 0, expected.as_ptr(), 0);
+            gpu_bind_buffer(cmd, 1, projected.as_ptr(), 0);
+            gpu_bind_buffer(cmd, 2, scale.as_ptr(), 0);
+            if gated {
+                gpu_bind_buffer(cmd, 3, ids.as_ptr(), 0);
+                copy_param(cmd, 4, &[params.m, params.n, gate[0], gate[1]]);
+            } else {
+                copy_param(cmd, 3, &[params.m, params.n]);
+            }
+            gpu_run_kernel(
+                cmd,
+                params.n.div_ceil(MM_THREADS),
+                params.m,
+                1,
+                MM_THREADS,
+                1,
+                1,
+            );
+            gpu_select_kernel(cmd, find_kernel(gpu, product));
+            for (i, buffer) in inputs[..4].iter().enumerate() {
+                gpu_bind_buffer(cmd, i as i32, buffer.as_ptr(), 0);
+            }
+            if gated {
+                gpu_bind_buffer(cmd, 4, scale.as_ptr(), 0);
+                gpu_bind_buffer(cmd, 7, ids.as_ptr(), 0);
+                copy_param(cmd, 8, &gate);
+            } else {
+                gpu_bind_buffer(cmd, 4, inputs[4].as_ptr(), 0);
+                gpu_bind_buffer(cmd, 7, scale.as_ptr(), 0);
+            }
+            gpu_bind_buffer(cmd, 5, actual.as_ptr(), 0);
+            copy_param(cmd, 6, params);
+            let tiles = (m.div_ceil(TILE_M) * n.div_ceil(TILE_N)) as u32;
+            gpu_run_kernel(cmd, tiles, 1, 1, MM_THREADS, 1, 1);
+            gpu_commit(cmd);
+            gpu_sync(gpu);
+        }
+        record_check(
+            failures,
+            actual.as_slice::<u8>(bytes) == expected.as_slice::<u8>(bytes),
+            if gated {
+                "row-gated INT8 projection matches two dispatches"
+            } else {
+                "channel-scaled INT8 projection matches two dispatches"
+            },
+        );
+    }
+
     /// Tests ConvRot block-256 Hadamard rotation, row-wise INT8 quantization, and INT8 matmul.
     fn test_convrot_int8(gpu: *mut Gpu, slot: *mut MemorySlot, failures: &mut usize) {
         let k_rot = find_kernel(gpu, c"minimax_h3_convrot_quant_i8");
@@ -579,7 +707,7 @@ mod quant_test {
         let group_size = MINIMAX_H3_CONVROT_GROUP as usize;
         let h256 = build_hadamard256();
 
-        let ms = [1usize, 33, 131];
+        let ms = [1usize, 16, 17, 33, TILE_M, 131];
         let k = 512usize;
         let n = 192usize;
         let mut rng = 0x8765_4321_u32;
@@ -712,6 +840,14 @@ mod quant_test {
                     gpu_sync(gpu);
                 }
 
+                check_residual(
+                    gpu,
+                    slot,
+                    failures,
+                    &mp,
+                    [&w_buf, &ws_buf, &xq_buf, &xs_buf, &bias_buf],
+                    &y_buf,
+                );
                 let y_got = y_buf.as_slice::<f32>(m * n);
                 for r in 0..m {
                     let xr = &xq_got[r * k..(r + 1) * k];
@@ -822,11 +958,15 @@ mod quant_test {
         let k_rms = find_kernel(gpu, c"minimax_h3_rmsnorm");
         let k_rms_rot = find_kernel(gpu, c"minimax_h3_rmsnorm_convrot");
 
-        let ks = [512usize, 16_640];
+        let k_pair = find_kernel(gpu, c"minimax_h3_adapter_input");
+        let k_bf16 = find_kernel(gpu, c"minimax_h3_x_bf16");
+        // Include each full-block input width and the two-pass fallback.
+        let ks = [512usize, 16_640, 5376, 7168, 14336];
         let m = 5usize;
         let padded_m = m.div_ceil(TILE_M) * TILE_M;
         let mut rng = 0x5152_5354_u32;
         let mut sw_ok = true;
+        let mut adapter_ok = true;
         let mut rms_ok = true;
 
         for k in ks {
@@ -836,7 +976,7 @@ mod quant_test {
             let mut xq_ref = OwnedBuf::alloc(gpu, slot, padded_m * k);
             let xs_ref = OwnedBuf::alloc(gpu, slot, m * 4);
             let mut xq_got = OwnedBuf::alloc(gpu, slot, padded_m * k);
-            let xs_got = OwnedBuf::alloc(gpu, slot, m * 4);
+            let mut xs_got = OwnedBuf::alloc(gpu, slot, m * 4);
 
             for v in in2.as_mut_slice::<f32>(m * 2 * k) {
                 *v = rng_float(&mut rng) * 2.0;
@@ -892,6 +1032,70 @@ mod quant_test {
                 sw_ok = false;
             }
 
+            // Compare the combined path to the two independent dispatches.
+            // BF16 padding ends one tile earlier than INT8 for this row count.
+            // One BF16 matrix tile spans 64 rows.
+            const BF16_ROWS: usize = 64;
+            // Poison every destination so stale results cannot satisfy the check.
+            const SENTINEL: u8 = 0x5a;
+            let padded_b = m.next_multiple_of(BF16_ROWS);
+            let live_bytes = padded_b * k * size_of::<u16>();
+            let xb_ref = OwnedBuf::alloc(gpu, slot, live_bytes);
+            let mut xb = OwnedBuf::alloc(gpu, slot, padded_m * k * size_of::<u16>());
+            let xp = Bf16XParam {
+                m: rp.m,
+                k: rp.k,
+                lda: rp.lda,
+                has_scale: 0,
+            };
+            // SAFETY: The conversion reads only the active rows in mid and writes
+            // all padded BF16 rows. The scale input is unused when has_scale is zero.
+            unsafe {
+                let mut cmd = gpu_begin(gpu);
+                gpu_select_kernel(&raw mut cmd, k_bf16);
+                gpu_bind_buffer(&raw mut cmd, 0, mid.as_ptr(), 0);
+                gpu_bind_buffer(&raw mut cmd, 1, w.as_ptr(), 0);
+                gpu_bind_buffer(&raw mut cmd, 2, xb_ref.as_ptr(), 0);
+                copy_param(&raw mut cmd, 3, &xp);
+                gpu_run_kernel(
+                    &raw mut cmd,
+                    (rp.k / 4).div_ceil(32),
+                    padded_b as u32,
+                    1,
+                    32,
+                    1,
+                    1,
+                );
+                gpu_commit(&raw mut cmd);
+                gpu_sync(gpu);
+            }
+            for (input, swiglu) in [(&mid, false), (&in2, true)] {
+                let params = [rp.m, rp.k, padded_b as u32, u32::from(swiglu)];
+                xb.fill_bytes(SENTINEL);
+                xq_got.fill_bytes(SENTINEL);
+                xs_got.fill_bytes(SENTINEL);
+                // SAFETY: The input has one or two k-wide groups per row.
+                // The output buffers cover their respective padded row counts.
+                unsafe {
+                    let mut cmd = gpu_begin(gpu);
+                    gpu_select_kernel(&raw mut cmd, k_pair);
+                    gpu_bind_buffer(&raw mut cmd, 0, input.as_ptr(), 0);
+                    gpu_bind_buffer(&raw mut cmd, 1, xq_got.as_ptr(), 0);
+                    gpu_bind_buffer(&raw mut cmd, 2, xs_got.as_ptr(), 0);
+                    gpu_bind_buffer(&raw mut cmd, 3, xb.as_ptr(), 0);
+                    copy_param(&raw mut cmd, 4, &params);
+                    gpu_run_kernel(&raw mut cmd, padded_m as u32, 1, 1, CONVROT_THREADS, 1, 1);
+                    gpu_commit(&raw mut cmd);
+                    gpu_sync(gpu);
+                }
+                adapter_ok &= xq_ref.as_slice::<u8>(padded_m * k)
+                    == xq_got.as_slice::<u8>(padded_m * k)
+                    && xs_ref.as_slice::<u8>(m * 4) == xs_got.as_slice::<u8>(m * 4)
+                    && xb_ref.as_slice::<u8>(live_bytes) == xb.as_slice::<u8>(live_bytes)
+                    && xb.as_slice::<u8>(xb.size())[live_bytes..]
+                        .iter()
+                        .all(|&v| v == SENTINEL);
+            }
             xq_ref.fill_bytes(0x5A);
             xq_got.fill_bytes(0x5A);
             let eps = 1e-5_f32;
@@ -950,6 +1154,11 @@ mod quant_test {
                 rms_ok = false;
             }
         }
+        record_check(
+            failures,
+            adapter_ok,
+            "adapter input preserves BF16 rows, INT8 codes and scales, and both padding limits",
+        );
         record_check(
             failures,
             sw_ok,
@@ -1618,8 +1827,10 @@ mod qwen_test {
     const NORM_THREADS: u32 = 256;
     /// Threads per threadgroup for elementwise kernels.
     const ELEM_THREADS: u32 = 256;
-    /// Threads per threadgroup for causal FlashAttention.
-    const ATTN_THREADS: u32 = 128;
+    /// Query rows per attention tile. Key and value padding stays at 64 rows.
+    const ATTN_ROWS: usize = 32;
+    /// A pair of lanes handles each query row.
+    const ATTN_THREADS: u32 = 2 * ATTN_ROWS as u32;
     /// RMSNorm variance epsilon.
     const RMS_EPS: f32 = 1e-6;
     /// Maximum absolute error allowed for BF16 causal attention.
@@ -1890,7 +2101,7 @@ mod qwen_test {
             copy_param(&raw mut cmd, 4, &ap);
             gpu_run_kernel(
                 &raw mut cmd,
-                (seq_len.div_ceil(ATTN_PAD) * Q_HEADS) as u32,
+                (seq_len.div_ceil(ATTN_ROWS) * Q_HEADS) as u32,
                 1,
                 1,
                 ATTN_THREADS,
@@ -1980,7 +2191,8 @@ mod qwen_test {
         let mut scores = [0.0_f32; 256];
         let outf = out.as_slice::<f32>(seq_len * Q_WIDTH);
         let check_heads = [0usize, 7, 31, 63];
-        let check_rows = [0usize, 1, 15, 63, 70, 128, 136];
+        // Probe both sides of the query and key boundaries of the causal mask.
+        let check_rows = [0usize, 1, 15, 31, 32, 33, 63, 64, 70, 95, 96, 127, 128, 136];
         for h in check_heads {
             let kv = h / SHARING;
             for r in check_rows {
@@ -2070,8 +2282,10 @@ mod vision_test {
     const VIS_QKV_WIDTH: usize = 3 * VIS_DIM;
     /// Sequence tile height for vision FlashAttention.
     const TILE_M: usize = 64;
-    /// Threads per threadgroup for vision FlashAttention.
-    const MM_THREADS: u32 = 128;
+    /// Rows per vision query tile, independent of key padding.
+    const ATTN_ROWS: usize = 32;
+    /// A pair of lanes handles each vision query row.
+    const ATTN_THREADS: u32 = 2 * ATTN_ROWS as u32;
     /// Threads per threadgroup for vision head packing and 2D RoPE.
     const HEADS_THREADS: u32 = 64;
     /// Threads per threadgroup for GELU kernels.
@@ -2418,10 +2632,10 @@ mod vision_test {
             copy_param(&raw mut cmd, 4, &ap);
             gpu_run_kernel(
                 &raw mut cmd,
-                ((padded / TILE_M) * VIS_HEADS) as u32,
+                (rows.div_ceil(ATTN_ROWS) * VIS_HEADS) as u32,
                 1,
                 1,
-                MM_THREADS,
+                ATTN_THREADS,
                 1,
                 1,
             );
@@ -2524,7 +2738,7 @@ mod vision_test {
         }
         record_check(
             failures,
-            worst_a < 2e-2,
+            op.iter().all(|x| x.is_finite()) && worst_a < 2e-2,
             "minimax_h3_vis_attend bidirectional 16-head FlashAttention matches CPU",
         );
     }

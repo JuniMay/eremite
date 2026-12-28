@@ -1,4 +1,4 @@
-//! Quantization helpers, uncached tensor reads, Gaussian seeding, and cooperative
+//! Shared GPU dispatch, quantization, uncached tensor reads, Gaussian seeding and cooperative
 //! GPU scheduling hooks for MiniMax-H3 checkpoints.
 
 use core::f64::consts::TAU;
@@ -13,7 +13,10 @@ use crate::engine::io::IO_SECTOR;
 use crate::engine::pass::{PASS_WAIT_GPU, PassWait, pass_current, pass_wait};
 use crate::engine::safetensors::{Tensor, TensorIndex, tensor_index_get, tensor_index_has};
 use crate::engine::weights::{Tensor as WeightTensor, WeightGroup, weight_group_add_generated};
-use crate::gpu::{Buf, Gpu, gpu_check_finished, gpu_has_finished, gpu_wait_until_finished};
+use crate::gpu::{
+    Buf, Gpu, GpuCommandBuffer, gpu_bind_buffer, gpu_check_finished, gpu_copy_bytes,
+    gpu_has_finished, gpu_run_kernel, gpu_select_kernel, gpu_wait_until_finished,
+};
 
 /// Block height of cuBLASLt's swizzled NVFP4 scale tile.
 pub const MINIMAX_H3_SCALE_TILE_ROWS: c_int = 128;
@@ -26,6 +29,11 @@ pub const MINIMAX_H3_NVFP4_GROUP: c_int = 16;
 
 /// Number of input channels rotated together by ConvRot's regular Hadamard.
 pub const MINIMAX_H3_CONVROT_GROUP: c_int = 256;
+
+/// Queries per attention group. Keys and padded head strides still use 64 rows.
+pub(super) const ATTN_QUERY_ROWS: u32 = 32;
+/// Two lanes cooperate on each row's softmax reduction.
+pub(super) const ATTN_THREADS: u32 = 2 * ATTN_QUERY_ROWS;
 
 /// Color channels in one 8-bit sRGB pixel (red, green, blue).
 pub const MINIMAX_H3_RGB_CHANNELS: c_int = 3;
@@ -90,6 +98,159 @@ const BOX_MULLER_LOG_SCALE: f64 = -2.0;
 
 /// Bit shift placing a BF16 half-word into the upper 16 bits of an FP32 word.
 const BF16_TO_F32_SHIFT: u32 = 16;
+
+/// Rows per FP16 or BF16 matrix tile, also the attention head alignment.
+pub(super) const TILE_M: u32 = 64;
+/// Rows per full NVFP4 or INT8 matrix tile.
+pub(super) const QUANT_TILE_M: u32 = 128;
+/// Output columns per full matrix tile.
+pub(super) const TILE_N: u32 = 64;
+/// Four SIMD groups cooperate on each matrix tile.
+pub(super) const MM_THREADS: u32 = 128;
+/// One thread per channel in a ConvRot group.
+pub(super) const CONVROT_THREADS: u32 = MINIMAX_H3_CONVROT_GROUP as u32;
+
+/// Parameters passed to `minimax_h3_x_bf16`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Bf16XParam {
+    /// Active row count.
+    pub m: u32,
+    /// Inner width in floats.
+    pub k: u32,
+    /// Input row stride in floats.
+    pub lda: u32,
+    /// Non-zero when a per-channel scale vector is active.
+    pub has_scale: u32,
+}
+
+/// Parameters for BF16 products with FP32 or BF16 output.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Bf16MMParam {
+    /// Active row count.
+    pub m: u32,
+    /// Output width in columns.
+    pub n: u32,
+    /// Inner width in columns.
+    pub k: u32,
+    /// Output row stride in elements.
+    pub ldy: u32,
+    /// Non-zero when an FP32 bias vector is added.
+    pub has_bias: u32,
+}
+
+/// Parameters passed to `minimax_h3_convrot_quant_i8`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct ConvRotParam {
+    /// Active row count.
+    pub m: u32,
+    /// Inner width in floats.
+    pub k: u32,
+    /// Input row stride in floats.
+    pub lda: u32,
+}
+
+/// Parameters passed to `minimax_h3_mm_int8`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Int8MMParam {
+    /// Active row count.
+    pub m: u32,
+    /// Output width in columns.
+    pub n: u32,
+    /// Inner width in columns.
+    pub k: u32,
+    /// Output row stride in floats.
+    pub ldy: u32,
+    /// Non-zero when a bias vector is added.
+    pub has_bias: u32,
+}
+
+impl Int8MMParam {
+    /// Encodes the common INT8 product after the caller binds its output and optional gate.
+    ///
+    /// # Safety
+    /// An INT8 product kernel must be selected. The weights and activations must
+    /// cover the padded tiles and each must have a matching scale buffer.
+    pub(super) unsafe fn encode(
+        self,
+        cmd: *mut GpuCommandBuffer,
+        weights: *const Buf,
+        weight_scales: *const Buf,
+        input: *const Buf,
+        input_scales: *const Buf,
+    ) {
+        let groups = self.n.div_ceil(TILE_N) * self.m.div_ceil(QUANT_TILE_M);
+        // SAFETY: All output variants use these same four input slots and tile geometry.
+        unsafe {
+            gpu_bind_buffer(cmd, 0, weights, 0);
+            gpu_bind_buffer(cmd, 1, weight_scales, 0);
+            gpu_bind_buffer(cmd, 2, input, 0);
+            gpu_bind_buffer(cmd, 3, input_scales, 0);
+            gpu_copy_bytes(cmd, 6, (&raw const self).cast(), size_of::<Self>());
+            gpu_run_kernel(cmd, groups, 1, 1, MM_THREADS, 1, 1);
+        }
+    }
+}
+
+/// Parameters passed to `minimax_h3_swiglu_convrot`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct SwigluConvRotParam {
+    /// Active row count.
+    pub m: u32,
+    /// Half-width inner dimension in floats.
+    pub k: u32,
+}
+
+/// Active rows and padded head stride for a full attention pass.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct AttentionRows {
+    /// Number of positions that contribute to attention.
+    pub rows: u32,
+    /// Allocated rows per head, including padding.
+    pub padded: u32,
+}
+
+const _: () = {
+    assert!(size_of::<Bf16XParam>() == 16);
+    assert!(size_of::<Bf16MMParam>() == 20);
+    assert!(size_of::<ConvRotParam>() == 12);
+    assert!(size_of::<Int8MMParam>() == 20);
+    assert!(size_of::<SwigluConvRotParam>() == 8);
+    assert!(size_of::<AttentionRows>() == 8);
+};
+
+impl AttentionRows {
+    /// Encodes all query tiles for an encoder or decoder layer.
+    ///
+    /// # Safety
+    /// The command must be open. The three inputs must cover their padded heads
+    /// and the destination must fit the active rows for this kernel.
+    pub(super) unsafe fn encode(
+        self,
+        cmd: *mut GpuCommandBuffer,
+        kernel: c_int,
+        qkv: [*const Buf; 3],
+        out: *const Buf,
+        heads: u32,
+    ) {
+        let groups = self.rows.div_ceil(ATTN_QUERY_ROWS) * heads;
+        // SAFETY: Each attention kernel reads padded Q, K and V in the same order.
+        unsafe {
+            gpu_select_kernel(cmd, kernel);
+            gpu_bind_buffer(cmd, 0, qkv[0], 0);
+            gpu_bind_buffer(cmd, 1, qkv[1], 0);
+            gpu_bind_buffer(cmd, 2, qkv[2], 0);
+            gpu_bind_buffer(cmd, 3, out, 0);
+            gpu_copy_bytes(cmd, 4, (&raw const self).cast(), size_of::<Self>());
+            gpu_run_kernel(cmd, groups, 1, 1, ATTN_THREADS, 1, 1);
+        }
+    }
+}
 
 /// Parameters stored by a `WeightGroup` entry that unswizzles NVFP4 scales.
 #[repr(C)]

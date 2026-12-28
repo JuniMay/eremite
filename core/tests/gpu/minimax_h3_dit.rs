@@ -25,13 +25,17 @@ const DIT_ROPE_FREQS: usize = 16;
 /// Low-rank timestep AdaLN rank.
 const DIT_ADALN_RANK: usize = 8;
 
-/// Row tile height for BF16 matrix and attention kernels.
+/// Row tile height for BF16 matrices and attention padding.
 const TILE_M: usize = 64;
 /// Row tile height for INT8 ConvRot activation buffers.
 const TILE_M_I8: usize = 128;
 /// Column tile width for BF16 matrix kernels.
 const TILE_N: usize = 64;
-/// Threads per threadgroup for BF16 matrix and attention kernels.
+/// Attention dispatch geometry, independent of the 64-row K/V padding.
+const ATTN_QUERY_ROWS: u32 = 32;
+/// Two lanes reduce each query row.
+const ATTN_THREADS: u32 = 2 * ATTN_QUERY_ROWS;
+/// Threads per threadgroup for BF16 matrix kernels.
 const MM_THREADS: u32 = 128;
 /// Row tile height for `minimax_h3_mm_f32`.
 const F32MM_TILE_M: usize = 64;
@@ -234,7 +238,7 @@ struct DitAttendParam {
     rows: u32,
     /// Padded head sequence stride.
     padded: u32,
-    /// Starting 64-row query tile index.
+    /// Starting 32-row query tile index.
     tile_offset: u32,
     /// Number of query tiles processed by this dispatch.
     slice_tiles: u32,
@@ -1062,10 +1066,26 @@ fn test_heads(gpu: *mut Gpu, slot: *mut MemorySlot, failures: &mut usize) {
 
 /// Tests `minimax_h3_dit_attend` full dispatch, 1-/2-tile slicing, and CPU reference.
 fn test_attend(gpu: *mut Gpu, slot: *mut MemorySlot, failures: &mut usize) {
+    // Exercise a lone key, a query group, exact key tiles and partially masked tails.
+    let query = ATTN_QUERY_ROWS as usize;
+    let two_tiles_plus_tail = 137;
+    for rows in [
+        1,
+        query,
+        TILE_M - 1,
+        TILE_M,
+        TILE_M + 1,
+        two_tiles_plus_tail,
+    ] {
+        check_attention_rows(gpu, slot, failures, rows);
+    }
+}
+
+/// Compares one length with sliced dispatch and the CPU attention calculation.
+fn check_attention_rows(gpu: *mut Gpu, slot: *mut MemorySlot, failures: &mut usize, rows: usize) {
     let k_attend = find_kernel(gpu, c"minimax_h3_dit_attend");
-    let rows = 137usize;
     let padded = rows.div_ceil(TILE_M) * TILE_M;
-    let total_tiles = (padded / TILE_M) as u32;
+    let total_tiles = (rows as u32).div_ceil(ATTN_QUERY_ROWS);
     let mut rng = 0x9988_7766_u32;
 
     let head_elems = DIT_HEADS * padded * DIT_HEAD_DIM;
@@ -1075,8 +1095,9 @@ fn test_attend(gpu: *mut Gpu, slot: *mut MemorySlot, failures: &mut usize) {
     let out = OwnedBuf::alloc(gpu, slot, rows * DIT_INNER * 4);
 
     qh.fill_bytes(0);
-    kh.fill_bytes(0);
-    vh.fill_bytes(0);
+    // Nonzero padding must contribute neither scores nor values.
+    kh.as_mut_slice::<u16>(head_elems).fill(f32_to_bf16(1.0));
+    vh.as_mut_slice::<u16>(head_elems).fill(f32_to_bf16(8.0));
     for h in 0..DIT_HEADS {
         for r in 0..rows {
             let base = (h * padded + r) * DIT_HEAD_DIM;
@@ -1091,75 +1112,49 @@ fn test_attend(gpu: *mut Gpu, slot: *mut MemorySlot, failures: &mut usize) {
         }
     }
 
-    let p = DitAttendParam {
-        rows: rows as u32,
-        padded: padded as u32,
-        tile_offset: 0,
-        slice_tiles: total_tiles,
-    };
-    // SAFETY: Bound buffers cover all 56 padded heads and `rows * DIT_INNER` output floats.
-    unsafe {
-        let mut cmd = gpu_begin(gpu);
-        gpu_select_kernel(&raw mut cmd, k_attend);
-        gpu_bind_buffer(&raw mut cmd, 0, qh.as_ptr(), 0);
-        gpu_bind_buffer(&raw mut cmd, 1, kh.as_ptr(), 0);
-        gpu_bind_buffer(&raw mut cmd, 2, vh.as_ptr(), 0);
-        gpu_bind_buffer(&raw mut cmd, 3, out.as_ptr(), 0);
-        copy_param(&raw mut cmd, 4, &p);
-        gpu_run_kernel(
-            &raw mut cmd,
-            total_tiles * DIT_HEADS as u32,
-            1,
-            1,
-            MM_THREADS,
-            1,
-            1,
-        );
-        gpu_commit(&raw mut cmd);
-        gpu_sync(gpu);
-    }
-
-    // Verify 1-tile and 2-tile sliced dispatches match the full dispatch bit-for-bit.
-    let out_bytes = rows * DIT_INNER * 4;
-    {
-        let mut out_sliced = OwnedBuf::alloc(gpu, slot, out_bytes);
-        for step in [1_u32, 2] {
-            out_sliced.fill_bytes(0);
-            let mut t = 0_u32;
-            while t < total_tiles {
-                let st = (total_tiles - t).min(step);
-                let sp = DitAttendParam {
-                    rows: rows as u32,
-                    padded: padded as u32,
-                    tile_offset: t,
-                    slice_tiles: st,
-                };
-                // SAFETY: Each slice writes disjoint query-tile rows into `out_sliced`.
-                unsafe {
-                    let mut scmd = gpu_begin(gpu);
-                    gpu_select_kernel(&raw mut scmd, k_attend);
-                    gpu_bind_buffer(&raw mut scmd, 0, qh.as_ptr(), 0);
-                    gpu_bind_buffer(&raw mut scmd, 1, kh.as_ptr(), 0);
-                    gpu_bind_buffer(&raw mut scmd, 2, vh.as_ptr(), 0);
-                    gpu_bind_buffer(&raw mut scmd, 3, out_sliced.as_ptr(), 0);
-                    copy_param(&raw mut scmd, 4, &sp);
-                    gpu_run_kernel(&raw mut scmd, st * DIT_HEADS as u32, 1, 1, MM_THREADS, 1, 1);
-                    gpu_commit(&raw mut scmd);
-                    gpu_sync(gpu);
-                }
-                t += step;
-            }
-            let label = if step == 1 {
-                "minimax_h3_dit_attend 1-tile slicing matches full dispatch bit-for-bit"
-            } else {
-                "minimax_h3_dit_attend 2-tile slicing matches full dispatch bit-for-bit"
-            };
-            record_check(
-                failures,
-                out.as_slice::<u8>(out_bytes) == out_sliced.as_slice::<u8>(out_bytes),
-                label,
+    let dispatch = |dst: &OwnedBuf, tile_offset: u32, slice_tiles: u32| {
+        let p = DitAttendParam {
+            rows: rows as u32,
+            padded: padded as u32,
+            tile_offset,
+            slice_tiles,
+        };
+        // SAFETY: Each slice writes its own query rows into a full-sized destination.
+        unsafe {
+            let mut cmd = gpu_begin(gpu);
+            gpu_select_kernel(&raw mut cmd, k_attend);
+            gpu_bind_buffer(&raw mut cmd, 0, qh.as_ptr(), 0);
+            gpu_bind_buffer(&raw mut cmd, 1, kh.as_ptr(), 0);
+            gpu_bind_buffer(&raw mut cmd, 2, vh.as_ptr(), 0);
+            gpu_bind_buffer(&raw mut cmd, 3, dst.as_ptr(), 0);
+            copy_param(&raw mut cmd, 4, &p);
+            gpu_run_kernel(
+                &raw mut cmd,
+                slice_tiles * DIT_HEADS as u32,
+                1,
+                1,
+                ATTN_THREADS,
+                1,
+                1,
             );
+            gpu_commit(&raw mut cmd);
+            gpu_sync(gpu);
         }
+    };
+    dispatch(&out, 0, total_tiles);
+
+    let out_bytes = rows * DIT_INNER * size_of::<f32>();
+    let mut out_sliced = OwnedBuf::alloc(gpu, slot, out_bytes);
+    for step in [1_u32, 2] {
+        out_sliced.fill_bytes(0);
+        for tile in (0..total_tiles).step_by(step as usize) {
+            dispatch(&out_sliced, tile, (total_tiles - tile).min(step));
+        }
+        record_check(
+            failures,
+            out.as_slice::<u8>(out_bytes) == out_sliced.as_slice::<u8>(out_bytes),
+            &format!("minimax_h3_dit_attend {step}-tile slices match all {rows} rows bit-for-bit"),
+        );
     }
 
     let qp = qh.as_slice::<u16>(head_elems);
@@ -1169,7 +1164,7 @@ fn test_attend(gpu: *mut Gpu, slot: *mut MemorySlot, failures: &mut usize) {
     let scale = 1.0 / (DIT_HEAD_DIM as f32).sqrt();
     let mut worst = 0.0_f32;
     let check_heads = [0usize, 17, 55];
-    let mut scores = [0.0_f32; 137];
+    let mut scores = vec![0.0_f32; rows];
     for h in check_heads {
         for q in 0..rows {
             let mut mx = f32::NEG_INFINITY;
@@ -1204,7 +1199,7 @@ fn test_attend(gpu: *mut Gpu, slot: *mut MemorySlot, failures: &mut usize) {
     }
     record_check(
         failures,
-        worst < 2e-2,
+        op.iter().all(|value| value.is_finite()) && worst < 2e-2,
         "minimax_h3_dit_attend bidirectional 56-head FlashAttention matches CPU",
     );
 }

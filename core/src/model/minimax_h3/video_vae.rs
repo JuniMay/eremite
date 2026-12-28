@@ -22,13 +22,15 @@ use crate::gpu::{
 use crate::memory::{MemoryAccount, MemoryKind, MemorySlot, memory_slot_init, memory_slot_remove};
 
 use super::image_vae::{
-    AddScaledParam, F16MMParam, F16XParam, IMAGENET_MEAN, IMAGENET_STD, LayerNormParam,
+    F16MMParam, F16XParam, IMAGENET_MEAN, IMAGENET_STD, LayerNormParam,
     MINIMAX_H3_VAE_LATENT_CHANNELS, MINIMAX_H3_VAE_SPATIAL_RATIO, VAE_ROPE_FREQS, VAE_TILE_SIZE,
     fill_vae_inv_freq, finalize_imagenet_pixel, minimax_h3_image_vae_split_tiles,
 };
 use super::quant::{
-    MINIMAX_H3_PIXEL_MAX, MINIMAX_H3_QKV_PARTS, MINIMAX_H3_RGB_CHANNELS, MINIMAX_H3_VEC4_WIDTH,
-    MinimaxH3RunHooks, c_alloc_zeroed, get_tensor, minimax_h3_gpu_wait_hooks,
+    AttentionRows, CONVROT_THREADS, ConvRotParam, Int8MMParam, MINIMAX_H3_PIXEL_MAX,
+    MINIMAX_H3_QKV_PARTS, MINIMAX_H3_RGB_CHANNELS, MINIMAX_H3_VEC4_WIDTH, MM_THREADS,
+    MinimaxH3RunHooks, QUANT_TILE_M, SwigluConvRotParam, TILE_M, TILE_N, c_alloc_zeroed,
+    get_tensor, minimax_h3_gpu_wait, minimax_h3_gpu_wait_hooks, minimax_h3_hooks_contended,
     minimax_h3_read_tensor_bytes, minimax_h3_should_stop, to_weight_tensor, vec_zeroed,
 };
 
@@ -155,21 +157,6 @@ const ENC_TIME_DOWN: [c_int; ENC_LEVELS] = [1, 2, 2, 1, 1, 1];
 /// FP16 3D im2col staging capacity in halfs (`256 * 27648 = 13.5 MiB`).
 const ENC_IM2COL_MAX_HALFS: usize = 256 * 27_648;
 
-/// FP16 matmul and attention row tile height matching Metal kernels.
-const TILE_M: u32 = 64;
-
-/// INT8 matmul row tile height matching `minimax_h3_quant.metal`.
-const TILE_M_I8: u32 = 128;
-
-/// Output column tile width matching Metal matmul kernels.
-const TILE_N: u32 = 64;
-
-/// Threads per threadgroup for cooperative INT8 and FP16 matmul kernels.
-const MM_THREADS: u32 = 128;
-
-/// Threads per threadgroup for ConvRot Hadamard rotation and INT8 quantization.
-const CONVROT_THREADS: u32 = 256;
-
 /// Threads per threadgroup for LayerNorm and 3D GroupNorm kernels.
 const NORM_THREADS: u32 = 256;
 
@@ -178,12 +165,6 @@ const EMBED_THREADS: u32 = 256;
 
 /// Threads per threadgroup for 32-head QKV split, QK-Norm, and 3D RoPE.
 const HEADS_THREADS: u32 = 32;
-
-/// Query rows processed per threadgroup in `minimax_h3_vvae_attend`.
-const ATTN_GROUP_ROWS: u32 = 64;
-
-/// Threads per threadgroup for `minimax_h3_vvae_attend`.
-const ATTN_THREADS: u32 = 128;
 
 /// Threads per threadgroup along X for elementwise kernels.
 const ELEM_THREADS: u32 = 32;
@@ -270,44 +251,6 @@ struct RmsNormConvRotParam {
     eps: f32,
 }
 
-/// Parameters passed to `minimax_h3_convrot_quant_i8`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ConvRotParam {
-    /// Active row count.
-    m: u32,
-    /// Inner dimension width.
-    k: u32,
-    /// Input row stride in floats.
-    lda: u32,
-}
-
-/// Parameters passed to `minimax_h3_mm_int8`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Int8MMParam {
-    /// Active row count.
-    m: u32,
-    /// Output width in floats.
-    n: u32,
-    /// Inner width in bytes.
-    k: u32,
-    /// Output row stride in floats.
-    ldy: u32,
-    /// Non-zero when bias is added.
-    has_bias: u32,
-}
-
-/// Parameters passed to `minimax_h3_swiglu_convrot`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SwigluConvRotParam {
-    /// Active row count.
-    m: u32,
-    /// Half-width inner dimension.
-    k: u32,
-}
-
 /// Parameters passed to `minimax_h3_vvae_embed`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -336,16 +279,6 @@ struct VvaeHeadsParam {
     w_lat: u32,
     /// Per-head non-affine QK RMSNorm epsilon.
     eps: f32,
-}
-
-/// Parameters passed to `minimax_h3_vvae_attend`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VvaeAttendParam {
-    /// Active sequence length.
-    rows: u32,
-    /// Padded head stride in rows.
-    padded: u32,
 }
 
 /// Parameters passed to `minimax_h3_vvae_gn_silu_3d`.
@@ -542,7 +475,7 @@ struct VvaeDecodeWorkspace {
     z_tile: Buf,
     /// Hidden residual stream (`max_seq x 2048`).
     h: Buf,
-    /// Normalized or projected staging stream (`max_seq x 2048`).
+    /// Attention output and final normalization share the same channel width.
     norm: Buf,
     /// ConvRot-rotated INT8 quantized activations (`max_padded_i8 x 8192`).
     xq: Buf,
@@ -550,8 +483,6 @@ struct VvaeDecodeWorkspace {
     x_scale: Buf,
     /// Shared wide FP32 output buffer (`qkv`, `ff_up`, `proj_out`).
     wide: Buf,
-    /// Shared medium FP32 buffer (`attn_out`, `ff_mid`).
-    mid: Buf,
     /// Head-major FP16 queries (`32 x max_padded x 64`).
     qh: Buf,
     /// Head-major FP16 keys (`32 x max_padded x 64`).
@@ -628,8 +559,8 @@ pub struct MinimaxH3VideoVae {
     k_x_f16: c_int,
     /// Compiled `minimax_h3_mm_f16` kernel index.
     k_mm_f16: c_int,
-    /// Compiled `minimax_h3_add_scaled` kernel index.
-    k_add_scaled: c_int,
+    /// Compiled `minimax_h3_mm_int8_scaled` kernel index.
+    k_mm_i8_scaled: c_int,
     /// Compiled `minimax_h3_swiglu_convrot` kernel index.
     k_swiglu_convrot: c_int,
     /// Compiled `minimax_h3_vvae_embed` kernel index.
@@ -1183,7 +1114,7 @@ pub unsafe extern "C" fn minimax_h3_video_vae_open(
         (*vae).k_mm_i8 = gpu_find_kernel(gpu, c"minimax_h3_mm_int8".as_ptr());
         (*vae).k_x_f16 = gpu_find_kernel(gpu, c"minimax_h3_x_f16".as_ptr());
         (*vae).k_mm_f16 = gpu_find_kernel(gpu, c"minimax_h3_mm_f16".as_ptr());
-        (*vae).k_add_scaled = gpu_find_kernel(gpu, c"minimax_h3_add_scaled".as_ptr());
+        (*vae).k_mm_i8_scaled = gpu_find_kernel(gpu, c"minimax_h3_mm_int8_scaled".as_ptr());
         (*vae).k_swiglu_convrot = gpu_find_kernel(gpu, c"minimax_h3_swiglu_convrot".as_ptr());
         (*vae).k_embed = gpu_find_kernel(gpu, c"minimax_h3_vvae_embed".as_ptr());
         (*vae).k_heads = gpu_find_kernel(gpu, c"minimax_h3_vvae_heads".as_ptr());
@@ -1498,7 +1429,7 @@ pub extern "C" fn minimax_h3_video_vae_decode_workspace_bytes() -> u64 {
         (VVAE_MAX_CHUNK_LATENTS as usize) * (VVAE_TILE_CELLS as usize) * (VVAE_TILE_CELLS as usize);
     let max_seq = max_patches + (VVAE_SUFFIX_TOKENS as usize);
     let max_padded = (max_seq as u32).next_multiple_of(TILE_M) as usize;
-    let max_padded_i8 = (max_seq as u32).next_multiple_of(TILE_M_I8) as usize;
+    let max_padded_i8 = (max_seq as u32).next_multiple_of(QUANT_TILE_M) as usize;
     let f32_bytes = size_of::<f32>();
     let f16_bytes = size_of::<u16>();
     // SAFETY: Pure page-rounding helper.
@@ -1512,7 +1443,6 @@ pub extern "C" fn minimax_h3_video_vae_decode_workspace_bytes() -> u64 {
         bytes += gpu_round_up_to_pages(max_padded_i8 * (VVAE_FFN_INNER as usize)) as u64;
         bytes += gpu_round_up_to_pages(max_padded_i8 * f32_bytes) as u64;
         bytes += gpu_round_up_to_pages(max_seq * (VVAE_W1_WIDTH as usize) * f32_bytes) as u64;
-        bytes += gpu_round_up_to_pages(max_seq * (VVAE_FFN_INNER as usize) * f32_bytes) as u64;
         bytes += (MINIMAX_H3_QKV_PARTS as u64)
             * gpu_round_up_to_pages(
                 (VVAE_HEADS as usize) * max_padded * (VVAE_HEAD_DIM as usize) * f16_bytes,
@@ -1530,7 +1460,6 @@ unsafe fn free_decode_ws(ws: *mut VvaeDecodeWorkspace) {
         gpu_free(&raw mut (*ws).vh);
         gpu_free(&raw mut (*ws).kh);
         gpu_free(&raw mut (*ws).qh);
-        gpu_free(&raw mut (*ws).mid);
         gpu_free(&raw mut (*ws).wide);
         gpu_free(&raw mut (*ws).x_scale);
         gpu_free(&raw mut (*ws).xq);
@@ -1554,7 +1483,7 @@ unsafe fn alloc_decode_ws(
         let max_patches = (max_t as usize) * (max_h as usize) * (max_w as usize);
         let max_seq = max_patches + (VVAE_SUFFIX_TOKENS as usize);
         let max_padded = (max_seq as u32).next_multiple_of(TILE_M) as usize;
-        let max_padded_i8 = (max_seq as u32).next_multiple_of(TILE_M_I8) as usize;
+        let max_padded_i8 = (max_seq as u32).next_multiple_of(QUANT_TILE_M) as usize;
         let head_bytes =
             (VVAE_HEADS as usize) * max_padded * (VVAE_HEAD_DIM as usize) * size_of::<u16>();
         let gpu = (*vae).gpu;
@@ -1574,11 +1503,6 @@ unsafe fn alloc_decode_ws(
             s,
             max_seq * (VVAE_W1_WIDTH as usize) * size_of::<f32>(),
         );
-        (*ws).mid = gpu_try_alloc_required(
-            gpu,
-            s,
-            max_seq * (VVAE_FFN_INNER as usize) * size_of::<f32>(),
-        );
         (*ws).qh = gpu_try_alloc_required(gpu, s, head_bytes);
         (*ws).kh = gpu_try_alloc_required(gpu, s, head_bytes);
         (*ws).vh = gpu_try_alloc_required(gpu, s, head_bytes);
@@ -1590,7 +1514,6 @@ unsafe fn alloc_decode_ws(
             || (*ws).xq.ptr.is_null()
             || (*ws).x_scale.ptr.is_null()
             || (*ws).wide.ptr.is_null()
-            || (*ws).mid.ptr.is_null()
             || (*ws).qh.ptr.is_null()
             || (*ws).kh.ptr.is_null()
             || (*ws).vh.ptr.is_null()
@@ -1603,17 +1526,17 @@ unsafe fn alloc_decode_ws(
     }
 }
 
-/// Encodes native INT8 matmul with bias on already-rotated `xq` and `xs` into `cmd`.
-#[allow(clippy::too_many_arguments)]
+/// Projects rotated rows into the wide buffer or adds them to the decoder stream.
+///
+/// # Safety
+/// The command and buffers must be live. A supplied scale must cover all output columns.
 unsafe fn enc_mm_i8(
     vae: *const MinimaxH3VideoVae,
     cmd: *mut GpuCommandBuffer,
     lin: *const VvaeInt8Lin,
-    xq: *const Buf,
-    xs: *const Buf,
-    y: *const Buf,
+    ws: *const VvaeDecodeWorkspace,
+    scale: Option<*const Buf>,
     rows: u32,
-    padded_i8: u32,
 ) {
     // SAFETY: Caller supplies an active command buffer and sized GPU buffers.
     unsafe {
@@ -1625,60 +1548,105 @@ unsafe fn enc_mm_i8(
             ldy: n,
             has_bias: 1,
         };
-        gpu_select_kernel(cmd, (*vae).k_mm_i8);
-        gpu_bind_buffer(cmd, 0, &raw const (*lin).w, 0);
-        gpu_bind_buffer(cmd, 1, &raw const (*lin).ws, 0);
-        gpu_bind_buffer(cmd, 2, xq, 0);
-        gpu_bind_buffer(cmd, 3, xs, 0);
+        let dst = if let Some(scale) = scale {
+            gpu_select_kernel(cmd, (*vae).k_mm_i8_scaled);
+            gpu_bind_buffer(cmd, 7, scale, 0);
+            &raw const (*ws).h
+        } else {
+            gpu_select_kernel(cmd, (*vae).k_mm_i8);
+            &raw const (*ws).wide
+        };
         gpu_bind_buffer(cmd, 4, &raw const (*lin).bias, 0);
-        gpu_bind_buffer(cmd, 5, y, 0);
-        gpu_copy_bytes(
+        gpu_bind_buffer(cmd, 5, dst, 0);
+        mp.encode(
             cmd,
-            6,
-            (&raw const mp).cast::<c_void>(),
-            size_of::<Int8MMParam>(),
-        );
-        gpu_run_kernel(
-            cmd,
-            n.div_ceil(TILE_N) * (padded_i8 / TILE_M_I8),
-            1,
-            1,
-            MM_THREADS,
-            1,
-            1,
+            &raw const (*lin).w,
+            &raw const (*lin).ws,
+            &raw const (*ws).xq,
+            &raw const (*ws).x_scale,
         );
     }
 }
 
-/// Encodes ConvRot INT8 quantization followed by INT8 matmul with bias into `cmd`.
-#[allow(clippy::too_many_arguments)]
-unsafe fn enc_i8_lin(
+/// Normalizes and projects the stream into query, key and value rows or feed-forward rows.
+///
+/// # Safety
+/// The command must be open. Weights and scratch buffers must cover all padded rows.
+unsafe fn encode_normalized_projection(
+    vae: *const MinimaxH3VideoVae,
+    cmd: *mut GpuCommandBuffer,
+    ws: *const VvaeDecodeWorkspace,
+    norm: *const Buf,
+    lin: *const VvaeInt8Lin,
+    rows: u32,
+) {
+    let rnp = RmsNormConvRotParam {
+        m: rows,
+        k: VVAE_DIM as u32,
+        eps: VVAE_NORM_EPS,
+    };
+    // SAFETY: Both projections consume the same normalized stream and padded input.
+    unsafe {
+        gpu_select_kernel(cmd, (*vae).k_rmsnorm_convrot);
+        gpu_bind_buffer(cmd, 0, &raw const (*ws).h, 0);
+        gpu_bind_buffer(cmd, 1, norm, 0);
+        gpu_bind_buffer(cmd, 2, &raw const (*ws).xq, 0);
+        gpu_bind_buffer(cmd, 3, &raw const (*ws).x_scale, 0);
+        gpu_copy_bytes(
+            cmd,
+            4,
+            (&raw const rnp).cast(),
+            size_of::<RmsNormConvRotParam>(),
+        );
+        gpu_run_kernel(
+            cmd,
+            rows.next_multiple_of(QUANT_TILE_M),
+            1,
+            1,
+            CONVROT_THREADS,
+            1,
+            1,
+        );
+        enc_mm_i8(vae, cmd, lin, ws, None, rows);
+    }
+}
+
+/// Quantizes attention output and adds its scaled projection to the residual.
+///
+/// # Safety
+/// The active workspace and weights must cover the requested rows and their padding.
+unsafe fn enc_attention_output(
     vae: *const MinimaxH3VideoVae,
     cmd: *mut GpuCommandBuffer,
     lin: *const VvaeInt8Lin,
-    x: *const Buf,
-    xq: *const Buf,
-    xs: *const Buf,
-    y: *const Buf,
+    ws: *const VvaeDecodeWorkspace,
+    scale: *const Buf,
     rows: u32,
-    padded_i8: u32,
 ) {
     // SAFETY: Caller supplies an active command buffer and sized GPU buffers.
     unsafe {
         let k = (*lin).k as u32;
         let cp = ConvRotParam { m: rows, k, lda: k };
         gpu_select_kernel(cmd, (*vae).k_convrot);
-        gpu_bind_buffer(cmd, 0, x, 0);
-        gpu_bind_buffer(cmd, 1, xq, 0);
-        gpu_bind_buffer(cmd, 2, xs, 0);
+        gpu_bind_buffer(cmd, 0, &raw const (*ws).norm, 0);
+        gpu_bind_buffer(cmd, 1, &raw const (*ws).xq, 0);
+        gpu_bind_buffer(cmd, 2, &raw const (*ws).x_scale, 0);
         gpu_copy_bytes(
             cmd,
             3,
             (&raw const cp).cast::<c_void>(),
             size_of::<ConvRotParam>(),
         );
-        gpu_run_kernel(cmd, padded_i8, 1, 1, CONVROT_THREADS, 1, 1);
-        enc_mm_i8(vae, cmd, lin, xq, xs, y, rows, padded_i8);
+        gpu_run_kernel(
+            cmd,
+            rows.next_multiple_of(QUANT_TILE_M),
+            1,
+            1,
+            CONVROT_THREADS,
+            1,
+            1,
+        );
+        enc_mm_i8(vae, cmd, lin, ws, Some(scale), rows);
     }
 }
 
@@ -1697,7 +1665,7 @@ unsafe fn decode_tile_3d(
     let patches = (t_lat * h_lat * w_lat) as u32;
     let rows = patches + VVAE_SUFFIX_TOKENS as u32;
     let padded = rows.next_multiple_of(TILE_M);
-    let padded_i8 = rows.next_multiple_of(TILE_M_I8);
+    let padded_i8 = rows.next_multiple_of(QUANT_TILE_M);
 
     // SAFETY: Caller holds loaded decoder weights and sized `ws` buffers.
     unsafe {
@@ -1727,11 +1695,6 @@ unsafe fn decode_tile_3d(
         gpu_commit(&raw mut cmd);
         minimax_h3_gpu_wait_hooks(gpu, cb, hooks);
 
-        let rnp = RmsNormConvRotParam {
-            m: rows,
-            k: VVAE_DIM as u32,
-            eps: VVAE_NORM_EPS,
-        };
         let hp = VvaeHeadsParam {
             rows,
             padded,
@@ -1740,45 +1703,34 @@ unsafe fn decode_tile_3d(
             w_lat: w_lat as u32,
             eps: VVAE_NORM_EPS,
         };
-        let ap = VvaeAttendParam { rows, padded };
-        let asp = AddScaledParam {
-            rows,
-            dim: VVAE_DIM as u32,
-        };
+        let attention = AttentionRows { rows, padded };
         let swp = SwigluConvRotParam {
             m: rows,
             k: VVAE_FFN_INNER as u32,
         };
 
+        // On an idle queue, encode one block while the GPU finishes the
+        // previous block. Drain before sharing the queue or releasing the tile.
+        let mut pending = 0;
         for li in 0..VVAE_LAYERS {
+            if pending != 0 && minimax_h3_hooks_contended(hooks) != 0 {
+                minimax_h3_gpu_wait_hooks(gpu, pending, hooks);
+                pending = 0;
+            }
             if minimax_h3_should_stop(hooks) != 0 {
+                minimax_h3_gpu_wait(gpu, pending);
                 return false;
             }
             let b = (&raw const (*vae).blocks).cast::<VvaeBlock>().add(li);
             cmd = gpu_begin(gpu);
 
-            gpu_select_kernel(&raw mut cmd, (*vae).k_rmsnorm_convrot);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*b).norm1, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).xq, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).x_scale, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                4,
-                (&raw const rnp).cast::<c_void>(),
-                size_of::<RmsNormConvRotParam>(),
-            );
-            gpu_run_kernel(&raw mut cmd, padded_i8, 1, 1, CONVROT_THREADS, 1, 1);
-
-            enc_mm_i8(
+            encode_normalized_projection(
                 vae,
                 &raw mut cmd,
+                ws,
+                &raw const (*b).norm1,
                 &raw const (*b).to_qkv,
-                &raw const (*ws).xq,
-                &raw const (*ws).x_scale,
-                &raw const (*ws).wide,
                 rows,
-                padded_i8,
             );
 
             gpu_select_kernel(&raw mut cmd, (*vae).k_heads);
@@ -1803,81 +1755,34 @@ unsafe fn decode_tile_3d(
                 1,
             );
 
-            gpu_select_kernel(&raw mut cmd, (*vae).k_attend);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).qh, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).kh, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).vh, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).mid, 0);
-            gpu_copy_bytes(
+            attention.encode(
                 &raw mut cmd,
-                4,
-                (&raw const ap).cast::<c_void>(),
-                size_of::<VvaeAttendParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                rows.div_ceil(ATTN_GROUP_ROWS) * (VVAE_HEADS as u32),
-                1,
-                1,
-                ATTN_THREADS,
-                1,
-                1,
+                (*vae).k_attend,
+                [
+                    &raw const (*ws).qh,
+                    &raw const (*ws).kh,
+                    &raw const (*ws).vh,
+                ],
+                &raw const (*ws).norm,
+                VVAE_HEADS as u32,
             );
 
-            enc_i8_lin(
+            enc_attention_output(
                 vae,
                 &raw mut cmd,
                 &raw const (*b).to_out,
-                &raw const (*ws).mid,
-                &raw const (*ws).xq,
-                &raw const (*ws).x_scale,
-                &raw const (*ws).norm,
+                ws,
+                &raw const (*b).scale1,
                 rows,
-                padded_i8,
             );
 
-            gpu_select_kernel(&raw mut cmd, (*vae).k_add_scaled);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).norm, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*b).scale1, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                3,
-                (&raw const asp).cast::<c_void>(),
-                size_of::<AddScaledParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (VVAE_DIM as u32).div_ceil(ELEM_THREADS),
-                rows,
-                1,
-                ELEM_THREADS,
-                1,
-                1,
-            );
-
-            gpu_select_kernel(&raw mut cmd, (*vae).k_rmsnorm_convrot);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*b).norm2, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).xq, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).x_scale, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                4,
-                (&raw const rnp).cast::<c_void>(),
-                size_of::<RmsNormConvRotParam>(),
-            );
-            gpu_run_kernel(&raw mut cmd, padded_i8, 1, 1, CONVROT_THREADS, 1, 1);
-
-            enc_mm_i8(
+            encode_normalized_projection(
                 vae,
                 &raw mut cmd,
+                ws,
+                &raw const (*b).norm2,
                 &raw const (*b).ff_w1,
-                &raw const (*ws).xq,
-                &raw const (*ws).x_scale,
-                &raw const (*ws).wide,
                 rows,
-                padded_i8,
             );
 
             gpu_select_kernel(&raw mut cmd, (*vae).k_swiglu_convrot);
@@ -1896,36 +1801,25 @@ unsafe fn decode_tile_3d(
                 vae,
                 &raw mut cmd,
                 &raw const (*b).ff_w2,
-                &raw const (*ws).xq,
-                &raw const (*ws).x_scale,
-                &raw const (*ws).norm,
+                ws,
+                Some(&raw const (*b).scale2),
                 rows,
-                padded_i8,
-            );
-
-            gpu_select_kernel(&raw mut cmd, (*vae).k_add_scaled);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).norm, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*b).scale2, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                3,
-                (&raw const asp).cast::<c_void>(),
-                size_of::<AddScaledParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (VVAE_DIM as u32).div_ceil(ELEM_THREADS),
-                rows,
-                1,
-                ELEM_THREADS,
-                1,
-                1,
             );
 
             cb = cmd.number;
             gpu_commit(&raw mut cmd);
-            minimax_h3_gpu_wait_hooks(gpu, cb, hooks);
+            if pending != 0 {
+                minimax_h3_gpu_wait_hooks(gpu, pending, hooks);
+            }
+            if li + 1 == VVAE_LAYERS || minimax_h3_hooks_contended(hooks) != 0 {
+                minimax_h3_gpu_wait_hooks(gpu, cb, hooks);
+                pending = 0;
+            } else {
+                pending = cb;
+            }
+        }
+        if minimax_h3_should_stop(hooks) != 0 {
+            return false;
         }
 
         // Final LayerNorm and FP16 `proj_out` on the patch tokens only.

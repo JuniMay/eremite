@@ -2581,7 +2581,9 @@ mod tests {
         let w = MinimaxH3WeightBytes {
             text: 18u64 << 30,
             vision: 1u64 << 30,
-            dit: 15u64 << 30,
+            // Match text weight bytes with denoiser plus decoder weights.
+            // Then preview sampling raises the staged peak even with compact scratch space.
+            dit: 16u64 << 30,
             vae: 2u64 << 30,
             vae_encoder: 1u64 << 30,
         };

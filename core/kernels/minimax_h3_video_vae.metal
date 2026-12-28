@@ -30,11 +30,6 @@ struct MinimaxH3VvaeHeads {
   float eps;
 };
 
-// Parameters for 32-head bidirectional FlashAttention.
-struct MinimaxH3VvaeAttend {
-  uint rows, padded;
-};
-
 // Parameters for temporal-isolated NDHWC GroupNorm + SiLU across t frames.
 struct MinimaxH3VvaeGroupNorm3d {
   uint hw, channels, groups;
@@ -170,101 +165,18 @@ kernel void minimax_h3_vvae_heads(device const float *qkv [[buffer(0)]],
   dst[lane + MINIMAX_H3_VVAE_HALF_HEAD] = half(out_b);
 }
 
-// Bidirectional 32-head FlashAttention (head_dim = 64) for the 3D video VAE decoder.
-// Dispatched as a 1D head-coherent grid (ceil(rows / 64) * 32) using 4-simdgroup
-// cooperative 64x64 tiles and exact 16 KiB shared threadgroup memory.
+// Each threadgroup owns 32 query rows. The head stride stays padded to 64 keys.
 kernel void minimax_h3_vvae_attend(device const half *qh [[buffer(0)]],
                                    device const half *kh [[buffer(1)]],
                                    device const half *vh [[buffer(2)]],
                                    device float *o [[buffer(3)]],
-                                   constant MinimaxH3VvaeAttend &p [[buffer(4)]],
+                                   constant MinimaxH3Attend &p [[buffer(4)]],
                                    uint tg [[threadgroup_position_in_grid]],
                                    uint sg [[simdgroup_index_in_threadgroup]],
                                    uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint BQ = FLASH_ATTN_64_TILE, BK = FLASH_ATTN_64_TILE;
   threadgroup FlashAttn64Smem<half> smem;
-
-  uint nq = (p.rows + BQ - 1u) / BQ;
-  uint h = tg / nq;
-  uint q0 = (tg % nq) * BQ;
-  if (q0 >= p.rows) return;
-  bool full_q = q0 + BQ <= p.rows;
-  const float scale_log2 = rsqrt(float(MINIMAX_H3_VVAE_HEAD_DIM)) * M_LOG2E_F;
-
-  constexpr auto sdesc =
-      matmul2d_descriptor(BQ, BK, MINIMAX_H3_VVAE_HEAD_DIM, false, true, false,
-                          matmul2d_descriptor::mode::multiply);
-  constexpr auto odesc =
-      matmul2d_descriptor(BQ, MINIMAX_H3_VVAE_HEAD_DIM, BK, false, false, false,
-                          matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<sdesc, execution_simdgroups<FLASH_ATTN_64_SGROUPS>> sop;
-  matmul2d<odesc, execution_simdgroups<FLASH_ATTN_64_SGROUPS>> oop;
-
-  ulong head_off = (ulong)h * p.padded * MINIMAX_H3_VVAE_HEAD_DIM;
-  tensor<device half, dextents<int32_t, 2>, tensor_inline> tq(
-      (device half *)qh + head_off,
-      dextents<int32_t, 2>(MINIMAX_H3_VVAE_HEAD_DIM, p.padded));
-  tensor<device half, dextents<int32_t, 2>, tensor_inline> tk(
-      (device half *)kh + head_off,
-      dextents<int32_t, 2>(MINIMAX_H3_VVAE_HEAD_DIM, p.padded));
-  tensor<device half, dextents<int32_t, 2>, tensor_inline> tv(
-      (device half *)vh + head_off,
-      dextents<int32_t, 2>(MINIMAX_H3_VVAE_HEAD_DIM, p.padded));
-  tensor<threadgroup half, extents<int32_t, BK, BQ>, tensor_inline> tp(
-      smem.st.probs, extents<int32_t, BK, BQ>());
-
-  auto qt = tq.slice(0, q0), vt0 = tv.slice(0, 0);
-  auto acc =
-      oop.get_destination_cooperative_tensor<decltype(tp), decltype(vt0),
-                                             float>();
-  for (uint16_t i = 0; i < acc.get_capacity(); i++)
-    if (acc.is_valid_element(i)) acc[i] = 0.0f;
-
-  float rmax = -INFINITY, rsum = 0.0f;
-  for (uint k0 = 0; k0 < p.rows; k0 += BK) {
-    auto kt = tk.slice(0, k0), vt = tv.slice(0, k0);
-    auto sc = sop.get_destination_cooperative_tensor<decltype(qt), decltype(kt),
-                                                     float>();
-    sop.run(qt, kt, sc);
-    bool full_tile = full_q && (k0 + BK <= p.rows);
-    if (full_tile) {
-      for (uint16_t i = 0; i < sc.get_capacity(); i++)
-        if (sc.is_valid_element(i)) {
-          auto at = sc.get_multidimensional_index(i);
-          smem.scores[at[1] * BK + at[0]] = sc[i] * scale_log2;
-        }
-    } else {
-      for (uint16_t i = 0; i < sc.get_capacity(); i++)
-        if (sc.is_valid_element(i)) {
-          auto at = sc.get_multidimensional_index(i);
-          bool seen = (q0 + at[1] < p.rows) && (k0 + at[0] < p.rows);
-          smem.scores[at[1] * BK + at[0]] =
-              seen ? sc[i] * scale_log2 : -INFINITY;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (flash_attn_64x64_softmax(smem, sg, lane, !full_tile, rmax, rsum)) {
-      for (uint16_t i = 0; i < acc.get_capacity(); i++)
-        if (acc.is_valid_element(i))
-          acc[i] *= smem.st.row_scale[acc.get_multidimensional_index(i)[1]];
-    }
-    oop.run(tp, vt, acc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  uint row = sg * FLASH_ATTN_64_ROWS_PER_SG + (lane >> 1u);
-  if ((lane & 1u) == 0u) smem.st.row_scale[row] = 1.0f / rsum;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint16_t i = 0; i < acc.get_capacity(); i++)
-    if (acc.is_valid_element(i)) {
-      auto at = acc.get_multidimensional_index(i);
-      uint out_row = q0 + at[1];
-      if (out_row < p.rows)
-        o[(ulong)out_row * MINIMAX_H3_VVAE_DIM +
-          h * MINIMAX_H3_VVAE_HEAD_DIM + at[0]] =
-            acc[i] * smem.st.row_scale[at[1]];
-    }
+  minimax_h3_attention<half, MINIMAX_H3_VVAE_HEAD_DIM, MINIMAX_H3_VVAE_DIM>(
+      qh, kh, vh, o, minimax_h3_full_attention(p), tg, smem, sg, lane);
 }
 
 // Temporal-isolated GroupNorm + SiLU over NDHWC [t, h, w, c].

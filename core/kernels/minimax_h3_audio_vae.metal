@@ -98,6 +98,27 @@ struct MinimaxH3AudioCausalAttn {
   uint seq_len;
 };
 
+// Compute one group of output channels, checking its width only on the last partial group.
+template <bool Full>
+inline void minimax_h3_audio_accumulate(
+    device const float *x, device const float *w, constant MinimaxH3AudioConv1d &p,
+    uint co_base, int origin, thread float *acc) {
+  uint stride_w = p.c_in * p.k;
+  for (uint ci = 0; ci < p.c_in; ++ci) {
+    device const float *samples = x + ci * p.l_in;
+    device const float *weights = w + co_base * stride_w + ci * p.k;
+    // Four taps per iteration give independent loads without reordering the FP32 additions.
+    #pragma unroll 4
+    for (uint ki = 0; ki < p.k; ++ki) {
+      int ti = origin + int(ki * p.dilation);
+      float sample = (ti >= 0 && ti < int(p.l_in)) ? samples[uint(ti)] : 0.0f;
+      for (uint r = 0; r < MINIMAX_H3_AUDIO_CONV_CO_PER_THREAD; ++r)
+        if (Full || co_base + r < p.c_out)
+          acc[r] = fma(weights[r * stride_w + ki], sample, acc[r]);
+    }
+  }
+}
+
 // FP32 1D convolution on channels-first [c_in, l_in] -> [c_out, l_out].
 // Each threadgroup of 128 threads (4 simdgroups x 32 lanes) computes a 32x32
 // tile of (c_out, t_out); lanes in a simdgroup share weights and read coalesced t.
@@ -122,20 +143,11 @@ kernel void minimax_h3_audio_conv1d(device const float *x [[buffer(0)]],
     acc[r] = (p.has_bias && co < p.c_out) ? bias[co] : 0.0f;
   }
 
-  uint stride_w = p.c_in * p.k;
-  int t_origin = int(t * p.stride) - int(p.pad);
-  for (uint ci = 0; ci < p.c_in; ci++) {
-    device const float *x_ch = x + ci * p.l_in;
-    for (uint ki = 0; ki < p.k; ki++) {
-      int ti = t_origin + int(ki * p.dilation);
-      float xv = (ti >= 0 && ti < int(p.l_in)) ? x_ch[uint(ti)] : 0.0f;
-      uint w_off = ci * p.k + ki;
-      for (uint r = 0; r < MINIMAX_H3_AUDIO_CONV_CO_PER_THREAD; r++) {
-        uint co = co_base + r;
-        if (co < p.c_out) acc[r] = fma(w[co * stride_w + w_off], xv, acc[r]);
-      }
-    }
-  }
+  int origin = int(t * p.stride) - int(p.pad);
+  if (co_base + MINIMAX_H3_AUDIO_CONV_CO_PER_THREAD <= p.c_out)
+    minimax_h3_audio_accumulate<true>(x, w, p, co_base, origin, acc);
+  else
+    minimax_h3_audio_accumulate<false>(x, w, p, co_base, origin, acc);
 
   uint l_res = p.l_out + 2u * p.res_crop;
   for (uint r = 0; r < MINIMAX_H3_AUDIO_CONV_CO_PER_THREAD; r++) {
@@ -145,6 +157,30 @@ kernel void minimax_h3_audio_conv1d(device const float *x [[buffer(0)]],
       if (p.add_res) v += res[co * l_res + t + p.res_crop];
       if (p.clamp_out) v = clamp(v, MINIMAX_H3_AUDIO_CLAMP_LO, MINIMAX_H3_AUDIO_CLAMP_HI);
       y[co * p.l_out + t] = v;
+    }
+  }
+}
+
+// All input channels use the same tap interval. Each step back one sample
+// advances one stride through the kernel, preserving the order of the sum.
+template <bool Full>
+inline void minimax_h3_audio_upsample(
+    device const float *x, device const float *w, constant MinimaxH3AudioConvT1d &p,
+    uint co_base, uint position, thread float *acc) {
+  uint phase = position % p.stride;
+  uint source = position / p.stride;
+  uint first = source + 1u > p.l_in ? source + 1u - p.l_in : 0u;
+  uint taps = (p.k + p.stride - 1u - phase) / p.stride;
+  uint end = min(source + 1u, taps);
+  for (uint ci = 0; ci < p.c_in; ++ci) {
+    device const float *samples = x + ci * p.l_in;
+    device const float *weights = w + (ci * p.c_out + co_base) * p.k;
+    for (uint step = first; step < end; ++step) {
+      uint ki = phase + step * p.stride;
+      float sample = samples[source - step];
+      for (uint r = 0; r < MINIMAX_H3_AUDIO_CONV_CO_PER_THREAD; ++r)
+        if (Full || co_base + r < p.c_out)
+          acc[r] = fma(weights[r * p.k + ki], sample, acc[r]);
     }
   }
 }
@@ -173,23 +209,11 @@ kernel void minimax_h3_audio_conv_transpose1d(device const float *x [[buffer(0)]
     acc[r] = (co < p.c_out) ? bias[co] : 0.0f;
   }
 
-  uint u = t_out + p.pad;
-  uint k0 = u % p.stride;
-  uint w_ci_stride = p.c_out * p.k;
-  for (uint ci = 0; ci < p.c_in; ci++) {
-    device const float *x_ch = x + ci * p.l_in;
-    device const float *w_ci = w + ci * w_ci_stride;
-    for (uint ki = k0; ki < p.k; ki += p.stride) {
-      if (u < ki) break;
-      uint ti = (u - ki) / p.stride;
-      if (ti >= p.l_in) continue;
-      float xv = x_ch[ti];
-      for (uint r = 0; r < MINIMAX_H3_AUDIO_CONV_CO_PER_THREAD; r++) {
-        uint co = co_base + r;
-        if (co < p.c_out) acc[r] = fma(w_ci[co * p.k + ki], xv, acc[r]);
-      }
-    }
-  }
+  uint position = t_out + p.pad;
+  if (co_base + MINIMAX_H3_AUDIO_CONV_CO_PER_THREAD <= p.c_out)
+    minimax_h3_audio_upsample<true>(x, w, p, co_base, position, acc);
+  else
+    minimax_h3_audio_upsample<false>(x, w, p, co_base, position, acc);
 
   for (uint r = 0; r < MINIMAX_H3_AUDIO_CONV_CO_PER_THREAD; r++) {
     uint co = co_base + r;

@@ -33,8 +33,10 @@ use super::lora::{
     minimax_h3_lora_refiner_block, minimax_h3_lora_weights, minimax_h3_lora_workspace_bytes,
 };
 use super::quant::{
-    MINIMAX_H3_POS_AXES, MINIMAX_H3_QKV_PARTS, MINIMAX_H3_VEC4_WIDTH, MinimaxH3RunHooks,
-    c_alloc_zeroed, get_tensor, has_tensor, minimax_h3_fill_gaussian, minimax_h3_gpu_wait,
+    ATTN_QUERY_ROWS, ATTN_THREADS, Bf16MMParam, Bf16XParam, CONVROT_THREADS, ConvRotParam,
+    Int8MMParam, MINIMAX_H3_POS_AXES, MINIMAX_H3_QKV_PARTS, MINIMAX_H3_VEC4_WIDTH, MM_THREADS,
+    MinimaxH3RunHooks, QUANT_TILE_M, SwigluConvRotParam, TILE_M, TILE_N, c_alloc_zeroed,
+    get_tensor, has_tensor, minimax_h3_fill_gaussian, minimax_h3_gpu_wait,
     minimax_h3_gpu_wait_hooks, minimax_h3_hooks_contended, minimax_h3_hooks_turn_budget,
     minimax_h3_read_tensor_bytes, minimax_h3_should_stop, minimax_h3_yield_hooks, to_weight_tensor,
     vec_zeroed,
@@ -223,29 +225,11 @@ const OFF_SCALE_MLP: u32 = 4 * DIT_DIM as u32;
 /// Offset of the MLP gate vector inside one modality's AdaLN slice.
 const OFF_GATE_MLP: u32 = 5 * DIT_DIM as u32;
 
-/// Row tile height for BF16 matmul, attention, and contended slicing (`64`).
-const TILE_M: u32 = 64;
-
-/// Row tile height for INT8-ConvRot quantization and matmul (`128`).
-const TILE_M_I8: u32 = 128;
-
-/// Output column tile width for BF16 and INT8 matmul (`64`).
-const TILE_N: u32 = 64;
-
-/// Threads per threadgroup for cooperative BF16/INT8 matmul and FlashAttention (`128`).
-const MM_THREADS: u32 = 128;
-
 /// Row tile height for tiled FP32 matmul (`64`).
 const F32MM_TILE_M: u32 = 64;
 
 /// Output column tile width for tiled FP32 matmul (`32`).
 const F32MM_TILE_N: u32 = 32;
-
-/// Threads per threadgroup for tiled FP32 matmul (`128`).
-const F32MM_THREADS: u32 = 128;
-
-/// Threads per threadgroup for ConvRot Hadamard quantization kernels (`256`).
-const CONVROT_THREADS: u32 = 256;
 
 /// Threads per threadgroup for RMSNorm and norm-modulation kernels (`256`).
 const NORM_THREADS: u32 = 256;
@@ -261,6 +245,9 @@ const GRID2D_THREADS: u32 = 32;
 
 /// Number of FP32 activation stream buffers sized `[seq_len, DIT_DIM]` (`h` and `norm`).
 const STREAM_BUFFERS: u64 = 2;
+
+// The three projections use the wide allocation at separate times.
+const _: () = assert!(DIT_QKV_WIDTH <= DIT_FC1_WIDTH && DIT_INNER <= DIT_FC1_WIDTH);
 
 /// Final-layer AdaLN timestep count for dual-stream audio-video sampling (`t_v` and `t_a`).
 const VIDEO_FINAL_ADALN_T: u32 = 2;
@@ -524,36 +511,6 @@ pub struct MinimaxH3VideoSampleParams {
     pub hooks: *const MinimaxH3RunHooks,
 }
 
-/// Parameters passed to `minimax_h3_x_bf16`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Bf16XParam {
-    /// Active row count.
-    m: u32,
-    /// Inner width in floats.
-    k: u32,
-    /// Input row stride in floats.
-    lda: u32,
-    /// Non-zero when a per-channel scale vector is active.
-    has_scale: u32,
-}
-
-/// Parameters passed to `minimax_h3_mm_bf16`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Bf16MMParam {
-    /// Active row count.
-    m: u32,
-    /// Output width in columns.
-    n: u32,
-    /// Inner width in columns.
-    k: u32,
-    /// Output row stride in floats.
-    ldy: u32,
-    /// Non-zero when an FP32 bias vector is added.
-    has_bias: u32,
-}
-
 /// Parameters passed to `minimax_h3_mm_f32`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -568,32 +525,17 @@ struct F32MMParam {
     ldy: u32,
 }
 
-/// Parameters passed to `minimax_h3_convrot_quant_i8`.
+/// Parameters passed to `minimax_h3_adapter_input`.
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct ConvRotParam {
-    /// Active row count.
+struct AdapterInput {
+    /// Number of live rows.
     m: u32,
-    /// Inner width in floats.
+    /// Input channels after applying the optional gate.
     k: u32,
-    /// Input row stride in floats.
-    lda: u32,
-}
-
-/// Parameters passed to `minimax_h3_mm_int8`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Int8MMParam {
-    /// Active row count.
-    m: u32,
-    /// Output width in columns.
-    n: u32,
-    /// Inner width in columns.
-    k: u32,
-    /// Output row stride in floats.
-    ldy: u32,
-    /// Non-zero when a bias vector is added.
-    has_bias: u32,
+    /// Writable row count of the BF16 workspace.
+    bf16_rows: u32,
+    /// Nonzero for a gate and value pair before the down projection.
+    swiglu: u32,
 }
 
 /// Parameters passed to `minimax_h3_rmsnorm`.
@@ -614,16 +556,6 @@ struct SwigluChunkedParam {
     rows: u32,
     /// Output half-width in floats.
     inner: u32,
-}
-
-/// Parameters passed to `minimax_h3_swiglu_convrot`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SwigluConvRotParam {
-    /// Active row count.
-    m: u32,
-    /// Half-width inner dimension in floats.
-    k: u32,
 }
 
 /// Parameters passed to `minimax_h3_dit_adaln`.
@@ -660,16 +592,8 @@ struct DitNormModParam {
 struct DitNormModConvRotParam {
     /// Active row count.
     m: u32,
-    /// Row width in floats.
-    dim: u32,
-    /// Stride between modulation rows in floats.
-    mod_stride: u32,
-    /// Offset of the shift vector within a modulation row.
-    shift_off: u32,
-    /// Offset of the scale vector within a modulation row.
-    scale_off: u32,
-    /// RMSNorm epsilon.
-    eps: f32,
+    /// The same modulation parameters used before an unfused projection.
+    norm: DitNormModParam,
 }
 
 /// Parameters passed to `minimax_h3_dit_gate_add`.
@@ -714,12 +638,24 @@ struct DitAttendParam {
     slice_tiles: u32,
 }
 
-/// Measured GPU seconds per 64-row tile for each heavy DiT stage during contended execution.
+impl DitAttendParam {
+    /// Returns the full query range for the projected heads.
+    fn full(heads: DitHeadsParam) -> Self {
+        Self {
+            rows: heads.rows,
+            padded: heads.padded,
+            tile_offset: 0,
+            slice_tiles: heads.rows.div_ceil(ATTN_QUERY_ROWS),
+        }
+    }
+}
+
+/// Measured GPU seconds per tile for each heavy DiT stage during contended execution.
 #[derive(Clone, Copy, Default)]
 struct DitSlicePace {
     /// Measured seconds per 64-row tile for `qkv_proj`.
     qkv: f64,
-    /// Measured seconds per 64-row tile for FlashAttention.
+    /// Measured seconds per 32-query tile for FlashAttention.
     attend: f64,
     /// Measured seconds per 64-row tile for `out_proj`.
     out_proj: f64,
@@ -733,8 +669,24 @@ struct DitSlicePace {
     patch_out: f64,
     /// Last measured whole-block seconds when one block fit inside a turn budget.
     block: f64,
-    /// Non-zero once every stage has at least one measured tile duration.
+    /// Whether every stage has completed a timed slice.
     measured: bool,
+}
+
+impl DitSlicePace {
+    /// Checks whether the measured work fits the current GPU turn in seconds.
+    fn fits_turn(&self, rows: u32, budget: f64) -> bool {
+        if !self.measured || budget <= 0.0 {
+            return false;
+        }
+        let seconds = if self.block > 0.0 {
+            self.block
+        } else {
+            f64::from(rows.div_ceil(TILE_M)) * (self.qkv + self.out_proj + self.fc1 + self.fc2)
+                + f64::from(rows.div_ceil(ATTN_QUERY_ROWS)) * self.attend
+        };
+        seconds > 0.0 && seconds <= budget
+    }
 }
 
 /// One BF16 linear projection with optional FP32 bias.
@@ -842,20 +794,17 @@ struct DitWorkspace {
     xscale: Buf,
     /// Optional BF16 low-rank intermediate buffer when a runtime LoRA is active.
     lora_mid: Buf,
-    /// Non-owning alias into `fc1_out` (attention and MLP branches are disjoint).
-    qkv: Buf,
-    /// Non-owning alias into `fc1_mid` (attention and MLP branches are disjoint).
-    attn_out: Buf,
     /// Head-major BF16 Q `[56, padded_seq, 128]`.
     qh: Buf,
     /// Head-major BF16 K `[56, padded_seq, 128]`.
     kh: Buf,
     /// Head-major BF16 V `[56, padded_seq, 128]`.
     vh: Buf,
-    /// MLP `fc1` output `[seq, 28672]`.
-    fc1_out: Buf,
-    /// SwiGLU inner output `[seq, 14336]`.
-    fc1_mid: Buf,
+    /// Head preparation consumes QKV before attention writes its output.
+    /// The output projection consumes those rows before the feed-forward projection.
+    wide: Buf,
+    /// Text-only SwiGLU output. The denoiser consumes both halves directly.
+    refiner_mid: Buf,
     /// AdaLN timestep basis inputs `[max_t, 8]`.
     t_emb: Buf,
     /// Block modulation outputs `[max_t, 96768]`.
@@ -940,6 +889,8 @@ pub struct MinimaxH3Dit {
     k_convrot: c_int,
     /// Compiled `minimax_h3_mm_int8` kernel index.
     k_mm_int8: c_int,
+    /// INT8 projection that adds its gated result to the residual stream.
+    k_mm_int8_gated: c_int,
     /// Compiled `minimax_h3_rmsnorm` kernel index.
     k_rmsnorm: c_int,
     /// Compiled `minimax_h3_add` kernel index.
@@ -1018,14 +969,9 @@ const _: () = {
     assert!(offset_of!(MinimaxH3VideoSampleParams, out_video_latents) == 104);
     assert!(offset_of!(MinimaxH3VideoSampleParams, out_audio_latents) == 112);
     assert!(offset_of!(MinimaxH3VideoSampleParams, hooks) == 120);
-    assert!(size_of::<Bf16XParam>() == 16);
-    assert!(size_of::<Bf16MMParam>() == 20);
     assert!(size_of::<F32MMParam>() == 16);
-    assert!(size_of::<ConvRotParam>() == 12);
-    assert!(size_of::<Int8MMParam>() == 20);
     assert!(size_of::<RmsNormParam>() == 8);
     assert!(size_of::<SwigluChunkedParam>() == 8);
-    assert!(size_of::<SwigluConvRotParam>() == 8);
     assert!(size_of::<DitAdalnParam>() == 12);
     assert!(size_of::<DitNormModParam>() == 20);
     assert!(size_of::<DitNormModConvRotParam>() == 24);
@@ -1234,6 +1180,7 @@ pub unsafe extern "C" fn minimax_h3_dit_open(
         (*dit).k_mm_f32 = gpu_find_kernel(gpu, c"minimax_h3_mm_f32".as_ptr());
         (*dit).k_convrot = gpu_find_kernel(gpu, c"minimax_h3_convrot_quant_i8".as_ptr());
         (*dit).k_mm_int8 = gpu_find_kernel(gpu, c"minimax_h3_mm_int8".as_ptr());
+        (*dit).k_mm_int8_gated = gpu_find_kernel(gpu, c"minimax_h3_mm_int8_gated".as_ptr());
         (*dit).k_rmsnorm = gpu_find_kernel(gpu, c"minimax_h3_rmsnorm".as_ptr());
         (*dit).k_add = gpu_find_kernel(gpu, c"minimax_h3_add".as_ptr());
         (*dit).k_swiglu_chunked = gpu_find_kernel(gpu, c"minimax_h3_swiglu_chunked".as_ptr());
@@ -1848,8 +1795,7 @@ unsafe fn unpatchify_euler_step(
     }
 }
 
-/// Frees all transient sampling workspace buffers (`qkv` and `attn_out` alias `fc1_out` and
-/// `fc1_mid` and are not freed separately).
+/// Frees the sampling workspace after all its commands finish.
 ///
 /// # Safety
 /// `ws` must point to an initialized [`DitWorkspace`].
@@ -1866,8 +1812,8 @@ unsafe fn free_dit_workspace(ws: *mut DitWorkspace) {
         gpu_free(&raw mut (*ws).mod_rows);
         gpu_free(&raw mut (*ws).mod_buf);
         gpu_free(&raw mut (*ws).t_emb);
-        gpu_free(&raw mut (*ws).fc1_mid);
-        gpu_free(&raw mut (*ws).fc1_out);
+        gpu_free(&raw mut (*ws).refiner_mid);
+        gpu_free(&raw mut (*ws).wide);
         gpu_free(&raw mut (*ws).vh);
         gpu_free(&raw mut (*ws).kh);
         gpu_free(&raw mut (*ws).qh);
@@ -1878,8 +1824,6 @@ unsafe fn free_dit_workspace(ws: *mut DitWorkspace) {
         gpu_free(&raw mut (*ws).norm);
         gpu_free(&raw mut (*ws).h);
         gpu_free(&raw mut (*ws).text_refined);
-        (*ws).qkv = Buf::default();
-        (*ws).attn_out = Buf::default();
     }
 }
 
@@ -1900,7 +1844,7 @@ unsafe fn dit_workspace_bytes_impl(
     let seq_u = seq_len as u64;
     let text_u = text_len as u64;
     let padded_seq = seq_u.next_multiple_of(u64::from(TILE_M));
-    let padded_seq_i8 = seq_u.next_multiple_of(u64::from(TILE_M_I8));
+    let padded_seq_i8 = seq_u.next_multiple_of(u64::from(QUANT_TILE_M));
     let padded_text = text_u.next_multiple_of(u64::from(TILE_M));
     let xb_rows = if lora.is_null() {
         padded_text
@@ -1924,7 +1868,7 @@ unsafe fn dit_workspace_bytes_impl(
         * (DIT_HEAD_DIM as u64)
         * u16_b;
     bytes += seq_u * (DIT_FC1_WIDTH as u64) * f32_b;
-    bytes += seq_u * (DIT_FFN_DIM as u64) * f32_b;
+    bytes += text_u * (DIT_FFN_DIM as u64) * f32_b;
     bytes += (max_t_rows as u64) * (DIT_ADALN_RANK as u64) * f32_b;
     bytes += (max_t_rows as u64) * (DIT_ADALN_OUT as u64) * f32_b;
     bytes += seq_u * u32_b;
@@ -1987,7 +1931,7 @@ pub unsafe extern "C" fn minimax_h3_dit_video_workspace_bytes(
 }
 
 /// Allocates transient sampling workspace buffers for the packed sequence, returning `false` on
-/// refusal. Attention `qkv` and `attn_out` alias `fc1_out` and `fc1_mid`.
+/// refusal. Head preparation consumes QKV before attention overwrites the wide buffer.
 ///
 /// # Safety
 /// `dit` must be live, `lora` null or live, and `ws` writable.
@@ -2010,7 +1954,7 @@ unsafe fn alloc_dit_workspace(
         let seq_u = seq_len as usize;
         let text_u = text_len as usize;
         let padded_seq = (seq_len as u32).next_multiple_of(TILE_M) as usize;
-        let padded_seq_i8 = (seq_len as u32).next_multiple_of(TILE_M_I8) as usize;
+        let padded_seq_i8 = (seq_len as u32).next_multiple_of(QUANT_TILE_M) as usize;
         let padded_text = (text_len as u32).next_multiple_of(TILE_M) as usize;
         let xb_rows = if lora.is_null() {
             padded_text
@@ -2041,15 +1985,16 @@ unsafe fn alloc_dit_workspace(
         (*ws).qh = gpu_try_alloc_required(gpu, slot, head_bytes);
         (*ws).kh = gpu_try_alloc_required(gpu, slot, head_bytes);
         (*ws).vh = gpu_try_alloc_required(gpu, slot, head_bytes);
-        (*ws).fc1_out = gpu_try_alloc_required(
+        (*ws).wide = gpu_try_alloc_required(
             gpu,
             slot,
             seq_u * (DIT_FC1_WIDTH as usize) * size_of::<f32>(),
         );
-        (*ws).fc1_mid =
-            gpu_try_alloc_required(gpu, slot, seq_u * (DIT_FFN_DIM as usize) * size_of::<f32>());
-        (*ws).qkv = (*ws).fc1_out;
-        (*ws).attn_out = (*ws).fc1_mid;
+        (*ws).refiner_mid = gpu_try_alloc_required(
+            gpu,
+            slot,
+            text_u * (DIT_FFN_DIM as usize) * size_of::<f32>(),
+        );
         (*ws).t_emb = gpu_try_alloc_required(
             gpu,
             slot,
@@ -2111,8 +2056,8 @@ unsafe fn alloc_dit_workspace(
             && (*ws).qh.is_valid()
             && (*ws).kh.is_valid()
             && (*ws).vh.is_valid()
-            && (*ws).fc1_out.is_valid()
-            && (*ws).fc1_mid.is_valid()
+            && (*ws).wide.is_valid()
+            && (*ws).refiner_mid.is_valid()
             && (*ws).t_emb.is_valid()
             && (*ws).mod_buf.is_valid()
             && (*ws).mod_rows.is_valid()
@@ -2210,19 +2155,61 @@ unsafe fn run_bf16_linear(
     }
 }
 
-/// Encodes native INT8 matmul on already-rotated `xq` and `xscale` into `y` at byte offset `y_off`.
+/// Adds the gated result after an adapter or the final slice has finished writing it.
 ///
 /// # Safety
-/// All pointers must reference live objects sized for `rows` at `y_off`.
-#[allow(clippy::too_many_arguments)]
+/// The command and all four workspace buffers must remain live through this dispatch.
+unsafe fn encode_gate_add(
+    dit: *const MinimaxH3Dit,
+    cmd: *mut GpuCommandBuffer,
+    ws: *const DitWorkspace,
+    rows: u32,
+    gate_off: u32,
+) {
+    let p = DitGateAddParam {
+        rows,
+        dim: DIT_DIM as u32,
+        mod_stride: DIT_ADALN_STRIDE as u32,
+        gate_off,
+    };
+    // SAFETY: The projection and stream have the same row width and modulation map.
+    unsafe {
+        gpu_select_kernel(cmd, (*dit).k_gate_add);
+        gpu_bind_buffer(cmd, 0, &raw const (*ws).h, 0);
+        gpu_bind_buffer(cmd, 1, &raw const (*ws).norm, 0);
+        gpu_bind_buffer(cmd, 2, &raw const (*ws).mod_buf, 0);
+        gpu_bind_buffer(cmd, 3, &raw const (*ws).mod_rows, 0);
+        gpu_copy_bytes(cmd, 4, (&raw const p).cast(), size_of::<DitGateAddParam>());
+        gpu_run_kernel(
+            cmd,
+            p.dim.div_ceil(GRID2D_THREADS),
+            rows,
+            1,
+            GRID2D_THREADS,
+            1,
+            1,
+        );
+    }
+}
+
+/// Destination of a denoiser INT8 projection.
+enum ProjectionOutput {
+    /// Write the projection at a byte offset for further processing.
+    Buffer(*const Buf, usize),
+    /// Add a complete projection with the specified modulation channel offset.
+    Gated(u32),
+}
+
+/// Projects previously rotated input rows into the selected destination.
+///
+/// # Safety
+/// The workspace, projection, destination and command buffer must be live for every row.
 unsafe fn run_mm_int8_at(
     dit: *const MinimaxH3Dit,
     cmd: *mut GpuCommandBuffer,
-    xq: *const Buf,
-    xscale: *const Buf,
+    ws: *const DitWorkspace,
     lin: *const Int8Lin,
-    y: *const Buf,
-    y_off: usize,
+    output: ProjectionOutput,
     rows: c_int,
 ) {
     // SAFETY: Caller supplies live buffers and an active command buffer.
@@ -2230,8 +2217,6 @@ unsafe fn run_mm_int8_at(
         let rows_u = rows as u32;
         let n_u = (*lin).n as u32;
         let k_u = (*lin).k as u32;
-        let tiles_m = rows_u.div_ceil(TILE_M_I8);
-        let tiles_n = n_u.div_ceil(TILE_N);
         let mp = Int8MMParam {
             m: rows_u,
             n: n_u,
@@ -2239,84 +2224,167 @@ unsafe fn run_mm_int8_at(
             ldy: n_u,
             has_bias: 0,
         };
-        gpu_select_kernel(cmd, (*dit).k_mm_int8);
-        gpu_bind_buffer(cmd, 0, &raw const (*lin).w, 0);
-        gpu_bind_buffer(cmd, 1, &raw const (*lin).scale, 0);
-        gpu_bind_buffer(cmd, 2, xq, 0);
-        gpu_bind_buffer(cmd, 3, xscale, 0);
-        gpu_bind_buffer(cmd, 4, &raw const (*dit).rope_inv_freq, 0);
-        gpu_bind_buffer(cmd, 5, y, y_off);
-        gpu_copy_bytes(
+        match output {
+            ProjectionOutput::Buffer(dst, offset) => {
+                gpu_select_kernel(cmd, (*dit).k_mm_int8);
+                // This path has no bias. Bind an existing column-sized vector to its unused slot.
+                gpu_bind_buffer(cmd, 4, &raw const (*lin).scale, 0);
+                gpu_bind_buffer(cmd, 5, dst, offset);
+            }
+            ProjectionOutput::Gated(offset) => {
+                let gate = [DIT_ADALN_STRIDE as u32, offset];
+                gpu_select_kernel(cmd, (*dit).k_mm_int8_gated);
+                gpu_bind_buffer(cmd, 4, &raw const (*ws).mod_buf, 0);
+                gpu_bind_buffer(cmd, 5, &raw const (*ws).h, 0);
+                gpu_bind_buffer(cmd, 7, &raw const (*ws).mod_rows, 0);
+                gpu_copy_bytes(cmd, 8, gate.as_ptr().cast(), core::mem::size_of_val(&gate));
+            }
+        }
+        mp.encode(
             cmd,
-            6,
-            (&raw const mp).cast::<c_void>(),
-            size_of::<Int8MMParam>(),
+            &raw const (*lin).w,
+            &raw const (*lin).scale,
+            &raw const (*ws).xq,
+            &raw const (*ws).xscale,
         );
-        gpu_run_kernel(cmd, tiles_n * tiles_m, 1, 1, MM_THREADS, 1, 1);
     }
 }
 
-/// Encodes ConvRot Hadamard, per-row INT8 quantization, and native INT8 matmul for `rows`
-/// starting at byte offsets `x_off` in `x` and `y_off` in `y`.
+/// Activation layout read by an INT8 projection.
+#[derive(Clone, Copy)]
+enum ProjectionInput {
+    /// One value per input channel.
+    Values(*const Buf),
+    /// Contiguous gate and value halves, combined before rotation.
+    SwiGlu(*const Buf),
+}
+
+impl ProjectionInput {
+    /// Returns the buffer, start offset and whether to evaluate SwiGLU.
+    fn at(self, first: c_int, width: u32) -> (*const Buf, usize, bool) {
+        let offset = first as usize * width as usize * size_of::<f32>();
+        match self {
+            Self::Values(buf) => (buf, offset, false),
+            Self::SwiGlu(buf) => (buf, 2 * offset, true),
+        }
+    }
+}
+
+/// Packs and projects ordinary rows or the gate and value halves of the feed-forward layer.
 ///
 /// # Safety
-/// All pointers must reference live objects sized for `rows` at the given offsets.
+/// The workspace and input must cover the selected range and output. The command must be open.
 #[allow(clippy::too_many_arguments)]
 unsafe fn run_convrot_linear_at(
     dit: *const MinimaxH3Dit,
     cmd: *mut GpuCommandBuffer,
-    x: *const Buf,
-    x_off: usize,
-    xq: *const Buf,
-    xscale: *const Buf,
+    ws: *const DitWorkspace,
     lin: *const Int8Lin,
-    y: *const Buf,
-    y_off: usize,
+    input: ProjectionInput,
+    output: ProjectionOutput,
+    first: c_int,
     rows: c_int,
 ) {
-    // SAFETY: Caller supplies live buffers and an active command buffer.
+    // SAFETY: Scratch starts at row zero for every dispatch, including a partial last slice.
     unsafe {
-        let rows_u = rows as u32;
-        let k_u = (*lin).k as u32;
-        let padded = rows_u.next_multiple_of(TILE_M_I8);
-        let rp = ConvRotParam {
-            m: rows_u,
-            k: k_u,
-            lda: k_u,
-        };
-        gpu_select_kernel(cmd, (*dit).k_convrot);
-        gpu_bind_buffer(cmd, 0, x, x_off);
-        gpu_bind_buffer(cmd, 1, xq, 0);
-        gpu_bind_buffer(cmd, 2, xscale, 0);
-        gpu_copy_bytes(
+        let m = rows as u32;
+        let k = (*lin).k as u32;
+        let (x, offset, gated) = input.at(first, k);
+        if gated {
+            let params = SwigluConvRotParam { m, k };
+            gpu_select_kernel(cmd, (*dit).k_swiglu_convrot);
+            gpu_copy_bytes(
+                cmd,
+                3,
+                (&raw const params).cast(),
+                size_of::<SwigluConvRotParam>(),
+            );
+        } else {
+            let params = ConvRotParam { m, k, lda: k };
+            gpu_select_kernel(cmd, (*dit).k_convrot);
+            gpu_copy_bytes(
+                cmd,
+                3,
+                (&raw const params).cast(),
+                size_of::<ConvRotParam>(),
+            );
+        }
+        gpu_bind_buffer(cmd, 0, x, offset);
+        gpu_bind_buffer(cmd, 1, &raw const (*ws).xq, 0);
+        gpu_bind_buffer(cmd, 2, &raw const (*ws).xscale, 0);
+        gpu_run_kernel(
             cmd,
-            3,
-            (&raw const rp).cast::<c_void>(),
-            size_of::<ConvRotParam>(),
+            m.next_multiple_of(QUANT_TILE_M),
+            1,
+            1,
+            CONVROT_THREADS,
+            1,
+            1,
         );
-        gpu_run_kernel(cmd, padded, 1, 1, CONVROT_THREADS, 1, 1);
-        run_mm_int8_at(dit, cmd, xq, xscale, lin, y, y_off, rows);
+        run_mm_int8_at(dit, cmd, ws, lin, output, rows);
     }
 }
 
-/// Encodes ConvRot Hadamard, per-row INT8 quantization, and native INT8 matmul at zero offsets.
+/// Packs the unrotated BF16 adapter input and rotated INT8 base input together.
+/// Only the source and destination advance across slices. Both scratch layouts start at zero.
 ///
 /// # Safety
-/// All pointers must reference live objects sized for `rows`.
+/// All pointers must be live for the command. The workspace must include the adapter buffers.
 #[allow(clippy::too_many_arguments)]
-unsafe fn run_convrot_linear(
+unsafe fn run_adapted_projection(
     dit: *const MinimaxH3Dit,
     cmd: *mut GpuCommandBuffer,
-    x: *const Buf,
-    xq: *const Buf,
-    xscale: *const Buf,
+    ws: *const DitWorkspace,
+    lora: *const MinimaxH3Lora,
     lin: *const Int8Lin,
+    target: *const MinimaxH3LoraTarget,
+    source: ProjectionInput,
     y: *const Buf,
+    first: c_int,
     rows: c_int,
 ) {
-    // SAFETY: Preconditions forwarded directly from caller.
+    // SAFETY: Input and destination strides come from the same projection.
     unsafe {
-        run_convrot_linear_at(dit, cmd, x, 0, xq, xscale, lin, y, 0, rows);
+        let m = rows as u32;
+        let k = (*lin).k as u32;
+        let (x, x_off, gated) = source.at(first, k);
+        let y_off = first as usize * (*lin).n as usize * size_of::<f32>();
+        let input = AdapterInput {
+            m,
+            k,
+            bf16_rows: m.next_multiple_of(TILE_M),
+            swiglu: u32::from(gated),
+        };
+        let xb = &raw const (*ws).xb;
+        gpu_select_kernel(cmd, (*lora).k_adapter_input);
+        gpu_bind_buffer(cmd, 0, x, x_off);
+        gpu_bind_buffer(cmd, 1, &raw const (*ws).xq, 0);
+        gpu_bind_buffer(cmd, 2, &raw const (*ws).xscale, 0);
+        gpu_bind_buffer(cmd, 3, xb, 0);
+        gpu_copy_bytes(cmd, 4, (&raw const input).cast(), size_of::<AdapterInput>());
+        gpu_run_kernel(
+            cmd,
+            m.next_multiple_of(QUANT_TILE_M),
+            1,
+            1,
+            CONVROT_THREADS,
+            1,
+            1,
+        );
+        run_mm_int8_at(dit, cmd, ws, lin, ProjectionOutput::Buffer(y, y_off), rows);
+        minimax_h3_lora_apply_at(
+            lora,
+            cmd,
+            target,
+            x,
+            x_off,
+            xb,
+            &raw const (*ws).lora_mid,
+            y,
+            y_off,
+            rows,
+            1,
+        );
     }
 }
 
@@ -2367,14 +2435,14 @@ unsafe fn run_f32_mm(
             out_u.div_ceil(F32MM_TILE_N),
             rows_u.div_ceil(F32MM_TILE_M),
             1,
-            F32MM_THREADS,
+            MM_THREADS,
             1,
             1,
         );
     }
 }
 
-/// Picks how many 64-row tiles to dispatch in one contended command buffer from `remaining` tiles,
+/// Picks how many tiles to dispatch in one contended command buffer from `remaining` tiles,
 /// remaining turn `budget` in seconds, and measured GPU `sec_per_tile`.
 fn pick_slice_tiles(remaining: c_int, budget: f64, sec_per_tile: f64) -> c_int {
     if remaining <= 1 {
@@ -2393,30 +2461,21 @@ fn pick_slice_tiles(remaining: c_int, budget: f64, sec_per_tile: f64) -> c_int {
     fit as c_int
 }
 
-/// Runs one INT8-ConvRot linear projection (plus optional BF16 LoRA) in adaptive 64-row tile
-/// slices while contending, yielding between slices and updating `*sec_per_tile`. Returns `false`
-/// if stopped.
+/// Splits one stage into tile ranges that fit the measured GPU turn budget.
+/// The encoder only records commands. This loop owns all waits and yield points.
 ///
 /// # Safety
-/// All non-optional pointers must be live and sized for `seq_len`; `lora`, `ltarget`, and `hooks`
-/// may be null.
-#[allow(clippy::too_many_arguments)]
-unsafe fn run_convrot_linear_sliced(
-    dit: *const MinimaxH3Dit,
-    ws: *const DitWorkspace,
-    x: *const Buf,
-    lin: *const Int8Lin,
-    lora: *const MinimaxH3Lora,
-    ltarget: *const MinimaxH3LoraTarget,
-    y: *const Buf,
-    seq_len: c_int,
+/// The GPU, timing counter, optional hooks and data captured by the encoder must
+/// stay live across cooperative waits. The encoder must accept every tile range.
+unsafe fn run_tile_slices(
+    gpu: *mut Gpu,
+    total_tiles: c_int,
     hooks: *const MinimaxH3RunHooks,
     sec_per_tile: *mut f64,
+    encode: impl Fn(*mut GpuCommandBuffer, c_int, c_int),
 ) -> bool {
-    let tile_i = TILE_M as c_int;
-    let total_tiles = (seq_len + tile_i - 1) / tile_i;
     let mut tile_off = 0;
-    // SAFETY: Uses raw pointers across cooperative `minimax_h3_gpu_wait` and yield hooks.
+    // SAFETY: Only raw pointers to shared state survive the wait and yield calls.
     unsafe {
         while tile_off < total_tiles {
             if minimax_h3_should_stop(hooks) != 0 {
@@ -2432,42 +2491,11 @@ unsafe fn run_convrot_linear_sliced(
             } else {
                 rem_tiles
             };
-            let row0 = tile_off * tile_i;
-            let slice_rows = (slice_tiles * tile_i).min(seq_len - row0);
-            let x_off = (row0 as usize) * ((*lin).k as usize) * size_of::<f32>();
-            let y_off = (row0 as usize) * ((*lin).n as usize) * size_of::<f32>();
-
-            let mut cmd = gpu_begin((*dit).gpu);
-            run_convrot_linear_at(
-                dit,
-                &raw mut cmd,
-                x,
-                x_off,
-                &raw const (*ws).xq,
-                &raw const (*ws).xscale,
-                lin,
-                y,
-                y_off,
-                slice_rows,
-            );
-            if !ltarget.is_null() {
-                minimax_h3_lora_apply_at(
-                    lora,
-                    &raw mut cmd,
-                    ltarget,
-                    x,
-                    x_off,
-                    &raw const (*ws).xb,
-                    &raw const (*ws).lora_mid,
-                    y,
-                    y_off,
-                    slice_rows,
-                    0,
-                );
-            }
+            let mut cmd = gpu_begin(gpu);
+            encode(&raw mut cmd, tile_off, slice_tiles);
             let t0 = monotonic_seconds();
             gpu_commit(&raw mut cmd);
-            minimax_h3_gpu_wait((*dit).gpu, cmd.number);
+            minimax_h3_gpu_wait(gpu, cmd.number);
             let dt = monotonic_seconds() - t0;
             if dt > 0.0 {
                 *sec_per_tile = dt / f64::from(slice_tiles);
@@ -2477,6 +2505,105 @@ unsafe fn run_convrot_linear_sliced(
         }
     }
     true
+}
+
+/// Splits projected rows into heads and optionally applies rotary positions.
+///
+/// # Safety
+/// The command must be open. Both normalization weights and the workspace
+/// must cover the supplied head dimensions.
+unsafe fn encode_heads(
+    dit: *const MinimaxH3Dit,
+    cmd: *mut GpuCommandBuffer,
+    ws: *const DitWorkspace,
+    q_norm: *const Buf,
+    k_norm: *const Buf,
+    p: DitHeadsParam,
+) {
+    // SAFETY: The caller supplies the normalization vectors and padded head buffers.
+    unsafe {
+        gpu_select_kernel(cmd, (*dit).k_heads);
+        gpu_bind_buffer(cmd, 0, &raw const (*ws).wide, 0);
+        gpu_bind_buffer(cmd, 1, q_norm, 0);
+        gpu_bind_buffer(cmd, 2, k_norm, 0);
+        gpu_bind_buffer(cmd, 3, &raw const (*ws).pos, 0);
+        gpu_bind_buffer(cmd, 4, &raw const (*dit).rope_inv_freq, 0);
+        gpu_bind_buffer(cmd, 5, &raw const (*ws).qh, 0);
+        gpu_bind_buffer(cmd, 6, &raw const (*ws).kh, 0);
+        gpu_bind_buffer(cmd, 7, &raw const (*ws).vh, 0);
+        gpu_copy_bytes(
+            cmd,
+            8,
+            (&raw const p).cast::<c_void>(),
+            size_of::<DitHeadsParam>(),
+        );
+        gpu_run_kernel(
+            cmd,
+            (MINIMAX_H3_QKV_PARTS * DIT_HEADS) as u32,
+            p.padded,
+            1,
+            HEADS_THREADS,
+            1,
+            1,
+        );
+    }
+}
+
+/// Encodes one range of query tiles, shared by the refiner and denoiser.
+///
+/// # Safety
+/// The command must be open and the given range must fit the workspace heads.
+unsafe fn encode_attention(
+    dit: *const MinimaxH3Dit,
+    cmd: *mut GpuCommandBuffer,
+    ws: *const DitWorkspace,
+    p: DitAttendParam,
+) {
+    // SAFETY: Each group writes its own rows in the wide projection buffer.
+    unsafe {
+        gpu_select_kernel(cmd, (*dit).k_attend);
+        gpu_bind_buffer(cmd, 0, &raw const (*ws).qh, 0);
+        gpu_bind_buffer(cmd, 1, &raw const (*ws).kh, 0);
+        gpu_bind_buffer(cmd, 2, &raw const (*ws).vh, 0);
+        gpu_bind_buffer(cmd, 3, &raw const (*ws).wide, 0);
+        gpu_copy_bytes(
+            cmd,
+            4,
+            (&raw const p).cast::<c_void>(),
+            size_of::<DitAttendParam>(),
+        );
+        gpu_run_kernel(
+            cmd,
+            p.slice_tiles * (DIT_HEADS as u32),
+            1,
+            1,
+            ATTN_THREADS,
+            1,
+            1,
+        );
+    }
+}
+
+/// Schedules a matrix product in row ranges, clipping the last range to live rows.
+///
+/// # Safety
+/// The GPU and timing counter must stay live through the last wait. The hooks
+/// may be null. The encoder must accept any range within the supplied rows.
+unsafe fn run_linear_slices(
+    gpu: *mut Gpu,
+    rows: c_int,
+    hooks: *const MinimaxH3RunHooks,
+    sec_per_tile: *mut f64,
+    encode: impl Fn(*mut GpuCommandBuffer, c_int, c_int),
+) -> bool {
+    let total_tiles = (rows as u32).div_ceil(TILE_M) as c_int;
+    // SAFETY: Each output row belongs to exactly one tile.
+    unsafe {
+        run_tile_slices(gpu, total_tiles, hooks, sec_per_tile, |cmd, tile, count| {
+            let first = tile * TILE_M as c_int;
+            encode(cmd, first, (count * TILE_M as c_int).min(rows - first));
+        })
+    }
 }
 
 /// Runs one FP32 linear projection in adaptive 64-row tile slices while contending, yielding
@@ -2501,60 +2628,25 @@ unsafe fn run_f32_linear_sliced(
     hooks: *const MinimaxH3RunHooks,
     sec_per_tile: *mut f64,
 ) -> bool {
-    let tile_i = TILE_M as c_int;
-    let total_tiles = (rows + tile_i - 1) / tile_i;
-    let mut tile_off = 0;
-    // SAFETY: Uses raw pointers across cooperative `minimax_h3_gpu_wait` and yield hooks.
+    // SAFETY: Both buffers include each row range at the specified byte offsets.
     unsafe {
-        while tile_off < total_tiles {
-            if minimax_h3_should_stop(hooks) != 0 {
-                return false;
-            }
-            let rem_tiles = total_tiles - tile_off;
-            let slice_tiles = if minimax_h3_hooks_contended(hooks) != 0 {
-                pick_slice_tiles(
-                    rem_tiles,
-                    minimax_h3_hooks_turn_budget(hooks),
-                    *sec_per_tile,
-                )
-            } else {
-                rem_tiles
-            };
-            let row0 = tile_off * tile_i;
-            let slice_rows = (slice_tiles * tile_i).min(rows - row0);
-            let x_off = x_base_off + (row0 as usize) * (in_dim as usize) * size_of::<f32>();
-            let y_off = y_base_off + (row0 as usize) * (out_dim as usize) * size_of::<f32>();
-            let mut cmd = gpu_begin((*dit).gpu);
-            run_f32_mm(
-                dit,
-                &raw mut cmd,
-                w,
-                w_off,
-                x,
-                x_off,
-                b,
-                b_off,
-                y,
-                y_off,
-                slice_rows,
-                out_dim,
-                in_dim,
-            );
-            let t0 = monotonic_seconds();
-            gpu_commit(&raw mut cmd);
-            minimax_h3_gpu_wait((*dit).gpu, cmd.number);
-            let dt = monotonic_seconds() - t0;
-            if dt > 0.0 {
-                *sec_per_tile = dt / f64::from(slice_tiles);
-            }
-            minimax_h3_yield_hooks(hooks);
-            tile_off += slice_tiles;
-        }
+        run_linear_slices(
+            (*dit).gpu,
+            rows,
+            hooks,
+            sec_per_tile,
+            |cmd, row0, slice_rows| {
+                let x_off = x_base_off + (row0 as usize) * (in_dim as usize) * size_of::<f32>();
+                let y_off = y_base_off + (row0 as usize) * (out_dim as usize) * size_of::<f32>();
+                run_f32_mm(
+                    dit, cmd, w, w_off, x, x_off, b, b_off, y, y_off, slice_rows, out_dim, in_dim,
+                );
+            },
+        )
     }
-    true
 }
 
-/// Runs bidirectional 56-head DiT FlashAttention in adaptive 64-query-row tile slices while
+/// Runs bidirectional 56-head DiT FlashAttention in adaptive 32-query-row tile slices while
 /// contending, yielding between slices and updating `*sec_per_tile`. Returns `false` if stopped.
 ///
 /// # Safety
@@ -2567,63 +2659,25 @@ unsafe fn run_dit_attend_sliced(
     hooks: *const MinimaxH3RunHooks,
     sec_per_tile: *mut f64,
 ) -> bool {
-    let total_tiles = (padded_seq / TILE_M) as c_int;
-    let mut tile_off = 0;
-    // SAFETY: Uses raw pointers across cooperative `minimax_h3_gpu_wait` and yield hooks.
+    let total_tiles = (seq_len as u32).div_ceil(ATTN_QUERY_ROWS) as c_int;
+    // SAFETY: The caller provides live buffers for each slice, including a short tail.
     unsafe {
-        while tile_off < total_tiles {
-            if minimax_h3_should_stop(hooks) != 0 {
-                return false;
-            }
-            let rem_tiles = total_tiles - tile_off;
-            let slice_tiles = if minimax_h3_hooks_contended(hooks) != 0 {
-                pick_slice_tiles(
-                    rem_tiles,
-                    minimax_h3_hooks_turn_budget(hooks),
-                    *sec_per_tile,
-                )
-            } else {
-                rem_tiles
-            };
-            let ap = DitAttendParam {
-                rows: seq_len as u32,
-                padded: padded_seq,
-                tile_offset: tile_off as u32,
-                slice_tiles: slice_tiles as u32,
-            };
-            let mut cmd = gpu_begin((*dit).gpu);
-            gpu_select_kernel(&raw mut cmd, (*dit).k_attend);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).qh, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).kh, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).vh, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).attn_out, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                4,
-                (&raw const ap).cast::<c_void>(),
-                size_of::<DitAttendParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (slice_tiles as u32) * (DIT_HEADS as u32),
-                1,
-                1,
-                MM_THREADS,
-                1,
-                1,
-            );
-            let t0 = monotonic_seconds();
-            gpu_commit(&raw mut cmd);
-            minimax_h3_gpu_wait((*dit).gpu, cmd.number);
-            let dt = monotonic_seconds() - t0;
-            if dt > 0.0 {
-                *sec_per_tile = dt / f64::from(slice_tiles);
-            }
-            minimax_h3_yield_hooks(hooks);
-            tile_off += slice_tiles;
-        }
+        run_tile_slices(
+            (*dit).gpu,
+            total_tiles,
+            hooks,
+            sec_per_tile,
+            |cmd, tile_off, slice_tiles| {
+                let ap = DitAttendParam {
+                    rows: seq_len as u32,
+                    padded: padded_seq,
+                    tile_offset: tile_off as u32,
+                    slice_tiles: slice_tiles as u32,
+                };
+                encode_attention(dit, cmd, ws, ap);
+            },
+        )
     }
-    true
 }
 
 /// Encodes `condition_proj` and the 2-layer BF16 token refiner once per sample, applying optional
@@ -2656,14 +2710,6 @@ unsafe fn run_token_refiner(
         use_rope: 0,
         eps: DIT_NORM_EPS,
     };
-    let q_tiles = padded / TILE_M;
-    let ap = DitAttendParam {
-        rows: text_u,
-        padded,
-        tile_offset: 0,
-        slice_tiles: q_tiles,
-    };
-
     // SAFETY: All GPU buffers are live and sized for `text_len`.
     unsafe {
         let mut cmd = gpu_begin((*dit).gpu);
@@ -2700,7 +2746,7 @@ unsafe fn run_token_refiner(
                 &raw const (*ws).norm,
                 &raw const (*ws).xb,
                 &raw const (*r).qkv_proj,
-                &raw const (*ws).qkv,
+                &raw const (*ws).wide,
                 text_len,
             );
             if !lb.is_null() {
@@ -2711,62 +2757,26 @@ unsafe fn run_token_refiner(
                     &raw const (*ws).norm,
                     &raw const (*ws).xb,
                     &raw const (*ws).lora_mid,
-                    &raw const (*ws).qkv,
+                    &raw const (*ws).wide,
                     text_len,
                     1,
                 );
             }
 
-            gpu_select_kernel(&raw mut cmd, (*dit).k_heads);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).qkv, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*r).q_norm, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*r).k_norm, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).pos, 0);
-            gpu_bind_buffer(&raw mut cmd, 4, &raw const (*dit).rope_inv_freq, 0);
-            gpu_bind_buffer(&raw mut cmd, 5, &raw const (*ws).qh, 0);
-            gpu_bind_buffer(&raw mut cmd, 6, &raw const (*ws).kh, 0);
-            gpu_bind_buffer(&raw mut cmd, 7, &raw const (*ws).vh, 0);
-            gpu_copy_bytes(
+            encode_heads(
+                dit,
                 &raw mut cmd,
-                8,
-                (&raw const hp).cast::<c_void>(),
-                size_of::<DitHeadsParam>(),
+                ws,
+                &raw const (*r).q_norm,
+                &raw const (*r).k_norm,
+                hp,
             );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (MINIMAX_H3_QKV_PARTS * DIT_HEADS) as u32,
-                padded,
-                1,
-                HEADS_THREADS,
-                1,
-                1,
-            );
-
-            gpu_select_kernel(&raw mut cmd, (*dit).k_attend);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).qh, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).kh, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).vh, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).attn_out, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                4,
-                (&raw const ap).cast::<c_void>(),
-                size_of::<DitAttendParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                q_tiles * (DIT_HEADS as u32),
-                1,
-                1,
-                MM_THREADS,
-                1,
-                1,
-            );
+            encode_attention(dit, &raw mut cmd, ws, DitAttendParam::full(hp));
 
             run_bf16_linear(
                 dit,
                 &raw mut cmd,
-                &raw const (*ws).attn_out,
+                &raw const (*ws).wide,
                 &raw const (*ws).xb,
                 &raw const (*r).out_proj,
                 &raw const (*ws).norm,
@@ -2777,7 +2787,7 @@ unsafe fn run_token_refiner(
                     lora,
                     &raw mut cmd,
                     &raw const (*lb).out_proj,
-                    &raw const (*ws).attn_out,
+                    &raw const (*ws).wide,
                     &raw const (*ws).xb,
                     &raw const (*ws).lora_mid,
                     &raw const (*ws).norm,
@@ -2823,7 +2833,7 @@ unsafe fn run_token_refiner(
                 &raw const (*ws).norm,
                 &raw const (*ws).xb,
                 &raw const (*r).fc1,
-                &raw const (*ws).fc1_out,
+                &raw const (*ws).wide,
                 text_len,
             );
             if !lb.is_null() {
@@ -2834,15 +2844,15 @@ unsafe fn run_token_refiner(
                     &raw const (*ws).norm,
                     &raw const (*ws).xb,
                     &raw const (*ws).lora_mid,
-                    &raw const (*ws).fc1_out,
+                    &raw const (*ws).wide,
                     text_len,
                     1,
                 );
             }
 
             gpu_select_kernel(&raw mut cmd, (*dit).k_swiglu_chunked);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).fc1_out, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).fc1_mid, 0);
+            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).wide, 0);
+            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).refiner_mid, 0);
             gpu_copy_bytes(
                 &raw mut cmd,
                 2,
@@ -2862,7 +2872,7 @@ unsafe fn run_token_refiner(
             run_bf16_linear(
                 dit,
                 &raw mut cmd,
-                &raw const (*ws).fc1_mid,
+                &raw const (*ws).refiner_mid,
                 &raw const (*ws).xb,
                 &raw const (*r).fc2,
                 &raw const (*ws).norm,
@@ -2873,7 +2883,7 @@ unsafe fn run_token_refiner(
                     lora,
                     &raw mut cmd,
                     &raw const (*lb).fc2,
-                    &raw const (*ws).fc1_mid,
+                    &raw const (*ws).refiner_mid,
                     &raw const (*ws).xb,
                     &raw const (*ws).lora_mid,
                     &raw const (*ws).norm,
@@ -2925,409 +2935,305 @@ unsafe fn run_token_refiner(
     }
 }
 
-/// Encodes one complete INT8-ConvRot DiT block (with optional BF16 LoRA) into `cmd` as a single
-/// command buffer, using fused norm+modulation+ConvRot and SwiGLU+ConvRot when `lb` is null.
+/// Projects timestep embeddings into the modulation buffer for a block or output head.
 ///
 /// # Safety
-/// `dit`, `cmd`, `ws`, and `b` must be live; `lora` and `lb` may be null.
-#[allow(clippy::too_many_arguments)]
-unsafe fn encode_dit_block_full(
+/// The command must be open and the weights and workspace must cover all timesteps.
+unsafe fn encode_adaln(
     dit: *const MinimaxH3Dit,
     cmd: *mut GpuCommandBuffer,
     ws: *const DitWorkspace,
-    b: *const DitBlock,
-    lora: *const MinimaxH3Lora,
-    lb: *const MinimaxH3LoraBlock,
-    seq_len: c_int,
-    padded_seq: u32,
-    num_t: u32,
+    weights: *const Buf,
+    bias: *const Buf,
+    p: DitAdalnParam,
 ) {
-    let seq_u = seq_len as u32;
-    let padded_i8 = seq_u.next_multiple_of(TILE_M_I8);
-    let msa_norm_p = DitNormModParam {
-        dim: DIT_DIM as u32,
-        mod_stride: DIT_ADALN_STRIDE as u32,
-        shift_off: OFF_SHIFT_MSA,
-        scale_off: OFF_SCALE_MSA,
-        eps: DIT_NORM_EPS,
-    };
-    let mlp_norm_p = DitNormModParam {
-        dim: DIT_DIM as u32,
-        mod_stride: DIT_ADALN_STRIDE as u32,
-        shift_off: OFF_SHIFT_MLP,
-        scale_off: OFF_SCALE_MLP,
-        eps: DIT_NORM_EPS,
-    };
-    let msa_rot_p = DitNormModConvRotParam {
-        m: seq_u,
-        dim: DIT_DIM as u32,
-        mod_stride: DIT_ADALN_STRIDE as u32,
-        shift_off: OFF_SHIFT_MSA,
-        scale_off: OFF_SCALE_MSA,
-        eps: DIT_NORM_EPS,
-    };
-    let mlp_rot_p = DitNormModConvRotParam {
-        m: seq_u,
-        dim: DIT_DIM as u32,
-        mod_stride: DIT_ADALN_STRIDE as u32,
-        shift_off: OFF_SHIFT_MLP,
-        scale_off: OFF_SCALE_MLP,
-        eps: DIT_NORM_EPS,
-    };
-    let msa_gate_p = DitGateAddParam {
-        rows: seq_u,
-        dim: DIT_DIM as u32,
-        mod_stride: DIT_ADALN_STRIDE as u32,
-        gate_off: OFF_GATE_MSA,
-    };
-    let mlp_gate_p = DitGateAddParam {
-        rows: seq_u,
-        dim: DIT_DIM as u32,
-        mod_stride: DIT_ADALN_STRIDE as u32,
-        gate_off: OFF_GATE_MLP,
-    };
-    let heads_p = DitHeadsParam {
-        rows: seq_u,
-        padded: padded_seq,
-        use_rope: 1,
-        eps: DIT_NORM_EPS,
-    };
-    let q_tiles = padded_seq / TILE_M;
-    let attend_p = DitAttendParam {
-        rows: seq_u,
-        padded: padded_seq,
-        tile_offset: 0,
-        slice_tiles: q_tiles,
-    };
-    let swiglu_p = SwigluChunkedParam {
-        rows: seq_u,
-        inner: DIT_FFN_DIM as u32,
-    };
-    let swiglu_rot_p = SwigluConvRotParam {
-        m: seq_u,
-        k: DIT_FFN_DIM as u32,
-    };
-
-    // SAFETY: Caller supplies live buffers, weights, and an active command buffer.
+    // SAFETY: Both projections share the same input and modulation buffers.
     unsafe {
-        let block_adaln_p = DitAdalnParam {
-            num_t,
-            out_dim: DIT_ADALN_OUT as u32,
-            bias_f16: (*b).adaln_bias_f16,
-        };
         gpu_select_kernel(cmd, (*dit).k_adaln);
-        gpu_bind_buffer(cmd, 0, &raw const (*b).adaln_w, 0);
-        gpu_bind_buffer(cmd, 1, &raw const (*b).adaln_b, 0);
+        gpu_bind_buffer(cmd, 0, weights, 0);
+        gpu_bind_buffer(cmd, 1, bias, 0);
         gpu_bind_buffer(cmd, 2, &raw const (*ws).t_emb, 0);
         gpu_bind_buffer(cmd, 3, &raw const (*ws).mod_buf, 0);
-        gpu_copy_bytes(
-            cmd,
-            4,
-            (&raw const block_adaln_p).cast::<c_void>(),
-            size_of::<DitAdalnParam>(),
-        );
+        gpu_copy_bytes(cmd, 4, (&raw const p).cast(), size_of::<DitAdalnParam>());
         gpu_run_kernel(
             cmd,
-            (DIT_ADALN_OUT as u32).div_ceil(ELEM_THREADS),
-            num_t,
+            p.out_dim.div_ceil(ELEM_THREADS),
+            p.num_t,
             1,
             ELEM_THREADS,
             1,
             1,
         );
+    }
+}
 
-        if lb.is_null() {
-            gpu_select_kernel(cmd, (*dit).k_norm_mod_convrot);
-            gpu_bind_buffer(cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(cmd, 1, &raw const (*b).norm1, 0);
-            gpu_bind_buffer(cmd, 2, &raw const (*ws).mod_buf, 0);
-            gpu_bind_buffer(cmd, 3, &raw const (*ws).mod_rows, 0);
-            gpu_bind_buffer(cmd, 4, &raw const (*ws).xq, 0);
-            gpu_bind_buffer(cmd, 5, &raw const (*ws).xscale, 0);
-            gpu_copy_bytes(
-                cmd,
-                6,
-                (&raw const msa_rot_p).cast::<c_void>(),
-                size_of::<DitNormModConvRotParam>(),
-            );
-            gpu_run_kernel(cmd, padded_i8, 1, 1, CONVROT_THREADS, 1, 1);
-            run_mm_int8_at(
-                dit,
-                cmd,
-                &raw const (*ws).xq,
-                &raw const (*ws).xscale,
-                &raw const (*b).qkv_proj,
-                &raw const (*ws).qkv,
-                0,
-                seq_len,
-            );
-        } else {
-            gpu_select_kernel(cmd, (*dit).k_norm_mod);
-            gpu_bind_buffer(cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(cmd, 1, &raw const (*b).norm1, 0);
-            gpu_bind_buffer(cmd, 2, &raw const (*ws).mod_buf, 0);
-            gpu_bind_buffer(cmd, 3, &raw const (*ws).mod_rows, 0);
-            gpu_bind_buffer(cmd, 4, &raw const (*ws).norm, 0);
-            gpu_copy_bytes(
-                cmd,
-                5,
-                (&raw const msa_norm_p).cast::<c_void>(),
-                size_of::<DitNormModParam>(),
-            );
-            gpu_run_kernel(cmd, seq_u, 1, 1, NORM_THREADS, 1, 1);
+/// Normalizes the target image, video or audio rows before the output projection.
+///
+/// # Safety
+/// The command must be open. Both byte offsets must leave room for the requested
+/// rows and the modulation map must select valid output timesteps.
+unsafe fn encode_final_norm(
+    dit: *const MinimaxH3Dit,
+    cmd: *mut GpuCommandBuffer,
+    ws: *const DitWorkspace,
+    mod_rows: *const Buf,
+    input_offset: usize,
+    output_offset: usize,
+    rows: c_int,
+) {
+    let p = DitNormModParam {
+        dim: DIT_DIM as u32,
+        mod_stride: DIT_FINAL_ADALN_OUT as u32,
+        shift_off: 0,
+        scale_off: DIT_DIM as u32,
+        eps: DIT_NORM_EPS,
+    };
+    // SAFETY: The caller supplies byte offsets into the stream and output workspace.
+    unsafe {
+        gpu_select_kernel(cmd, (*dit).k_norm_mod);
+        gpu_bind_buffer(cmd, 0, &raw const (*ws).h, input_offset);
+        gpu_bind_buffer(cmd, 1, &raw const (*dit).final_norm, 0);
+        gpu_bind_buffer(cmd, 2, &raw const (*ws).mod_buf, 0);
+        gpu_bind_buffer(cmd, 3, mod_rows, 0);
+        gpu_bind_buffer(cmd, 4, &raw const (*ws).norm, output_offset);
+        gpu_copy_bytes(cmd, 5, (&raw const p).cast(), size_of::<DitNormModParam>());
+        gpu_run_kernel(cmd, rows as u32, 1, 1, NORM_THREADS, 1, 1);
+    }
+}
 
-            run_convrot_linear(
-                dit,
-                cmd,
-                &raw const (*ws).norm,
-                &raw const (*ws).xq,
-                &raw const (*ws).xscale,
-                &raw const (*b).qkv_proj,
-                &raw const (*ws).qkv,
-                seq_len,
-            );
-            minimax_h3_lora_apply(
-                lora,
-                cmd,
-                &raw const (*lb).qkv_proj,
-                &raw const (*ws).norm,
-                &raw const (*ws).xb,
-                &raw const (*ws).lora_mid,
-                &raw const (*ws).qkv,
-                seq_len,
-                0,
-            );
-        }
+/// The two residual branches in a denoiser block, in execution order.
+#[derive(Clone, Copy)]
+enum Branch {
+    /// Self-attention over all active positions.
+    Attention,
+    /// Gated feed-forward network.
+    FeedForward,
+}
 
-        gpu_select_kernel(cmd, (*dit).k_heads);
-        gpu_bind_buffer(cmd, 0, &raw const (*ws).qkv, 0);
-        gpu_bind_buffer(cmd, 1, &raw const (*b).q_norm, 0);
-        gpu_bind_buffer(cmd, 2, &raw const (*b).k_norm, 0);
-        gpu_bind_buffer(cmd, 3, &raw const (*ws).pos, 0);
-        gpu_bind_buffer(cmd, 4, &raw const (*dit).rope_inv_freq, 0);
-        gpu_bind_buffer(cmd, 5, &raw const (*ws).qh, 0);
-        gpu_bind_buffer(cmd, 6, &raw const (*ws).kh, 0);
-        gpu_bind_buffer(cmd, 7, &raw const (*ws).vh, 0);
-        gpu_copy_bytes(
-            cmd,
-            8,
-            (&raw const heads_p).cast::<c_void>(),
-            size_of::<DitHeadsParam>(),
-        );
-        gpu_run_kernel(
-            cmd,
-            (MINIMAX_H3_QKV_PARTS * DIT_HEADS) as u32,
-            padded_seq,
-            1,
-            HEADS_THREADS,
-            1,
-            1,
-        );
+/// When to apply the residual gate after an output projection.
+#[derive(Clone, Copy)]
+enum Gate {
+    /// Apply the gate in the current command after any adapter addition.
+    Immediate,
+    /// Leave the projected rows in scratch until every slice has finished.
+    Deferred,
+}
 
-        gpu_select_kernel(cmd, (*dit).k_attend);
-        gpu_bind_buffer(cmd, 0, &raw const (*ws).qh, 0);
-        gpu_bind_buffer(cmd, 1, &raw const (*ws).kh, 0);
-        gpu_bind_buffer(cmd, 2, &raw const (*ws).vh, 0);
-        gpu_bind_buffer(cmd, 3, &raw const (*ws).attn_out, 0);
-        gpu_copy_bytes(
-            cmd,
-            4,
-            (&raw const attend_p).cast::<c_void>(),
-            size_of::<DitAttendParam>(),
-        );
-        gpu_run_kernel(cmd, q_tiles * (DIT_HEADS as u32), 1, 1, MM_THREADS, 1, 1);
+/// Handles shared by all projections of one denoiser block. No buffer borrow
+/// survives a cooperative wait between slices.
+#[derive(Clone, Copy)]
+struct BlockEncoder {
+    /// Denoiser kernels and shared weights.
+    dit: *const MinimaxH3Dit,
+    /// Scratch space for this request.
+    ws: *const DitWorkspace,
+    /// Weights for this block.
+    block: *const DitBlock,
+    /// Optional low-rank adapter.
+    lora: *const MinimaxH3Lora,
+    /// Adapter targets for this block, null when no adapter is active.
+    adapter: *const MinimaxH3LoraBlock,
+}
 
-        run_convrot_linear(
+impl BlockEncoder {
+    /// Normalizes and projects the input rows of either branch. The adapter alone
+    /// determines the normalization kernel, since the two kernels sum in different orders.
+    ///
+    /// # Safety
+    /// The command must be open and the block and workspace must cover the row range.
+    /// A non-null adapter block requires its loaded weights and scratch buffers.
+    unsafe fn encode_input(
+        self,
+        cmd: *mut GpuCommandBuffer,
+        branch: Branch,
+        first: c_int,
+        rows: c_int,
+    ) {
+        let Self {
             dit,
-            cmd,
-            &raw const (*ws).attn_out,
-            &raw const (*ws).xq,
-            &raw const (*ws).xscale,
-            &raw const (*b).out_proj,
-            &raw const (*ws).norm,
-            seq_len,
-        );
-        if !lb.is_null() {
-            minimax_h3_lora_apply(
-                lora,
-                cmd,
-                &raw const (*lb).out_proj,
-                &raw const (*ws).attn_out,
-                &raw const (*ws).xb,
-                &raw const (*ws).lora_mid,
-                &raw const (*ws).norm,
-                seq_len,
-                0,
-            );
-        }
-
-        gpu_select_kernel(cmd, (*dit).k_gate_add);
-        gpu_bind_buffer(cmd, 0, &raw const (*ws).h, 0);
-        gpu_bind_buffer(cmd, 1, &raw const (*ws).norm, 0);
-        gpu_bind_buffer(cmd, 2, &raw const (*ws).mod_buf, 0);
-        gpu_bind_buffer(cmd, 3, &raw const (*ws).mod_rows, 0);
-        gpu_copy_bytes(
-            cmd,
-            4,
-            (&raw const msa_gate_p).cast::<c_void>(),
-            size_of::<DitGateAddParam>(),
-        );
-        gpu_run_kernel(
-            cmd,
-            (DIT_DIM as u32).div_ceil(GRID2D_THREADS),
-            seq_u,
-            1,
-            GRID2D_THREADS,
-            1,
-            1,
-        );
-
-        if lb.is_null() {
-            gpu_select_kernel(cmd, (*dit).k_norm_mod_convrot);
-            gpu_bind_buffer(cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(cmd, 1, &raw const (*b).norm2, 0);
+            ws,
+            block,
+            lora,
+            adapter,
+        } = self;
+        let row_offset = first as usize * DIT_DIM as usize * size_of::<f32>();
+        let map_offset = first as usize * size_of::<u32>();
+        // SAFETY: Input, modulation map and output advance together. Padded
+        // quantized scratch always starts at zero, even on a short final slice.
+        unsafe {
+            let (weights, lin, shift_off, scale_off) = match branch {
+                Branch::Attention => (
+                    &raw const (*block).norm1,
+                    &raw const (*block).qkv_proj,
+                    OFF_SHIFT_MSA,
+                    OFF_SCALE_MSA,
+                ),
+                Branch::FeedForward => (
+                    &raw const (*block).norm2,
+                    &raw const (*block).fc1,
+                    OFF_SHIFT_MLP,
+                    OFF_SCALE_MLP,
+                ),
+            };
+            let norm = DitNormModParam {
+                dim: DIT_DIM as u32,
+                mod_stride: DIT_ADALN_STRIDE as u32,
+                shift_off,
+                scale_off,
+                eps: DIT_NORM_EPS,
+            };
+            let wide = &raw const (*ws).wide;
+            let kernel = if adapter.is_null() {
+                (*dit).k_norm_mod_convrot
+            } else {
+                (*dit).k_norm_mod
+            };
+            gpu_select_kernel(cmd, kernel);
+            gpu_bind_buffer(cmd, 0, &raw const (*ws).h, row_offset);
+            gpu_bind_buffer(cmd, 1, weights, 0);
             gpu_bind_buffer(cmd, 2, &raw const (*ws).mod_buf, 0);
-            gpu_bind_buffer(cmd, 3, &raw const (*ws).mod_rows, 0);
-            gpu_bind_buffer(cmd, 4, &raw const (*ws).xq, 0);
-            gpu_bind_buffer(cmd, 5, &raw const (*ws).xscale, 0);
-            gpu_copy_bytes(
-                cmd,
-                6,
-                (&raw const mlp_rot_p).cast::<c_void>(),
-                size_of::<DitNormModConvRotParam>(),
-            );
-            gpu_run_kernel(cmd, padded_i8, 1, 1, CONVROT_THREADS, 1, 1);
-            run_mm_int8_at(
-                dit,
-                cmd,
-                &raw const (*ws).xq,
-                &raw const (*ws).xscale,
-                &raw const (*b).fc1,
-                &raw const (*ws).fc1_out,
-                0,
-                seq_len,
-            );
-
-            gpu_select_kernel(cmd, (*dit).k_swiglu_convrot);
-            gpu_bind_buffer(cmd, 0, &raw const (*ws).fc1_out, 0);
-            gpu_bind_buffer(cmd, 1, &raw const (*ws).xq, 0);
-            gpu_bind_buffer(cmd, 2, &raw const (*ws).xscale, 0);
-            gpu_copy_bytes(
-                cmd,
-                3,
-                (&raw const swiglu_rot_p).cast::<c_void>(),
-                size_of::<SwigluConvRotParam>(),
-            );
-            gpu_run_kernel(cmd, padded_i8, 1, 1, CONVROT_THREADS, 1, 1);
-            run_mm_int8_at(
-                dit,
-                cmd,
-                &raw const (*ws).xq,
-                &raw const (*ws).xscale,
-                &raw const (*b).fc2,
-                &raw const (*ws).norm,
-                0,
-                seq_len,
-            );
-        } else {
-            gpu_select_kernel(cmd, (*dit).k_norm_mod);
-            gpu_bind_buffer(cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(cmd, 1, &raw const (*b).norm2, 0);
-            gpu_bind_buffer(cmd, 2, &raw const (*ws).mod_buf, 0);
-            gpu_bind_buffer(cmd, 3, &raw const (*ws).mod_rows, 0);
-            gpu_bind_buffer(cmd, 4, &raw const (*ws).norm, 0);
-            gpu_copy_bytes(
-                cmd,
-                5,
-                (&raw const mlp_norm_p).cast::<c_void>(),
-                size_of::<DitNormModParam>(),
-            );
-            gpu_run_kernel(cmd, seq_u, 1, 1, NORM_THREADS, 1, 1);
-
-            run_convrot_linear(
-                dit,
-                cmd,
-                &raw const (*ws).norm,
-                &raw const (*ws).xq,
-                &raw const (*ws).xscale,
-                &raw const (*b).fc1,
-                &raw const (*ws).fc1_out,
-                seq_len,
-            );
-            minimax_h3_lora_apply(
-                lora,
-                cmd,
-                &raw const (*lb).fc1,
-                &raw const (*ws).norm,
-                &raw const (*ws).xb,
-                &raw const (*ws).lora_mid,
-                &raw const (*ws).fc1_out,
-                seq_len,
-                0,
-            );
-
-            gpu_select_kernel(cmd, (*dit).k_swiglu_chunked);
-            gpu_bind_buffer(cmd, 0, &raw const (*ws).fc1_out, 0);
-            gpu_bind_buffer(cmd, 1, &raw const (*ws).fc1_mid, 0);
-            gpu_copy_bytes(
-                cmd,
-                2,
-                (&raw const swiglu_p).cast::<c_void>(),
-                size_of::<SwigluChunkedParam>(),
-            );
-            gpu_run_kernel(
-                cmd,
-                (DIT_FFN_DIM as u32) / GRID2D_THREADS,
-                seq_u,
-                1,
-                GRID2D_THREADS,
-                1,
-                1,
-            );
-
-            run_convrot_linear(
-                dit,
-                cmd,
-                &raw const (*ws).fc1_mid,
-                &raw const (*ws).xq,
-                &raw const (*ws).xscale,
-                &raw const (*b).fc2,
-                &raw const (*ws).norm,
-                seq_len,
-            );
-            minimax_h3_lora_apply(
-                lora,
-                cmd,
-                &raw const (*lb).fc2,
-                &raw const (*ws).fc1_mid,
-                &raw const (*ws).xb,
-                &raw const (*ws).lora_mid,
-                &raw const (*ws).norm,
-                seq_len,
-                0,
-            );
+            gpu_bind_buffer(cmd, 3, &raw const (*ws).mod_rows, map_offset);
+            if adapter.is_null() {
+                let p = DitNormModConvRotParam {
+                    m: rows as u32,
+                    norm,
+                };
+                gpu_bind_buffer(cmd, 4, &raw const (*ws).xq, 0);
+                gpu_bind_buffer(cmd, 5, &raw const (*ws).xscale, 0);
+                gpu_copy_bytes(
+                    cmd,
+                    6,
+                    (&raw const p).cast(),
+                    size_of::<DitNormModConvRotParam>(),
+                );
+                gpu_run_kernel(
+                    cmd,
+                    p.m.next_multiple_of(QUANT_TILE_M),
+                    1,
+                    1,
+                    CONVROT_THREADS,
+                    1,
+                    1,
+                );
+                let offset = first as usize * (*lin).n as usize * size_of::<f32>();
+                run_mm_int8_at(
+                    dit,
+                    cmd,
+                    ws,
+                    lin,
+                    ProjectionOutput::Buffer(wide, offset),
+                    rows,
+                );
+            } else {
+                let target = match branch {
+                    Branch::Attention => &raw const (*adapter).qkv_proj,
+                    Branch::FeedForward => &raw const (*adapter).fc1,
+                };
+                let source = &raw const (*ws).norm;
+                gpu_bind_buffer(cmd, 4, source, row_offset);
+                gpu_copy_bytes(
+                    cmd,
+                    5,
+                    (&raw const norm).cast(),
+                    size_of::<DitNormModParam>(),
+                );
+                gpu_run_kernel(cmd, rows as u32, 1, 1, NORM_THREADS, 1, 1);
+                run_adapted_projection(
+                    dit,
+                    cmd,
+                    ws,
+                    lora,
+                    lin,
+                    target,
+                    ProjectionInput::Values(source),
+                    wide,
+                    first,
+                    rows,
+                );
+            }
         }
+    }
 
-        gpu_select_kernel(cmd, (*dit).k_gate_add);
-        gpu_bind_buffer(cmd, 0, &raw const (*ws).h, 0);
-        gpu_bind_buffer(cmd, 1, &raw const (*ws).norm, 0);
-        gpu_bind_buffer(cmd, 2, &raw const (*ws).mod_buf, 0);
-        gpu_bind_buffer(cmd, 3, &raw const (*ws).mod_rows, 0);
-        gpu_copy_bytes(
-            cmd,
-            4,
-            (&raw const mlp_gate_p).cast::<c_void>(),
-            size_of::<DitGateAddParam>(),
-        );
-        gpu_run_kernel(
-            cmd,
-            (DIT_DIM as u32).div_ceil(GRID2D_THREADS),
-            seq_u,
-            1,
-            GRID2D_THREADS,
-            1,
-            1,
-        );
+    /// Projects attention or feed-forward results and gates a complete residual.
+    ///
+    /// # Safety
+    /// All handles must be live and sized for this range. Immediate gating
+    /// requires the entire block starting at row zero.
+    unsafe fn encode_output(
+        self,
+        cmd: *mut GpuCommandBuffer,
+        branch: Branch,
+        first: c_int,
+        rows: c_int,
+        gate: Gate,
+    ) {
+        let Self {
+            dit,
+            ws,
+            block,
+            lora,
+            adapter,
+        } = self;
+        // SAFETY: The input layout and adapter targets match the branch's projection.
+        unsafe {
+            let wide = &raw const (*ws).wide;
+            let norm = &raw const (*ws).norm;
+            let (lin, input, gate_offset) = match branch {
+                Branch::Attention => (
+                    &raw const (*block).out_proj,
+                    ProjectionInput::Values(wide),
+                    OFF_GATE_MSA,
+                ),
+                Branch::FeedForward => (
+                    &raw const (*block).fc2,
+                    ProjectionInput::SwiGlu(wide),
+                    OFF_GATE_MLP,
+                ),
+            };
+            if adapter.is_null() {
+                let output = match gate {
+                    Gate::Immediate => ProjectionOutput::Gated(gate_offset),
+                    Gate::Deferred => ProjectionOutput::Buffer(
+                        norm,
+                        first as usize * (*lin).n as usize * size_of::<f32>(),
+                    ),
+                };
+                run_convrot_linear_at(dit, cmd, ws, lin, input, output, first, rows);
+            } else {
+                let target = match branch {
+                    Branch::Attention => &raw const (*adapter).out_proj,
+                    Branch::FeedForward => &raw const (*adapter).fc2,
+                };
+                run_adapted_projection(dit, cmd, ws, lora, lin, target, input, norm, first, rows);
+                if matches!(gate, Gate::Immediate) {
+                    encode_gate_add(dit, cmd, ws, rows as u32, gate_offset);
+                }
+            }
+        }
+    }
+
+    /// Records both branches in one command when the block fits in a GPU turn.
+    ///
+    /// # Safety
+    /// The command must be open and all handles must cover the complete sequence.
+    unsafe fn encode_full(self, cmd: *mut GpuCommandBuffer, heads: DitHeadsParam) {
+        let rows = heads.rows as c_int;
+        // SAFETY: The wide buffer is reused only after the previous reader finishes.
+        unsafe {
+            self.encode_input(cmd, Branch::Attention, 0, rows);
+            encode_heads(
+                self.dit,
+                cmd,
+                self.ws,
+                &raw const (*self.block).q_norm,
+                &raw const (*self.block).k_norm,
+                heads,
+            );
+            encode_attention(self.dit, cmd, self.ws, DitAttendParam::full(heads));
+            self.encode_output(cmd, Branch::Attention, 0, rows, Gate::Immediate);
+            self.encode_input(cmd, Branch::FeedForward, 0, rows);
+            self.encode_output(cmd, Branch::FeedForward, 0, rows, Gate::Immediate);
+        }
     }
 }
 
@@ -3352,42 +3258,11 @@ unsafe fn run_dit_blocks(
 ) -> bool {
     let seq_u = seq_len as u32;
     let padded_seq = seq_u.next_multiple_of(TILE_M);
-    let total_tiles = (padded_seq / TILE_M) as c_int;
-    let msa_norm_p = DitNormModParam {
-        dim: DIT_DIM as u32,
-        mod_stride: DIT_ADALN_STRIDE as u32,
-        shift_off: OFF_SHIFT_MSA,
-        scale_off: OFF_SCALE_MSA,
-        eps: DIT_NORM_EPS,
-    };
-    let mlp_norm_p = DitNormModParam {
-        dim: DIT_DIM as u32,
-        mod_stride: DIT_ADALN_STRIDE as u32,
-        shift_off: OFF_SHIFT_MLP,
-        scale_off: OFF_SCALE_MLP,
-        eps: DIT_NORM_EPS,
-    };
-    let msa_gate_p = DitGateAddParam {
-        rows: seq_u,
-        dim: DIT_DIM as u32,
-        mod_stride: DIT_ADALN_STRIDE as u32,
-        gate_off: OFF_GATE_MSA,
-    };
-    let mlp_gate_p = DitGateAddParam {
-        rows: seq_u,
-        dim: DIT_DIM as u32,
-        mod_stride: DIT_ADALN_STRIDE as u32,
-        gate_off: OFF_GATE_MLP,
-    };
     let heads_p = DitHeadsParam {
         rows: seq_u,
         padded: padded_seq,
         use_rope: 1,
         eps: DIT_NORM_EPS,
-    };
-    let swiglu_p = SwigluChunkedParam {
-        rows: seq_u,
-        inner: DIT_FFN_DIM as u32,
     };
 
     // SAFETY: Uses raw pointers throughout so cooperative waits and yields never alias `&mut`.
@@ -3399,143 +3274,72 @@ unsafe fn run_dit_blocks(
                 return false;
             }
             let b = blocks_ptr.add(i as usize);
-            let lb = minimax_h3_lora_dit_block(lora, i);
-            if minimax_h3_hooks_contended(hooks) == 0 {
-                let mut cmd = gpu_begin(gpu);
-                encode_dit_block_full(
-                    dit,
-                    &raw mut cmd,
-                    ws,
-                    b,
-                    lora,
-                    lb,
-                    seq_len,
-                    padded_seq,
-                    num_t,
-                );
-                gpu_commit(&raw mut cmd);
-                minimax_h3_gpu_wait_hooks(gpu, *prev_cmd, hooks);
-                *prev_cmd = cmd.number;
-                continue;
-            }
-
-            if *prev_cmd != 0 {
+            let encoder = BlockEncoder {
+                dit,
+                ws,
+                block: b,
+                lora,
+                adapter: minimax_h3_lora_dit_block(lora, i),
+            };
+            let mut sharing = minimax_h3_hooks_contended(hooks) != 0;
+            let drain = sharing && *prev_cmd != 0;
+            if drain {
                 minimax_h3_gpu_wait_hooks(gpu, *prev_cmd, hooks);
                 *prev_cmd = 0;
                 if minimax_h3_should_stop(hooks) != 0 {
                     return false;
                 }
-                if minimax_h3_hooks_contended(hooks) == 0 {
-                    let mut cmd = gpu_begin(gpu);
-                    encode_dit_block_full(
-                        dit,
-                        &raw mut cmd,
-                        ws,
-                        b,
-                        lora,
-                        lb,
-                        seq_len,
-                        padded_seq,
-                        num_t,
-                    );
-                    gpu_commit(&raw mut cmd);
-                    *prev_cmd = cmd.number;
-                    continue;
-                }
+                sharing = minimax_h3_hooks_contended(hooks) != 0;
             }
 
-            // Submit a whole drained block when its measured duration fits within the turn budget.
-            let budget = minimax_h3_hooks_turn_budget(hooks);
-            let est_block = if (*pace).block > 0.0 {
-                (*pace).block
-            } else {
-                f64::from(total_tiles)
-                    * ((*pace).qkv + (*pace).attend + (*pace).out_proj + (*pace).fc1 + (*pace).fc2)
-            };
-            if (*pace).measured && est_block > 0.0 && budget > 0.0 && est_block <= budget {
-                let mut cmd = gpu_begin(gpu);
-                encode_dit_block_full(
-                    dit,
-                    &raw mut cmd,
-                    ws,
-                    b,
-                    lora,
-                    lb,
-                    seq_len,
-                    padded_seq,
-                    num_t,
-                );
-                let t0 = monotonic_seconds();
-                gpu_commit(&raw mut cmd);
-                minimax_h3_gpu_wait(gpu, cmd.number);
-                let dt = monotonic_seconds() - t0;
-                if dt > 0.0 {
-                    (*pace).block = dt;
-                }
-                minimax_h3_yield_hooks(hooks);
-                continue;
-            }
-
-            // Contended heavy block: slice each heavy matmul and FlashAttention pass to budget.
-            let block_adaln_p = DitAdalnParam {
+            let sliced = sharing && !(*pace).fits_turn(seq_u, minimax_h3_hooks_turn_budget(hooks));
+            let mut cmd = gpu_begin(gpu);
+            let modulation = DitAdalnParam {
                 num_t,
                 out_dim: DIT_ADALN_OUT as u32,
                 bias_f16: (*b).adaln_bias_f16,
             };
-            let mut cmd = gpu_begin(gpu);
-            gpu_select_kernel(&raw mut cmd, (*dit).k_adaln);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*b).adaln_w, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*b).adaln_b, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).t_emb, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).mod_buf, 0);
-            gpu_copy_bytes(
+            encode_adaln(
+                dit,
                 &raw mut cmd,
-                4,
-                (&raw const block_adaln_p).cast::<c_void>(),
-                size_of::<DitAdalnParam>(),
+                ws,
+                &raw const (*b).adaln_w,
+                &raw const (*b).adaln_b,
+                modulation,
             );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (DIT_ADALN_OUT as u32).div_ceil(ELEM_THREADS),
-                num_t,
-                1,
-                ELEM_THREADS,
-                1,
-                1,
-            );
+            if !sliced {
+                encoder.encode_full(&raw mut cmd, heads_p);
+                if sharing {
+                    let t0 = monotonic_seconds();
+                    gpu_commit(&raw mut cmd);
+                    minimax_h3_gpu_wait(gpu, cmd.number);
+                    let dt = monotonic_seconds() - t0;
+                    if dt > 0.0 {
+                        (*pace).block = dt;
+                    }
+                    minimax_h3_yield_hooks(hooks);
+                } else {
+                    gpu_commit(&raw mut cmd);
+                    if !drain {
+                        minimax_h3_gpu_wait_hooks(gpu, *prev_cmd, hooks);
+                    }
+                    *prev_cmd = cmd.number;
+                }
+                continue;
+            }
 
-            gpu_select_kernel(&raw mut cmd, (*dit).k_norm_mod);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*b).norm1, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).mod_buf, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).mod_rows, 0);
-            gpu_bind_buffer(&raw mut cmd, 4, &raw const (*ws).norm, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                5,
-                (&raw const msa_norm_p).cast::<c_void>(),
-                size_of::<DitNormModParam>(),
-            );
-            gpu_run_kernel(&raw mut cmd, seq_u, 1, 1, NORM_THREADS, 1, 1);
+            // Finish modulation before the first slice reads its per-row entries.
             gpu_commit(&raw mut cmd);
             let pending_qkv = cmd.number;
 
-            let qkv_lora = if lb.is_null() {
-                ptr::null()
-            } else {
-                &raw const (*lb).qkv_proj
-            };
-            if !run_convrot_linear_sliced(
-                dit,
-                ws,
-                &raw const (*ws).norm,
-                &raw const (*b).qkv_proj,
-                lora,
-                qkv_lora,
-                &raw const (*ws).qkv,
+            if !run_linear_slices(
+                gpu,
                 seq_len,
                 hooks,
                 &raw mut (*pace).qkv,
+                |cmd, first, rows| {
+                    encoder.encode_input(cmd, Branch::Attention, first, rows);
+                },
             ) {
                 minimax_h3_gpu_wait(gpu, pending_qkv);
                 return false;
@@ -3545,29 +3349,13 @@ unsafe fn run_dit_blocks(
                 return false;
             }
             cmd = gpu_begin(gpu);
-            gpu_select_kernel(&raw mut cmd, (*dit).k_heads);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).qkv, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*b).q_norm, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*b).k_norm, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).pos, 0);
-            gpu_bind_buffer(&raw mut cmd, 4, &raw const (*dit).rope_inv_freq, 0);
-            gpu_bind_buffer(&raw mut cmd, 5, &raw const (*ws).qh, 0);
-            gpu_bind_buffer(&raw mut cmd, 6, &raw const (*ws).kh, 0);
-            gpu_bind_buffer(&raw mut cmd, 7, &raw const (*ws).vh, 0);
-            gpu_copy_bytes(
+            encode_heads(
+                dit,
                 &raw mut cmd,
-                8,
-                (&raw const heads_p).cast::<c_void>(),
-                size_of::<DitHeadsParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (MINIMAX_H3_QKV_PARTS * DIT_HEADS) as u32,
-                padded_seq,
-                1,
-                HEADS_THREADS,
-                1,
-                1,
+                ws,
+                &raw const (*b).q_norm,
+                &raw const (*b).k_norm,
+                heads_p,
             );
             gpu_commit(&raw mut cmd);
             let pending_attn = cmd.number;
@@ -3578,22 +3366,14 @@ unsafe fn run_dit_blocks(
                 return false;
             }
 
-            let out_lora = if lb.is_null() {
-                ptr::null()
-            } else {
-                &raw const (*lb).out_proj
-            };
-            if !run_convrot_linear_sliced(
-                dit,
-                ws,
-                &raw const (*ws).attn_out,
-                &raw const (*b).out_proj,
-                lora,
-                out_lora,
-                &raw const (*ws).norm,
+            if !run_linear_slices(
+                gpu,
                 seq_len,
                 hooks,
                 &raw mut (*pace).out_proj,
+                |cmd, first, rows| {
+                    encoder.encode_output(cmd, Branch::Attention, first, rows, Gate::Deferred);
+                },
             ) {
                 return false;
             }
@@ -3602,59 +3382,19 @@ unsafe fn run_dit_blocks(
                 return false;
             }
             cmd = gpu_begin(gpu);
-            gpu_select_kernel(&raw mut cmd, (*dit).k_gate_add);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).norm, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).mod_buf, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).mod_rows, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                4,
-                (&raw const msa_gate_p).cast::<c_void>(),
-                size_of::<DitGateAddParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (DIT_DIM as u32).div_ceil(GRID2D_THREADS),
-                seq_u,
-                1,
-                GRID2D_THREADS,
-                1,
-                1,
-            );
+            encode_gate_add(dit, &raw mut cmd, ws, seq_u, OFF_GATE_MSA);
 
-            gpu_select_kernel(&raw mut cmd, (*dit).k_norm_mod);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*b).norm2, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).mod_buf, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).mod_rows, 0);
-            gpu_bind_buffer(&raw mut cmd, 4, &raw const (*ws).norm, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                5,
-                (&raw const mlp_norm_p).cast::<c_void>(),
-                size_of::<DitNormModParam>(),
-            );
-            gpu_run_kernel(&raw mut cmd, seq_u, 1, 1, NORM_THREADS, 1, 1);
             gpu_commit(&raw mut cmd);
             let pending_fc1 = cmd.number;
 
-            let fc1_lora = if lb.is_null() {
-                ptr::null()
-            } else {
-                &raw const (*lb).fc1
-            };
-            if !run_convrot_linear_sliced(
-                dit,
-                ws,
-                &raw const (*ws).norm,
-                &raw const (*b).fc1,
-                lora,
-                fc1_lora,
-                &raw const (*ws).fc1_out,
+            if !run_linear_slices(
+                gpu,
                 seq_len,
                 hooks,
                 &raw mut (*pace).fc1,
+                |cmd, first, rows| {
+                    encoder.encode_input(cmd, Branch::FeedForward, first, rows);
+                },
             ) {
                 minimax_h3_gpu_wait(gpu, pending_fc1);
                 return false;
@@ -3663,46 +3403,15 @@ unsafe fn run_dit_blocks(
             if minimax_h3_should_stop(hooks) != 0 {
                 return false;
             }
-            cmd = gpu_begin(gpu);
-            gpu_select_kernel(&raw mut cmd, (*dit).k_swiglu_chunked);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).fc1_out, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).fc1_mid, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                2,
-                (&raw const swiglu_p).cast::<c_void>(),
-                size_of::<SwigluChunkedParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (DIT_FFN_DIM as u32) / GRID2D_THREADS,
-                seq_u,
-                1,
-                GRID2D_THREADS,
-                1,
-                1,
-            );
-            gpu_commit(&raw mut cmd);
-            let pending_fc2 = cmd.number;
-
-            let fc2_lora = if lb.is_null() {
-                ptr::null()
-            } else {
-                &raw const (*lb).fc2
-            };
-            if !run_convrot_linear_sliced(
-                dit,
-                ws,
-                &raw const (*ws).fc1_mid,
-                &raw const (*b).fc2,
-                lora,
-                fc2_lora,
-                &raw const (*ws).norm,
+            if !run_linear_slices(
+                gpu,
                 seq_len,
                 hooks,
                 &raw mut (*pace).fc2,
+                |cmd, first, rows| {
+                    encoder.encode_output(cmd, Branch::FeedForward, first, rows, Gate::Deferred);
+                },
             ) {
-                minimax_h3_gpu_wait(gpu, pending_fc2);
                 return false;
             }
 
@@ -3710,26 +3419,7 @@ unsafe fn run_dit_blocks(
                 return false;
             }
             cmd = gpu_begin(gpu);
-            gpu_select_kernel(&raw mut cmd, (*dit).k_gate_add);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).norm, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).mod_buf, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).mod_rows, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                4,
-                (&raw const mlp_gate_p).cast::<c_void>(),
-                size_of::<DitGateAddParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (DIT_DIM as u32).div_ceil(GRID2D_THREADS),
-                seq_u,
-                1,
-                GRID2D_THREADS,
-                1,
-                1,
-            );
+            encode_gate_add(dit, &raw mut cmd, ws, seq_u, OFF_GATE_MLP);
             gpu_commit(&raw mut cmd);
             minimax_h3_gpu_wait_hooks(gpu, cmd.number, hooks);
             (*pace).measured = true;
@@ -3893,13 +3583,6 @@ pub unsafe extern "C" fn minimax_h3_dit_sample(
             out_dim: DIT_FINAL_ADALN_OUT as u32,
             bias_f16: (*dit).final_adaln_bias_f16,
         };
-        let final_norm_p = DitNormModParam {
-            dim: DIT_DIM as u32,
-            mod_stride: DIT_FINAL_ADALN_OUT as u32,
-            shift_off: 0,
-            scale_off: DIT_DIM as u32,
-            eps: DIT_NORM_EPS,
-        };
 
         let text_bytes = (text_len as usize) * (DIT_DIM as usize) * size_of::<f32>();
         let target_h_off =
@@ -4016,47 +3699,23 @@ pub unsafe extern "C" fn minimax_h3_dit_sample(
             let pdd_b_off = (step as usize) * (DIT_PATCH_DIM as usize) * size_of::<f32>();
             if minimax_h3_hooks_contended(hooks) == 0 {
                 let mut cmd = gpu_begin(gpu);
-                gpu_select_kernel(&raw mut cmd, (*dit).k_adaln);
-                gpu_bind_buffer(&raw mut cmd, 0, &raw const (*dit).final_adaln_w, 0);
-                gpu_bind_buffer(&raw mut cmd, 1, &raw const (*dit).final_adaln_b, 0);
-                gpu_bind_buffer(&raw mut cmd, 2, &raw const ws.t_emb, 0);
-                gpu_bind_buffer(&raw mut cmd, 3, &raw const ws.mod_buf, 0);
-                gpu_copy_bytes(
+                encode_adaln(
+                    dit,
                     &raw mut cmd,
-                    4,
-                    (&raw const final_adaln_p).cast::<c_void>(),
-                    size_of::<DitAdalnParam>(),
-                );
-                gpu_run_kernel(
-                    &raw mut cmd,
-                    (DIT_FINAL_ADALN_OUT as u32).div_ceil(ELEM_THREADS),
-                    1,
-                    1,
-                    ELEM_THREADS,
-                    1,
-                    1,
+                    &raw const ws,
+                    &raw const (*dit).final_adaln_w,
+                    &raw const (*dit).final_adaln_b,
+                    final_adaln_p,
                 );
 
-                gpu_select_kernel(&raw mut cmd, (*dit).k_norm_mod);
-                gpu_bind_buffer(&raw mut cmd, 0, &raw const ws.h, target_h_off);
-                gpu_bind_buffer(&raw mut cmd, 1, &raw const (*dit).final_norm, 0);
-                gpu_bind_buffer(&raw mut cmd, 2, &raw const ws.mod_buf, 0);
-                gpu_bind_buffer(&raw mut cmd, 3, &raw const ws.final_mod_rows, 0);
-                gpu_bind_buffer(&raw mut cmd, 4, &raw const ws.norm, 0);
-                gpu_copy_bytes(
+                encode_final_norm(
+                    dit,
                     &raw mut cmd,
-                    5,
-                    (&raw const final_norm_p).cast::<c_void>(),
-                    size_of::<DitNormModParam>(),
-                );
-                gpu_run_kernel(
-                    &raw mut cmd,
-                    target_patches as u32,
-                    1,
-                    1,
-                    NORM_THREADS,
-                    1,
-                    1,
+                    &raw const ws,
+                    &raw const ws.final_mod_rows,
+                    target_h_off,
+                    0,
+                    target_patches,
                 );
 
                 run_f32_mm(
@@ -4081,47 +3740,23 @@ pub unsafe extern "C" fn minimax_h3_dit_sample(
             } else {
                 minimax_h3_gpu_wait(gpu, prev_cmd);
                 let mut cmd = gpu_begin(gpu);
-                gpu_select_kernel(&raw mut cmd, (*dit).k_adaln);
-                gpu_bind_buffer(&raw mut cmd, 0, &raw const (*dit).final_adaln_w, 0);
-                gpu_bind_buffer(&raw mut cmd, 1, &raw const (*dit).final_adaln_b, 0);
-                gpu_bind_buffer(&raw mut cmd, 2, &raw const ws.t_emb, 0);
-                gpu_bind_buffer(&raw mut cmd, 3, &raw const ws.mod_buf, 0);
-                gpu_copy_bytes(
+                encode_adaln(
+                    dit,
                     &raw mut cmd,
-                    4,
-                    (&raw const final_adaln_p).cast::<c_void>(),
-                    size_of::<DitAdalnParam>(),
-                );
-                gpu_run_kernel(
-                    &raw mut cmd,
-                    (DIT_FINAL_ADALN_OUT as u32).div_ceil(ELEM_THREADS),
-                    1,
-                    1,
-                    ELEM_THREADS,
-                    1,
-                    1,
+                    &raw const ws,
+                    &raw const (*dit).final_adaln_w,
+                    &raw const (*dit).final_adaln_b,
+                    final_adaln_p,
                 );
 
-                gpu_select_kernel(&raw mut cmd, (*dit).k_norm_mod);
-                gpu_bind_buffer(&raw mut cmd, 0, &raw const ws.h, target_h_off);
-                gpu_bind_buffer(&raw mut cmd, 1, &raw const (*dit).final_norm, 0);
-                gpu_bind_buffer(&raw mut cmd, 2, &raw const ws.mod_buf, 0);
-                gpu_bind_buffer(&raw mut cmd, 3, &raw const ws.final_mod_rows, 0);
-                gpu_bind_buffer(&raw mut cmd, 4, &raw const ws.norm, 0);
-                gpu_copy_bytes(
+                encode_final_norm(
+                    dit,
                     &raw mut cmd,
-                    5,
-                    (&raw const final_norm_p).cast::<c_void>(),
-                    size_of::<DitNormModParam>(),
-                );
-                gpu_run_kernel(
-                    &raw mut cmd,
-                    target_patches as u32,
-                    1,
-                    1,
-                    NORM_THREADS,
-                    1,
-                    1,
+                    &raw const ws,
+                    &raw const ws.final_mod_rows,
+                    target_h_off,
+                    0,
+                    target_patches,
                 );
                 gpu_commit(&raw mut cmd);
                 let norm_cmd = cmd.number;
@@ -4984,13 +4619,6 @@ pub unsafe extern "C" fn minimax_h3_dit_sample_video(
             out_dim: DIT_FINAL_ADALN_OUT as u32,
             bias_f16: (*dit).final_adaln_bias_f16,
         };
-        let final_norm_p = DitNormModParam {
-            dim: DIT_DIM as u32,
-            mod_stride: DIT_FINAL_ADALN_OUT as u32,
-            shift_off: 0,
-            scale_off: DIT_DIM as u32,
-            eps: DIT_NORM_EPS,
-        };
 
         let gpu = (*dit).gpu;
         let hooks = p.hooks;
@@ -5197,48 +4825,24 @@ pub unsafe extern "C" fn minimax_h3_dit_sample_video(
             // FinalLayer on both target video (`t_emb[0]`) and target audio (`t_emb[1]`).
             if minimax_h3_hooks_contended(hooks) == 0 {
                 let mut cmd = gpu_begin(gpu);
-                gpu_select_kernel(&raw mut cmd, (*dit).k_adaln);
-                gpu_bind_buffer(&raw mut cmd, 0, &raw const (*dit).final_adaln_w, 0);
-                gpu_bind_buffer(&raw mut cmd, 1, &raw const (*dit).final_adaln_b, 0);
-                gpu_bind_buffer(&raw mut cmd, 2, &raw const ws.t_emb, 0);
-                gpu_bind_buffer(&raw mut cmd, 3, &raw const ws.mod_buf, 0);
-                gpu_copy_bytes(
+                encode_adaln(
+                    dit,
                     &raw mut cmd,
-                    4,
-                    (&raw const final_adaln_p).cast::<c_void>(),
-                    size_of::<DitAdalnParam>(),
-                );
-                gpu_run_kernel(
-                    &raw mut cmd,
-                    (DIT_FINAL_ADALN_OUT as u32).div_ceil(ELEM_THREADS),
-                    VIDEO_FINAL_ADALN_T,
-                    1,
-                    ELEM_THREADS,
-                    1,
-                    1,
+                    &raw const ws,
+                    &raw const (*dit).final_adaln_w,
+                    &raw const (*dit).final_adaln_b,
+                    final_adaln_p,
                 );
 
                 // Modulate and project target video velocity.
-                gpu_select_kernel(&raw mut cmd, (*dit).k_norm_mod);
-                gpu_bind_buffer(&raw mut cmd, 0, &raw const ws.h, target_video_h_off);
-                gpu_bind_buffer(&raw mut cmd, 1, &raw const (*dit).final_norm, 0);
-                gpu_bind_buffer(&raw mut cmd, 2, &raw const ws.mod_buf, 0);
-                gpu_bind_buffer(&raw mut cmd, 3, &raw const ws.final_mod_rows, 0);
-                gpu_bind_buffer(&raw mut cmd, 4, &raw const ws.norm, 0);
-                gpu_copy_bytes(
+                encode_final_norm(
+                    dit,
                     &raw mut cmd,
-                    5,
-                    (&raw const final_norm_p).cast::<c_void>(),
-                    size_of::<DitNormModParam>(),
-                );
-                gpu_run_kernel(
-                    &raw mut cmd,
-                    layout.target_video_rows as u32,
-                    1,
-                    1,
-                    NORM_THREADS,
-                    1,
-                    1,
+                    &raw const ws,
+                    &raw const ws.final_mod_rows,
+                    target_video_h_off,
+                    0,
+                    layout.target_video_rows,
                 );
 
                 run_f32_mm(
@@ -5258,26 +4862,14 @@ pub unsafe extern "C" fn minimax_h3_dit_sample_video(
                 );
 
                 // Modulate and project target audio velocity.
-                gpu_select_kernel(&raw mut cmd, (*dit).k_norm_mod);
-                gpu_bind_buffer(&raw mut cmd, 0, &raw const ws.h, target_audio_h_off);
-                gpu_bind_buffer(&raw mut cmd, 1, &raw const (*dit).final_norm, 0);
-                gpu_bind_buffer(&raw mut cmd, 2, &raw const ws.mod_buf, 0);
-                gpu_bind_buffer(&raw mut cmd, 3, &raw const ws.final_audio_mod_rows, 0);
-                gpu_bind_buffer(&raw mut cmd, 4, &raw const ws.norm, audio_norm_off);
-                gpu_copy_bytes(
+                encode_final_norm(
+                    dit,
                     &raw mut cmd,
-                    5,
-                    (&raw const final_norm_p).cast::<c_void>(),
-                    size_of::<DitNormModParam>(),
-                );
-                gpu_run_kernel(
-                    &raw mut cmd,
-                    layout.target_audio_rows as u32,
-                    1,
-                    1,
-                    NORM_THREADS,
-                    1,
-                    1,
+                    &raw const ws,
+                    &raw const ws.final_audio_mod_rows,
+                    target_audio_h_off,
+                    audio_norm_off,
+                    layout.target_audio_rows,
                 );
 
                 run_f32_mm(
@@ -5302,69 +4894,33 @@ pub unsafe extern "C" fn minimax_h3_dit_sample_video(
             } else {
                 minimax_h3_gpu_wait(gpu, prev_cmd);
                 let mut cmd = gpu_begin(gpu);
-                gpu_select_kernel(&raw mut cmd, (*dit).k_adaln);
-                gpu_bind_buffer(&raw mut cmd, 0, &raw const (*dit).final_adaln_w, 0);
-                gpu_bind_buffer(&raw mut cmd, 1, &raw const (*dit).final_adaln_b, 0);
-                gpu_bind_buffer(&raw mut cmd, 2, &raw const ws.t_emb, 0);
-                gpu_bind_buffer(&raw mut cmd, 3, &raw const ws.mod_buf, 0);
-                gpu_copy_bytes(
+                encode_adaln(
+                    dit,
                     &raw mut cmd,
-                    4,
-                    (&raw const final_adaln_p).cast::<c_void>(),
-                    size_of::<DitAdalnParam>(),
-                );
-                gpu_run_kernel(
-                    &raw mut cmd,
-                    (DIT_FINAL_ADALN_OUT as u32).div_ceil(ELEM_THREADS),
-                    VIDEO_FINAL_ADALN_T,
-                    1,
-                    ELEM_THREADS,
-                    1,
-                    1,
+                    &raw const ws,
+                    &raw const (*dit).final_adaln_w,
+                    &raw const (*dit).final_adaln_b,
+                    final_adaln_p,
                 );
 
-                gpu_select_kernel(&raw mut cmd, (*dit).k_norm_mod);
-                gpu_bind_buffer(&raw mut cmd, 0, &raw const ws.h, target_video_h_off);
-                gpu_bind_buffer(&raw mut cmd, 1, &raw const (*dit).final_norm, 0);
-                gpu_bind_buffer(&raw mut cmd, 2, &raw const ws.mod_buf, 0);
-                gpu_bind_buffer(&raw mut cmd, 3, &raw const ws.final_mod_rows, 0);
-                gpu_bind_buffer(&raw mut cmd, 4, &raw const ws.norm, 0);
-                gpu_copy_bytes(
+                encode_final_norm(
+                    dit,
                     &raw mut cmd,
-                    5,
-                    (&raw const final_norm_p).cast::<c_void>(),
-                    size_of::<DitNormModParam>(),
-                );
-                gpu_run_kernel(
-                    &raw mut cmd,
-                    layout.target_video_rows as u32,
-                    1,
-                    1,
-                    NORM_THREADS,
-                    1,
-                    1,
+                    &raw const ws,
+                    &raw const ws.final_mod_rows,
+                    target_video_h_off,
+                    0,
+                    layout.target_video_rows,
                 );
 
-                gpu_select_kernel(&raw mut cmd, (*dit).k_norm_mod);
-                gpu_bind_buffer(&raw mut cmd, 0, &raw const ws.h, target_audio_h_off);
-                gpu_bind_buffer(&raw mut cmd, 1, &raw const (*dit).final_norm, 0);
-                gpu_bind_buffer(&raw mut cmd, 2, &raw const ws.mod_buf, 0);
-                gpu_bind_buffer(&raw mut cmd, 3, &raw const ws.final_audio_mod_rows, 0);
-                gpu_bind_buffer(&raw mut cmd, 4, &raw const ws.norm, audio_norm_off);
-                gpu_copy_bytes(
+                encode_final_norm(
+                    dit,
                     &raw mut cmd,
-                    5,
-                    (&raw const final_norm_p).cast::<c_void>(),
-                    size_of::<DitNormModParam>(),
-                );
-                gpu_run_kernel(
-                    &raw mut cmd,
-                    layout.target_audio_rows as u32,
-                    1,
-                    1,
-                    NORM_THREADS,
-                    1,
-                    1,
+                    &raw const ws,
+                    &raw const ws.final_audio_mod_rows,
+                    target_audio_h_off,
+                    audio_norm_off,
+                    layout.target_audio_rows,
                 );
                 gpu_commit(&raw mut cmd);
                 let norm_cmd = cmd.number;
@@ -5460,6 +5016,55 @@ mod tests {
     /// Returns whether `a` and `b` lie within `tol`.
     fn near(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol
+    }
+
+    /// A partial linear tile still needs its own query tile in the turn estimate.
+    #[test]
+    fn turn_budget_counts_query_tiles_separately() {
+        // One extra row needs two linear tiles and three query tiles.
+        let rows = TILE_M + 1;
+        let mut pace = DitSlicePace {
+            qkv: 1.0,
+            out_proj: 1.0,
+            fc1: 1.0,
+            fc2: 1.0,
+            attend: 2.0,
+            ..Default::default()
+        };
+        let estimate = 2.0 * 4.0 + 3.0 * pace.attend;
+        assert!(!pace.fits_turn(rows, estimate));
+        pace.measured = true;
+        assert!(!pace.fits_turn(rows, estimate - 1.0));
+        assert!(pace.fits_turn(rows, estimate));
+        // A full block measurement supersedes the estimate from slices.
+        pace.block = estimate - 1.0;
+        assert!(pace.fits_turn(rows, pace.block));
+        assert!(!pace.fits_turn(rows, 0.0));
+    }
+
+    /// A reference patch occupies a denoiser row but no refiner storage.
+    #[test]
+    fn refiner_workspace_only_grows_with_text() {
+        let canvas = TILE_M as c_int;
+        // Exchanging one patch for a token holds total rows and both padded lengths fixed.
+        let reference = minimax_h3_dit_workspace_bytes(1, 1, canvas);
+        let text = minimax_h3_dit_workspace_bytes(2, 0, canvas);
+        let refiner_width = DIT_DIM + DIT_FFN_DIM;
+        let difference = (refiner_width - DIT_PATCH_DIM) as u64 * size_of::<f32>() as u64;
+        assert_eq!(text - reference, difference);
+    }
+
+    /// A sliced down projection reads each pair of gate and value rows together.
+    #[test]
+    fn projection_offsets_follow_source_width() {
+        let input = Buf::default();
+        let columns = DIT_FFN_DIM as u32;
+        let first = TILE_M as c_int;
+        let offset = TILE_M as usize * columns as usize * size_of::<f32>();
+        let (_, plain, gated) = ProjectionInput::Values(&raw const input).at(first, columns);
+        assert_eq!((plain, gated), (offset, false));
+        let (_, paired, gated) = ProjectionInput::SwiGlu(&raw const input).at(first, columns);
+        assert_eq!((paired, gated), (2 * offset, true));
     }
 
     #[test]

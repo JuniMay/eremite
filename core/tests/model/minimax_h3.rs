@@ -537,6 +537,142 @@ unsafe fn compile_embedded_gpu() -> *mut eremite_core::gpu::Gpu {
     }
 }
 
+/// Compares solo and sliced denoising on the same checkpoint and synthetic prompt.
+fn check_dit_schedules(weights: String, video: bool) {
+    use eremite_core::gpu::gpu_return_freed_memory;
+    use eremite_core::memory::memory_free;
+    use eremite_core::model::minimax_h3::dit::{
+        MinimaxH3VideoSampleParams, minimax_h3_dit_has_audio, minimax_h3_dit_sample_video,
+        minimax_h3_video_audio_t, minimax_h3_video_latent_t,
+    };
+    use eremite_core::model::minimax_h3::quant::{MinimaxH3RunHooks, minimax_h3_fill_gaussian};
+
+    let _guard = one_model();
+    run_on_engine_stack(move || {
+        let path = to_cstring(&weights);
+        // A 16 by 16 latent gives 64 patches. Seven prompt rows force a partial final slice.
+        let side = 16;
+        let tokens = 7;
+        let seed = 42;
+        // The shortest video exercises both the visual and stereo outputs.
+        let frames = 5;
+        let t_lat = if video {
+            minimax_h3_video_latent_t(frames)
+        } else {
+            1
+        };
+        let audio_t = if video {
+            minimax_h3_video_audio_t(frames)
+        } else {
+            0
+        };
+        let visual_len = VAE_CHANNELS * (t_lat * side * side) as usize;
+        let audio_len = (MINIMAX_H3_AUDIO_LATENT_CHANNELS
+            * MINIMAX_H3_AUDIO_STEREO_CHANNELS
+            * audio_t) as usize;
+        let peers = 1;
+        // No measured turn budget forces single-tile slices throughout the request.
+        let shared = MinimaxH3RunHooks {
+            other_passes: &raw const peers,
+            ..Default::default()
+        };
+
+        // SAFETY: The model, prompt and hooks stay live for both synchronous calls.
+        // Visual and audio latents have disjoint ranges of the same allocation.
+        unsafe {
+            let memory = memory_new();
+            let mut account = MemoryAccount::default();
+            memory_account_init(memory, &raw mut account, c"minimax-h3-schedule".as_ptr(), 0);
+            let gpu = compile_embedded_gpu();
+            let dit = minimax_h3_dit_open(gpu, &raw mut account, path.as_ptr());
+            assert!(!dit.is_null());
+            assert_eq!(minimax_h3_dit_has_audio(dit) != 0, video);
+            let hidden = TEXT_DIM * tokens as usize;
+            let mut prompt = gpu_alloc(gpu, memory_shared(memory), hidden * size_of::<f32>());
+            minimax_h3_fill_gaussian(prompt.ptr.cast(), hidden, seed);
+            let sample = |hooks| {
+                let mut result = vec![f32::NAN; visual_len + audio_len];
+                let ok = if video {
+                    let params = MinimaxH3VideoSampleParams {
+                        text_hidden: &raw const prompt,
+                        text_len: tokens,
+                        text_tags: ptr::null(),
+                        keyframes: ptr::null(),
+                        keyframe_count: 0,
+                        refs: ptr::null(),
+                        ref_count: 0,
+                        t_lat,
+                        h_lat: side,
+                        w_lat: side,
+                        audio_t,
+                        steps: 1,
+                        shift_video: 0.0,
+                        shift_audio: 0.0,
+                        seed,
+                        lora: ptr::null(),
+                        out_video_latents: result.as_mut_ptr(),
+                        out_audio_latents: result.as_mut_ptr().add(visual_len),
+                        hooks,
+                    };
+                    minimax_h3_dit_sample_video(dit, &raw const params)
+                } else {
+                    minimax_h3_dit_sample(
+                        dit,
+                        &raw const prompt,
+                        tokens,
+                        ptr::null(),
+                        ptr::null(),
+                        0,
+                        side,
+                        side,
+                        seed,
+                        result.as_mut_ptr(),
+                        hooks,
+                    )
+                };
+                assert_ne!(ok, 0);
+                assert!(result.iter().all(|v| v.is_finite()));
+                result
+            };
+            let solo = sample(ptr::null());
+            let sliced = sample(&raw const shared);
+            gpu_free(&raw mut prompt);
+            minimax_h3_dit_close(dit);
+            gpu_return_freed_memory(gpu);
+            memory_free(memory);
+
+            assert!(
+                floats_bit_equal(&solo[..visual_len], &sliced[..visual_len]),
+                "sharing the GPU changed visual latents"
+            );
+            if video {
+                assert!(
+                    floats_bit_equal(&solo[visual_len..], &sliced[visual_len..]),
+                    "sharing the GPU changed audio latents"
+                );
+            }
+        }
+    });
+}
+
+/// Checks that image denoising keeps the same bits when the GPU is shared.
+#[test]
+#[ignore = "requires local checkpoint"]
+fn model_minimax_h3_image_schedule() {
+    if let Some(path) = require_env_any(IMAGE_DIT_ENVS) {
+        check_dit_schedules(path, false);
+    }
+}
+
+/// Checks that video and audio denoising keep the same bits without a low-rank adapter.
+#[test]
+#[ignore = "requires local checkpoint"]
+fn model_minimax_h3_video_schedule() {
+    if let Some(path) = require_env("EREMITE_MINIMAX_H3_VIDEO_DIT") {
+        check_dit_schedules(path, true);
+    }
+}
+
 /// Tests MiniMax-H3 Audio VAE (BigVGAN decoder + DAC encoder) stereo tone round-trip.
 ///
 /// Ports `tests/model/minimax_h3_audio_vae.c`.
@@ -704,6 +840,43 @@ fn model_minimax_h3_audio_vae() {
 #[test]
 #[ignore = "requires local checkpoint"]
 fn model_minimax_h3_video_vae() {
+    use eremite_core::engine::pass::{
+        PASS_WAIT_OTHER, PassWait, pass_block, pass_free, pass_new, pass_resume, pass_waiting_for,
+    };
+    use eremite_core::gpu::{gpu_count_uncommitted_in_queue, gpu_has_finished, gpu_last_committed};
+    use eremite_core::model::minimax_h3::{quant::MinimaxH3RunHooks, video_vae::MinimaxH3VideoVae};
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    /// A still-frame decode interrupted at a known cooperative yield.
+    struct Decode {
+        /// Loaded decoder shared with the ordinary round trip.
+        vae: *mut MinimaxH3VideoVae,
+        /// One frame of encoded input.
+        latent: *const f32,
+        /// Caller-owned RGB storage.
+        output: *mut u8,
+        /// Cancellation and scheduling state for this pass.
+        hooks: MinimaxH3RunHooks,
+        /// Decoder result after resuming the pass.
+        result: c_int,
+    }
+
+    /// Run on a private pass stack so the test can cancel between decoder layers.
+    unsafe extern "C" fn decode_still(arg: *mut c_void) {
+        let job = arg.cast::<Decode>();
+        // SAFETY: The test keeps the decoder, buffers and hooks alive through pass_free.
+        unsafe {
+            (*job).result = minimax_h3_video_vae_decode(
+                (*job).vae,
+                (*job).latent,
+                1,
+                (VVAE_TEST_H / VAE_STRIDE) as c_int,
+                (VVAE_TEST_W / VAE_STRIDE) as c_int,
+                (*job).output,
+                &raw const (*job).hooks,
+            );
+        }
+    }
     let Some(weights) = require_env("EREMITE_MINIMAX_H3_VIDEO_VAE") else {
         return;
     };
@@ -789,6 +962,63 @@ fn model_minimax_h3_video_vae() {
                 "still frame decoded",
             );
             let still_dec_ms = (monotonic_seconds() - t_sd) * MS_PER_SEC;
+            // The embedding yields first. Cancel at the first block boundary,
+            // where the next block can already be using the workspace.
+            let cancel = AtomicI32::new(0);
+            let wait = PassWait::default();
+            let mut replay = vec![0; frame_bytes];
+            let mut job = Decode {
+                vae,
+                latent: still_z.as_ptr(),
+                output: replay.as_mut_ptr(),
+                hooks: MinimaxH3RunHooks {
+                    yield_wait: &raw const wait,
+                    cancelled: &raw const cancel,
+                    ..Default::default()
+                },
+                result: -1,
+            };
+            let pass = pass_new(
+                decode_still,
+                (&raw mut job).cast(),
+                crate::common::ENGINE_STACK_BYTES,
+            );
+            let mut yields = 0;
+            while pass_resume(pass) == 0 {
+                if pass_waiting_for(pass) == PASS_WAIT_OTHER {
+                    yields += 1;
+                    if yields == 2 {
+                        cancel.store(1, Ordering::Release);
+                    }
+                }
+                pass_block(pass);
+            }
+            pass_free(pass);
+            checks.check(
+                yields == 2
+                    && job.result == 0
+                    && gpu_count_uncommitted_in_queue(gpu) == 0
+                    && gpu_has_finished(gpu, gpu_last_committed(gpu)) != 0,
+                "cancelled decoder drains all pending work before freeing its buffers",
+            );
+            let peer = 1;
+            let shared_hooks = MinimaxH3RunHooks {
+                other_passes: &raw const peer,
+                ..Default::default()
+            };
+            checks.check(
+                minimax_h3_video_vae_decode(
+                    vae,
+                    still_z.as_ptr(),
+                    1,
+                    h_lat as c_int,
+                    w_lat as c_int,
+                    replay.as_mut_ptr(),
+                    &raw const shared_hooks,
+                ) == 1
+                    && replay == still_out,
+                "contended decode after cancellation matches the pipelined output byte for byte",
+            );
             let still_psnr = rgb_psnr(&still_in, &still_out);
             println!(
                 "still 320x320: enc {still_enc_ms:.1} ms, dec {still_dec_ms:.1} ms, PSNR {still_psnr:.2} dB"

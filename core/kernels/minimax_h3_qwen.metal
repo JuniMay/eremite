@@ -36,11 +36,6 @@ struct MinimaxH3QwenHeads {
   float eps;
 };
 
-// Parameters for Qwen3-VL causal GQA FlashAttention.
-struct MinimaxH3QwenAttend {
-  uint rows, padded;
-};
-
 // Row-wise RMSNorm: y = w * (x / sqrt(mean(x^2) + eps)). One threadgroup per
 // row.
 kernel void minimax_h3_rmsnorm(device const float *x [[buffer(0)]],
@@ -165,99 +160,17 @@ kernel void minimax_h3_qwen_heads(device const float *q [[buffer(0)]],
 }
 
 // Causal GQA FlashAttention for Qwen3-VL (64 query heads, 8 KV heads, dim 128).
-// Dispatched as a 1D head-coherent grid (ceil(rows / 64) * 64) using 4-simdgroup
-// cooperative 64x64 tiles and exact 16 KiB shared threadgroup memory.
+// Dispatch one pair of SIMD groups per 32 query rows.
 kernel void minimax_h3_qwen_attend(device const bfloat *qh [[buffer(0)]],
                                    device const bfloat *kh [[buffer(1)]],
                                    device const bfloat *vh [[buffer(2)]],
                                    device float *o [[buffer(3)]],
-                                   constant MinimaxH3QwenAttend &p [[buffer(4)]],
+                                   constant MinimaxH3Attend &p [[buffer(4)]],
                                    uint tg [[threadgroup_position_in_grid]],
                                    uint sg [[simdgroup_index_in_threadgroup]],
                                    uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint BQ = FLASH_ATTN_64_TILE, BK = FLASH_ATTN_64_TILE;
   threadgroup FlashAttn64Smem<bfloat> smem;
-
-  uint nq = (p.rows + BQ - 1u) / BQ;
-  uint h = tg / nq, kv = h / MINIMAX_H3_QWEN_SHARING;
-  uint q0 = (tg % nq) * BQ;
-  if (q0 >= p.rows) return;
-  uint key_end = min(q0 + BQ, p.rows);
-  bool full_q = q0 + BQ <= p.rows;
-  const float scale_log2 = rsqrt(float(MINIMAX_H3_QWEN_HEAD_DIM)) * M_LOG2E_F;
-
-  constexpr auto sdesc =
-      matmul2d_descriptor(BQ, BK, MINIMAX_H3_QWEN_HEAD_DIM, false, true, false,
-                          matmul2d_descriptor::mode::multiply);
-  constexpr auto odesc =
-      matmul2d_descriptor(BQ, MINIMAX_H3_QWEN_HEAD_DIM, BK, false, false, false,
-                          matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<sdesc, execution_simdgroups<FLASH_ATTN_64_SGROUPS>> sop;
-  matmul2d<odesc, execution_simdgroups<FLASH_ATTN_64_SGROUPS>> oop;
-
-  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tq(
-      (device bfloat *)qh + (ulong)h * p.padded * MINIMAX_H3_QWEN_HEAD_DIM,
-      dextents<int32_t, 2>(MINIMAX_H3_QWEN_HEAD_DIM, p.padded));
-  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tk(
-      (device bfloat *)kh + (ulong)kv * p.padded * MINIMAX_H3_QWEN_HEAD_DIM,
-      dextents<int32_t, 2>(MINIMAX_H3_QWEN_HEAD_DIM, p.padded));
-  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tv(
-      (device bfloat *)vh + (ulong)kv * p.padded * MINIMAX_H3_QWEN_HEAD_DIM,
-      dextents<int32_t, 2>(MINIMAX_H3_QWEN_HEAD_DIM, p.padded));
-  tensor<threadgroup bfloat, extents<int32_t, BK, BQ>, tensor_inline> tp(
-      smem.st.probs, extents<int32_t, BK, BQ>());
-
-  auto qt = tq.slice(0, q0), vt0 = tv.slice(0, 0);
-  auto acc =
-      oop.get_destination_cooperative_tensor<decltype(tp), decltype(vt0),
-                                             float>();
-  for (uint16_t i = 0; i < acc.get_capacity(); i++)
-    if (acc.is_valid_element(i)) acc[i] = 0.0f;
-
-  float rmax = -INFINITY, rsum = 0.0f;
-  for (uint k0 = 0; k0 < key_end; k0 += BK) {
-    auto kt = tk.slice(0, k0), vt = tv.slice(0, k0);
-    auto sc = sop.get_destination_cooperative_tensor<decltype(qt), decltype(kt),
-                                                     float>();
-    sop.run(qt, kt, sc);
-    bool full_tile = full_q && (k0 + BK <= q0);
-    if (full_tile) {
-      for (uint16_t i = 0; i < sc.get_capacity(); i++)
-        if (sc.is_valid_element(i)) {
-          auto at = sc.get_multidimensional_index(i);
-          smem.scores[at[1] * BK + at[0]] = sc[i] * scale_log2;
-        }
-    } else {
-      for (uint16_t i = 0; i < sc.get_capacity(); i++)
-        if (sc.is_valid_element(i)) {
-          auto at = sc.get_multidimensional_index(i);
-          uint key = k0 + at[0], query = q0 + at[1];
-          bool seen = (query < key_end) && (key <= query);
-          smem.scores[at[1] * BK + at[0]] =
-              seen ? sc[i] * scale_log2 : -INFINITY;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (flash_attn_64x64_softmax(smem, sg, lane, !full_tile, rmax, rsum)) {
-      for (uint16_t i = 0; i < acc.get_capacity(); i++)
-        if (acc.is_valid_element(i))
-          acc[i] *= smem.st.row_scale[acc.get_multidimensional_index(i)[1]];
-    }
-    oop.run(tp, vt, acc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  uint row = sg * FLASH_ATTN_64_ROWS_PER_SG + (lane >> 1u);
-  if ((lane & 1u) == 0u) smem.st.row_scale[row] = 1.0f / rsum;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint16_t i = 0; i < acc.get_capacity(); i++)
-    if (acc.is_valid_element(i)) {
-      auto at = acc.get_multidimensional_index(i);
-      uint out_row = q0 + at[1];
-      if (out_row < p.rows)
-        o[(ulong)out_row * MINIMAX_H3_QWEN_Q_WIDTH +
-          h * MINIMAX_H3_QWEN_HEAD_DIM + at[0]] =
-            acc[i] * smem.st.row_scale[at[1]];
-    }
+  minimax_h3_attention<bfloat, MINIMAX_H3_QWEN_HEAD_DIM, MINIMAX_H3_QWEN_Q_WIDTH,
+                       MINIMAX_H3_QWEN_HEAD_DIM, true, MINIMAX_H3_QWEN_SHARING>(
+      qh, kh, vh, o, minimax_h3_full_attention(p), tg, smem, sg, lane);
 }

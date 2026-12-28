@@ -30,8 +30,9 @@ use crate::memory::{
 };
 
 use super::quant::{
-    MINIMAX_H3_PIXEL_MAX, MINIMAX_H3_POS_AXES, MINIMAX_H3_QKV_PARTS, MINIMAX_H3_RGB_CHANNELS,
-    MINIMAX_H3_VEC4_WIDTH, MinimaxH3RunHooks, PaddedBf16Param, bf16_to_f32, c_alloc_zeroed,
+    AttentionRows, Bf16MMParam, Bf16XParam, MINIMAX_H3_PIXEL_MAX, MINIMAX_H3_POS_AXES,
+    MINIMAX_H3_QKV_PARTS, MINIMAX_H3_RGB_CHANNELS, MINIMAX_H3_VEC4_WIDTH, MM_THREADS,
+    MinimaxH3RunHooks, PaddedBf16Param, TILE_M, TILE_N, bf16_to_f32, c_alloc_zeroed,
     fill_padded_bf16, get_tensor, minimax_h3_gpu_wait, minimax_h3_gpu_wait_hooks,
     minimax_h3_hooks_contended, minimax_h3_read_tensor_bytes, minimax_h3_should_stop,
     to_weight_tensor, vec_zeroed,
@@ -146,15 +147,6 @@ const VIS_ROPE_THETA: f64 = 10_000.0;
 
 /// Scale converting `[0, 255]` pixel channels to `[-1, 1]` with `mean = 0.5, std = 0.5`.
 const PIXEL_NORM_SCALE: f32 = 2.0 / MINIMAX_H3_PIXEL_MAX;
-
-/// Row tile height matching `minimax_h3_vision.metal`.
-const TILE_M: u32 = 64;
-
-/// Output column tile width matching `minimax_h3_dit.metal`.
-const TILE_N: u32 = 64;
-
-/// Threads per threadgroup for cooperative BF16 matrix multiplication and attention.
-const MM_THREADS: u32 = 128;
 
 /// Threads per threadgroup for `minimax_h3_layernorm`.
 const NORM_THREADS: u32 = 256;
@@ -305,36 +297,6 @@ impl Default for MinimaxH3VideoPromptLayout {
     }
 }
 
-/// Parameters passed to `minimax_h3_x_bf16`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Bf16XParam {
-    /// Active row count.
-    m: u32,
-    /// Inner width in floats.
-    k: u32,
-    /// Input row stride in floats.
-    lda: u32,
-    /// Non-zero when a per-channel scale vector is applied.
-    has_scale: u32,
-}
-
-/// Parameters passed to `minimax_h3_mm_bf16`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Bf16MMParam {
-    /// Active row count.
-    m: u32,
-    /// Output width in columns.
-    n: u32,
-    /// Inner width in columns.
-    k: u32,
-    /// Output row stride in floats.
-    ldy: u32,
-    /// Non-zero when an FP32 bias vector is added.
-    has_bias: u32,
-}
-
 /// Parameters passed to `minimax_h3_layernorm`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -367,16 +329,6 @@ struct VisHeadsParam {
     grid_h: u32,
     /// Patch grid width.
     grid_w: u32,
-}
-
-/// Parameters passed to `minimax_h3_vis_attend`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VisAttendParam {
-    /// Patch token count.
-    rows: u32,
-    /// Padded head stride in rows.
-    padded: u32,
 }
 
 /// Parameters for zero-padding a BF16 bias vector to FP32 of length `len_out`.
@@ -595,12 +547,9 @@ const _: () = {
     assert!(offset_of!(MinimaxH3VideoPromptLayout, vision_blocks) == 68);
     assert!(offset_of!(MinimaxH3VideoPromptLayout, visual_tokens) == 72);
     assert!(offset_of!(MinimaxH3VideoPromptLayout, peak_bytes) == 80);
-    assert!(size_of::<Bf16XParam>() == 16);
-    assert!(size_of::<Bf16MMParam>() == 20);
     assert!(size_of::<LayerNormParam>() == 8);
     assert!(size_of::<VisPosAddParam>() == 8);
     assert!(size_of::<VisHeadsParam>() == 16);
-    assert!(size_of::<VisAttendParam>() == 8);
 };
 
 /// Generates the 18 FP32 per-axis inverse frequencies `10000^(-i / 18)`.
@@ -1515,7 +1464,7 @@ unsafe fn encode_vision_pair(
             grid_h: grid_h as u32,
             grid_w: grid_w as u32,
         };
-        let ap = VisAttendParam {
+        let attention = AttentionRows {
             rows: patches_u,
             padded,
         };
@@ -1579,25 +1528,12 @@ unsafe fn encode_vision_pair(
                 1,
             );
 
-            gpu_select_kernel(&raw mut cmd, (*vis).k_vis_attend);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const ws.qh, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const ws.kh, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const ws.vh, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const ws.attn_out, 0);
-            gpu_copy_bytes(
+            attention.encode(
                 &raw mut cmd,
-                4,
-                (&raw const ap).cast::<c_void>(),
-                size_of::<VisAttendParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (padded / TILE_M) * (VIS_HEADS as u32),
-                1,
-                1,
-                MM_THREADS,
-                1,
-                1,
+                (*vis).k_vis_attend,
+                [&raw const ws.qh, &raw const ws.kh, &raw const ws.vh],
+                &raw const ws.attn_out,
+                VIS_HEADS as u32,
             );
 
             run_vis_linear(

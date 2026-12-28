@@ -23,10 +23,11 @@ use crate::memory::{
 };
 
 use super::quant::{
-    MINIMAX_H3_PIXEL_MAX, MINIMAX_H3_QKV_PARTS, MINIMAX_H3_RGB_CHANNELS, MINIMAX_H3_VEC4_WIDTH,
-    MinimaxH3RunHooks, c_alloc_zeroed, get_tensor, minimax_h3_fill_gaussian, minimax_h3_gpu_wait,
-    minimax_h3_gpu_wait_hooks, minimax_h3_hooks_contended, minimax_h3_read_tensor_bytes,
-    minimax_h3_should_stop, to_weight_tensor, vec_zeroed,
+    AttentionRows, MINIMAX_H3_PIXEL_MAX, MINIMAX_H3_QKV_PARTS, MINIMAX_H3_RGB_CHANNELS,
+    MINIMAX_H3_VEC4_WIDTH, MM_THREADS, MinimaxH3RunHooks, TILE_M, TILE_N, c_alloc_zeroed,
+    get_tensor, minimax_h3_fill_gaussian, minimax_h3_gpu_wait, minimax_h3_gpu_wait_hooks,
+    minimax_h3_hooks_contended, minimax_h3_read_tensor_bytes, minimax_h3_should_stop,
+    to_weight_tensor, vec_zeroed,
 };
 
 /// Number of channels in MiniMax-H3 image latents.
@@ -58,6 +59,9 @@ const VAE_QKV_WIDTH: c_int = MINIMAX_H3_QKV_PARTS * VAE_DIM;
 
 /// SwiGLU gate and value projection output width (`2 * VAE_FFN_INNER`).
 const VAE_W1_WIDTH: c_int = 2 * VAE_FFN_INNER;
+
+// Head preparation consumes QKV before attention and the feed-forward layer reuse its storage.
+const _: () = assert!(VAE_QKV_WIDTH <= VAE_W1_WIDTH && VAE_DIM <= VAE_W1_WIDTH);
 
 /// Output floats emitted per decoded `16 x 16` RGB patch (`3 * 16 * 16`).
 const VAE_PATCH_OUT: c_int =
@@ -155,15 +159,6 @@ const ENC_CH: [c_int; ENC_LEVELS] = [128, 256, 256, 512, 512, 1024];
 
 /// Spatial downsampling stride at the end of each encoder level.
 const ENC_SPACE_DOWN: [c_int; ENC_LEVELS] = [2, 2, 2, 2, 1, 1];
-
-/// Matrix multiplication row tile height matching `minimax_h3_vae.metal`.
-const TILE_M: u32 = 64;
-
-/// Matrix multiplication output column tile width matching `minimax_h3_vae.metal`.
-const TILE_N: u32 = 64;
-
-/// Threads per threadgroup for cooperative FP16 matrix multiplication and attention.
-const MM_THREADS: u32 = 128;
 
 /// Threads per threadgroup for RMSNorm, LayerNorm, and GroupNorm kernels.
 const NORM_THREADS: u32 = 256;
@@ -308,13 +303,14 @@ pub(super) struct F16MMParam {
     pub has_bias: u32,
 }
 
-/// Parameters passed to `minimax_h3_rmsnorm`.
+/// Parameters for the decoder's FP32 norm with FP16 output.
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct RmsNormParam {
-    /// Row width in floats.
-    n: u32,
-    /// Normalization epsilon.
+struct DecoderNormParam {
+    /// Live rows before padding.
+    rows: u32,
+    /// Width of each row.
+    dim: u32,
+    /// Epsilon for the inverse root.
     eps: f32,
 }
 
@@ -326,16 +322,6 @@ pub(super) struct AddScaledParam {
     pub rows: u32,
     /// Channel width per row.
     pub dim: u32,
-}
-
-/// Parameters passed to `minimax_h3_swiglu_chunked`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SwigluChunkedParam {
-    /// Row count.
-    rows: u32,
-    /// Output inner width (half of input width).
-    inner: u32,
 }
 
 /// Parameters passed to `minimax_h3_layernorm`.
@@ -372,16 +358,6 @@ struct VaeHeadsParam {
     w_lat: u32,
     /// Per-head non-affine QK RMSNorm epsilon.
     eps: f32,
-}
-
-/// Parameters passed to `minimax_h3_vae_attend`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VaeAttendParam {
-    /// Total tokens.
-    rows: u32,
-    /// Padded head stride in rows.
-    padded: u32,
 }
 
 /// Parameters passed to `minimax_h3_groupnorm_silu`.
@@ -558,24 +534,18 @@ struct VaeWorkspace {
     z_tile: Buf,
     /// Hidden state stream (`max_seq x 1024`).
     h: Buf,
-    /// Normalized activation staging (`max_seq x 1024`).
+    /// Scaled residual input and final normalization output.
     norm: Buf,
     /// Padded FP16 activation staging (`max_padded x 4096`).
     xh: Buf,
-    /// QKV projection output (`max_seq x 3072`).
-    qkv: Buf,
-    /// Attention output (`max_seq x 1024`).
-    attn_out: Buf,
     /// Head-major FP16 queries (`16 x max_padded x 64`).
     qh: Buf,
     /// Head-major FP16 keys (`16 x max_padded x 64`).
     kh: Buf,
     /// Head-major FP16 values (`16 x max_padded x 64`).
     vh: Buf,
-    /// FFN gate and up output (`max_seq x 8192`).
-    ff_up: Buf,
-    /// SwiGLU inner activation (`max_seq x 4096`).
-    ff_mid: Buf,
+    /// Shared QKV, attention and feed-forward output. Each producer completes before reuse.
+    wide: Buf,
     /// Patch projection output (`max_patches x 768`).
     proj_out: Buf,
 }
@@ -628,12 +598,12 @@ pub struct MinimaxH3ImageVae {
     k_x_f16: c_int,
     /// Compiled `minimax_h3_mm_f16` kernel index.
     k_mm_f16: c_int,
-    /// Compiled `minimax_h3_rmsnorm` kernel index.
-    k_rmsnorm: c_int,
+    /// Compiled `minimax_h3_vae_norm` kernel index.
+    k_norm_f16: c_int,
     /// Compiled `minimax_h3_add_scaled` kernel index.
     k_add_scaled: c_int,
-    /// Compiled `minimax_h3_swiglu_chunked` kernel index.
-    k_swiglu_chunked: c_int,
+    /// Compiled `minimax_h3_vae_swiglu` kernel index.
+    k_swiglu_f16: c_int,
     /// Compiled `minimax_h3_layernorm` kernel index.
     k_layernorm: c_int,
     /// Compiled `minimax_h3_vae_embed` kernel index.
@@ -884,9 +854,9 @@ pub unsafe extern "C" fn minimax_h3_image_vae_open(
 
         (*vae).k_x_f16 = gpu_find_kernel(gpu, c"minimax_h3_x_f16".as_ptr());
         (*vae).k_mm_f16 = gpu_find_kernel(gpu, c"minimax_h3_mm_f16".as_ptr());
-        (*vae).k_rmsnorm = gpu_find_kernel(gpu, c"minimax_h3_rmsnorm".as_ptr());
+        (*vae).k_norm_f16 = gpu_find_kernel(gpu, c"minimax_h3_vae_norm".as_ptr());
         (*vae).k_add_scaled = gpu_find_kernel(gpu, c"minimax_h3_add_scaled".as_ptr());
-        (*vae).k_swiglu_chunked = gpu_find_kernel(gpu, c"minimax_h3_swiglu_chunked".as_ptr());
+        (*vae).k_swiglu_f16 = gpu_find_kernel(gpu, c"minimax_h3_vae_swiglu".as_ptr());
         (*vae).k_layernorm = gpu_find_kernel(gpu, c"minimax_h3_layernorm".as_ptr());
         (*vae).k_embed = gpu_find_kernel(gpu, c"minimax_h3_vae_embed".as_ptr());
         (*vae).k_heads = gpu_find_kernel(gpu, c"minimax_h3_vae_heads".as_ptr());
@@ -1316,13 +1286,10 @@ unsafe fn free_vae_workspace(ws: *mut VaeWorkspace) {
     // SAFETY: Each `Buf` descriptor is freed once and cleared by `gpu_free`.
     unsafe {
         gpu_free(&raw mut (*ws).proj_out);
-        gpu_free(&raw mut (*ws).ff_mid);
-        gpu_free(&raw mut (*ws).ff_up);
+        gpu_free(&raw mut (*ws).wide);
         gpu_free(&raw mut (*ws).vh);
         gpu_free(&raw mut (*ws).kh);
         gpu_free(&raw mut (*ws).qh);
-        gpu_free(&raw mut (*ws).attn_out);
-        gpu_free(&raw mut (*ws).qkv);
         gpu_free(&raw mut (*ws).xh);
         gpu_free(&raw mut (*ws).norm);
         gpu_free(&raw mut (*ws).h);
@@ -1342,15 +1309,12 @@ pub extern "C" fn minimax_h3_image_vae_workspace_bytes() -> u64 {
     bytes += (MINIMAX_H3_VAE_LATENT_CHANNELS as u64) * max_patches * f32_bytes;
     bytes += DEC_STREAM_BUFFERS * max_seq * (VAE_DIM as u64) * f32_bytes;
     bytes += max_padded * (VAE_FFN_INNER as u64) * f16_bytes;
-    bytes += max_seq * (VAE_QKV_WIDTH as u64) * f32_bytes;
-    bytes += max_seq * (VAE_DIM as u64) * f32_bytes;
     bytes += (MINIMAX_H3_QKV_PARTS as u64)
         * (VAE_HEADS as u64)
         * max_padded
         * (VAE_HEAD_DIM as u64)
         * f16_bytes;
     bytes += max_seq * (VAE_W1_WIDTH as u64) * f32_bytes;
-    bytes += max_seq * (VAE_FFN_INNER as u64) * f32_bytes;
     bytes += max_patches * (VAE_PATCH_OUT as u64) * f32_bytes;
     bytes
 }
@@ -1385,25 +1349,13 @@ unsafe fn alloc_vae_workspace(
             slot,
             max_padded * (VAE_FFN_INNER as usize) * size_of::<u16>(),
         );
-        (*ws).qkv = gpu_try_alloc_required(
-            gpu,
-            slot,
-            max_seq * (VAE_QKV_WIDTH as usize) * size_of::<f32>(),
-        );
-        (*ws).attn_out =
-            gpu_try_alloc_required(gpu, slot, max_seq * (VAE_DIM as usize) * size_of::<f32>());
         (*ws).qh = gpu_try_alloc_required(gpu, slot, head_bytes);
         (*ws).kh = gpu_try_alloc_required(gpu, slot, head_bytes);
         (*ws).vh = gpu_try_alloc_required(gpu, slot, head_bytes);
-        (*ws).ff_up = gpu_try_alloc_required(
+        (*ws).wide = gpu_try_alloc_required(
             gpu,
             slot,
             max_seq * (VAE_W1_WIDTH as usize) * size_of::<f32>(),
-        );
-        (*ws).ff_mid = gpu_try_alloc_required(
-            gpu,
-            slot,
-            max_seq * (VAE_FFN_INNER as usize) * size_of::<f32>(),
         );
         (*ws).proj_out = gpu_try_alloc_required(
             gpu,
@@ -1414,13 +1366,10 @@ unsafe fn alloc_vae_workspace(
             || !(*ws).h.is_valid()
             || !(*ws).norm.is_valid()
             || !(*ws).xh.is_valid()
-            || !(*ws).qkv.is_valid()
-            || !(*ws).attn_out.is_valid()
             || !(*ws).qh.is_valid()
             || !(*ws).kh.is_valid()
             || !(*ws).vh.is_valid()
-            || !(*ws).ff_up.is_valid()
-            || !(*ws).ff_mid.is_valid()
+            || !(*ws).wide.is_valid()
             || !(*ws).proj_out.is_valid()
         {
             free_vae_workspace(ws);
@@ -1430,11 +1379,24 @@ unsafe fn alloc_vae_workspace(
     }
 }
 
-/// Encodes FP32 `x` into padded FP16 `xh`, then runs native FP16 matmul with bias into `y`.
+/// Operation that produces a padded half-precision decoder input.
+enum DecoderInput {
+    /// Convert existing float rows.
+    Float(*const Buf),
+    /// Apply the row norm and scale before conversion.
+    Normalized(*const Buf, *const Buf),
+    /// Combine the gate and value halves before conversion.
+    Gated(*const Buf),
+}
+
+/// Prepares one decoder input and runs the projection with its FP32 bias.
+///
+/// # Safety
+/// The input, padded half buffer, weights, and output must be live for the command.
 unsafe fn run_f16_linear(
     vae: *const MinimaxH3ImageVae,
     cmd: *mut GpuCommandBuffer,
-    x: *const Buf,
+    input: DecoderInput,
     xh: *const Buf,
     lin: *const F16Lin,
     y: *const Buf,
@@ -1446,29 +1408,51 @@ unsafe fn run_f16_linear(
         let n_u = (*lin).n as u32;
         let k_u = (*lin).k as u32;
         let padded = rows_u.next_multiple_of(TILE_M);
-        let xp = F16XParam {
-            m: rows_u,
-            k: k_u,
-            lda: k_u,
-        };
-        gpu_select_kernel(cmd, (*vae).k_x_f16);
-        gpu_bind_buffer(cmd, 0, x, 0);
-        gpu_bind_buffer(cmd, 1, xh, 0);
-        gpu_copy_bytes(
-            cmd,
-            2,
-            (&raw const xp).cast::<c_void>(),
-            size_of::<F16XParam>(),
-        );
-        gpu_run_kernel(
-            cmd,
-            (k_u / MINIMAX_H3_VEC4_WIDTH).div_ceil(ELEM_THREADS),
-            padded,
-            1,
-            ELEM_THREADS,
-            1,
-            1,
-        );
+        match input {
+            DecoderInput::Normalized(x, w) => {
+                let np = DecoderNormParam {
+                    rows: rows_u,
+                    dim: k_u,
+                    eps: VAE_NORM_EPS,
+                };
+                gpu_select_kernel(cmd, (*vae).k_norm_f16);
+                gpu_bind_buffer(cmd, 0, x, 0);
+                gpu_bind_buffer(cmd, 1, w, 0);
+                gpu_bind_buffer(cmd, 2, xh, 0);
+                gpu_copy_bytes(
+                    cmd,
+                    3,
+                    (&raw const np).cast(),
+                    size_of::<DecoderNormParam>(),
+                );
+                gpu_run_kernel(cmd, padded, 1, 1, NORM_THREADS, 1, 1);
+            }
+            DecoderInput::Float(x) | DecoderInput::Gated(x) => {
+                let (kernel, stride) = if matches!(input, DecoderInput::Gated(_)) {
+                    ((*vae).k_swiglu_f16, k_u * 2)
+                } else {
+                    ((*vae).k_x_f16, k_u)
+                };
+                let xp = F16XParam {
+                    m: rows_u,
+                    k: k_u,
+                    lda: stride,
+                };
+                gpu_select_kernel(cmd, kernel);
+                gpu_bind_buffer(cmd, 0, x, 0);
+                gpu_bind_buffer(cmd, 1, xh, 0);
+                gpu_copy_bytes(cmd, 2, (&raw const xp).cast(), size_of::<F16XParam>());
+                gpu_run_kernel(
+                    cmd,
+                    (k_u / MINIMAX_H3_VEC4_WIDTH).div_ceil(ELEM_THREADS),
+                    padded,
+                    1,
+                    ELEM_THREADS,
+                    1,
+                    1,
+                );
+            }
+        }
 
         let mp = F16MMParam {
             m: rows_u,
@@ -1494,6 +1478,45 @@ unsafe fn run_f16_linear(
             padded / TILE_M,
             1,
             MM_THREADS,
+            1,
+            1,
+        );
+    }
+}
+
+/// Adds a projected decoder branch to the residual stream with a per-channel scale.
+///
+/// # Safety
+/// The command must be open and the scale and stream buffers must cover all channels.
+unsafe fn encode_scaled_add(
+    vae: *const MinimaxH3ImageVae,
+    cmd: *mut GpuCommandBuffer,
+    ws: *const VaeWorkspace,
+    scale: *const Buf,
+    rows: u32,
+) {
+    let sp = AddScaledParam {
+        rows,
+        dim: VAE_DIM as u32,
+    };
+    // SAFETY: The caller supplies a complete projection and its matching scale vector.
+    unsafe {
+        gpu_select_kernel(cmd, (*vae).k_add_scaled);
+        gpu_bind_buffer(cmd, 0, &raw const (*ws).h, 0);
+        gpu_bind_buffer(cmd, 1, &raw const (*ws).norm, 0);
+        gpu_bind_buffer(cmd, 2, scale, 0);
+        gpu_copy_bytes(
+            cmd,
+            3,
+            (&raw const sp).cast::<c_void>(),
+            size_of::<AddScaledParam>(),
+        );
+        gpu_run_kernel(
+            cmd,
+            (VAE_DIM as u32) / ELEM_THREADS,
+            rows,
+            1,
+            ELEM_THREADS,
             1,
             1,
         );
@@ -1538,18 +1561,6 @@ unsafe fn decode_one_tile(
         );
         gpu_run_kernel(&raw mut cmd, seq_u, 1, 1, EMBED_THREADS, 1, 1);
 
-        let np = RmsNormParam {
-            n: VAE_DIM as u32,
-            eps: VAE_NORM_EPS,
-        };
-        let sp = AddScaledParam {
-            rows: seq_u,
-            dim: VAE_DIM as u32,
-        };
-        let swp = SwigluChunkedParam {
-            rows: seq_u,
-            inner: VAE_FFN_INNER as u32,
-        };
         let hp = VaeHeadsParam {
             rows: seq_u,
             padded,
@@ -1557,7 +1568,7 @@ unsafe fn decode_one_tile(
             w_lat: w_lat as u32,
             eps: VAE_NORM_EPS,
         };
-        let ap = VaeAttendParam {
+        let attention = AttentionRows {
             rows: seq_u,
             padded,
         };
@@ -1566,30 +1577,18 @@ unsafe fn decode_one_tile(
             let b = (&raw const (*vae).blocks).cast::<VaeBlock>().add(i);
 
             // Attention branch: norm1 -> QKV -> QK-Norm + 2D RoPE -> attention -> to_out.
-            gpu_select_kernel(&raw mut cmd, (*vae).k_rmsnorm);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*b).norm1, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).norm, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                3,
-                (&raw const np).cast::<c_void>(),
-                size_of::<RmsNormParam>(),
-            );
-            gpu_run_kernel(&raw mut cmd, seq_u, 1, 1, NORM_THREADS, 1, 1);
-
             run_f16_linear(
                 vae,
                 &raw mut cmd,
-                &raw const (*ws).norm,
+                DecoderInput::Normalized(&raw const (*ws).h, &raw const (*b).norm1),
                 &raw const (*ws).xh,
                 &raw const (*b).to_qkv,
-                &raw const (*ws).qkv,
+                &raw const (*ws).wide,
                 seq,
             );
 
             gpu_select_kernel(&raw mut cmd, (*vae).k_heads);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).qkv, 0);
+            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).wide, 0);
             gpu_bind_buffer(&raw mut cmd, 1, &raw const (*vae).inv_freq, 0);
             gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).qh, 0);
             gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).kh, 0);
@@ -1610,128 +1609,52 @@ unsafe fn decode_one_tile(
                 1,
             );
 
-            gpu_select_kernel(&raw mut cmd, (*vae).k_attend);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).qh, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).kh, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).vh, 0);
-            gpu_bind_buffer(&raw mut cmd, 3, &raw const (*ws).attn_out, 0);
-            gpu_copy_bytes(
+            attention.encode(
                 &raw mut cmd,
-                4,
-                (&raw const ap).cast::<c_void>(),
-                size_of::<VaeAttendParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (padded / TILE_M) * (VAE_HEADS as u32),
-                1,
-                1,
-                MM_THREADS,
-                1,
-                1,
+                (*vae).k_attend,
+                [
+                    &raw const (*ws).qh,
+                    &raw const (*ws).kh,
+                    &raw const (*ws).vh,
+                ],
+                &raw const (*ws).wide,
+                VAE_HEADS as u32,
             );
 
             run_f16_linear(
                 vae,
                 &raw mut cmd,
-                &raw const (*ws).attn_out,
+                DecoderInput::Float(&raw const (*ws).wide),
                 &raw const (*ws).xh,
                 &raw const (*b).to_out,
                 &raw const (*ws).norm,
                 seq,
             );
 
-            gpu_select_kernel(&raw mut cmd, (*vae).k_add_scaled);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).norm, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*b).scale1, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                3,
-                (&raw const sp).cast::<c_void>(),
-                size_of::<AddScaledParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (VAE_DIM as u32) / ELEM_THREADS,
-                seq_u,
-                1,
-                ELEM_THREADS,
-                1,
-                1,
-            );
+            encode_scaled_add(vae, &raw mut cmd, ws, &raw const (*b).scale1, seq_u);
 
             // Feed-forward branch: norm2 -> w1 -> SwiGLU -> w2 -> scaled residual add.
-            gpu_select_kernel(&raw mut cmd, (*vae).k_rmsnorm);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*b).norm2, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*ws).norm, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                3,
-                (&raw const np).cast::<c_void>(),
-                size_of::<RmsNormParam>(),
-            );
-            gpu_run_kernel(&raw mut cmd, seq_u, 1, 1, NORM_THREADS, 1, 1);
-
             run_f16_linear(
                 vae,
                 &raw mut cmd,
-                &raw const (*ws).norm,
+                DecoderInput::Normalized(&raw const (*ws).h, &raw const (*b).norm2),
                 &raw const (*ws).xh,
                 &raw const (*b).ff_w1,
-                &raw const (*ws).ff_up,
+                &raw const (*ws).wide,
                 seq,
             );
 
-            gpu_select_kernel(&raw mut cmd, (*vae).k_swiglu_chunked);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).ff_up, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).ff_mid, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                2,
-                (&raw const swp).cast::<c_void>(),
-                size_of::<SwigluChunkedParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (VAE_FFN_INNER as u32) / ELEM_THREADS,
-                seq_u,
-                1,
-                ELEM_THREADS,
-                1,
-                1,
-            );
-
             run_f16_linear(
                 vae,
                 &raw mut cmd,
-                &raw const (*ws).ff_mid,
+                DecoderInput::Gated(&raw const (*ws).wide),
                 &raw const (*ws).xh,
                 &raw const (*b).ff_w2,
                 &raw const (*ws).norm,
                 seq,
             );
 
-            gpu_select_kernel(&raw mut cmd, (*vae).k_add_scaled);
-            gpu_bind_buffer(&raw mut cmd, 0, &raw const (*ws).h, 0);
-            gpu_bind_buffer(&raw mut cmd, 1, &raw const (*ws).norm, 0);
-            gpu_bind_buffer(&raw mut cmd, 2, &raw const (*b).scale2, 0);
-            gpu_copy_bytes(
-                &raw mut cmd,
-                3,
-                (&raw const sp).cast::<c_void>(),
-                size_of::<AddScaledParam>(),
-            );
-            gpu_run_kernel(
-                &raw mut cmd,
-                (VAE_DIM as u32) / ELEM_THREADS,
-                seq_u,
-                1,
-                ELEM_THREADS,
-                1,
-                1,
-            );
+            encode_scaled_add(vae, &raw mut cmd, ws, &raw const (*b).scale2, seq_u);
         }
 
         // Final LayerNorm and proj_out on the patch tokens (suffix tokens dropped).
@@ -1755,7 +1678,7 @@ unsafe fn decode_one_tile(
         run_f16_linear(
             vae,
             &raw mut cmd,
-            &raw const (*ws).norm,
+            DecoderInput::Float(&raw const (*ws).norm),
             &raw const (*ws).xh,
             &raw const (*vae).proj_out,
             &raw const (*ws).proj_out,
