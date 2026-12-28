@@ -83,9 +83,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::SystemTime;
 
-/// How many tokens one slice comparison takes. Slices compare faster than
-/// single tokens.
-const SHARED_PREFIX_BLOCK: usize = 1024;
 /// The default of state_disk_tokens. The worker sets the configured value.
 const DEFAULT_MIN_UNSHARED_TOKENS: usize = 8192;
 /// The most parts a saved state has. A load opens one file for each part.
@@ -106,56 +103,9 @@ const RANK_LOAD_REPLAY: usize = 5;
 /// The id of a state in memory. The worker maps it to the engine's state.
 pub type StateId = u64;
 
-/// The id of a saved state. Its files' names start with it.
-pub type SavedStateId = u64;
-
-/// Where a snapshot was taken. Saved states' index files store these numbers.
-/// They never change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum SnapshotKind {
-    /// At a prompt's end, with the logits its next token is sampled from.
-    PromptEnd = 0,
-    /// At a generation's end.
-    GenerationEnd = 1,
-    /// At a branch point, taken during a prefill. The branch point is where a
-    /// replay starts, or the end of the longest prefix that the prompt shares
-    /// with any state.
-    Branch = 2,
-}
-
-impl SnapshotKind {
-    /// Returns the kind's name in the server's status: prompt_end,
-    /// generation_end or branch.
-    pub fn name(self) -> &'static str {
-        match self {
-            SnapshotKind::PromptEnd => "prompt_end",
-            SnapshotKind::GenerationEnd => "generation_end",
-            SnapshotKind::Branch => "branch",
-        }
-    }
-}
-
-/// A snapshot as the cache sees it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Snapshot {
-    /// The position whose rolling rows the snapshot holds.
-    pub pos: usize,
-    /// Where the snapshot was taken.
-    pub kind: SnapshotKind,
-    /// The bytes the snapshot takes.
-    pub bytes: u64,
-    /// The stale rows in the snapshot's rings at `pos`.
-    pub stale_rows: usize,
-}
-
-impl Snapshot {
-    /// Returns whether the snapshot has logits. Only a prompt-end snapshot has
-    /// them.
-    pub fn has_logits(&self) -> bool {
-        self.kind == SnapshotKind::PromptEnd
-    }
-}
+pub use eremite_core::saved::{
+    Part, SavedSnapshot, SavedState, SavedStateId, Snapshot, SnapshotKind, count_shared_prefix,
+};
 
 /// One attention state as the cache sees it.
 #[derive(Debug)]
@@ -199,28 +149,6 @@ pub struct SavedLink {
     pub shared_positions: usize,
 }
 
-/// One part of a saved state: one file of rows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Part {
-    /// The first position whose rows the part holds.
-    pub from: usize,
-    /// The position after the last one.
-    pub to: usize,
-    /// The bytes of the part's file.
-    pub bytes: u64,
-    /// The saved state that created the part's file: the ID in `ID-N.rows`.
-    pub owner: SavedStateId,
-    /// The N in the part's file name, `ID-N.rows`.
-    pub file_number: u32,
-}
-
-impl Part {
-    /// Returns the owner and file number that identify the part's file.
-    pub fn file_key(&self) -> (SavedStateId, u32) {
-        (self.owner, self.file_number)
-    }
-}
-
 /// Picks the parts from `parts` that supply rows before `limit`. Keeps parts in
 /// their original order and drops parts starting at or after a later kept part.
 pub fn prefix_parts(parts: &[Part], limit: usize) -> Vec<Part> {
@@ -248,63 +176,6 @@ pub fn count_unused_prefix_positions(parts: &[Part], limit: usize) -> usize {
         unused += part.to.saturating_sub(next_from);
     }
     unused
-}
-
-/// A snapshot of a saved state, in its own file.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SavedSnapshot {
-    /// The snapshot. Its bytes are its file's bytes.
-    pub snapshot: Snapshot,
-    /// The save that wrote the snapshot's file: the V in `ID-V-POS.snap`.
-    pub version: u64,
-}
-
-/// A state on the SSD, as the cache sees it.
-#[derive(Clone, Debug)]
-pub struct SavedState {
-    /// The model whose identity the saved state has. It is None when no model
-    /// here has that identity. Such a saved state is never loaded. It is
-    /// deleted first when room is needed.
-    pub model: Option<usize>,
-    /// The tokens whose rows it holds, from position 0.
-    pub tokens: Vec<i32>,
-    /// The saved state's parts, in the order they were written. The last part
-    /// ends at the saved state's end.
-    pub parts: Vec<Part>,
-    /// The saved state's snapshots, at most one at each position.
-    pub snapshots: Vec<SavedSnapshot>,
-    /// How many positions a later part wrote again. Their old rows still take
-    /// room in earlier parts.
-    pub replaced_positions: usize,
-    /// The saved state's last load or save, on the cache's use clock. When room
-    /// is needed, the least recently used saved state is deleted first.
-    pub last_used: u64,
-    /// The saved state's version: 1 after its first save, and one more after
-    /// each append.
-    pub version: u64,
-    /// The number of the session whose tokens it holds: the number of the
-    /// state that it was last saved from, or a number of its own for a saved
-    /// state found at the start. Only memory keeps it.
-    pub session: u64,
-    /// When a request last used its session: at the state's last use before
-    /// its save, or at its last load. Its index's modification time keeps it
-    /// on the SSD.
-    pub last_used_time: SystemTime,
-}
-
-impl SavedState {
-    /// Counts the bytes of the saved state's snapshot files.
-    pub fn count_snapshot_bytes(&self) -> u64 {
-        self.snapshots
-            .iter()
-            .map(|saved_snapshot| saved_snapshot.snapshot.bytes)
-            .sum()
-    }
-
-    /// Counts the bytes of the saved state's files.
-    pub fn count_bytes(&self) -> u64 {
-        self.parts.iter().map(|part| part.bytes).sum::<u64>() + self.count_snapshot_bytes()
-    }
 }
 
 /// What saving an evicted state writes.
@@ -504,22 +375,6 @@ pub fn count_stale_rows_at(origin: Origin, pos: usize) -> usize {
     (origin.stale_rows + origin.pos).saturating_sub(pos)
 }
 
-/// Counts the positions that two token sequences share from the start.
-pub fn count_shared_prefix(tokens: &[i32], other: &[i32]) -> usize {
-    let len = tokens.len().min(other.len());
-    let mut shared = 0;
-    while shared + SHARED_PREFIX_BLOCK <= len
-        && tokens[shared..shared + SHARED_PREFIX_BLOCK]
-            == other[shared..shared + SHARED_PREFIX_BLOCK]
-    {
-        shared += SHARED_PREFIX_BLOCK;
-    }
-    while shared < len && tokens[shared] == other[shared] {
-        shared += 1;
-    }
-    shared
-}
-
 /// What to evict to make room: snapshots first, then whole states.
 #[derive(Debug, Default, PartialEq)]
 pub struct Eviction {
@@ -559,6 +414,8 @@ pub struct Cache {
     pub limits: Vec<ModelLimits>,
     /// The saved states, by id.
     pub saved_states: BTreeMap<SavedStateId, SavedState>,
+    /// These indexes keep compatible rows but their old snapshots must never be restored.
+    pub replay_only: HashSet<SavedStateId>,
     /// The bytes that saved states may take on the SSD (state_disk). With 0,
     /// no state is saved.
     pub saved_byte_limit: u64,
@@ -590,6 +447,7 @@ impl Cache {
             entries: BTreeMap::new(),
             limits,
             saved_states: BTreeMap::new(),
+            replay_only: HashSet::new(),
             saved_byte_limit: 0,
             min_unshared_tokens: DEFAULT_MIN_UNSHARED_TOKENS,
             pinned: None,
@@ -681,9 +539,14 @@ impl Cache {
             if saved_state.model != Some(model) || Some(id) == self.skipped {
                 continue;
             }
+            let snapshots = if self.replay_only.contains(&id) {
+                &[][..]
+            } else {
+                &saved_state.snapshots
+            };
             let (shared, resume_at) = find_resume_point(
                 &saved_state.tokens,
-                saved_state.snapshots.iter().any(|saved_snapshot| {
+                snapshots.iter().any(|saved_snapshot| {
                     saved_snapshot.snapshot.pos == prompt_len
                         && saved_snapshot.snapshot.has_logits()
                 }),
@@ -692,8 +555,7 @@ impl Cache {
             if resume_at == 0 {
                 continue;
             }
-            for snapshot in saved_state
-                .snapshots
+            for snapshot in snapshots
                 .iter()
                 .map(|saved_snapshot| saved_snapshot.snapshot)
             {
@@ -1310,6 +1172,7 @@ impl Cache {
     /// used first. So they keep their use order, before every state of this
     /// run.
     pub fn add_saved_state(&mut self, id: SavedStateId, mut saved_state: SavedState) {
+        self.replay_only.remove(&id);
         saved_state.last_used = self.advance_clock();
         self.saved_states.insert(id, saved_state);
     }
@@ -1396,28 +1259,34 @@ impl Cache {
         }
     }
 
-    /// Returns whether `entry` links to an up-to-date saved state that has no
-    /// end snapshot yet and is not already covered by a snapshotted saved copy.
-    fn linked_saved_needs_end_snapshot(&self, entry: &Entry) -> bool {
-        if self.has_saved_copy(entry.model, &entry.tokens) {
-            return false;
-        }
+    /// Finish a current checkpoint when its snapshot is missing or its linked
+    /// sequence grew after the last periodic write. A fork cannot replace a
+    /// different tail just because the new conversation is short.
+    fn needs_final_save(&self, entry: &Entry, others_stay: bool) -> bool {
         let Some(link) = entry.saved_link else {
             return false;
         };
-        if Some(link.saved_id) == self.pinned {
-            return false;
-        }
-        let Some(saved_state) = self.saved_states.get(&link.saved_id) else {
+        let Some(saved) = self.saved_states.get(&link.saved_id) else {
             return false;
         };
-        let has_end_snapshot = saved_state
-            .snapshots
-            .iter()
-            .any(|saved_snapshot| saved_snapshot.snapshot.pos == saved_state.tokens.len());
-        let has_short_tail = saved_state.tokens.len()
-            < count_shared_prefix(&entry.tokens, &saved_state.tokens) + self.min_unshared_tokens;
-        saved_state.version == link.version && !has_end_snapshot && has_short_tail
+        if Some(link.saved_id) == self.pinned
+            || saved.model != Some(entry.model)
+            || saved.version != link.version
+            || self.has_saved_copy(entry.model, &entry.tokens)
+        {
+            return false;
+        }
+        let end = saved.tokens.len();
+        let common = count_shared_prefix(&entry.tokens, &saved.tokens);
+        // Shutdown and explicit unload should commit the remaining suffix
+        // even if a previous checkpoint already has a snapshot at its own end.
+        if !others_stay && link.shared_positions == end && common == end && entry.tokens.len() > end
+        {
+            return true;
+        }
+        let complete = !self.replay_only.contains(&link.saved_id)
+            && saved.snapshots.iter().any(|p| p.snapshot.pos == end);
+        !complete && end - common < self.min_unshared_tokens
     }
 
     /// Picks how to write `entry` to the SSD once the caller has decided that
@@ -1490,9 +1359,9 @@ impl Cache {
     /// Decides what saving the evicted state `entry` writes. `others_stay`
     /// tells whether the states in the cache stay in memory. Saving writes
     /// nothing when saving is off, or when the state has fewer than
-    /// `min_unshared_tokens` unshared tokens, unless `entry` links to a
-    /// rows-only checkpoint that still needs an end snapshot and no other
-    /// kept in-memory state covers it. Otherwise it appends one part to
+    /// `min_unshared_tokens` unshared tokens. A linked checkpoint may still
+    /// need a usable snapshot or, on shutdown or explicit unload, its final
+    /// suffix. When saving, the cache appends one part to
     /// the linked saved state, if that saved state has not changed since the
     /// link. It writes a new saved state instead when the saved state's
     /// replaced positions would then outnumber the state's tokens. It does the
@@ -1523,7 +1392,7 @@ impl Cache {
         }
         let shared_in_saved = self.count_saved_prefix(entry.model, &entry.tokens);
         if len < shared_in_saved + self.min_unshared_tokens {
-            if !self.linked_saved_needs_end_snapshot(entry) {
+            if !self.needs_final_save(entry, others_stay) {
                 return SaveDecision::Skip;
             }
             return self.select_save_target(entry, true);
@@ -1594,8 +1463,9 @@ impl Cache {
     pub fn find_saved_copy(&self, model: usize, tokens: &[i32]) -> Option<SavedStateId> {
         self.saved_states
             .iter()
-            .find(|(_, saved_state)| {
-                saved_state.model == Some(model)
+            .find(|(id, saved_state)| {
+                !self.replay_only.contains(id)
+                    && saved_state.model == Some(model)
                     && saved_state.tokens == tokens
                     && saved_state
                         .snapshots
@@ -2864,6 +2734,51 @@ mod tests {
     }
 
     #[test]
+    fn state_tags_incompatible_snapshot_never_supplies_logits() {
+        let mut cache = make_saving_cache();
+        let prompt = collect_tokens(0..5000);
+        add_saved_state_in_one_part(
+            &mut cache,
+            7,
+            &prompt,
+            &[make_saved_snapshot(5000, SnapshotKind::PromptEnd)],
+        );
+        let full = cache.find_cheapest_plan(0, &prompt, PLAN_LIMITS);
+        assert!(matches!(
+            full,
+            Plan::Load {
+                from: 5000,
+                snapshot_pos: Some(5000),
+                ..
+            }
+        ));
+        cache.replay_only.insert(7);
+        let rebuilt = cache.find_cheapest_plan(0, &prompt, PLAN_LIMITS);
+        assert!(
+            matches!(
+                rebuilt,
+                Plan::Load {
+                    from: 4999,
+                    snapshot_pos: None,
+                    ..
+                }
+            ),
+            "{rebuilt:?}"
+        );
+        let cold = cache.find_cheapest_plan(
+            0,
+            &prompt,
+            PlanLimits {
+                can_replay: false,
+                ..PLAN_LIMITS
+            },
+        );
+        assert!(matches!(cold, Plan::Cold));
+        assert_eq!(cache.saved_states[&7].snapshots.len(), 1);
+    }
+
+    /// A saved state without a usable snapshot can reconstruct the missing buffers.
+    #[test]
     fn a_saved_state_replays_where_no_snapshot_is_near() {
         let mut cache = make_saving_cache();
         add_saved_state_in_one_part(
@@ -3444,6 +3359,68 @@ mod tests {
         assert_eq!(
             cache.find_saved_states_to_delete(1, None, None),
             Some(vec![2])
+        );
+    }
+
+    /// A linked checkpoint advances at unload and shutdown, but periodic writes
+    /// and regular eviction still respect the configured interval.
+    #[test]
+    fn short_tail_only_finalizes_the_current_linked_prefix() {
+        let mut cache = make_saving_cache();
+        let tokens = collect_tokens(0..1000);
+        add_saved_state_in_one_part(
+            &mut cache,
+            1,
+            &tokens,
+            &[make_saved_snapshot(1000, SnapshotKind::GenerationEnd)],
+        );
+        let id = add_idle_state(&mut cache, &collect_tokens(0..1019), &[]);
+        cache.link_to_saved_state(id, 1, 1000);
+        assert_eq!(cache.decide_checkpoint(id), SaveDecision::Skip);
+        let entry = &cache.entries[&id];
+        assert_eq!(cache.decide_save(entry, true), SaveDecision::Skip);
+        assert_eq!(
+            cache.decide_save(entry, false),
+            SaveDecision::Append {
+                saved_id: 1,
+                from: 1000
+            }
+        );
+        assert_eq!(cache.decide_unload(entry), Ok(UnloadPlan::SaveThenFree));
+        cache.pinned = Some(1);
+        assert_eq!(cache.decide_save(entry, false), SaveDecision::Skip);
+        cache.pinned = None;
+        cache.saved_states.get_mut(&1).unwrap().version += 1;
+        assert_eq!(cache.decide_save(entry, false), SaveDecision::Skip);
+        cache.link_to_saved_state(id, 1, 990);
+        cache.entries.get_mut(&id).unwrap().tokens[990] = -1;
+        assert_eq!(
+            cache.decide_save(&cache.entries[&id], false),
+            SaveDecision::Skip
+        );
+    }
+
+    /// A snapshot incompatible with the active layout cannot fulfill an unload.
+    #[test]
+    fn short_tail_replay_only_is_not_a_complete_disk_copy() {
+        let mut cache = make_saving_cache();
+        let tokens = collect_tokens(0..1000);
+        add_saved_state_in_one_part(
+            &mut cache,
+            1,
+            &tokens,
+            &[make_saved_snapshot(1000, SnapshotKind::GenerationEnd)],
+        );
+        let id = add_idle_state(&mut cache, &tokens, &[]);
+        cache.link_to_saved_state(id, 1, tokens.len());
+        assert_eq!(
+            cache.decide_unload(&cache.entries[&id]),
+            Ok(UnloadPlan::Free)
+        );
+        cache.replay_only.insert(1);
+        assert_eq!(
+            cache.decide_unload(&cache.entries[&id]),
+            Ok(UnloadPlan::SaveThenFree)
         );
     }
 

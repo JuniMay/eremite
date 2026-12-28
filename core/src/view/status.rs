@@ -153,6 +153,8 @@ pub struct Route {
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Session {
+    /// Stable disk ID across server restarts, when backed by the exact stored sequence.
+    pub saved_id: Option<u64>,
     /// The session's number in the log.
     #[serde(rename = "session")]
     pub number: u64,

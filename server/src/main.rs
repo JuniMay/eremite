@@ -37,7 +37,7 @@ use clap::Parser;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use eremite_core::view::session::{SessionText, split_session_text};
+use eremite_core::decoding::transcript;
 use eremite_server::chat::{Api, Family, deepseek, qwen4};
 use eremite_server::decision::d1;
 
@@ -634,12 +634,13 @@ async fn report_session_text(
     let model = &shared.models[index];
     let tokenizer = model.tokenizer;
     let token_text = |token| (tokenizer.token_bytes(token), tokenizer.is_added(token));
-    let text = SessionText {
+    let text = transcript(
         session,
-        tokens: tokens.len() as u64,
-        context_length: model.ctx as u64,
-        messages: split_session_text(&tokens, token_text, find_role_lookup(&model.format)),
-    };
+        model.ctx as u64,
+        &tokens,
+        token_text,
+        find_role_lookup(&model.format),
+    );
     build_json_response(serde_json::to_string(&text).expect("serialize the session's text"))
 }
 

@@ -17,7 +17,7 @@ use crate::engine::expert_store::{
 use crate::engine::media::Media;
 use crate::engine::pass::PassWait;
 use crate::engine::sampling::{DraftPreview, Sampler};
-use crate::engine::state_file::{SnapshotPart, StateRegion};
+use crate::engine::state_file::{KeptPrefix, SnapshotPart, StateRegion, TotalPositions};
 use crate::engine::tokenizer::MEDIA_MARK_BYTE;
 use crate::engine::weights::{weight_group_resident_bytes, weight_group_slot};
 use crate::gpu::gpu_times;
@@ -99,6 +99,25 @@ pub fn ced_error() -> String {
         CED_TOKENS.start(),
         CED_TOKENS.end()
     )
+}
+
+/// Space beyond the attention window shared by live decoding and saved snapshots.
+fn rewind_rows(draft: c_int, lookup: c_int) -> c_int {
+    REWIND.max(draft).max(lookup)
+}
+
+/// Describe packed rows and the rolling attention ring used when restoring a snapshot.
+///
+/// # Safety
+/// The active family options must belong to DeepSeek.
+pub(super) unsafe fn saved_layout(
+    options: &crate::model::Options,
+    layout: &mut crate::saved::Layout,
+) {
+    // SAFETY: The engine selects this callback with the DeepSeek operations table.
+    layout.packed = unsafe { options.family.deepseek.packed_state_rows != 0 };
+    layout.ring_rows = (WINDOW + rewind_rows(options.draft, options.lookup)) as u32;
+    layout.draft_buffers = options.draft > 0;
 }
 
 /// Serialized state region and snapshot format version for DeepSeek V4.1.
@@ -256,8 +275,8 @@ unsafe extern "C" fn ds_snapshot_logits(x: *const ModelSnapshot) -> *const c_flo
 /// Describes (and optionally resizes) serialized KV page regions for `s`.
 unsafe extern "C" fn ds_state_regions(
     s: *mut ModelState,
-    keep: c_int,
-    positions: c_int,
+    KeptPrefix(keep): KeptPrefix,
+    TotalPositions(positions): TotalPositions,
     fill: c_int,
     out: *mut StateRegion,
 ) -> c_int {

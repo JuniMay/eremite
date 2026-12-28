@@ -62,9 +62,9 @@ use super::types::{
     KvWinTarget, LAYER_RATIOS, LAYERS, Layer, LayerExpertAddr, Lin, MB, MIX, MOE_PAIR_PAD,
     MXFP4_STAGE_LIMIT, MXFP4_STAGE_MARGIN, NOISE, OGROUPS, ORANK, PACKED_COMP_ROW_BYTES,
     PACKED_KEY_ROW_BYTES, PASS_STACK_BYTES, PHASE_BUCKETS, PREDICT, PassWorkDemand, PrefixCapture,
-    QB_ROWS, QRANK, REWIND, RT_ROW_INTS, SCORE_BUF_TARGET_BYTES, STREAM_BYTES, SignalWait,
-    Snapshot, State, TOPK, VERIFY_DRAFTS, VOCAB, VitState, WINDOW, XB_K, empty_memory_slot,
-    empty_options, from_store_pass_var, to_weight_tensor,
+    QB_ROWS, QRANK, RT_ROW_INTS, SCORE_BUF_TARGET_BYTES, STREAM_BYTES, SignalWait, Snapshot, State,
+    TOPK, VERIFY_DRAFTS, VOCAB, VitState, WINDOW, XB_K, empty_memory_slot, empty_options,
+    from_store_pass_var, to_weight_tensor,
 };
 
 /// Initial allocation capacity for the active-pass shared workspace demand array.
@@ -1081,7 +1081,7 @@ fn is_pass_work(b: *const Buf) -> bool {
 #[inline]
 pub(super) unsafe fn replay_margin() -> c_int {
     // SAFETY: Single engine thread reads `opt`.
-    unsafe { REWIND.max(opt.draft).max(opt.lookup) }
+    unsafe { super::rewind_rows(opt.draft, opt.lookup) }
 }
 
 /// Returns the row capacity of each sliding-window ring (`WINDOW + replay_margin()`).
@@ -3281,26 +3281,19 @@ pub(super) unsafe fn state_regions(
             if (*y).kv_source == 0 {
                 continue;
             }
-            *out.add(n) = StateRegion {
-                data: (*s).kv.host_ptrs.cast::<c_void>(),
-                unit: comp_u,
+            let compressed = StateRegion {
                 ratio: (*y).ratio as u32,
                 guard: 1,
-                lag: 0,
-                page_rows: (*y).kv_page_rows,
                 page_offset: (*y).comp_off,
+                ..StateRegion::paged(Some(&(*s).kv), comp_u, (*y).kv_page_rows)
             };
-            n += 1;
-            *out.add(n) = StateRegion {
-                data: (*s).kv.host_ptrs.cast::<c_void>(),
+            *out.add(n) = compressed;
+            *out.add(n + 1) = StateRegion {
                 unit: key_u,
-                ratio: (*y).ratio as u32,
-                guard: 1,
-                lag: 0,
-                page_rows: (*y).kv_page_rows,
                 page_offset: (*y).key_off,
+                ..compressed
             };
-            n += 1;
+            n += 2;
         }
         n as c_int
     }

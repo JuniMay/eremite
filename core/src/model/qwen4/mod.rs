@@ -41,8 +41,8 @@ use crate::memory::{
     memory_slot_set_role,
 };
 use crate::model::abi::{
-    ModelCounters, ModelOps, ModelPlan, ModelSnapshot, ModelState, Options, SnapshotPart,
-    StateRegion,
+    KeptPrefix, ModelCounters, ModelOps, ModelPlan, ModelSnapshot, ModelState, Options,
+    SnapshotPart, StateRegion, TotalPositions,
 };
 use crate::model::{LiveEngineFamily, engine_idle_moe, engine_is_loaded_moe, engine_load_moe};
 use crate::traits::{
@@ -4661,8 +4661,8 @@ pub(super) unsafe extern "C" fn q4_snapshot_logits(snap: *const ModelSnapshot) -
 /// Exports paged KV and compressed indexer key regions for state-file I/O.
 unsafe extern "C" fn q4_write_state_regions(
     ms: *mut ModelState,
-    positions: c_int,
-    _capacity: c_int,
+    keep: KeptPrefix,
+    end: TotalPositions,
     prepare: c_int,
     out: *mut StateRegion,
 ) -> c_int {
@@ -4671,7 +4671,7 @@ unsafe extern "C" fn q4_write_state_regions(
         if prepare != 0 {
             model_sync();
         }
-        state::write_state_regions(ms, positions, prepare, ACTIVE_DRAFTS > 0, FP8_KV, out)
+        state::write_state_regions(ms, keep, end, prepare, ACTIVE_DRAFTS > 0, FP8_KV, out)
     }
 }
 
@@ -6273,6 +6273,36 @@ mod tests {
         }
     }
 
+    /// The final token has no successor yet, so the draft table is one row behind.
+    #[test]
+    fn restore_range_draft_pages_end_before_the_final_token() {
+        use crate::engine::state_file::{STATE_REGIONS_MAX, region_rows};
+        let page = params::Q4_KV_PAGE_TOKENS as c_int;
+        for fp8 in [false, true] {
+            let mut regions = [StateRegion::default(); STATE_REGIONS_MAX];
+            // SAFETY: A null state requests layout descriptors without touching any buffers.
+            let n = unsafe {
+                state::write_state_regions(
+                    ptr::null_mut(),
+                    KeptPrefix(0),
+                    TotalPositions(0),
+                    0,
+                    true,
+                    fp8,
+                    regions.as_mut_ptr(),
+                )
+            } as usize;
+            let per_table = n / (params::Q4_QSA_LAYERS + 1);
+            let draft = &regions[n - per_table..n];
+            assert_eq!(region_rows(&regions[0], page + 1), i64::from(page + 1));
+            for r in draft {
+                assert_eq!(region_rows(r, page + 1), i64::from(r.page_rows));
+                assert_eq!(region_rows(r, page), i64::from((page - 1) as u32 / r.ratio));
+                assert_eq!(region_rows(r, 1), 0);
+            }
+        }
+    }
+
     /// Verifies BF16 and FP8 KV page geometry and exported `StateRegion` descriptors.
     #[test]
     fn fp8_kv_layout_and_state_regions_match_page_offsets() {
@@ -6300,20 +6330,19 @@ mod tests {
         assert_eq!(bf16.page_bytes, Q4_KV_PAGE_BYTES);
         assert_eq!(fp8.page_bytes, Q4_KV_FP8_PAGE_BYTES);
 
-        let mut regions = [StateRegion {
-            data: ptr::null_mut(),
-            unit: 0,
-            ratio: 0,
-            guard: 0,
-            lag: 0,
-            page_rows: 0,
-            page_offset: 0,
-        }; STATE_REGIONS_MAX];
+        let mut regions = [StateRegion::default(); STATE_REGIONS_MAX];
 
         // SAFETY: Null state queries descriptor templates only; `regions` fits `4 * 11` entries.
         unsafe {
-            let n_bf =
-                write_state_regions(ptr::null_mut(), 0, 0, true, false, regions.as_mut_ptr());
+            let n_bf = write_state_regions(
+                ptr::null_mut(),
+                KeptPrefix(0),
+                TotalPositions(0),
+                0,
+                true,
+                false,
+                regions.as_mut_ptr(),
+            );
             assert_eq!(n_bf, (3 * (Q4_QSA_LAYERS + 1)) as c_int);
             assert_eq!(regions[0].unit, Q4_KV_ROW_BYTES as u32);
             assert_eq!(regions[0].page_offset, 0);
@@ -6322,8 +6351,15 @@ mod tests {
             assert_eq!(regions[2].unit, Q4_IK_ROW_BYTES as u32);
             assert_eq!(regions[2].page_offset, Q4_KV_IK_BYTE_OFF);
 
-            let n_fp8 =
-                write_state_regions(ptr::null_mut(), 0, 0, true, true, regions.as_mut_ptr());
+            let n_fp8 = write_state_regions(
+                ptr::null_mut(),
+                KeptPrefix(0),
+                TotalPositions(0),
+                0,
+                true,
+                true,
+                regions.as_mut_ptr(),
+            );
             assert_eq!(n_fp8, (4 * (Q4_QSA_LAYERS + 1)) as c_int);
             assert_eq!(regions[0].unit, Q4_KV_FP8_ROW_BYTES as u32);
             assert_eq!(regions[0].page_offset, 0);

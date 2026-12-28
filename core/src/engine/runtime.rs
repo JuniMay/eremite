@@ -32,8 +32,8 @@ use crate::engine::sampling::{
     NEUTRAL_REPETITION_PENALTY, Sampler, bitset_mark, sample_token, sample_verify_sampled_drafts,
 };
 use crate::engine::state_file::{
-    StateIdentity, snapshot_file_read, snapshot_file_write, state_file_read, state_file_read_from,
-    state_file_write, state_identity_write,
+    RESTORE_UNAVAILABLE, RowReadError, snapshot_file_read, snapshot_file_write, state_file_read,
+    state_file_read_from, state_file_write,
 };
 use crate::engine::tokenizer::{
     TokenizeMode, Tokenizer, tokenizer_encode_bytes, tokenizer_open, tokenizer_require_added,
@@ -117,9 +117,7 @@ pub const EREMITE_VIDEO_ERROR_BYTES: usize = VIDEO_ERROR_BYTES;
 
 /// Maximum number of registered model instances in one process (one per family).
 const MAX_MODELS: usize = 8;
-/// Two decoding settings, an optional cache format and up to four family settings.
-const IDENTITY_SETTINGS_MOST: usize = 2 + 1 + 4;
-/// Length in bytes of a saved state's SHA-256 identity digest.
+/// Size of the engine's fixed-width row layout description.
 const STATE_IDENTITY_BYTES: usize = 32;
 /// Maximum sequence rows accepted by one stream decode call.
 const STREAM_ROWS: usize = 16;
@@ -337,7 +335,7 @@ pub struct EremiteConfig {
     pub lookup: c_int,
     /// Per-model memory limit in GiB (`0` for no separate limit).
     pub memory_gb: c_double,
-    /// Optional saved-state identity tag replacing weight files, or null.
+    /// Optional saved-state label supplied by the host, or null.
     pub state_tag: *const c_char,
     /// DeepSeek family options (and shared `draft` proposal count).
     pub deepseek: EremiteDeepSeekConfig,
@@ -1082,14 +1080,8 @@ pub struct EremiteModel {
     opt: Options,
     /// Heap-copied checkpoint directory path.
     dir: *mut c_char,
-    /// Optional heap-copied saved-state tag replacing weights, or null.
-    state_tag: *mut c_char,
     /// Non-zero once [`eremite_load`] has succeeded at least once.
     loaded: AtomicI32,
-    /// Cached SHA-256 saved-state identity digest.
-    identity: [u8; STATE_IDENTITY_BYTES],
-    /// Non-zero once `identity` has been computed.
-    identified: c_int,
     /// Accumulated active seconds during multi-model GPU contention, rebased to zero minimum.
     fair_time: c_double,
     /// Non-zero when this model was contending for the GPU in the previous turn check.
@@ -1979,11 +1971,6 @@ pub unsafe extern "C" fn eremite_open(c: *const EremiteConfig) -> *mut EremiteMo
         }
         (*x).tk = open_model_tokenizer(cfg.model, ops_ref.media_token);
         (*x).dir = copy_cstr(cfg.model);
-        (*x).state_tag = if is_nonempty_cstr(cfg.state_tag) {
-            copy_cstr(cfg.state_tag)
-        } else {
-            ptr::null_mut()
-        };
         let mem = ptr::read(&raw const MEMORY);
         (*x).m = model_create(mem, ptr::null_mut(), (*x).dir, (cfg.memory_gb * GIB) as u64);
         set_model_at(count, x);
@@ -2770,60 +2757,24 @@ pub unsafe extern "C" fn eremite_snapshot_bytes(
 
 // ---- saved states ----
 
-/// Writes the 32-byte SHA-256 saved-state identity digest of `m` into `out`.
+/// Describe the registered model without loading weights or touching a weight file.
+fn saved_layout(model: &EremiteModel) -> crate::saved::Layout {
+    // SAFETY: A registered model owns the active options for its static operations table.
+    unsafe { crate::model::saved_layout(&*model.ops, &model.opt) }
+}
+
+/// Writes the 32-byte row layout. Tags and tokenizer checks live with the index.
 ///
 /// # Safety
 /// `m` must be a live registered model and `out` must be writable for 32 bytes.
 pub unsafe extern "C" fn eremite_state_identity(m: *mut EremiteModel, out: *mut u8) {
-    // SAFETY: Single engine thread computes and caches `m.identity`.
+    // SAFETY: The caller supplies a valid model and output area.
     unsafe {
-        if (*m).identified == 0 {
-            let mut settings = [0i64; IDENTITY_SETTINGS_MOST];
-            let mut count = 0usize;
-            settings[count] = i64::from((*m).opt.draft);
-            count += 1;
-            settings[count] = i64::from((*m).opt.lookup);
-            count += 1;
-            let ops = (*m).ops;
-            let mut input = StateIdentity {
-                family: (*ops).family,
-                state_version: (*ops).state_version,
-                dir: (*m).dir,
-                state_tag: (*m).state_tag,
-                takes_experts: 0,
-                experts: ptr::null(),
-                settings: ptr::null(),
-                settings_count: 0,
-            };
-            let deepseek_ptr: *const ModelOps = &raw const deepseek_ops;
-            if (*ops).supports_fp8_kv {
-                settings[count] = i64::from((*m).opt.fp8_kv != 0);
-                count += 1;
-            }
-            if ops == deepseek_ptr {
-                let d = (*m).opt.family.deepseek;
-                let substitute = d.substitute.to_bits();
-                settings[count] = i64::from(d.ced);
-                count += 1;
-                settings[count] = i64::from(d.prefill_prune);
-                count += 1;
-                settings[count] = i64::from(d.packed_state_rows != 0);
-                count += 1;
-                settings[count] = i64::from(substitute);
-                count += 1;
-                input.takes_experts = 1;
-                input.experts = d.experts;
-            }
-            input.settings = settings.as_ptr();
-            input.settings_count = count as c_int;
-            state_identity_write(&raw const input, (&raw mut (*m).identity).cast::<u8>());
-            (*m).identified = 1;
-        }
         ptr::copy_nonoverlapping(
-            (&raw const (*m).identity).cast::<u8>(),
+            saved_layout(&*m).row_descriptor().as_ptr(),
             out,
             STATE_IDENTITY_BYTES,
-        );
+        )
     }
 }
 
@@ -5570,6 +5521,24 @@ impl ModelHandle {
         positions: usize,
         fds: &[c_int],
     ) -> bool {
+        // SAFETY: The destination and descriptors have the same lifetime requirements.
+        unsafe {
+            self.try_state_read_from(state, keep, positions, fds)
+                .is_ok()
+        }
+    }
+
+    /// Restores a suffix and reports whether a failed read can be retried on a new state.
+    ///
+    /// # Safety
+    /// `state` must belong to this model and contain the first `keep` positions.
+    pub unsafe fn try_state_read_from(
+        &self,
+        state: NonNull<EremiteState>,
+        keep: usize,
+        positions: usize,
+        fds: &[c_int],
+    ) -> Result<(), RowReadError> {
         let m = self.0.as_ptr();
         let keep = to_c_int(keep, "state read keep");
         let pos = to_c_int(positions, "state read positions");
@@ -5577,7 +5546,11 @@ impl ModelHandle {
         // SAFETY: `m` is live, `fds` holds `count` elements, and caller guarantees `state`.
         unsafe {
             require_states(m);
-            state_file_read_from((*m).ops, state.as_ptr(), keep, pos, fds.as_ptr(), count) == 0
+            match state_file_read_from((*m).ops, state.as_ptr(), keep, pos, fds.as_ptr(), count) {
+                0 => Ok(()),
+                RESTORE_UNAVAILABLE => Err(RowReadError::Unavailable),
+                _ => Err(RowReadError::Damaged),
+            }
         }
     }
 
@@ -5613,7 +5586,19 @@ impl ModelHandle {
         })
     }
 
-    /// Returns the 32-byte SHA-256 saved-state identity digest for this model.
+    /// Check both reconstruction callbacks before the first model load.
+    pub fn supports_replay(&self) -> bool {
+        // SAFETY: A registered handle has a permanent operations table.
+        let ops = unsafe { &*self.0.as_ref().ops };
+        ops.replay_start.is_some() && ops.replay_rows.is_some()
+    }
+
+    /// Provide the storage description for the shared saved-state reader.
+    pub fn saved_layout(&self) -> crate::saved::Layout {
+        // SAFETY: This handle owns a registered runtime model.
+        saved_layout(unsafe { self.0.as_ref() })
+    }
+    /// Return the stable fixed-width row description.
     pub fn state_identity(&self) -> [u8; STATE_IDENTITY_BYTES] {
         let mut out = [0u8; STATE_IDENTITY_BYTES];
         // SAFETY: `self.0` is live and `out` has `STATE_IDENTITY_BYTES` writable bytes.
@@ -7429,10 +7414,7 @@ mod tests {
                 tk: ptr::null_mut(),
                 opt: core::mem::zeroed(),
                 dir: c"mock".as_ptr().cast_mut(),
-                state_tag: ptr::null_mut(),
                 loaded: AtomicI32::new(1),
-                identity: [0; STATE_IDENTITY_BYTES],
-                identified: 0,
                 fair_time: 0.0,
                 fair_active: 0,
             };
@@ -7521,43 +7503,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Native DeepSeek sessions retain their settings order. The cache format
-    /// contributes only for families that support the FP8 setting.
+    /// Proposal counts alone do not define a persisted KV row.
     #[test]
-    fn saved_state_identity_uses_the_registered_cache_format() {
-        use crate::model::qwen4::qwen4_ops;
-        // SAFETY: Only identity fields are read. No checkpoint or weights
-        // are needed for the empty directory name and static operations tables.
+    fn state_tags_counts_and_weights_do_not_change_rows() {
+        // SAFETY: The local stub provides valid immutable strings and the static
+        // DeepSeek operations table. No engine state or weights are opened.
         unsafe {
             let mut model: EremiteModel = core::mem::zeroed();
             model.dir = c"".as_ptr().cast_mut();
-            model.opt.draft = 3;
-            model.opt.lookup = 7;
-            for (ops, fp8, settings) in [
-                (&deepseek_ops, 0, &[3_i64, 7, 0, 0, 0, 0][..]),
-                (&qwen4_ops, 0, &[3, 7, 0][..]),
-                (&qwen4_ops, 1, &[3, 7, 1][..]),
-            ] {
-                model.ops = ops;
-                model.opt.fp8_kv = fp8;
-                model.identified = 0;
-                let mut actual = [0; STATE_IDENTITY_BYTES];
-                eremite_state_identity(&raw mut model, actual.as_mut_ptr());
-                let input = StateIdentity {
-                    family: ops.family,
-                    state_version: ops.state_version,
-                    dir: model.dir,
-                    state_tag: ptr::null(),
-                    takes_experts: c_int::from(core::ptr::eq(ops, &deepseek_ops)),
-                    experts: ptr::null(),
-                    settings: settings.as_ptr(),
-                    settings_count: settings.len() as c_int,
+            model.ops = &raw const deepseek_ops;
+            let mut row = |draft, lookup, gguf| {
+                model.opt.draft = draft;
+                model.opt.lookup = lookup;
+                model.opt.family.deepseek.experts = if gguf {
+                    c"synthetic.gguf".as_ptr()
+                } else {
+                    ptr::null()
                 };
-                let mut expected = [0; STATE_IDENTITY_BYTES];
-                state_identity_write(&raw const input, expected.as_mut_ptr());
-                assert_eq!(actual, expected);
-            }
+                let mut result = [0; STATE_IDENTITY_BYTES];
+                eremite_state_identity(&raw mut model, result.as_mut_ptr());
+                result
+            };
+            let initial = row(3, 7, false);
+            assert_eq!(initial, row(5, 8, false));
+            assert_eq!(initial, row(5, 15, true));
+            assert_eq!(initial, row(0, 0, false));
         }
+    }
+
+    /// Only changes to physical state participate in row and rolling format checks.
+    #[test]
+    fn saved_state_identity_uses_the_registered_cache_format() {
+        // SAFETY: The stub is read only through its local options and the static operations table.
+        let mut model: EremiteModel = unsafe { core::mem::zeroed() };
+        model.ops = &raw const deepseek_ops;
+        model.opt.draft = 3;
+        let first = saved_layout(&model);
+        model.opt.draft = 5;
+        model.opt.lookup = 8;
+        assert_eq!(first, saved_layout(&model));
+        model.opt.lookup = 15;
+        assert_ne!(first.ring_rows, saved_layout(&model).ring_rows);
+        model.opt.family.deepseek.packed_state_rows = 1;
+        assert_ne!(
+            first.row_descriptor(),
+            saved_layout(&model).row_descriptor()
+        );
+        model.ops = &raw const crate::model::qwen4::qwen4_ops;
+        let qwen = saved_layout(&model);
+        model.opt.fp8_kv = 1;
+        assert_ne!(qwen.row_descriptor(), saved_layout(&model).row_descriptor());
+        model.opt.fp8_kv = 0;
+        model.opt.draft = 0;
+        assert_ne!(qwen.row_descriptor(), saved_layout(&model).row_descriptor());
     }
 
     /// The preview shares the request's draft limit and leaves other policies intact.

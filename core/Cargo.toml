@@ -33,9 +33,12 @@ required-features = ["engine"]
 # app can read status JSON without linking Metal or media libraries.
 default = []
 # Enables the native engine runtime, GPU/video SDK shims, and model backends.
-engine = ["dep:clap", "dep:libc", "dep:serde_json"]
+engine = ["dep:clap", "dep:libc", "saved"]
+# Index and tokenizer readers shared with the engine-free desktop.
+saved = ["dep:serde_json", "dep:sha2"]
 
 [dependencies]
+sha2 = { version = "0.10", optional = true }
 clap = { workspace = true, optional = true }
 libc = { version = "0.2", optional = true }
 serde = { version = "1", features = ["derive"] }

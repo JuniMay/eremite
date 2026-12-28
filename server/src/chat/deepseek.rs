@@ -32,7 +32,7 @@ use deepseek_recipe::stream::{
 };
 use deepseek_recipe_core::messages::InputMessage;
 use deepseek_recipe_core::multimodal::ImageSource;
-use deepseek_recipe_core::special_tokens::{SpecialToken, SpecialTokens, SpecialTokensMap};
+use deepseek_recipe_core::special_tokens::SpecialTokensMap;
 use deepseek_recipe_encoding::PromptEncoding;
 use deepseek_recipe_encoding::v4::dsv41::DeepseekV41Encoding;
 use serde::de::DeserializeOwned;
@@ -157,18 +157,8 @@ fn build_special_tokens() -> SpecialTokensMap {
 
 /// Returns the role whose message `token` starts: system, user or
 /// assistant. `token` is a special token's text. Returns None for another
-/// token. The terminal UI shows a session's text by its messages.
-pub fn find_role_of_token(token: &str) -> Option<&'static str> {
-    let tokens = build_special_tokens();
-    [
-        (SpecialToken::System, "system"),
-        (SpecialToken::User, "user"),
-        (SpecialToken::Assistant, "assistant"),
-    ]
-    .into_iter()
-    .find(|&(special, _)| tokens.token(special) == token)
-    .map(|(_, role)| role)
-}
+/// token. The desktop groups session text into messages.
+pub use eremite_core::decoding::deepseek_role as find_role_of_token;
 
 /// Gets the V4.1 prompt encoding with the server's special tokens.
 /// The first call creates it.

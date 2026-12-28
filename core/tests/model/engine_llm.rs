@@ -54,8 +54,8 @@ use eremite_core::memory::{
     memory_set_minimum, memory_slot_init, memory_slot_remove, memory_unload, memory_usage,
 };
 use eremite_core::model::abi::{
-    ModelCounters, ModelOps, ModelPlan, ModelSnapshot, ModelState, STATE_REGIONS_MAX, StateRegion,
-    region_row_ptr, region_rows,
+    KeptPrefix, ModelCounters, ModelOps, ModelPlan, ModelSnapshot, ModelState, STATE_REGIONS_MAX,
+    StateRegion, TotalPositions, region_row_ptr, region_rows,
 };
 use eremite_core::model::deepseek::{
     BATCH_ROWS, Engram, VERIFY_DRAFTS, VOCAB, deepseek_accept, deepseek_forward, deepseek_load,
@@ -86,7 +86,7 @@ const FNV_OFFSET: u64 = 14_695_981_039_346_656_037;
 const ENGRAM_DIGEST_INIT: u64 = 1_469_598_103_934_665_603;
 /// Expected Engram layout digest for DeepSeek V4.1 Flash.
 const ENGRAM_EXPECTED_DIGEST: u64 = 0x2566_2602_af90_df34;
-/// Byte length of one SHA-256 saved-state identity digest.
+/// Byte length of one fixed-width saved row description.
 const STATE_IDENTITY_BYTES: usize = 32;
 /// Environment variables checked for a decision model (`d1-2B`) checkpoint directory.
 const DECISION_MODEL_ENVS: &[&str] = &[
@@ -3379,7 +3379,13 @@ unsafe fn flatten_state_rows(ops: &ModelOps, state: *mut ModelState, positions: 
     // SAFETY: Caller supplies live `ops` and `state`.
     unsafe {
         let write_regions = ops.write_state_regions.expect("write_state_regions");
-        let n = write_regions(state, 0, positions, 0, regions.as_mut_ptr()) as usize;
+        let n = write_regions(
+            state,
+            KeptPrefix(0),
+            TotalPositions(positions),
+            0,
+            regions.as_mut_ptr(),
+        ) as usize;
         let total: usize = regions[..n]
             .iter()
             .map(|r| (region_rows(r, positions) as usize) * (r.unit as usize))
@@ -3457,7 +3463,13 @@ unsafe fn read_state_rows_resized(
         let write_regions = ops.write_state_regions.expect("write_state_regions");
         let s = state_new();
         let mut regions = [StateRegion::default(); STATE_REGIONS_MAX];
-        let _ = write_regions(s, 0, capacity, 1, regions.as_mut_ptr());
+        let _ = write_regions(
+            s,
+            KeptPrefix(0),
+            TotalPositions(capacity),
+            1,
+            regions.as_mut_ptr(),
+        );
         if state_file_read(
             ops_ptr.cast::<StateFileModelOps>(),
             s,

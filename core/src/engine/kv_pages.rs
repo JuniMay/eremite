@@ -577,6 +577,32 @@ pub unsafe extern "C" fn kv_page_table_prepare_write(
     }
 }
 
+/// Prepares a cold restore or a suffix write into a forked table.
+/// Only touched pages become private. An absent prefix cannot be recovered by allocating it.
+///
+/// # Safety
+/// The table must be initialized, synchronized and exclusively borrowed for the restore.
+pub(crate) unsafe fn kv_page_table_prepare_restore(
+    table: *mut KvPageTable,
+    keep: c_int,
+    end: c_int,
+) -> bool {
+    if keep < 0 || keep > end {
+        return false;
+    }
+    // SAFETY: The checked range is within the supplied synchronized table or its extension.
+    unsafe {
+        if (*table).layout.pages_for_positions(keep) > (*table).npages {
+            return false;
+        }
+        if keep == 0 {
+            kv_page_table_reset_writable(table, end) != 0
+        } else {
+            kv_page_table_prepare_write(table, keep, end - keep) != 0
+        }
+    }
+}
+
 /// Resets `t` to hold privately owned pages for `positions` tokens, replacing shared pages and
 /// releasing excess trailing pages.
 ///

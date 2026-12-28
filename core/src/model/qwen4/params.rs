@@ -207,7 +207,7 @@ pub const Q4_VIS_TEMPORAL: usize = 2;
 /// Vision encoder spatial merge factor (`vision_config.spatial_merge_size`).
 pub const Q4_VIS_MERGE: usize = 2;
 /// Serialized state part and snapshot format version for Qwen4.
-pub const Q4_STATE_VERSION: i32 = 1;
+pub const Q4_STATE_VERSION: i32 = 2;
 
 /// Number of E2M1 values sharing one E4M3 scale.
 pub const Q4_NVFP4_GROUP: usize = 16;

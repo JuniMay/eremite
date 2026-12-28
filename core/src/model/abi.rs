@@ -12,8 +12,8 @@ use crate::engine::media::Media;
 use crate::engine::pass::{Pass, PassWait};
 use crate::engine::sampling::{DraftPreview, Sampler};
 pub use crate::engine::state_file::{
-    ModelSnapshot, ModelState, SNAPSHOT_META_MAX, SNAPSHOT_PARTS_MAX, STATE_REGIONS_MAX,
-    SnapshotPart, StateRegion, region_rows, region_stable,
+    KeptPrefix, ModelSnapshot, ModelState, SNAPSHOT_META_MAX, SNAPSHOT_PARTS_MAX,
+    STATE_REGIONS_MAX, SnapshotPart, StateRegion, TotalPositions, region_rows, region_stable,
 };
 use crate::gpu::Gpu;
 use crate::memory::{MemoryAccount, MemorySlot};
@@ -702,9 +702,16 @@ pub struct ModelOps {
     pub snapshot_logits: Option<unsafe extern "C" fn(*const ModelSnapshot) -> *const c_float>,
     /// Serialized state region / snapshot layout version number.
     pub state_version: c_int,
-    /// Describes (and optionally sizes) state regions for `positions`.
+    /// Describes every row through the exclusive end. On restore, prepare writable
+    /// pages for the suffix without replacing stable rows in the retained prefix.
     pub write_state_regions: Option<
-        unsafe extern "C" fn(*mut ModelState, c_int, c_int, c_int, *mut StateRegion) -> c_int,
+        unsafe extern "C" fn(
+            *mut ModelState,
+            KeptPrefix,
+            TotalPositions,
+            c_int,
+            *mut StateRegion,
+        ) -> c_int,
     >,
     /// Describes rolling snapshot parts and integer metadata.
     pub write_snapshot_parts: Option<

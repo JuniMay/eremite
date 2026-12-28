@@ -60,8 +60,8 @@ use crate::memory::{
     memory_host_alloc_required, memory_host_free, memory_slot_init,
 };
 use crate::model::abi::{
-    AudioWord, FamilyOptions, MinimaxH3VideoOptions, ModelCounters, ModelOps, ModelSnapshot,
-    ModelState, Options, SnapshotPart, StateRegion, VideoVariant,
+    AudioWord, FamilyOptions, KeptPrefix, MinimaxH3VideoOptions, ModelCounters, ModelOps,
+    ModelSnapshot, ModelState, Options, SnapshotPart, StateRegion, TotalPositions, VideoVariant,
 };
 use crate::model::{LiveEngineFamily, engine_idle_moe, engine_is_loaded_moe, engine_load_moe};
 use crate::traits::{
@@ -2908,8 +2908,8 @@ unsafe extern "C" fn nemo_state_copy_bytes(
 /// Writes paged KV state regions (24 backbone plus 4 lag-1 MTP when drafting).
 unsafe extern "C" fn nemo_write_state_regions(
     ms: *mut ModelState,
-    keep: c_int,
-    positions: c_int,
+    KeptPrefix(keep): KeptPrefix,
+    TotalPositions(positions): TotalPositions,
     fill: c_int,
     out: *mut StateRegion,
 ) -> c_int {
@@ -2956,56 +2956,26 @@ unsafe extern "C" fn nemo_write_state_regions(
             }
         }
         let slice_bytes = (*s).kv.layout.slice_bytes;
-        let host_ptrs = (*s).kv.host_ptrs.cast::<c_void>();
-        let mut n = 0usize;
-        for a in 0..NEMO_ATTN_LAYERS {
-            let base = (a * NEMO_KV_SLICES_PER_LAYER) * slice_bytes;
-            for h in 0..NEMO_KV_HEADS {
-                *out.add(n) = StateRegion {
-                    data: host_ptrs,
-                    unit: KV_HEAD_ROW_BYTES as u32,
-                    ratio: 1,
-                    guard: 0,
-                    lag: 0,
-                    page_rows: NEMO_KV_PAGE_TOKENS as u32,
-                    page_offset: base + h * slice_bytes,
-                };
-                n += 1;
-                *out.add(n) = StateRegion {
-                    data: host_ptrs,
-                    unit: KV_HEAD_ROW_BYTES as u32,
-                    ratio: 1,
-                    guard: 0,
-                    lag: 0,
-                    page_rows: NEMO_KV_PAGE_TOKENS as u32,
-                    page_offset: base + (NEMO_KV_HEADS + h) * slice_bytes,
-                };
-                n += 1;
-            }
-        }
-        if ACTIVE_DRAFTS > 0 {
-            let base = (NEMO_ATTN_LAYERS * NEMO_KV_SLICES_PER_LAYER) * slice_bytes;
-            for h in 0..NEMO_KV_HEADS {
-                *out.add(n) = StateRegion {
-                    data: host_ptrs,
-                    unit: KV_HEAD_ROW_BYTES as u32,
-                    ratio: 1,
-                    guard: 0,
-                    lag: 1,
-                    page_rows: NEMO_KV_PAGE_TOKENS as u32,
-                    page_offset: base + h * slice_bytes,
-                };
-                n += 1;
-                *out.add(n) = StateRegion {
-                    data: host_ptrs,
-                    unit: KV_HEAD_ROW_BYTES as u32,
-                    ratio: 1,
-                    guard: 0,
-                    lag: 1,
-                    page_rows: NEMO_KV_PAGE_TOKENS as u32,
-                    page_offset: base + (NEMO_KV_HEADS + h) * slice_bytes,
-                };
-                n += 1;
+        let region = StateRegion::paged(
+            Some(&(*s).kv),
+            KV_HEAD_ROW_BYTES as u32,
+            NEMO_KV_PAGE_TOKENS as u32,
+        );
+        let layers = NEMO_ATTN_LAYERS + usize::from(ACTIVE_DRAFTS > 0);
+        let mut n = 0;
+        for layer in 0..layers {
+            // The optional last layer stores drafts one position behind the target.
+            let lag = u32::from(layer == NEMO_ATTN_LAYERS);
+            let base = layer * NEMO_KV_SLICES_PER_LAYER;
+            for head in 0..NEMO_KV_HEADS {
+                for slice in [head, NEMO_KV_HEADS + head] {
+                    *out.add(n) = StateRegion {
+                        lag,
+                        page_offset: (base + slice) * slice_bytes,
+                        ..region
+                    };
+                    n += 1;
+                }
             }
         }
         n as c_int

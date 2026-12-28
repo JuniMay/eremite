@@ -22,8 +22,6 @@ pub const MEDIA_MARK_BYTE: u8 = 0xff;
 
 /// Maximum number of isolating `Split` regular expressions supported per tokenizer.
 const MAX_SPLITS: usize = 8;
-/// Length of the inverse GPT-2 byte-level alphabet table (`256 + 68` remapped bytes).
-const UNBYTE_LEN: usize = 324;
 /// Number of distinct single-byte values that a byte-level vocabulary must cover.
 const BYTE_COUNT: usize = 256;
 /// ICU `U_BUFFER_OVERFLOW_ERROR` code returned during normalization preflight calls.
@@ -58,58 +56,6 @@ const UTF8_3_LEAD_END: u8 = 0xf0;
 const UTF8_CONT_MASK: u32 = 0x3f;
 /// Prefix tag for a UTF-8 continuation byte.
 const UTF8_CONT_TAG: u32 = 0x80;
-/// Sentinel value marking an invalid byte inside the base64 decode table.
-const BASE64_INVALID: u8 = 0xff;
-/// Sentinel value marking the base64 padding character `=`.
-const BASE64_PAD: u8 = 0xfe;
-/// Number of ASCII characters in one base64 quantum.
-const BASE64_GROUP_LEN: usize = 4;
-/// Number of payload bits carried by one base64 digit.
-const BASE64_BITS: u32 = 6;
-/// Lookup table mapping ASCII bytes to 6-bit base64 values or sentinels.
-const BASE64_TABLE: [u8; BYTE_COUNT] = build_base64_table();
-
-/// Builds the base64 decode lookup table at compile time.
-const fn build_base64_table() -> [u8; BYTE_COUNT] {
-    let mut table = [BASE64_INVALID; BYTE_COUNT];
-    let mut i = 0u8;
-    while i < 26 {
-        table[(b'A' + i) as usize] = i;
-        table[(b'a' + i) as usize] = i + 26;
-        i += 1;
-    }
-    let mut d = 0u8;
-    while d < 10 {
-        table[(b'0' + d) as usize] = d + 52;
-        d += 1;
-    }
-    table[b'+' as usize] = 62;
-    table[b'/' as usize] = 63;
-    table[b'=' as usize] = BASE64_PAD;
-    table
-}
-
-/// Inverse GPT-2 byte-level alphabet mapping Unicode code points to raw bytes.
-const UNBYTE: [u8; UNBYTE_LEN] = build_unbyte();
-
-/// Builds the inverse GPT-2 byte-level alphabet table at compile time.
-const fn build_unbyte() -> [u8; UNBYTE_LEN] {
-    let mut table = [0u8; UNBYTE_LEN];
-    let mut byte: usize = 0;
-    let mut extra: usize = 0;
-    while byte < BYTE_COUNT {
-        let keep = matches!(byte, 33..=126 | 161..=172 | 174..=255);
-        if keep {
-            table[byte] = byte as u8;
-        } else {
-            table[BYTE_COUNT + extra] = byte as u8;
-            extra += 1;
-        }
-        byte += 1;
-    }
-    table
-}
-
 /// Selects how added token spellings and media markers are handled during encoding.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -416,45 +362,10 @@ fn json_id(value: Option<&Value>, message: &str) -> i32 {
     }
 }
 
-/// Decodes one standard base64 token spelling into raw bytes.
+/// The engine reports an invalid vocabulary as a model loading error.
 fn decode_base64(text: &str, path: &str) -> Vec<u8> {
-    let raw = text.as_bytes();
-    if raw.is_empty() || !raw.len().is_multiple_of(BASE64_GROUP_LEN) {
-        die_msg(&format!("{path}: invalid base64 token length"));
-    }
-    let mut out = Vec::with_capacity((raw.len() / BASE64_GROUP_LEN) * 3);
-    let groups = raw.len() / BASE64_GROUP_LEN;
-    let (chunks, _) = raw.as_chunks::<BASE64_GROUP_LEN>();
-    for (gi, chunk) in chunks.iter().enumerate() {
-        let a = BASE64_TABLE[usize::from(chunk[0])];
-        let b = BASE64_TABLE[usize::from(chunk[1])];
-        let c = BASE64_TABLE[usize::from(chunk[2])];
-        let d = BASE64_TABLE[usize::from(chunk[3])];
-        let is_last = gi + 1 == groups;
-        if a >= BASE64_PAD || b >= BASE64_PAD || c == BASE64_INVALID || d == BASE64_INVALID {
-            die_msg(&format!("{path}: invalid base64 character"));
-        }
-        if (c == BASE64_PAD || d == BASE64_PAD) && !is_last {
-            die_msg(&format!("{path}: unexpected base64 padding"));
-        }
-        if c == BASE64_PAD && d != BASE64_PAD {
-            die_msg(&format!("{path}: invalid base64 padding"));
-        }
-        let c_val = if c == BASE64_PAD { 0 } else { u32::from(c) };
-        let d_val = if d == BASE64_PAD { 0 } else { u32::from(d) };
-        let triple = (u32::from(a) << (3 * BASE64_BITS))
-            | (u32::from(b) << (2 * BASE64_BITS))
-            | (c_val << BASE64_BITS)
-            | d_val;
-        out.push(((triple >> 16) & 0xff) as u8);
-        if c != BASE64_PAD {
-            out.push(((triple >> 8) & 0xff) as u8);
-        }
-        if d != BASE64_PAD {
-            out.push((triple & 0xff) as u8);
-        }
-    }
-    out
+    crate::decoding::decode_base64(text)
+        .unwrap_or_else(|reason| die_msg(&format!("{path}: {reason}")))
 }
 
 /// Builds the 256-entry first-byte lookup table for fast added-token scanning.
@@ -481,17 +392,9 @@ fn read_config_vocab_size(dir: &str) -> Option<i32> {
     i32::try_from(raw).ok().filter(|&n| n > 0)
 }
 
-/// Decodes a GPT-2 byte-level token spelling into raw bytes.
+/// Decode model bytes with the same alphabet as the state reader.
 fn decode_byte_alphabet(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len());
-    for ch in text.chars() {
-        let cp = ch as usize;
-        if cp >= UNBYTE_LEN {
-            die_msg("tokenizer: invalid byte-alphabet token");
-        }
-        out.push(UNBYTE[cp]);
-    }
-    out
+    crate::decoding::decode_byte_alphabet(text).unwrap_or_else(|e| die_msg(e))
 }
 
 /// Converts UTF-8 bytes into UTF-16 code units with bounds-checked fallback for invalid bytes.
@@ -1272,6 +1175,18 @@ impl Tokenizer {
     }
 
     /// Returns the vocabulary size (highest token identifier plus one).
+    pub fn mapping(&self) -> [u8; 32] {
+        let mut added = vec![false; self.pieces.len()];
+        for token in &self.added {
+            if let Some(entry) = added.get_mut(token.id as usize) {
+                *entry = true
+            }
+        }
+        crate::decoding::mapping_sum(self.pieces.len(), |id| {
+            (self.token_bytes(id), added[id as usize])
+        })
+    }
+    /// Number of entries in the tokenizer.
     pub fn vocab_size(&self) -> usize {
         self.pieces.len()
     }

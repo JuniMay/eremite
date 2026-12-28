@@ -837,6 +837,8 @@ impl RequestStatus {
 /// the state cache keeps, or a saved state that no state in memory holds.
 #[derive(Clone, Debug, PartialEq)]
 struct SessionStatus {
+    /// Stable disk identity when the same sequence has a saved copy.
+    saved_id: Option<u64>,
     /// The session's number in the log.
     number: u64,
     /// Where the session's state is: in memory, or on the SSD only.
@@ -1679,6 +1681,7 @@ pub fn build_model_status_json(model_index: usize) -> Value {
                     .map(|&(position, kind)| json!({"position": position, "kind": kind.name()}))
                     .collect::<Vec<Value>>(),
                 "shared_with_next": session.shared_with_next,
+                "saved_id": session.saved_id,
             })
         })
         .collect();
@@ -2792,23 +2795,7 @@ impl States {
     }
 }
 
-/// Orders `token_lists` by their tokens, as words are ordered by their letters.
-/// Returns each list's index in that order, with the number of tokens that the
-/// list shares from position 0 with the next one. The last one shares 0.
-fn order_by_tokens(token_lists: &[&[i32]]) -> Vec<(usize, usize)> {
-    let mut order: Vec<usize> = (0..token_lists.len()).collect();
-    order.sort_by(|&a, &b| token_lists[a].cmp(token_lists[b]));
-    order
-        .iter()
-        .enumerate()
-        .map(|(k, &i)| {
-            let shared = order.get(k + 1).map_or(0, |&next| {
-                state_cache::count_shared_prefix(token_lists[i], token_lists[next])
-            });
-            (i, shared)
-        })
-        .collect()
-}
+use eremite_core::saved::order_by_tokens;
 
 /// Where a session's state is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2950,6 +2937,13 @@ fn list_sessions(
             SessionKey::Memory(state_id) => {
                 let entry = cache.entries.get(&state_id)?;
                 Some(SessionStatus {
+                    saved_id: entry.saved_link.and_then(|link| {
+                        let state = cache.saved_states.get(&link.saved_id)?;
+                        (link.version == state.version
+                            && link.shared_positions == entry.tokens.len()
+                            && state.tokens.len() == entry.tokens.len())
+                        .then_some(link.saved_id)
+                    }),
                     number: entry.number,
                     place: SessionPlace::Memory,
                     tokens: entry.tokens.len(),
@@ -2974,6 +2968,7 @@ fn list_sessions(
                     .map(|saved_snapshot| saved_snapshot.snapshot)
                     .collect();
                 Some(SessionStatus {
+                    saved_id: Some(saved_id),
                     number: saved_state.session,
                     place: SessionPlace::Ssd,
                     tokens: saved_state.tokens.len(),
@@ -3289,23 +3284,48 @@ impl Worker {
                 return;
             }
         };
-        let identities: Vec<_> = models
+        use eremite_core::saved::Reuse;
+        let profiles: Vec<_> = models
             .iter()
-            .map(|worker_model| worker_model.model.state_identity())
+            .map(|m| {
+                (
+                    m.model.register_cache(&m.settings.id, &m.settings.options),
+                    m.model.supports_replay(),
+                    &m.settings.options,
+                )
+            })
             .collect();
         states.cache.saved_byte_limit = (budgets.state_disk_gb * GIB) as u64;
         states.cache.min_unshared_tokens = budgets.state_disk_tokens;
+        let mut warned = std::collections::HashSet::new();
         let (mut usable, mut tokens) = (0, 0);
         for mut found in found_states {
-            found.saved_state.model = identities
-                .iter()
-                .position(|identity| *identity == found.identity);
+            let matched =
+                profiles
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, (profile, replay, options))| {
+                        match found.plan(profile, options, *replay) {
+                            Ok(Reuse::Cold) => None,
+                            Ok(plan) => Some((i, plan)),
+                            Err(message) => {
+                                if warned.insert(i) {
+                                    engine::log(&message);
+                                }
+                                None
+                            }
+                        }
+                    });
+            found.saved_state.model = matched.map(|(i, _)| i);
             if found.saved_state.model.is_some() {
                 usable += 1;
                 tokens += found.saved_state.tokens.len();
             }
             found.saved_state.session = states.cache.take_session_number();
             states.cache.add_saved_state(found.id, found.saved_state);
+            if matches!(matched, Some((_, Reuse::Replay))) {
+                states.cache.replay_only.insert(found.id);
+            }
         }
         engine::log(&format!(
             "states: saved states in {}: {} ({:.1} GiB of {:.1} GiB); {usable} of them, {tokens} tokens, for the models here",
@@ -8320,12 +8340,17 @@ mod tests {
             Some(bytes)
         }
 
-        fn read_model_identity(&self) -> [u8; 32] {
-            [7u8; 32]
+        fn cache_profile(&self) -> eremite_core::saved::Profile {
+            crate::disk::test_profile(7)
         }
 
-        fn read_rows(&self, _keep: usize, _positions: usize, _fds: &[std::ffi::c_int]) -> bool {
-            true
+        fn read_rows(
+            &self,
+            _keep: usize,
+            _positions: usize,
+            _fds: &[std::ffi::c_int],
+        ) -> Result<(), eremite_core::engine::state_file::RowReadError> {
+            Ok(())
         }
 
         fn read_snapshot(&self, _fd: std::ffi::c_int) -> Option<()> {

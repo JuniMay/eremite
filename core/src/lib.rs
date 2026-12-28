@@ -36,3 +36,10 @@ pub mod traits;
 pub mod video;
 /// Shared HTTP status, history and session view data.
 pub mod view;
+
+/// Shared, read-only tokenizer and conversation decoding.
+#[cfg(feature = "saved")]
+pub mod decoding;
+/// Durable session metadata and token ordering without the inference runtime.
+#[cfg(feature = "saved")]
+pub mod saved;

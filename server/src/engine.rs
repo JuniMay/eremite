@@ -278,9 +278,7 @@ pub struct Options {
     pub ctx: i32,
     /// The model's own memory limit in GiB, its states included; 0: none.
     pub memory_gb: f64,
-    /// The name that the model's saved states carry in place of its weights:
-    /// models of one family that name the same tag read each other's saved
-    /// states, which are then approximate. None: the weights name them.
+    /// The visible label used to group a model's saved states.
     pub state_tag: Option<String>,
     /// The most proposals of the model's draft head that a pass verifies; 0:
     /// none.
@@ -391,6 +389,30 @@ impl DeepSeekOptions {
 }
 
 impl Options {
+    /// Build the index metadata from the same settings and layout used by the running model.
+    pub(crate) fn saved_profile(
+        &self,
+        id: &str,
+        layout: eremite_core::saved::Layout,
+        token_map: [u8; 32],
+    ) -> eremite_core::saved::Profile {
+        let routed = self.deepseek();
+        let variant = eremite_core::saved::tag::Variant {
+            checkpoint: &self.model,
+            native_format: routed.map(|_| eremite_core::saved::tag::FLASH_NATIVE),
+            experts: routed.and_then(|d| d.experts.as_deref()),
+        };
+        eremite_core::saved::Profile {
+            model: id.to_owned(),
+            context_length: self.ctx.max(0) as u64,
+            tag: variant.resolve(self.state_tag.as_deref()),
+            checkpoint: self.model.clone(),
+            experts: variant.experts.map(str::to_owned),
+            token_map,
+            layout,
+        }
+    }
+
     /// Sets the family's own settings to the checkpoint's family. Returns an
     /// error if they were set for another family, or if required media paths
     /// are missing, or for a decision/image/video model with drafts or lookup.
@@ -645,6 +667,8 @@ impl Logits {
 /// A registered model whose weights may still be unloaded. It stays on the
 /// engine's thread.
 pub struct Model {
+    /// Registration metadata, populated once when the server owns a disk store.
+    profile: std::cell::OnceCell<eremite_core::saved::Profile>,
     /// Registered runtime model handle on the engine thread.
     raw: ModelHandle,
     /// The checkpoint's directory.
@@ -871,6 +895,7 @@ impl Model {
         let m = unsafe { ModelHandle::open(&raw) }?;
         Some(Model {
             raw: m,
+            profile: std::cell::OnceCell::new(),
             directory: o.model.clone(),
             weight_files,
             extra_weight_file,
@@ -1154,9 +1179,9 @@ impl Model {
         keep: usize,
         positions: usize,
         fds: &[c_int],
-    ) -> bool {
+    ) -> Result<(), eremite_core::engine::state_file::RowReadError> {
         // Safety: `s` belongs to this model and is populated up to `keep`.
-        unsafe { self.raw.state_read_from(s.0, keep, positions, fds) }
+        unsafe { self.raw.try_state_read_from(s.0, keep, positions, fds) }
     }
 
     /// Writes snapshot `x` without its logits into `fd`, or for None, the
@@ -1179,11 +1204,30 @@ impl Model {
         self.raw.snapshot_read(fd).map(SnapshotHandle)
     }
 
-    /// Returns the identity of this model's saved states: a hash of what
-    /// they depend on, the weights and the settings that change a state's
-    /// rows. A state saved with another identity is not read.
+    /// Engine-format query retained for native callers. Contains no weights or counts.
     pub fn state_identity(&self) -> [u8; 32] {
         self.raw.state_identity()
+    }
+    /// Whether this engine can regenerate a rolling snapshot from persisted rows.
+    pub fn supports_replay(&self) -> bool {
+        self.raw.supports_replay()
+    }
+
+    /// Only the actual mapping and storage layout govern reuse within the user's tag.
+    pub fn register_cache(&self, id: &str, o: &Options) -> &eremite_core::saved::Profile {
+        self.profile.get_or_init(|| {
+            let layout = self.raw.saved_layout();
+            let token_map = if layout.version > 0 {
+                self.tokenizer().0.mapping()
+            } else {
+                [0; 32]
+            };
+            o.saved_profile(id, layout, token_map)
+        })
+    }
+    /// Only workers with an initialized store can write a state.
+    pub fn cache_profile(&self) -> &eremite_core::saved::Profile {
+        self.profile.get().expect("cache registered before writing")
     }
 
     /// Returns a token sampled from one row of logits.

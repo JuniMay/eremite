@@ -21,6 +21,9 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
+#[path = "state_disk/restart.rs"]
+mod restart;
+use restart::Restart;
 mod common;
 use common::{Server, add_keys, build_config, http, one_model, root};
 
@@ -564,4 +567,179 @@ fn a_second_server_on_the_same_folder_runs_without_saved_states() {
         second.status()["state_disk"].is_null(),
         "the second runs without them"
     );
+}
+
+/// A real, opt-in restart matrix. Each child owns a private port and a short-lived
+/// configuration. The matching checkpoint and both expert sets must be supplied.
+#[test]
+#[ignore = "requires Flash-1214, IQ1_M and Q2_K_XL on an idle machine"]
+fn state_tags_native_iq1_q2_restarts() {
+    let _one = one_model();
+    let setup = setup().expect("EREMITE_CHECKPOINT");
+    let iq = std::env::var("EREMITE_IQ1_EXPERTS").expect("EREMITE_IQ1_EXPERTS");
+    let q2 = std::env::var("EREMITE_Q2_EXPERTS").expect("EREMITE_Q2_EXPERTS");
+    assert!(
+        std::env::var("EREMITE_EXPERTS")
+            .unwrap_or_default()
+            .is_empty()
+    );
+    let folder = Folder::new("tag-restarts");
+    let mut messages = conversation(
+        "core/src/engine/expert_store.rs",
+        6000,
+        "What does the store read ahead?",
+    );
+    // Keep the original prompt fixed. A different source recomputes the final
+    // token, so the answer can differ. Equal formats with unchanged sources
+    // are also checked for bit-identical greedy continuation.
+    let cases = [
+        ("native", None, Some("work"), 3, 7, false),
+        ("counts", None, Some("work"), 5, 8, true),
+        ("wider-ring", None, Some("work"), 5, 15, true),
+        ("IQ1_M", Some(&iq), Some("work"), 5, 15, true),
+        ("Q2_K_XL", Some(&q2), Some("work"), 5, 15, true),
+        ("native-again", None, Some("work"), 0, 0, true),
+        ("automatic", Some(&q2), None, 0, 0, false),
+        ("another-tag", Some(&q2), Some("independent"), 0, 0, false),
+    ];
+    // Each subsequent model must resume the previous model's extended prefix.
+    // Extend it beyond the save threshold to rule out a hit on the original seed alone.
+    let extension = std::fs::read_to_string(root().join("core/src/view/tree.rs")).unwrap();
+    let mut native = None;
+    for (label, experts, tag, draft, lookup, should_hit) in cases {
+        let mut model =
+            json!({"draft":draft,"lookup":if lookup==0{json!("off")}else{json!(lookup)}});
+        if let Some(file) = experts {
+            model["experts"] = file.clone().into()
+        }
+        let run = Restart::start(&setup, &folder, label, tag, model);
+        let server = &run.server;
+        let first = chat(server, &messages, 12);
+        let end = server.settled(1);
+        let prompt = prompt_tokens(&first);
+        let reused = hit(&first);
+        assert!(
+            prompt > 256 && !content(&first).is_empty(),
+            "{label} response"
+        );
+        if should_hit {
+            assert!(
+                reused >= prompt - 1 && reused <= prompt,
+                "{label}: reused {reused} of {prompt}"
+            );
+            assert!(disk(&end).2 > 0, "{label} missed the on-disk state");
+        } else {
+            assert_eq!(reused, 0, "{label}: an isolated cache must start cold");
+            assert_eq!(disk(&end).2, 0);
+        }
+        if label == "native" {
+            native = Some(content(&first));
+        }
+        if label == "counts" {
+            assert!(
+                native.as_ref() == Some(&content(&first)),
+                "same-source continuation differed"
+            );
+        }
+        let addition: String = extension.chars().take(1800).collect();
+        let follow = continued(
+            &messages,
+            &first,
+            &format!("{addition}\nSummarize tree construction in one short phrase."),
+        );
+        let response = chat(server, &follow, 8);
+        let completed = server.settled(2);
+        assert!(
+            hit(&response) > 0 && !content(&response).is_empty(),
+            "{label} could not continue"
+        );
+        run.verify(&completed, &response);
+        if label != "native" {
+            messages = follow;
+        }
+        eprintln!("Verified {label}: {reused} of {prompt} prompt tokens");
+    }
+}
+
+/// Check real prefix restoration for both storage precisions, independently
+/// of the quantization of the weights. Each new request extends the previous
+/// turn so the receiving model has to prefill a new suffix.
+#[test]
+#[ignore = "requires Qwen4-35B-A3B FP8 and NVFP4 on an idle machine"]
+fn state_tags_qwen4_fp8_nvfp4_restarts() {
+    let _one = one_model();
+    let fp8 = std::env::var("EREMITE_QWEN4_FP8").expect("EREMITE_QWEN4_FP8");
+    let nvfp4 = std::env::var("EREMITE_QWEN4_NVFP4").expect("EREMITE_QWEN4_NVFP4");
+    assert_ne!(fp8, nvfp4);
+    assert!(
+        std::env::var("EREMITE_EXPERTS")
+            .unwrap_or_default()
+            .is_empty()
+    );
+    let folder = Folder::new("qwen4-share");
+    let mut request = conversation(
+        "core/src/view/tree.rs",
+        3600,
+        "What is a shared prefix? Answer in one sentence.",
+    );
+    let mut previous = 0;
+    let cases = [
+        ("FP8-BF16", &fp8, false, Some("work"), 3, 7, false),
+        ("NVFP4-BF16", &nvfp4, false, Some("work"), 5, 15, true),
+        ("FP8-return", &fp8, false, Some("work"), 3, 7, true),
+        ("KV-change", &fp8, true, Some("work"), 3, 7, false),
+        ("NVFP4-FP8KV", &nvfp4, true, Some("work"), 5, 15, true),
+        ("FP8-FP8KV", &fp8, true, Some("work"), 3, 7, true),
+        ("different-tag", &nvfp4, false, Some("other"), 3, 7, false),
+        ("automatic-FP8", &fp8, false, None, 3, 7, false),
+        ("automatic-NVFP4", &nvfp4, false, None, 3, 7, false),
+    ];
+    for (label, checkpoint, fp8_kv, tag, draft, lookup, warm) in cases {
+        let setup = Setup {
+            checkpoint: checkpoint.clone(),
+            server: common::server_binary(),
+        };
+        let model = json!({"id":"qwen4-35b-a3b","draft":draft,"lookup":lookup,"snapshot_prefill":true,"fp8_kv":fp8_kv});
+        let run = Restart::start(&setup, &folder, label, tag, model);
+        let server = &run.server;
+        let before = server.status();
+        let body = json!({"model":"qwen4-35b-a3b","messages":request,"temperature":0,
+            "reasoning_effort":"off","stream":false,"max_tokens":16});
+        let (code, bytes) = http(
+            server.port,
+            &server.key,
+            "POST",
+            "/v1/chat/completions",
+            Some(&body),
+        );
+        assert_eq!(code, 200, "{label}: chat request failed");
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        let end = server.settled(1);
+        let loads = disk(&end).2 - disk(&before).2;
+        let reused = hit(&answer);
+        let prompt = prompt_tokens(&answer);
+        assert!(
+            prompt > 256 && !content(&answer).is_empty(),
+            "{label}: invalid continuation"
+        );
+        if warm {
+            assert!(
+                loads > 0 && previous > 0 && reused >= previous && reused < prompt,
+                "{label}: reused {reused} of {prompt}, previous prompt {previous}, loads {loads}"
+            );
+        } else {
+            assert_eq!((loads, reused), (0, 0), "{label}: expected a cold start");
+        }
+        run.verify(&end, &answer);
+        previous = prompt;
+        request = continued(
+            &request,
+            &answer,
+            &format!(
+                "{}\nExplain the main idea in one sentence.",
+                " branch".repeat(320)
+            ),
+        );
+        eprintln!("Verified {label}: {reused} of {prompt} prompt tokens, {loads} disk loads");
+    }
 }

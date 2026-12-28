@@ -6,7 +6,7 @@
 //! creating saved state `OWNER`; branches may reference prefix part files owned
 //! by an earlier saved state. Its snapshots are `ID-V-POS.snap`. V is the save
 //! that wrote the snapshot. POS is its position.
-//! The index holds the model's identity and the tokens. For each part it holds
+//! The index holds the cache profile and token IDs. For each part it holds
 //! the positions, bytes, owner and file number. For each snapshot it holds the
 //! position, the kind, the stale rows and the bytes. A SHA-256 sum in the index
 //! covers every byte after it.
@@ -28,7 +28,6 @@ use crate::state_cache::{
     Cache, Entry, Part, SaveDecision, SavedSnapshot, SavedState, SavedStateId, Snapshot,
     SnapshotKind, count_unused_prefix_positions, prefix_parts,
 };
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::c_int;
 use std::fs::{self, File};
@@ -37,40 +36,30 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-/// The first bytes of every index.
-const INDEX_MAGIC: &[u8; 8] = b"EREMITEI";
-/// The index format's version. A server loads only indexes of its own format
-/// version.
-const INDEX_FORMAT_VERSION: u32 = 2;
-/// The bytes of an index's head, before its parts. The head holds the magic,
-/// the format version, a reserved word, the SHA-256 sum, the identity, the
-/// save's version, the replaced positions, and the counts of tokens, parts and
-/// snapshots. It is 8 + 4 + 4 + 32 + 32 + 8 + 8 + 8 + 4 + 4, in the order of
-/// the head's fields.
-const INDEX_HEAD_BYTES: usize = 112;
+use eremite_core::engine::state_file::RowReadError;
+pub use eremite_core::saved::encode_index;
+use eremite_core::saved::{Owner, Profile, Reuse, is_other_format_version};
 
-// Where each field of an index's head starts. The sum covers the bytes from
-// IDENTITY_AT on.
-const FORMAT_VERSION_AT: usize = 8;
-const SUM_AT: usize = 16;
-const IDENTITY_AT: usize = 48;
-const SAVE_VERSION_AT: usize = 80;
-const REPLACED_AT: usize = 88;
-const TOKEN_COUNT_AT: usize = 96;
-const PART_COUNT_AT: usize = 104;
-const SNAPSHOT_COUNT_AT: usize = 108;
+/// Only named states can enter the inference cache.
+pub fn decode_index(bytes: &[u8]) -> Option<(Profile, SavedState)> {
+    let (Owner::Named(profile), state) = eremite_core::saved::decode_index(bytes)? else {
+        return None;
+    };
+    Some((profile, state))
+}
 
-/// The bytes of a model's identity, a SHA-256 sum.
-const IDENTITY_BYTES: usize = 32;
-/// The bytes of the index's SHA-256 sum.
-const SUM_BYTES: usize = 32;
-/// A part's record: from, to, bytes, owner, file number and a reserved word.
-const PART_RECORD_BYTES: usize = 32;
-/// A snapshot's record: position, kind, 3 reserved bytes, stale rows, a
-/// reserved word, bytes and version.
-const SNAPSHOT_RECORD_BYTES: usize = 32;
-/// A token: one i32.
-const TOKEN_BYTES: usize = 4;
+/// Synthetic profile for row, snapshot and worker tests.
+#[cfg(test)]
+pub(crate) fn test_profile(n: u8) -> Profile {
+    Profile {
+        model: "fixture".into(),
+        tag: format!("fixture-{n}"),
+        token_map: [n; 32],
+        ..Default::default()
+    }
+}
+#[cfg(test)]
+use eremite_core::saved::{FORMAT_VERSION_AT, INDEX_FORMAT_VERSION};
 /// The most digits of a number in a file name. Every 19-digit number fits in a
 /// u64.
 const MAX_NUMBER_DIGITS: usize = 19;
@@ -108,15 +97,15 @@ pub trait StateIo {
         fd: c_int,
     ) -> Option<u64>;
 
-    /// Reads the model's identity: what its saved states depend on.
-    fn read_model_identity(&self) -> [u8; IDENTITY_BYTES];
+    /// Name and layout captured when the model was registered.
+    fn cache_profile(&self) -> Profile;
 
     /// Reads the rows in `keep..positions` into the state from the part files
     /// `fds`, in the order the parts were written. Rows before `keep` are
     /// already present in the state (for example via `state_copy` from an
-    /// in-RAM prefix) and remain untouched. Returns false when a part is short,
-    /// damaged or of another shape.
-    fn read_rows(&self, keep: usize, positions: usize, fds: &[c_int]) -> bool;
+    /// in-RAM prefix) and remain untouched. Report a refused destination separately
+    /// so a failed allocation cannot cause the saved files to be deleted.
+    fn read_rows(&self, keep: usize, positions: usize, fds: &[c_int]) -> Result<(), RowReadError>;
 
     /// Reads a snapshot from `fd`. Returns None when the file is short, damaged
     /// or of another shape.
@@ -147,11 +136,11 @@ impl StateIo for EngineState<'_> {
         self.model.snapshot_write(snapshot, self.state, pos, fd)
     }
 
-    fn read_model_identity(&self) -> [u8; IDENTITY_BYTES] {
-        self.model.state_identity()
+    fn cache_profile(&self) -> Profile {
+        self.model.cache_profile().clone()
     }
 
-    fn read_rows(&self, keep: usize, positions: usize, fds: &[c_int]) -> bool {
+    fn read_rows(&self, keep: usize, positions: usize, fds: &[c_int]) -> Result<(), RowReadError> {
         self.model.state_read_from(self.state, keep, positions, fds)
     }
 
@@ -199,8 +188,7 @@ pub enum LoadError {
     /// A file is missing, short, damaged or of another shape. The caller
     /// deletes the saved state. The text says what failed.
     Damaged(String),
-    /// A file exists but cannot be opened now. The saved state stays. The text
-    /// says what failed.
+    /// The files or the destination pages are temporarily unavailable. Keep the state.
     Unavailable(String),
 }
 
@@ -255,10 +243,29 @@ pub struct FoundSavedState {
     /// The saved state's id.
     pub id: SavedStateId,
     /// The identity of the model that saved it.
-    pub identity: [u8; IDENTITY_BYTES],
+    pub profile: Profile,
     /// The saved state, with its last use from the modification time of its
     /// index. Its model is None until the caller matches the identity.
     pub saved_state: SavedState,
+}
+
+impl FoundSavedState {
+    /// Resolve ambiguous defaults before matching a saved tag. A deliberate name
+    /// can cross directories, provided that the token map and row layout match.
+    pub(crate) fn plan(
+        &self,
+        current: &Profile,
+        options: &engine::Options,
+        replay: bool,
+    ) -> Result<Reuse, String> {
+        if options.state_tag.is_none() && current.automatic_collision(&self.profile) {
+            return Err(format!(
+                "states: automatic tag '{}' also belongs to another checkpoint or expert file. Set state_tag explicitly to share its states.",
+                current.tag
+            ));
+        }
+        Ok(self.profile.reuse(current, replay))
+    }
 }
 
 /// A file name of the store, parsed.
@@ -318,177 +325,6 @@ fn format_snapshot_file_name(id: SavedStateId, snapshot: &SavedSnapshot) -> Stri
     format!("{id}-{}-{}.snap", snapshot.version, snapshot.snapshot.pos)
 }
 
-/// Encodes a snapshot kind as its code in the index. The codes are part of the
-/// format.
-fn encode_snapshot_kind(kind: SnapshotKind) -> u8 {
-    kind as u8
-}
-
-/// Decodes a snapshot kind from its code in the index. Returns None for any
-/// other code.
-fn decode_snapshot_kind(code: u8) -> Option<SnapshotKind> {
-    [
-        SnapshotKind::PromptEnd,
-        SnapshotKind::GenerationEnd,
-        SnapshotKind::Branch,
-    ]
-    .into_iter()
-    .find(|&kind| encode_snapshot_kind(kind) == code)
-}
-
-/// Encodes the index of `saved_state`, with the model's `identity`.
-pub fn encode_index(identity: &[u8; IDENTITY_BYTES], saved_state: &SavedState) -> Vec<u8> {
-    let mut index = Vec::with_capacity(
-        INDEX_HEAD_BYTES
-            + PART_RECORD_BYTES * saved_state.parts.len()
-            + SNAPSHOT_RECORD_BYTES * saved_state.snapshots.len()
-            + TOKEN_BYTES * saved_state.tokens.len(),
-    );
-    index.extend_from_slice(INDEX_MAGIC);
-    index.extend_from_slice(&INDEX_FORMAT_VERSION.to_le_bytes());
-    index.extend_from_slice(&0u32.to_le_bytes()); // a reserved word, 0
-    // the sum: written as zeros, then filled in
-    index.extend_from_slice(&[0u8; SUM_BYTES]);
-    index.extend_from_slice(identity);
-    index.extend_from_slice(&saved_state.version.to_le_bytes());
-    index.extend_from_slice(&(saved_state.replaced_positions as u64).to_le_bytes());
-    index.extend_from_slice(&(saved_state.tokens.len() as u64).to_le_bytes());
-    index.extend_from_slice(&(saved_state.parts.len() as u32).to_le_bytes());
-    index.extend_from_slice(&(saved_state.snapshots.len() as u32).to_le_bytes());
-    for part in &saved_state.parts {
-        index.extend_from_slice(&(part.from as u32).to_le_bytes());
-        index.extend_from_slice(&(part.to as u32).to_le_bytes());
-        index.extend_from_slice(&part.bytes.to_le_bytes());
-        index.extend_from_slice(&part.owner.to_le_bytes());
-        index.extend_from_slice(&part.file_number.to_le_bytes());
-        index.extend_from_slice(&0u32.to_le_bytes()); // a reserved word, 0
-    }
-    for saved_snapshot in &saved_state.snapshots {
-        index.extend_from_slice(&(saved_snapshot.snapshot.pos as u32).to_le_bytes());
-        // the kind's code and 3 reserved bytes
-        index.extend_from_slice(&[encode_snapshot_kind(saved_snapshot.snapshot.kind), 0, 0, 0]);
-        index.extend_from_slice(&(saved_snapshot.snapshot.stale_rows as u32).to_le_bytes());
-        index.extend_from_slice(&0u32.to_le_bytes()); // a reserved word, 0
-        index.extend_from_slice(&saved_snapshot.snapshot.bytes.to_le_bytes());
-        index.extend_from_slice(&saved_snapshot.version.to_le_bytes());
-    }
-    for token in &saved_state.tokens {
-        index.extend_from_slice(&token.to_le_bytes());
-    }
-    let sum = Sha256::digest(&index[IDENTITY_AT..]);
-    index[SUM_AT..SUM_AT + SUM_BYTES].copy_from_slice(&sum);
-    index
-}
-
-/// Returns whether `index` is an index of another format version. A server of
-/// that version wrote it. Only such a server loads it.
-fn is_other_format_version(index: &[u8]) -> bool {
-    let version_end = FORMAT_VERSION_AT + size_of::<u32>();
-    index.len() >= version_end
-        && &index[..INDEX_MAGIC.len()] == INDEX_MAGIC
-        && index[FORMAT_VERSION_AT..version_end] != INDEX_FORMAT_VERSION.to_le_bytes()
-}
-
-/// Decodes an index into the model's identity and the saved state. The saved
-/// state's model is None until the caller matches the identity. Returns None
-/// when the index is damaged, of another format version, or inconsistent.
-pub fn decode_index(index: &[u8]) -> Option<([u8; IDENTITY_BYTES], SavedState)> {
-    let read_u32_at = |at: usize| {
-        let bytes = index.get(at..at + size_of::<u32>())?;
-        Some(u32::from_le_bytes(bytes.try_into().ok()?))
-    };
-    let read_u64_at = |at: usize| {
-        let bytes = index.get(at..at + size_of::<u64>())?;
-        Some(u64::from_le_bytes(bytes.try_into().ok()?))
-    };
-    if index.len() < INDEX_HEAD_BYTES
-        || &index[..INDEX_MAGIC.len()] != INDEX_MAGIC
-        || read_u32_at(FORMAT_VERSION_AT)? != INDEX_FORMAT_VERSION
-        || Sha256::digest(&index[IDENTITY_AT..])[..] != index[SUM_AT..SUM_AT + SUM_BYTES]
-    {
-        return None;
-    }
-    let identity: [u8; IDENTITY_BYTES] = index[IDENTITY_AT..IDENTITY_AT + IDENTITY_BYTES]
-        .try_into()
-        .ok()?;
-    let version = read_u64_at(SAVE_VERSION_AT)?;
-    let replaced_positions = read_u64_at(REPLACED_AT)? as usize;
-    let token_count = read_u64_at(TOKEN_COUNT_AT)? as usize;
-    let part_count = read_u32_at(PART_COUNT_AT)? as usize;
-    let snapshot_count = read_u32_at(SNAPSHOT_COUNT_AT)? as usize;
-    if index.len()
-        != INDEX_HEAD_BYTES
-            + PART_RECORD_BYTES * part_count
-            + SNAPSHOT_RECORD_BYTES * snapshot_count
-            + TOKEN_BYTES * token_count
-    {
-        return None;
-    }
-    let mut at = INDEX_HEAD_BYTES;
-    let mut saved_state = SavedState {
-        model: None,
-        tokens: Vec::with_capacity(token_count),
-        parts: Vec::with_capacity(part_count),
-        snapshots: Vec::with_capacity(snapshot_count),
-        replaced_positions,
-        // the cache sets it when it adds the saved state
-        last_used: 0,
-        version,
-        // the worker gives it a number when it adds the saved state
-        session: 0,
-        // the store sets it from the index's modification time
-        last_used_time: SystemTime::UNIX_EPOCH,
-    };
-    // a part's record: from at 0, to at 4, bytes at 8, owner at 16, file
-    // number at 24, a reserved word at 28
-    for _ in 0..part_count {
-        saved_state.parts.push(Part {
-            from: read_u32_at(at)? as usize,
-            to: read_u32_at(at + 4)? as usize,
-            bytes: read_u64_at(at + 8)?,
-            owner: read_u64_at(at + 16)?,
-            file_number: read_u32_at(at + 24)?,
-        });
-        at += PART_RECORD_BYTES;
-    }
-    // a snapshot's record: position at 0, kind at 4, stale rows at 8, a
-    // reserved word at 12, bytes at 16, version at 24
-    for _ in 0..snapshot_count {
-        let kind = decode_snapshot_kind(index[at + 4])?;
-        saved_state.snapshots.push(SavedSnapshot {
-            snapshot: Snapshot {
-                pos: read_u32_at(at)? as usize,
-                kind,
-                bytes: read_u64_at(at + 16)?,
-                stale_rows: read_u32_at(at + 8)? as usize,
-            },
-            version: read_u64_at(at + 24)?,
-        });
-        at += SNAPSHOT_RECORD_BYTES;
-    }
-    for _ in 0..token_count {
-        saved_state.tokens.push(read_u32_at(at)? as i32);
-        at += TOKEN_BYTES;
-    }
-    // The parts must continue each other up to the state's end. The snapshots
-    // must lie within it, at most one at each position.
-    let parts_continue = saved_state.parts.first().is_some_and(|part| part.from == 0)
-        && saved_state
-            .parts
-            .windows(2)
-            .all(|pair| pair[1].from <= pair[0].to)
-        && saved_state.parts.iter().all(|part| part.from <= part.to)
-        && saved_state
-            .parts
-            .last()
-            .is_some_and(|part| part.to == token_count);
-    let mut positions = HashSet::new();
-    let snapshots_fit = saved_state.snapshots.iter().all(|saved_snapshot| {
-        saved_snapshot.snapshot.pos <= token_count && positions.insert(saved_snapshot.snapshot.pos)
-    });
-    (parts_continue && snapshots_fit).then_some((identity, saved_state))
-}
-
 impl Store {
     /// Opens the store in folder `dir`. It makes the folder when it is missing.
     /// It locks the folder for this server. It deletes damaged indexes, and
@@ -541,9 +377,15 @@ impl Store {
                 .and_then(|metadata| metadata.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             let index = fs::read(&path).unwrap_or_default();
-            if is_other_format_version(&index) {
+            let decoded = eremite_core::saved::decode_index(&index);
+            // A detached branch can still refer to rows owned by a different index.
+            // Preserve those rows as well as all files with the branch's own ID.
+            if is_other_format_version(&index) || matches!(decoded, Some((Owner::Isolated(_), _))) {
+                if let Some((_, old)) = decoded {
+                    named.extend(old.parts.iter().map(format_part_file_name));
+                }
                 engine::log(&format!(
-                    "states: {shown}/{id}.state is of another format version: kept, not loaded"
+                    "states: {shown}/{id}.state uses an older format or separate policy. Kept for offline viewing."
                 ));
                 other_versions.insert(id);
                 continue;
@@ -563,8 +405,10 @@ impl Store {
                             == Some(saved_snapshot.snapshot.bytes)
                     })
             };
-            match decode_index(&index) {
-                Some((identity, mut saved_state)) if has_whole_files(&saved_state) => {
+            match decoded {
+                Some((Owner::Named(identity), mut saved_state))
+                    if has_whole_files(&saved_state) =>
+                {
                     saved_state.last_used_time = last_used_time;
                     named.extend(saved_state.parts.iter().map(format_part_file_name));
                     named.extend(
@@ -575,7 +419,7 @@ impl Store {
                     );
                     found.push(FoundSavedState {
                         id,
-                        identity,
+                        profile: identity,
                         saved_state,
                     });
                 }
@@ -692,7 +536,7 @@ impl Store {
     fn write_index(
         &self,
         id: SavedStateId,
-        identity: &[u8; IDENTITY_BYTES],
+        identity: &Profile,
         saved_state: &SavedState,
     ) -> IndexCommit {
         let temporary = match Self::create_temporary_file(&self.folder, &format_index_file_name(id))
@@ -750,6 +594,7 @@ impl Store {
     /// part files that no remaining saved state references. Removes it from
     /// `cache`.
     pub fn delete_saved_state(&mut self, cache: &mut Cache, id: SavedStateId) {
+        cache.replay_only.remove(&id);
         if let Some(saved_state) = cache.saved_states.remove(&id) {
             let _ = fs::remove_file(self.folder.join(format_index_file_name(id)));
             let referenced: HashSet<(SavedStateId, u32)> = cache
@@ -865,9 +710,10 @@ impl Store {
         let skip_rows = from == len && parts.last().is_some_and(|part| part.to == len);
         let (snapshots, kept_old_snapshots, replaced_old_snapshots) = match policy {
             SnapshotPolicy::RowsOnly => {
-                let (kept, dropped): (Vec<SavedSnapshot>, Vec<SavedSnapshot>) = old_snapshots
-                    .into_iter()
-                    .partition(|saved_snapshot| saved_snapshot.snapshot.pos <= from);
+                let (kept, dropped): (Vec<SavedSnapshot>, Vec<SavedSnapshot>) =
+                    old_snapshots.into_iter().partition(|saved_snapshot| {
+                        !cache.replay_only.contains(&target) && saved_snapshot.snapshot.pos <= from
+                    });
                 (Vec::new(), kept, dropped)
             }
             SnapshotPolicy::EndOnly => {
@@ -1063,8 +909,7 @@ impl Store {
             session: entry.number,
             last_used_time,
         };
-        let dir_sync_error = match self.write_index(target, &io.read_model_identity(), &saved_state)
-        {
+        let dir_sync_error = match self.write_index(target, &io.cache_profile(), &saved_state) {
             IndexCommit::Committed => None,
             IndexCommit::FailedBeforeRename(message) => {
                 let cleanup_parts: Vec<Part> = new_part.into_iter().collect();
@@ -1165,6 +1010,11 @@ impl Store {
         keep: usize,
         from: usize,
     ) -> Result<Option<S::SnapshotHandle>, LoadError> {
+        if cache.replay_only.contains(&id) && snapshot_pos.is_some() {
+            return Err(LoadError::Unavailable(
+                "the saved rolling buffers require replay".into(),
+            ));
+        }
         let damage = |message: String| LoadError::Damaged(message);
         let saved_state = cache
             .saved_states
@@ -1184,9 +1034,13 @@ impl Store {
             .map(|part| open_file(format_part_file_name(part)))
             .collect::<Result<Vec<File>, LoadError>>()?;
         let fds: Vec<c_int> = files.iter().map(|file| file.as_raw_fd()).collect();
-        if !io.read_rows(keep, from, &fds) {
-            return Err(damage("its rows are damaged or of another shape".into()));
-        }
+        io.read_rows(keep, from, &fds)
+            .map_err(|error| match error {
+                RowReadError::Damaged => damage("its rows are damaged or of another shape".into()),
+                RowReadError::Unavailable => LoadError::Unavailable(
+                    "the model could not prepare writable cache pages".into(),
+                ),
+            })?;
         let mut snapshot = None;
         if let Some(pos) = snapshot_pos {
             let saved_snapshot = saved_state
@@ -1258,7 +1112,7 @@ mod tests {
     #[test]
     fn an_index_reads_back_as_written_and_a_changed_byte_is_refused() {
         let saved_state = make_saved_state(100);
-        let identity = [9u8; IDENTITY_BYTES];
+        let identity = test_profile(9u8);
         let index = encode_index(&identity, &saved_state);
         let (decoded_identity, decoded) = decode_index(&index).expect("an index");
         assert_eq!(decoded_identity, identity);
@@ -1295,10 +1149,10 @@ mod tests {
     fn an_index_whose_parts_do_not_continue_each_other_is_refused() {
         let mut saved_state = make_saved_state(100);
         saved_state.parts[1].from = 60; // a gap after the first part's end
-        assert!(decode_index(&encode_index(&[0; IDENTITY_BYTES], &saved_state)).is_none());
+        assert!(decode_index(&encode_index(&test_profile(0), &saved_state)).is_none());
         let mut saved_state = make_saved_state(100);
         saved_state.parts[1].to = 99; // short of the state's end
-        assert!(decode_index(&encode_index(&[0; IDENTITY_BYTES], &saved_state)).is_none());
+        assert!(decode_index(&encode_index(&test_profile(0), &saved_state)).is_none());
     }
 
     #[test]
@@ -1379,12 +1233,17 @@ mod tests {
             self.write_zeros(self.snapshot_bytes, fd)
         }
 
-        fn read_model_identity(&self) -> [u8; IDENTITY_BYTES] {
-            [3; IDENTITY_BYTES]
+        fn cache_profile(&self) -> Profile {
+            test_profile(3)
         }
 
-        fn read_rows(&self, _keep: usize, _positions: usize, _fds: &[c_int]) -> bool {
-            true
+        fn read_rows(
+            &self,
+            _keep: usize,
+            _positions: usize,
+            _fds: &[c_int],
+        ) -> Result<(), RowReadError> {
+            Ok(())
         }
 
         fn read_snapshot(&self, _fd: c_int) -> Option<()> {
@@ -1446,7 +1305,7 @@ mod tests {
         };
         fs::write(
             dir.join(format_index_file_name(id)),
-            encode_index(&[3; IDENTITY_BYTES], &saved_state),
+            encode_index(&test_profile(3), &saved_state),
         )
         .unwrap();
         fs::write(
@@ -1516,13 +1375,13 @@ mod tests {
         assert_eq!(
             (
                 found[0].id,
-                found[0].identity,
+                found[0].profile.clone(),
                 found[0].saved_state.tokens.len(),
                 found[0].saved_state.parts.len(),
                 found[0].saved_state.count_bytes(),
                 found[0].saved_state.last_used_time
             ),
-            (2, [3; IDENTITY_BYTES], 800, 2, 600 + 500, last_used_time)
+            (2, test_profile(3), 800, 2, 600 + 500, last_used_time)
         );
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1536,6 +1395,8 @@ mod tests {
             /// Bytes written per snapshot.
             snapshot_bytes: u64,
             /// Last `(keep, positions)` passed to `read_rows`.
+            /// Whether the destination refused to allocate its pages.
+            refuse_pages: bool,
             last_read: std::cell::Cell<Option<(usize, usize)>>,
         }
 
@@ -1567,13 +1428,23 @@ mod tests {
                     .map(|_| self.snapshot_bytes)
             }
 
-            fn read_model_identity(&self) -> [u8; IDENTITY_BYTES] {
-                [5; IDENTITY_BYTES]
+            fn cache_profile(&self) -> Profile {
+                test_profile(5)
             }
 
-            fn read_rows(&self, keep: usize, positions: usize, fds: &[c_int]) -> bool {
+            fn read_rows(
+                &self,
+                keep: usize,
+                positions: usize,
+                fds: &[c_int],
+            ) -> Result<(), RowReadError> {
                 self.last_read.set(Some((keep, positions)));
-                !fds.is_empty() && keep <= positions
+                if self.refuse_pages {
+                    return Err(RowReadError::Unavailable);
+                }
+                (!fds.is_empty() && keep <= positions)
+                    .then_some(())
+                    .ok_or(RowReadError::Damaged)
             }
 
             fn read_snapshot(&self, _fd: c_int) -> Option<()> {
@@ -1582,7 +1453,8 @@ mod tests {
         }
 
         let (dir, mut store, mut cache) = open_test_store("branch-share");
-        let io = ProportionalState {
+        let mut io = ProportionalState {
+            refuse_pages: false,
             bytes_per_token: 4,
             snapshot_bytes: 50,
             last_read: std::cell::Cell::new(None),
@@ -1654,6 +1526,11 @@ mod tests {
             states: 16,
         }]);
         cache2.add_saved_state(found[0].id, found[0].saved_state.clone());
+        io.refuse_pages = true;
+        let refused = store.load_saved_state(&mut cache2, &io, 2, Some(1300), 1000, 1300);
+        assert!(matches!(refused, Err(LoadError::Unavailable(_))));
+        assert!(dir.join("1-0.rows").exists() && dir.join("2-0.rows").exists());
+        io.refuse_pages = false;
         assert!(
             store
                 .load_saved_state(&mut cache2, &io, 2, Some(1300), 1000, 1300)
@@ -1824,11 +1701,152 @@ mod tests {
     }
 
     #[test]
+    fn state_tags_leave_legacy_branches_and_their_shared_parts_untouched() {
+        let (dir, store, _) = open_test_store("legacy-branch");
+        drop(store);
+        let mut state = make_saved_state(100);
+        state.parts[0].owner = 2;
+        let mut index = encode_index(&test_profile(3), &state);
+        let length = eremite_core::saved::INDEX_HEAD_BYTES
+            + (state.parts.len() + state.snapshots.len()) * 32
+            + state.tokens.len() * 4;
+        index.truncate(length);
+        index[8..12].copy_from_slice(&eremite_core::saved::LEGACY_VERSION.to_le_bytes());
+        use sha2::{Digest, Sha256};
+        let sum = Sha256::digest(&index[48..]);
+        index[16..48].copy_from_slice(&sum);
+        fs::write(dir.join("5.state"), &index).unwrap();
+        fs::write(dir.join("2-0.rows"), [7]).unwrap();
+        let (store, found) = Store::open(&dir).unwrap();
+        assert!(found.is_empty());
+        assert!(store.next_id > 5);
+        assert_eq!(fs::read(dir.join("5.state")).unwrap(), index);
+        assert_eq!(fs::read(dir.join("2-0.rows")).unwrap(), [7]);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    /// A restart checks the on-disk tag against the next configuration without loading weights.
+    #[test]
+    fn single_tag_restart_uses_saved_rows_only_for_the_intended_group() {
+        use crate::engine::Architecture;
+        use eremite_core::saved::Layout;
+        use serde_json::json;
+        let model = |entry| {
+            let mut cfg = crate::config::parse(&json!({"models":[entry]}))
+                .unwrap()
+                .models
+                .remove(0);
+            cfg.engine.configure(Architecture::Qwen4).unwrap();
+            let layout = Layout {
+                family: "Qwen4".into(),
+                version: 2,
+                fp8: cfg.engine.fp8_kv.unwrap_or(false),
+                ..Default::default()
+            };
+            let owner =
+                cfg.engine
+                    .saved_profile(cfg.id.as_deref().unwrap_or("qwen"), layout, [7; 32]);
+            (cfg.engine, owner)
+        };
+        let fp8 = "vendor/Qwen4-35B-A3B-FP8";
+        let nv = "vendor/Qwen4-35B-A3B-NVFP4";
+        let (_, automatic) = model(json!({"model":fp8,"id":"first"}));
+        assert_eq!(automatic.tag, "qwen4-35b-a3b-fp8");
+        let (_, named) = model(json!({"model":fp8,"state_tag":"local work","draft":3,"lookup":7}));
+        let (dir, store, mut cache) = open_test_store("single-tag-restart");
+        for (n, profile) in [(1, automatic), (2, named)] {
+            write_saved_state(&dir, &mut cache, n, 0..100, 1000, 77);
+            let encoded = encode_index(&profile, &cache.saved_states[&n]);
+            fs::write(dir.join(format_index_file_name(n)), &encoded).unwrap();
+        }
+        drop(store);
+        let (store, found) = Store::open(&dir).unwrap();
+        assert_eq!(found.len(), 2);
+        let plan = |id, entry| {
+            let (options, active) = model(entry);
+            found
+                .iter()
+                .find(|e| e.id == id)
+                .unwrap()
+                .plan(&active, &options, false)
+        };
+        assert_eq!(
+            plan(1, json!({"model":fp8,"id":"renamed"})),
+            Ok(Reuse::Full)
+        );
+        assert_eq!(plan(1, json!({"model":nv})), Ok(Reuse::Cold));
+        assert_eq!(
+            plan(
+                2,
+                json!({"model":nv,"state_tag":"local work","draft":5,"lookup":15})
+            ),
+            Ok(Reuse::Full)
+        );
+        assert_eq!(
+            plan(2, json!({"model":nv,"state_tag":"other"})),
+            Ok(Reuse::Cold)
+        );
+        assert_eq!(
+            plan(
+                2,
+                json!({"model":nv,"state_tag":"local work","fp8_kv":true})
+            ),
+            Ok(Reuse::Cold)
+        );
+        let duplicate = "second/Qwen4-35B-A3B-FP8";
+        assert!(
+            plan(1, json!({"model":duplicate}))
+                .unwrap_err()
+                .contains("state_tag")
+        );
+        assert_eq!(
+            plan(
+                1,
+                json!({"model":duplicate,"state_tag":"qwen4-35b-a3b-fp8"})
+            ),
+            Ok(Reuse::Full)
+        );
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Old separate entries can be viewed but never gain permission to share by name.
+    #[test]
+    fn single_tag_protects_old_separate_branches() {
+        let (dir, store, _) = open_test_store("separate-branch");
+        drop(store);
+        let mut state = make_saved_state(100);
+        state.parts[0].owner = 2;
+        let mut bytes = encode_index(&test_profile(3), &state);
+        assert_eq!(bytes.pop(), Some(b'}'));
+        bytes.extend_from_slice(br#","sharing":"separate"}"#);
+        use sha2::{Digest, Sha256};
+        let sum = Sha256::digest(&bytes[48..]);
+        bytes[16..48].copy_from_slice(&sum);
+        assert!(matches!(
+            eremite_core::saved::decode_index(&bytes),
+            Some((Owner::Isolated(_), _))
+        ));
+        assert!(decode_index(&bytes).is_none());
+        fs::write(dir.join("5.state"), &bytes).unwrap();
+        fs::write(dir.join("2-0.rows"), [7]).unwrap();
+        fs::write(dir.join("5-7-100.snap"), [9]).unwrap();
+        let (store, active) = Store::open(&dir).unwrap();
+        assert!(active.is_empty() && store.next_id > 5);
+        assert_eq!(fs::read(dir.join("5.state")).unwrap(), bytes);
+        assert_eq!(fs::read(dir.join("2-0.rows")).unwrap(), [7]);
+        assert_eq!(fs::read(dir.join("5-7-100.snap")).unwrap(), [9]);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Foreign versions keep their files and never enter the active cache.
+    #[test]
     fn an_index_of_another_format_version_is_kept_with_its_files() {
         let dir = std::env::temp_dir().join(format!("eremite-disk-version-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let mut index = encode_index(&[1; IDENTITY_BYTES], &make_saved_state(100));
+        let mut index = encode_index(&test_profile(1), &make_saved_state(100));
         // a later server's
         index[FORMAT_VERSION_AT..FORMAT_VERSION_AT + size_of::<u32>()]
             .copy_from_slice(&(INDEX_FORMAT_VERSION + 1).to_le_bytes());
@@ -1853,7 +1871,7 @@ mod tests {
         let saved_state = make_saved_state(100);
         fs::write(
             dir.join("5.state"),
-            encode_index(&[1; IDENTITY_BYTES], &saved_state),
+            encode_index(&test_profile(1), &saved_state),
         )
         .unwrap();
         fs::write(dir.join("5-0.rows"), vec![0u8; 1000]).unwrap();
@@ -1868,7 +1886,10 @@ mod tests {
             let (store, found) = Store::open(&dir).expect("the store");
             assert_eq!(store.get_folder(), dir);
             assert_eq!(found.len(), 1);
-            assert_eq!((found[0].id, found[0].identity), (5, [1; IDENTITY_BYTES]));
+            assert_eq!(
+                (found[0].id, found[0].profile.clone()),
+                (5, test_profile(1))
+            );
             assert!(store.next_id >= 8);
             assert!(
                 Store::open(&dir).is_err(),
@@ -2083,6 +2104,51 @@ mod tests {
 
         drop(store);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An intermediate end snapshot cannot replace the last turn of the conversation.
+    #[test]
+    fn shutdown_appends_short_tail_after_end_checkpoint() {
+        use crate::state_cache::SavedLink;
+        let (dir, mut store, mut cache) = open_test_store("short-tail-at-shutdown");
+        cache.min_unshared_tokens = 256;
+        let io = FakeState {
+            row_bytes: 1000,
+            snapshot_bytes: 250,
+            fails_writes: false,
+        };
+        let mut entry = make_idle_entry(0..1024, 100);
+        let checkpoint = store.checkpoint_state(
+            &mut cache,
+            &io,
+            &|_| None,
+            &entry,
+            SystemTime::now(),
+            SavePlan {
+                decision: SaveDecision::New { replaces: None },
+                policy: SnapshotPolicy::EndOnly,
+            },
+        );
+        let (saved_id, version, shared_positions) = checkpoint.saved.expect("checkpoint");
+        entry.saved_link = Some(SavedLink {
+            saved_id,
+            version,
+            shared_positions,
+        });
+        entry.tokens.extend(1024..1043);
+        let line = store.save_state(&mut cache, &io, &|_| None, &entry, SystemTime::now(), false);
+        drop(store);
+        let (store, found) = Store::open(&dir).unwrap();
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found.len(), 1);
+        let saved = &found[0].saved_state;
+        assert_eq!(saved.tokens.len(), entry.tokens.len(), "{line:?}");
+        assert_eq!(saved.tokens, entry.tokens);
+        assert_eq!(saved.parts.len(), 2);
+        assert_eq!((saved.parts[1].from, saved.parts[1].to), (1024, 1043));
+        assert_eq!(saved.snapshots.len(), 1);
+        assert_eq!(saved.snapshots[0].snapshot.pos, 1043);
     }
 
     #[test]

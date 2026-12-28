@@ -212,12 +212,7 @@ impl Defaults {
 }
 
 /// Returns the conversation role opened by special token `token`, or `None`.
-pub fn find_role_of_token(token: &str) -> Option<&'static str> {
-    match token {
-        TOKEN_IM_START => Some("turn"),
-        _ => None,
-    }
-}
+pub use eremite_core::decoding::qwen_role as find_role_of_token;
 
 impl super::PreparedChatRequest for PreparedRequest {
     fn summary(&self) -> super::RequestSummary {

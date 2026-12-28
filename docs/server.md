@@ -153,7 +153,7 @@ stores attention data for earlier tokens so the model can reuse it.
 | `max_cached_states` | 256 | Maximum states retained in RAM for this model. |
 | `snapshot_prefill` | Inherit | Override prompt and branch snapshots. |
 | `snapshot_interval` | Inherit | Override the periodic snapshot interval. |
-| `state_tag` | Weight identity | Allow compatible models in one family to read each other's saved states. See [sessions](#sessions). |
+| `state_tag` | Automatic | Use the same [cache tag](#sessions) to share compatible saved rows across checkpoints or expert files. |
 
 #### Qwen4 checkpoints
 
@@ -492,8 +492,8 @@ is running. Validation and loading open them separately.
 The Unsloth `UD-IQ1_M` and `UD-Q2_K_XL` names describe mixtures of formats.
 The loader supports Q2_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
 IQ3_XXS, IQ3_S and MXFP4 expert matrices. Quantization can change the
-generated text. Leave `state_tag` unset to distinguish the local weight
-sets automatically, or use a distinct tag for each set.
+generated text. Choose the [saved state policy](#sessions) before
+switching expert sets.
 
 ## Sessions
 
@@ -504,11 +504,47 @@ new token ranges incrementally and can restore saved sessions after a
 restart. Session state can contain private text. Protect the state folder
 and API key.
 
-**Sharing saved states** with `state_tag` across different weights or
-quantizations is approximate. The family, checkpoint configuration and
-state layout settings must match, including `draft`, `lookup`, `ced` and
-`fp8_kv` where applicable.
+**Reuse across quantizations can change the answer.** Set the same
+`state_tag` in each variant's `models.json` entry to share a group.
+For example, use `"state_tag": "qwen4-35b-a3b"` for both FP8 and NVFP4.
+Load one checkpoint per family at a time. Tags are case-sensitive and
+limited to 256 bytes. Use distinct tags to keep groups apart.
 
+Omit `state_tag` for automatic naming. The server uses the checkpoint
+folder name and the selected expert variant, independent of the serving ID.
+It removes GGUF shard numbering. The standard Flash-1214 names are
+`deepseek-v4.1-flash-1214-mxfp4`, `deepseek-v4.1-flash-1214-iq1_m` and
+`deepseek-v4.1-flash-1214-q2_k_xl`. When another checkpoint or expert
+path already uses an automatic name, the server skips that source's
+saved states and reports the collision. Set the tag explicitly to opt in.
+If you replace weights in place, use a fresh tag to isolate the new revision.
+
+The server rejects the obsolete `state_sharing` option. Remove both
+`state_sharing` and `state_tag` to return to automatic naming, or remove
+only `state_sharing` to keep an intentional shared tag. No conversion runs.
+
+Reuse requires a matching group, model family, token ID mapping and row
+layout. The server compares a checksum of the ID-to-byte mapping. It reads
+no weight samples to name the cache. An index checksum detects damaged data.
+
+Proposal counts affect scheduling. They do not name a cache. On DeepSeek
+the rolling window includes room to rewind by the largest of 8, draft and
+lookup. Turning drafts off also removes draft buffers. When the rolling
+layout changes, the server can replay tokens from compatible rows. A change
+to the row format, such as switching between BF16 and FP8 KV on Qwen4,
+requires a cold prefill. The server also replays when changing weight sources
+on a model that supports reconstruction. This avoids returning stored
+next-token scores from the previous source.
+
+Version 3 indexes include the model ID, checkpoint and expert paths, context
+limit, tag, tokenizer checksum and layout. Treat the folder as private.
+Version 2 indexes and older indexes marked `separate` stay available for
+offline viewing. The active store leaves their data in place and excludes
+it from the eviction budget. When the store reaches its limit, it evicts
+active entries that no configured model can use first.
+
+Model status includes `saved_id` for a disk-backed session. It identifies
+the stored state within the reported state directory across restarts.
 Use the session number and `place` from model status. Unload and delete
 return 202. Check the log for the outcome. Active sessions stay in use.
 

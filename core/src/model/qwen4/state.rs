@@ -9,9 +9,11 @@ use crate::base::{die_msg, xmalloc};
 use crate::engine::kv_pages::{
     KvPageBackend, KvPageLayout, KvPageTable, kv_page_backend_gpu, kv_page_table_bytes,
     kv_page_table_fork, kv_page_table_fork_delta_bytes, kv_page_table_free, kv_page_table_init,
-    kv_page_table_needs_sync, kv_page_table_prepare_write, kv_page_table_reset_writable,
+    kv_page_table_needs_sync, kv_page_table_prepare_restore, kv_page_table_prepare_write,
 };
-use crate::engine::state_file::{ModelSnapshot, ModelState, SnapshotPart, StateRegion};
+use crate::engine::state_file::{
+    KeptPrefix, ModelSnapshot, ModelState, SnapshotPart, StateRegion, TotalPositions,
+};
 use crate::engine::state_growth::StateGrowthPolicy;
 use crate::gpu::{
     Buf, Gpu, gpu_commit_residency, gpu_mark_to_free, gpu_round_up_to_pages, gpu_set_resident,
@@ -671,13 +673,17 @@ pub unsafe fn alloc_empty_snapshot(
     }
 }
 
+// The draft for the last position is computed once its successor becomes known.
+const MTP_LAG: u32 = 1;
+
 /// Exports paged `K`, `V`, block-4 compressed `IK`, and (for FP8 KV) paired scale `StateRegion`s.
 ///
 /// # Safety
 /// `out` must hold at least `4 * (Q4_QSA_LAYERS + 1)` writable `StateRegion` entries.
 pub unsafe fn write_state_regions(
     raw_state: *mut ModelState,
-    positions: c_int,
+    KeptPrefix(keep): KeptPrefix,
+    TotalPositions(positions): TotalPositions,
     prepare: c_int,
     has_mtp_global: bool,
     fp8_kv_global: bool,
@@ -701,82 +707,63 @@ pub unsafe fn write_state_regions(
     };
     // SAFETY: Caller passes writable `out` and synced `s` when `prepare != 0`.
     unsafe {
-        if !s.is_null() && prepare != 0 {
-            for l in 0..Q4_QSA_LAYERS {
-                if kv_page_table_reset_writable(&raw mut (*s).kv[l], positions) == 0 {
+        if prepare != 0 {
+            if s.is_null() {
+                return -1;
+            }
+            for layer in 0..Q4_QSA_LAYERS {
+                if !kv_page_table_prepare_restore(&raw mut (*s).kv[layer], keep, positions) {
                     return -1;
                 }
             }
-            if has_mtp && kv_page_table_reset_writable(&raw mut (*s).mtp_kv, positions) == 0 {
+            if has_mtp
+                && !kv_page_table_prepare_restore(
+                    &raw mut (*s).mtp_kv,
+                    (keep - MTP_LAG as c_int).max(0),
+                    (positions - MTP_LAG as c_int).max(0),
+                )
+            {
                 return -1;
             }
             (*s).pos = positions;
         }
-        let mut n = 0usize;
-        let emit_table = |tbl: *const KvPageTable, dst: *mut StateRegion, idx: &mut usize| {
-            let ptrs = if tbl.is_null() {
-                ptr::null_mut()
-            } else {
-                (*tbl).host_ptrs.cast::<c_void>()
+
+        let mut n = 0;
+        let mut emit = |region: StateRegion| {
+            *out.add(n) = region;
+            n += 1;
+        };
+        let mut emit_table = |table: Option<&KvPageTable>, lag| {
+            let key = StateRegion {
+                lag,
+                ..StateRegion::paged(table, kv_row_bytes as u32, Q4_KV_PAGE_TOKENS as u32)
             };
-            *dst.add(*idx) = StateRegion {
-                data: ptrs,
-                unit: kv_row_bytes as u32,
-                ratio: 1,
-                guard: 0,
-                lag: 0,
-                page_rows: Q4_KV_PAGE_TOKENS as u32,
-                page_offset: 0,
-            };
-            *idx += 1;
-            *dst.add(*idx) = StateRegion {
-                data: ptrs,
-                unit: kv_row_bytes as u32,
-                ratio: 1,
-                guard: 0,
-                lag: 0,
-                page_rows: Q4_KV_PAGE_TOKENS as u32,
+            emit(key);
+            emit(StateRegion {
                 page_offset: v_byte_off,
-            };
-            *idx += 1;
-            *dst.add(*idx) = StateRegion {
-                data: ptrs,
+                ..key
+            });
+            emit(StateRegion {
                 unit: Q4_IK_ROW_BYTES as u32,
                 ratio: Q4_IDX_GROUP as u32,
-                guard: 0,
-                lag: 0,
                 page_rows: Q4_KV_PAGE_GROUPS as u32,
                 page_offset: ik_byte_off,
-            };
-            *idx += 1;
+                ..key
+            });
             if fp8_kv {
-                *dst.add(*idx) = StateRegion {
-                    data: ptrs,
+                emit(StateRegion {
                     unit: Q4_KV_FP8_SCALES_ROW_BYTES as u32,
-                    ratio: 1,
-                    guard: 0,
-                    lag: 0,
-                    page_rows: Q4_KV_PAGE_TOKENS as u32,
                     page_offset: Q4_KV_FP8_SCALES_BYTE_OFF,
-                };
-                *idx += 1;
+                    ..key
+                });
             }
         };
-        for l in 0..Q4_QSA_LAYERS {
-            let tbl = if s.is_null() {
-                ptr::null()
-            } else {
-                &raw const (*s).kv[l]
-            };
-            emit_table(tbl, out, &mut n);
+        let state = s.as_ref();
+        for layer in 0..Q4_QSA_LAYERS {
+            emit_table(state.map(|v| &v.kv[layer]), 0);
         }
         if has_mtp {
-            let tbl = if s.is_null() {
-                ptr::null()
-            } else {
-                &raw const (*s).mtp_kv
-            };
-            emit_table(tbl, out, &mut n);
+            emit_table(state.map(|v| &v.mtp_kv), MTP_LAG);
         }
         n as c_int
     }

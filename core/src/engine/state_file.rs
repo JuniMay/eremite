@@ -1,14 +1,10 @@
-//! Saved state part files, snapshot files, checkpoint identities, and hardware CRC32C.
+//! Saved state part files, snapshot files and hardware CRC32C.
 
-use core::ffi::{CStr, c_char, c_int, c_void};
+use core::ffi::{c_int, c_void};
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
-use std::ffi::{CString, OsStr};
-use std::fs::File;
-use std::os::fd::AsRawFd;
-use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 
 use crate::base::{die_msg, shutdown_request_count};
 use crate::bytes::{AlignedIoBytes, IO_SECTOR_BYTES, LogicalBytes};
@@ -68,27 +64,6 @@ const SNAP_CRC_AT: usize = 72;
 /// Shutdown request threshold that aborts an in-progress state or snapshot write.
 const STOP_ABORT_REQUESTS: i32 = 2;
 
-/// Number of bytes hashed from the start and end of each checkpoint weight file (64 KiB).
-const IDENTITY_EDGE_BYTES: usize = 65_536;
-
-/// Maximum directory recursion depth when walking a checkpoint folder for identity hashing.
-const IDENTITY_MAX_DEPTH: i32 = 8;
-
-/// Filename of a checkpoint's configuration file.
-const CONFIG_FILE: &[u8] = b"config.json";
-
-/// Suffix matched for safetensors checkpoint files during identity hashing.
-const SAFETENSORS_SUFFIX: &[u8] = b".safetensors";
-
-/// Suffix matched for GGUF checkpoint files during identity hashing.
-const GGUF_SUFFIX: &[u8] = b".gguf";
-
-/// Domain-separation prefix hashed at the start of every state identity (includes trailing NUL).
-const IDENTITY_MAGIC: &[u8] = b"eremite saved state\0";
-
-/// Domain-separation tag hashed when a caller supplies a `state_tag` (includes trailing NUL).
-const IDENTITY_TAGGED: &[u8] = b"state tag\0";
-
 /// Reflected Castagnoli CRC32C polynomial used when hardware CRC instructions are unavailable.
 const CRC32C_POLY: u32 = 0x82F6_3B78;
 
@@ -104,6 +79,28 @@ pub struct ModelState {
 pub struct ModelSnapshot {
     /// Prevents external construction.
     _private: [u8; 0],
+}
+
+/// Token prefix already present in the destination. Its stable rows must survive preparation.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct KeptPrefix(pub c_int);
+
+/// Exclusive end of the state, including the prefix.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct TotalPositions(pub c_int);
+
+/// Restoring failed before copying because the model could not provide a destination.
+pub const RESTORE_UNAVAILABLE: c_int = -2;
+
+/// Distinguishes invalid row files from failures to prepare their destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowReadError {
+    /// The saved rows failed validation or could not be read.
+    Damaged,
+    /// The destination state could not supply writable pages.
+    Unavailable,
 }
 
 /// One grow-only array of rows within a model state, flat or paged.
@@ -122,6 +119,8 @@ pub struct StateRegion {
     pub lag: u32,
     /// Rows stored per page for paged regions, or `0` for flat regions.
     pub page_rows: u32,
+    /// Number of populated entries in the live page table. Never serialized.
+    pub page_count: u32,
     /// Byte offset of this region's slice within each page.
     pub page_offset: usize,
 }
@@ -135,7 +134,31 @@ impl Default for StateRegion {
             guard: 0,
             lag: 0,
             page_rows: 0,
+            page_count: 0,
             page_offset: 0,
+        }
+    }
+}
+
+impl StateRegion {
+    /// Start a one-row-per-token descriptor. Take the length and pointers from
+    /// one table so no model can report the allocated capacity as populated pages.
+    /// A missing table requests only the shape.
+    pub(crate) fn paged(
+        table: Option<&super::kv_pages::KvPageTable>,
+        unit: u32,
+        page_rows: u32,
+    ) -> Self {
+        let (data, page_count) = table.map_or((ptr::null_mut(), 0), |t| {
+            (t.host_ptrs.cast(), t.npages.max(0) as u32)
+        });
+        Self {
+            data,
+            unit,
+            ratio: 1,
+            page_rows,
+            page_count,
+            ..Self::default()
         }
     }
 }
@@ -161,40 +184,6 @@ impl Default for SnapshotPart {
 
 pub use crate::model::abi::ModelOps;
 
-/// ABI-compatible SHA-256 context matching CommonCrypto's `CC_SHA256_CTX`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CcSha256Ctx {
-    /// Cumulative hashed bit count words.
-    pub count: [u32; 2],
-    /// Running SHA-256 state words.
-    pub hash: [u32; 8],
-    /// Pending 64-byte message block words.
-    pub wbuf: [u32; 16],
-}
-
-/// Inputs that determine a model's 32-byte saved-state identity digest.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct StateIdentity {
-    /// Model family name string.
-    pub family: *const c_char,
-    /// Version of the family's saved state layout.
-    pub state_version: c_int,
-    /// Checkpoint directory path string.
-    pub dir: *const c_char,
-    /// Optional tag replacing weights and GGUF experts in the digest, or null.
-    pub state_tag: *const c_char,
-    /// Non-zero when the model family accepts GGUF experts.
-    pub takes_experts: c_int,
-    /// Optional path to GGUF experts replacing the checkpoint's experts, or null.
-    pub experts: *const c_char,
-    /// Pointer to `settings_count` settings affecting state layout, in fixed order.
-    pub settings: *const i64,
-    /// Number of entries in `settings`.
-    pub settings_count: c_int,
-}
-
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<StateRegion>() == 40);
@@ -204,30 +193,12 @@ const _: () = {
     assert!(offset_of!(StateRegion, guard) == 16);
     assert!(offset_of!(StateRegion, lag) == 20);
     assert!(offset_of!(StateRegion, page_rows) == 24);
+    assert!(offset_of!(StateRegion, page_count) == 28);
     assert!(offset_of!(StateRegion, page_offset) == 32);
     assert!(size_of::<SnapshotPart>() == 16);
     assert!(offset_of!(SnapshotPart, data) == 0);
     assert!(offset_of!(SnapshotPart, bytes) == 8);
-    assert!(size_of::<StateIdentity>() == 64);
-    assert!(offset_of!(StateIdentity, family) == 0);
-    assert!(offset_of!(StateIdentity, state_version) == 8);
-    assert!(offset_of!(StateIdentity, dir) == 16);
-    assert!(offset_of!(StateIdentity, state_tag) == 24);
-    assert!(offset_of!(StateIdentity, takes_experts) == 32);
-    assert!(offset_of!(StateIdentity, experts) == 40);
-    assert!(offset_of!(StateIdentity, settings) == 48);
-    assert!(offset_of!(StateIdentity, settings_count) == 56);
-    assert!(size_of::<CcSha256Ctx>() == 104);
 };
-
-unsafe extern "C" {
-    /// Initializes a CommonCrypto SHA-256 context.
-    fn CC_SHA256_Init(c: *mut CcSha256Ctx) -> c_int;
-    /// Feeds `len` bytes at `data` into a CommonCrypto SHA-256 context.
-    fn CC_SHA256_Update(c: *mut CcSha256Ctx, data: *const c_void, len: u32) -> c_int;
-    /// Writes the 32-byte digest into `md` and finalizes `c`.
-    fn CC_SHA256_Final(md: *mut u8, c: *mut CcSha256Ctx) -> c_int;
-}
 
 /// Owned 16 KiB-aligned byte buffer for uncached header and block I/O.
 struct AlignedBuf {
@@ -709,7 +680,15 @@ pub unsafe fn state_file_write(
     };
     let mut regions = [StateRegion::default(); STATE_REGIONS_MAX];
     // SAFETY: `regions` holds `STATE_REGIONS_MAX` writable descriptors.
-    let n_raw = unsafe { write_regions(s, 0, to, 0, regions.as_mut_ptr()) };
+    let n_raw = unsafe {
+        write_regions(
+            s,
+            KeptPrefix(0),
+            TotalPositions(to),
+            0,
+            regions.as_mut_ptr(),
+        )
+    };
     if n_raw < 0 || (n_raw as usize) > STATE_REGIONS_MAX {
         return -1;
     }
@@ -719,6 +698,14 @@ pub unsafe fn state_file_write(
     let mut first_block = [0u32; STATE_REGIONS_MAX];
     let mut total_blocks = 0u64;
     for i in 0..n {
+        let region = &regions[i];
+        // SAFETY: The model supplies live pages for a write. Size queries only need the shape.
+        if region.unit == 0
+            || region.ratio == 0
+            || (fd >= 0 && !unsafe { region_has_room(region, to) })
+        {
+            return -1;
+        }
         first[i] = region_stable(&regions[i], from);
         rows[i] = region_rows(&regions[i], to) - first[i];
         first_block[i] = total_blocks as u32;
@@ -849,7 +836,7 @@ impl Part {
 ///
 /// Rows strictly before the stable row boundary of `keep` remain untouched in `s`. Returns `0` on
 /// success or `-1` when any part is short, corrupt, out of order, differently shaped, or leaves a
-/// gap.
+/// gap. Returns `RESTORE_UNAVAILABLE` if the destination cannot hold the requested rows.
 ///
 /// # Safety
 /// `ops` must point to a valid `ModelOps`, `s` must be valid for `ops.write_state_regions`, and
@@ -930,15 +917,27 @@ pub unsafe fn state_file_read_from(
 
     let mut regions = [StateRegion::default(); STATE_REGIONS_MAX];
     // SAFETY: `regions` holds `STATE_REGIONS_MAX` writable descriptors.
-    let n_raw = unsafe { write_regions(s, keep, positions, 1, regions.as_mut_ptr()) };
-    if n_raw < 0 || (n_raw as usize) > STATE_REGIONS_MAX {
-        return -1;
+    let n_raw = unsafe {
+        write_regions(
+            s,
+            KeptPrefix(keep),
+            TotalPositions(positions),
+            1,
+            regions.as_mut_ptr(),
+        )
+    };
+    if n_raw <= 0 || (n_raw as usize) > STATE_REGIONS_MAX {
+        return RESTORE_UNAVAILABLE;
     }
     let n = n_raw as usize;
 
     let mut need_from = [0i64; STATE_REGIONS_MAX];
     let mut covered = [0i64; STATE_REGIONS_MAX];
     for i in 0..n {
+        // SAFETY: The callback reports the populated table length for each live region.
+        if !unsafe { region_has_room(&regions[i], positions) } {
+            return RESTORE_UNAVAILABLE;
+        }
         need_from[i] = if keep > 0 {
             region_stable(&regions[i], keep)
         } else {
@@ -1042,6 +1041,33 @@ pub unsafe fn state_file_read(
 ) -> c_int {
     // SAFETY: Forwards caller-validated arguments with `keep = 0`.
     unsafe { state_file_read_from(ops, s, 0, positions, fds, count) }
+}
+
+/// Checks the table before any worker can copy through its page pointers.
+///
+/// # Safety
+/// For paged rows, non-null `data` must point to `page_count` readable page pointers.
+unsafe fn region_has_room(region: &StateRegion, positions: c_int) -> bool {
+    if region.unit == 0 || region.ratio == 0 {
+        return false;
+    }
+    let rows = region_rows(region, positions) as usize;
+    if rows == 0 {
+        return true;
+    }
+    if region.data.is_null() {
+        return false;
+    }
+    if region.page_rows == 0 {
+        return true;
+    }
+    let needed = rows.div_ceil(region.page_rows as usize);
+    if needed > region.page_count as usize {
+        return false;
+    }
+    // SAFETY: The caller supplies the table and we checked its populated length.
+    let pages = unsafe { core::slice::from_raw_parts(region.data.cast::<*mut c_void>(), needed) };
+    pages.iter().all(|p| !p.is_null())
 }
 
 /// Sums the byte lengths of all snapshot parts in `parts`.
@@ -1286,263 +1312,13 @@ pub unsafe fn snapshot_file_read(ops: *const ModelOps, fd: c_int) -> *mut ModelS
     snap
 }
 
-/// Feeds `bytes` into CommonCrypto SHA-256 context `h`.
-///
-/// # Safety
-/// `h` must point to an initialized `CcSha256Ctx`.
-unsafe fn sha256_update(h: *mut CcSha256Ctx, bytes: &[u8]) {
-    // SAFETY: `h` is initialized and `bytes` is readable for `bytes.len()`.
-    unsafe {
-        let _ = CC_SHA256_Update(h, bytes.as_ptr().cast::<c_void>(), bytes.len() as u32);
-    }
-}
-
-/// Feeds a little-endian 64-bit signed integer into `h`.
-///
-/// # Safety
-/// `h` must point to an initialized `CcSha256Ctx`.
-unsafe fn identity_number(h: *mut CcSha256Ctx, value: i64) {
-    // SAFETY: `h` is initialized.
-    unsafe {
-        sha256_update(h, &value.to_le_bytes());
-    }
-}
-
-/// Returns whether `name` is `config.json`, a `.safetensors` file, or a `.gguf` file.
-fn is_weights_file(name: &[u8]) -> bool {
-    name == CONFIG_FILE
-        || (name.len() > SAFETENSORS_SUFFIX.len() && name.ends_with(SAFETENSORS_SUFFIX))
-        || (name.len() > GGUF_SUFFIX.len() && name.ends_with(GGUF_SUFFIX))
-}
-
-/// Hashes `name` (with trailing NUL), file size (`u64::MAX` when unreadable), and first/last 64 KiB.
-///
-/// # Safety
-/// `h` must point to an initialized `CcSha256Ctx`.
-unsafe fn identity_file(h: *mut CcSha256Ctx, path: &CStr, name: &[u8]) {
-    // A configured shard may not be a regular file. Avoid waiting on a pipe
-    // while computing the identity before the server validates the model.
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(OsStr::from_bytes(path.to_bytes()))
-        .ok()
-        .and_then(|file| {
-            let metadata = file.metadata().ok()?;
-            metadata.is_file().then_some((file, metadata.len()))
-        });
-    let size = file.as_ref().map_or(u64::MAX, |(_, size)| *size);
-    // SAFETY: The caller supplied an initialized context.
-    unsafe {
-        sha256_update(h, name);
-        sha256_update(h, &[0]);
-        sha256_update(h, &size.to_le_bytes());
-    }
-    let Some((file, _)) = file else { return };
-    let fd = file.as_raw_fd();
-    // SAFETY: `fd` is open and closed before returning.
-    unsafe {
-        libc::fcntl(fd, libc::F_NOCACHE, 1);
-    }
-    let mut buf = vec![0u8; IDENTITY_EDGE_BYTES];
-    let head = size.min(IDENTITY_EDGE_BYTES as u64) as usize;
-    // SAFETY: `buf` holds `IDENTITY_EDGE_BYTES >= head` writable bytes.
-    if unsafe { read_all(fd, buf.as_mut_ptr(), head, 0) } {
-        // SAFETY: `h` is initialized.
-        unsafe {
-            sha256_update(h, &buf[..head]);
-        }
-    }
-    if size > IDENTITY_EDGE_BYTES as u64 {
-        let tail = (size - IDENTITY_EDGE_BYTES as u64).min(IDENTITY_EDGE_BYTES as u64) as usize;
-        // SAFETY: `buf` holds `IDENTITY_EDGE_BYTES >= tail` writable bytes.
-        if unsafe {
-            read_all(
-                fd,
-                buf.as_mut_ptr(),
-                tail,
-                (size - tail as u64) as libc::off_t,
-            )
-        } {
-            // SAFETY: `h` is initialized.
-            unsafe {
-                sha256_update(h, &buf[..tail]);
-            }
-        }
-    }
-}
-
-/// Joins two path segments with `/` into a NUL-terminated `CString` when neither contains NUL.
-fn join_bytes(left: &[u8], right: &[u8]) -> Option<CString> {
-    let mut buf = Vec::with_capacity(left.len() + 1 + right.len() + 1);
-    buf.extend_from_slice(left);
-    if !right.is_empty() {
-        if !left.is_empty() {
-            buf.push(b'/');
-        }
-        buf.extend_from_slice(right);
-    }
-    CString::new(buf).ok()
-}
-
-/// Recursively collects non-dot weight file paths relative to `root` up to `IDENTITY_MAX_DEPTH`.
-fn collect_weight_files(root: &[u8], rel: &[u8], out: &mut Vec<Vec<u8>>, depth: i32) {
-    let Some(dir_path) = join_bytes(root, rel) else {
-        return;
-    };
-    // SAFETY: `dir_path` is a valid NUL-terminated directory path.
-    let dir = unsafe { libc::opendir(dir_path.as_ptr()) };
-    if dir.is_null() {
-        return;
-    }
-    loop {
-        // SAFETY: `dir` is a live directory stream opened above.
-        let entry = unsafe { libc::readdir(dir) };
-        if entry.is_null() {
-            break;
-        }
-        // SAFETY: `d_name` is a NUL-terminated filename inside the returned directory entry.
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes() };
-        if name.first() == Some(&b'.') {
-            continue;
-        }
-        let mut sub = Vec::with_capacity(rel.len() + 1 + name.len());
-        if !rel.is_empty() {
-            sub.extend_from_slice(rel);
-            sub.push(b'/');
-        }
-        sub.extend_from_slice(name);
-        let Some(full) = join_bytes(root, &sub) else {
-            continue;
-        };
-        // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize.
-        let mut st: libc::stat = unsafe { core::mem::zeroed() };
-        // SAFETY: `full` is a valid NUL-terminated path and `st` is writable.
-        if unsafe { libc::lstat(full.as_ptr(), &raw mut st) } != 0 {
-            continue;
-        }
-        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-            if depth < IDENTITY_MAX_DEPTH {
-                collect_weight_files(root, &sub, out, depth + 1);
-            }
-            continue;
-        }
-        if is_weights_file(name) {
-            out.push(sub);
-        }
-    }
-    // SAFETY: `dir` is owned locally and closed once.
-    unsafe {
-        libc::closedir(dir);
-    }
-}
-
-/// Hashes all non-dot `config.json`, `.safetensors`, and `.gguf` files under `dir` into `h`.
-///
-/// # Safety
-/// `h` must point to an initialized `CcSha256Ctx` and `dir` must be a valid NUL-terminated string.
-pub unsafe extern "C" fn identity_add_folder(h: *mut CcSha256Ctx, dir: *const c_char) {
-    // SAFETY: Caller passes a valid NUL-terminated directory path.
-    let root = unsafe { CStr::from_ptr(dir).to_bytes() };
-    let mut names = Vec::new();
-    collect_weight_files(root, &[], &mut names, 0);
-    names.sort();
-    let count = names.len() as c_int;
-    // SAFETY: `h` is an initialized `CcSha256Ctx`.
-    unsafe {
-        sha256_update(h, &count.to_le_bytes());
-    }
-    for rel in &names {
-        let Some(full) = join_bytes(root, rel) else {
-            continue;
-        };
-        // SAFETY: `h` is initialized and `full` is NUL-terminated.
-        unsafe {
-            identity_file(h, &full, rel);
-        }
-    }
-}
-
-/// Hashes only `config.json` inside `dir` into `h`.
-///
-/// # Safety
-/// `h` must point to an initialized `CcSha256Ctx` and `dir` must be a valid NUL-terminated string.
-pub unsafe extern "C" fn identity_add_config(h: *mut CcSha256Ctx, dir: *const c_char) {
-    // SAFETY: Caller passes a valid NUL-terminated directory path.
-    let root = unsafe { CStr::from_ptr(dir).to_bytes() };
-    if let Some(full) = join_bytes(root, CONFIG_FILE) {
-        // SAFETY: `h` is initialized and `full` is NUL-terminated.
-        unsafe {
-            identity_file(h, &full, CONFIG_FILE);
-        }
-    }
-}
-
-/// Hashes a single GGUF file or every sibling shard of a split set named by `path` into `h`.
-///
-/// # Safety
-/// `h` must point to an initialized `CcSha256Ctx` and `path` must be a valid NUL-terminated string.
-pub unsafe extern "C" fn identity_add_gguf_set(h: *mut CcSha256Ctx, path: *const c_char) {
-    // SAFETY: Caller passes a valid NUL-terminated path.
-    let c_path = unsafe { CStr::from_ptr(path) };
-    let add = |file: &CStr| {
-        let bytes = file.to_bytes();
-        let base = bytes.rsplit(|&b| b == b'/').next().unwrap_or(bytes);
-        // SAFETY: The caller initialized the context and the file path is NUL-terminated.
-        unsafe { identity_file(h, file, base) };
-    };
-    if let Some(shards) = super::gguf::split_shards(c_path) {
-        for shard in shards {
-            add(&shard);
-        }
-    } else {
-        add(c_path);
-    }
-}
-
-/// Computes the 32-byte SHA-256 saved-state identity for `input` and writes it to `out`.
-///
-/// # Safety
-/// `input` must point to a valid `StateIdentity` whose non-null string pointers are NUL-terminated
-/// and whose `settings` covers `settings_count` entries; `out` must point to 32 writable bytes.
-pub unsafe extern "C" fn state_identity_write(input: *const StateIdentity, out: *mut u8) {
-    // SAFETY: Caller passes a valid `StateIdentity` descriptor.
-    let desc = unsafe { &*input };
-    let mut ctx = CcSha256Ctx::default();
-    // SAFETY: `ctx` is a valid stack `CcSha256Ctx`.
-    unsafe {
-        let _ = CC_SHA256_Init(&raw mut ctx);
-        sha256_update(&raw mut ctx, IDENTITY_MAGIC);
-        let family = CStr::from_ptr(desc.family).to_bytes_with_nul();
-        sha256_update(&raw mut ctx, family);
-        identity_number(&raw mut ctx, i64::from(desc.state_version));
-        if !desc.state_tag.is_null() {
-            sha256_update(&raw mut ctx, IDENTITY_TAGGED);
-            let tag = CStr::from_ptr(desc.state_tag).to_bytes_with_nul();
-            sha256_update(&raw mut ctx, tag);
-            identity_add_config(&raw mut ctx, desc.dir);
-        } else {
-            identity_add_folder(&raw mut ctx, desc.dir);
-        }
-        for i in 0..desc.settings_count as usize {
-            identity_number(&raw mut ctx, *desc.settings.add(i));
-        }
-        if desc.takes_experts != 0 && desc.state_tag.is_null() {
-            identity_number(&raw mut ctx, i64::from(!desc.experts.is_null()));
-            if !desc.experts.is_null() {
-                identity_add_gguf_set(&raw mut ctx, desc.experts);
-            }
-        }
-        let _ = CC_SHA256_Final(out, &raw mut ctx);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::base::request_shutdown;
     use crate::gpu::Buf;
     use crate::memory::MemorySlot;
+    use std::ffi::CString;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1623,6 +1399,7 @@ mod tests {
             guard: GUARD[i],
             lag: LAG[i],
             page_rows: 0,
+            page_count: 0,
             page_offset: 0,
         }
     }
@@ -1724,8 +1501,8 @@ mod tests {
     /// Region callback for `FakeState`.
     unsafe extern "C" fn fake_regions(
         state: *mut ModelState,
-        _keep: c_int,
-        positions: c_int,
+        _keep: KeptPrefix,
+        TotalPositions(positions): TotalPositions,
         fill: c_int,
         out: *mut StateRegion,
     ) -> c_int {
@@ -1744,6 +1521,7 @@ mod tests {
                     guard: GUARD[i],
                     lag: LAG[i],
                     page_rows: 0,
+                    page_count: 0,
                     page_offset: 0,
                 });
             }
@@ -1870,12 +1648,6 @@ mod tests {
             b ^= 0x40;
             assert_eq!(libc::pwrite(fd, (&raw const b).cast::<c_void>(), 1, at), 1);
         }
-    }
-
-    /// Writes `size` bytes repeating `pattern` to `dir/name`.
-    fn write_repeating(dir: &Path, name: &str, pattern: &[u8], size: usize) {
-        let data: Vec<u8> = (0..size).map(|i| pattern[i % pattern.len()]).collect();
-        fs::write(dir.join(name), data).expect("write identity test file");
     }
 
     /// Reads a saved prefix into a fresh `FakeState` and checks exact row equality against `src`.
@@ -2104,167 +1876,6 @@ mod tests {
         }
     }
 
-    /// Computes the folder identity digest for `folder` under `base`.
-    fn folder_digest(base: &Path, folder: &str) -> [u8; 32] {
-        let p = CString::new(base.join(folder).to_str().unwrap()).unwrap();
-        let mut h = CcSha256Ctx::default();
-        let mut out = [0u8; 32];
-        // SAFETY: Valid context, path, and 32-byte digest buffer.
-        unsafe {
-            CC_SHA256_Init(&raw mut h);
-            identity_add_folder(&raw mut h, p.as_ptr());
-            CC_SHA256_Final(out.as_mut_ptr(), &raw mut h);
-        }
-        out
-    }
-
-    /// Computes the split-GGUF-set identity digest for `first` under `base`.
-    fn gguf_set_digest(base: &Path, first: &str) -> [u8; 32] {
-        let p = CString::new(base.join(first).to_str().unwrap()).unwrap();
-        let mut h = CcSha256Ctx::default();
-        let mut out = [0u8; 32];
-        // SAFETY: Valid context, path, and 32-byte digest buffer.
-        unsafe {
-            CC_SHA256_Init(&raw mut h);
-            identity_add_gguf_set(&raw mut h, p.as_ptr());
-            CC_SHA256_Final(out.as_mut_ptr(), &raw mut h);
-        }
-        out
-    }
-
-    /// Computes a full DeepSeek-style state identity digest for `folder` under `base`.
-    fn model_digest(
-        base: &Path,
-        folder: &str,
-        tag: Option<&str>,
-        experts: Option<&str>,
-        lookup: i64,
-    ) -> [u8; 32] {
-        let dir_c = CString::new(base.join(folder).to_str().unwrap()).unwrap();
-        let tag_c = tag.map(|t| CString::new(t).unwrap());
-        let exp_c = experts.map(|e| CString::new(base.join(e).to_str().unwrap()).unwrap());
-        let settings = [0i64, lookup];
-        let input = StateIdentity {
-            family: c"DeepSeek".as_ptr(),
-            state_version: 1,
-            dir: dir_c.as_ptr(),
-            state_tag: tag_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-            takes_experts: 1,
-            experts: exp_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-            settings: settings.as_ptr(),
-            settings_count: settings.len() as c_int,
-        };
-        let mut out = [0u8; 32];
-        // SAFETY: All pointers in `input` live through this call and `out` is 32 writable bytes.
-        unsafe {
-            state_identity_write(&raw const input, out.as_mut_ptr());
-        }
-        out
-    }
-
-    #[test]
-    fn identity_and_state_tag_follow_weights_and_config() {
-        let dir = make_temp_dir("identity");
-        fs::create_dir_all(dir.path.join("model/sub")).unwrap();
-        fs::create_dir_all(dir.path.join("model/.cache")).unwrap();
-        write_repeating(&dir.path, "model/config.json", br#"{"a": 1}"#, 8);
-        write_repeating(&dir.path, "model/a.safetensors", b"weights-a", 300_000);
-        write_repeating(&dir.path, "model/sub/b.safetensors", b"weights-b", 1000);
-        write_repeating(&dir.path, "model/README.md", b"read me", 7);
-        write_repeating(&dir.path, "model/.cache/c.safetensors", b"hidden", 6);
-
-        let base = folder_digest(&dir.path, "model");
-        write_repeating(&dir.path, "model/README.md", b"read me again", 13);
-        write_repeating(
-            &dir.path,
-            "model/.cache/c.safetensors",
-            b"hidden, changed",
-            15,
-        );
-        write_repeating(&dir.path, "model/.DS_Store", b"finder", 6);
-        assert_eq!(base, folder_digest(&dir.path, "model"));
-
-        write_repeating(&dir.path, "model/a.safetensors", b"weights-A", 300_000);
-        assert_ne!(base, folder_digest(&dir.path, "model"));
-        write_repeating(&dir.path, "model/a.safetensors", b"weights-a", 300_000);
-        assert_eq!(base, folder_digest(&dir.path, "model"));
-
-        write_repeating(&dir.path, "model/sub/b.safetensors", b"weights-b", 1001);
-        assert_ne!(base, folder_digest(&dir.path, "model"));
-        write_repeating(&dir.path, "model/sub/b.safetensors", b"weights-b", 1000);
-        write_repeating(&dir.path, "model/config.json", br#"{"a": 2}"#, 8);
-        assert_ne!(base, folder_digest(&dir.path, "model"));
-
-        write_repeating(&dir.path, "x-00001-of-00002.gguf", b"first", 5000);
-        write_repeating(&dir.path, "x-00002-of-00002.gguf", b"second", 5000);
-        let set_base = gguf_set_digest(&dir.path, "x-00001-of-00002.gguf");
-        assert_eq!(
-            set_base,
-            gguf_set_digest(&dir.path, "x-00002-of-00002.gguf")
-        );
-        // An out-of-range shard number refers only to the literal path.
-        let literal = "x-00003-of-00002.gguf";
-        write_repeating(&dir.path, literal, b"literal", 5000);
-        let standalone = gguf_set_digest(&dir.path, literal);
-        assert_ne!(standalone, set_base);
-        write_repeating(&dir.path, "x-00002-of-00002.gguf", b"SECOND", 5000);
-        assert_eq!(standalone, gguf_set_digest(&dir.path, literal));
-        assert_ne!(
-            set_base,
-            gguf_set_digest(&dir.path, "x-00001-of-00002.gguf")
-        );
-
-        let experts = "x-00001-of-00002.gguf";
-        let composed = model_digest(&dir.path, "model", None, Some(experts), 7);
-        let dir_c = CString::new(dir.path.join("model").to_str().unwrap()).unwrap();
-        let exp_c = CString::new(dir.path.join(experts).to_str().unwrap()).unwrap();
-        let mut laid_out = [0u8; 32];
-        // SAFETY: Valid SHA-256 context, paths, and output buffer.
-        unsafe {
-            let mut h = CcSha256Ctx::default();
-            CC_SHA256_Init(&raw mut h);
-            sha256_update(&raw mut h, b"eremite saved state\0");
-            sha256_update(&raw mut h, b"DeepSeek\0");
-            identity_number(&raw mut h, 1);
-            identity_add_folder(&raw mut h, dir_c.as_ptr());
-            identity_number(&raw mut h, 0);
-            identity_number(&raw mut h, 7);
-            identity_number(&raw mut h, 1);
-            identity_add_gguf_set(&raw mut h, exp_c.as_ptr());
-            CC_SHA256_Final(laid_out.as_mut_ptr(), &raw mut h);
-        }
-        assert_eq!(composed, laid_out);
-
-        let tagged = model_digest(&dir.path, "model", Some("tag"), Some(experts), 7);
-        assert_ne!(tagged, composed);
-        assert_eq!(
-            tagged,
-            model_digest(&dir.path, "model", Some("tag"), None, 7)
-        );
-        write_repeating(&dir.path, "model/a.safetensors", b"weights-Z", 300_000);
-        assert_eq!(
-            tagged,
-            model_digest(&dir.path, "model", Some("tag"), None, 7)
-        );
-
-        let untagged = model_digest(&dir.path, "model", None, None, 7);
-        write_repeating(&dir.path, "model/a.safetensors", b"weights-a", 300_000);
-        assert_ne!(untagged, model_digest(&dir.path, "model", None, None, 7));
-        assert_ne!(
-            tagged,
-            model_digest(&dir.path, "model", Some("another tag"), None, 7)
-        );
-        assert_ne!(
-            tagged,
-            model_digest(&dir.path, "model", Some("tag"), None, 8)
-        );
-        write_repeating(&dir.path, "model/config.json", br#"{"a": 3}"#, 8);
-        assert_ne!(
-            tagged,
-            model_digest(&dir.path, "model", Some("tag"), None, 7)
-        );
-    }
-
     #[test]
     fn crc32c_matches_standard_check_value() {
         assert_eq!(crc32c_slice(0, b"123456789"), CRC32C_CHECK_VALUE);
@@ -2323,8 +1934,8 @@ mod tests {
     /// Region callback for `PagedState`.
     unsafe extern "C" fn paged_regions(
         state: *mut ModelState,
-        _keep: c_int,
-        positions: c_int,
+        _keep: KeptPrefix,
+        TotalPositions(positions): TotalPositions,
         fill: c_int,
         out: *mut StateRegion,
     ) -> c_int {
@@ -2343,11 +1954,76 @@ mod tests {
                     guard: 0,
                     lag: 0,
                     page_rows: PAGED_ROWS as u32,
+                    page_count: s.ptrs.len() as u32,
                     page_offset: i * slice_bytes,
                 });
             }
         }
         PAGED_SLICES as c_int
+    }
+
+    /// A short or sparse table must be rejected before the first copy starts.
+    #[test]
+    fn restore_range_rejects_unpopulated_pages() {
+        let mut src = PagedState::new();
+        src.reserve(2 * PAGED_ROWS);
+        let mut region = StateRegion {
+            unit: PAGED_UNIT as u32,
+            ratio: 1,
+            page_rows: PAGED_ROWS as u32,
+            data: src.ptrs.as_mut_ptr().cast(),
+            page_count: 1,
+            ..Default::default()
+        };
+        let end = PAGED_ROWS as c_int + 1;
+        // SAFETY: Both pointer slots remain allocated throughout validation.
+        unsafe {
+            assert!(!region_has_room(&region, end));
+            region.page_count = 2;
+            assert!(region_has_room(&region, end));
+            src.ptrs[1] = ptr::null_mut();
+            assert!(!region_has_room(&region, end));
+            region.data = ptr::null_mut();
+            assert!(!region_has_room(&region, end));
+            assert!(region_has_room(&region, 0));
+        }
+    }
+
+    /// A refusal to allocate leaves every part eligible for a later retry.
+    #[test]
+    fn restore_range_refusal_is_distinct_from_file_damage() {
+        /// Simulates a model that cannot provide writable pages.
+        ///
+        /// # Safety
+        /// No caller pointers are accessed.
+        unsafe extern "C" fn refuse(
+            _state: *mut ModelState,
+            _keep: KeptPrefix,
+            _positions: TotalPositions,
+            _fill: c_int,
+            _out: *mut StateRegion,
+        ) -> c_int {
+            -1
+        }
+        let dir = make_temp_dir("refusal");
+        let mut ops = ModelOps {
+            write_state_regions: Some(paged_regions),
+            ..Default::default()
+        };
+        let mut src = PagedState::new();
+        src.reserve(1);
+        let fd = open_new(&dir.path, "rows");
+        // SAFETY: The descriptor and the backing page are live through both calls.
+        unsafe {
+            assert!(state_file_write(&ops, (&raw mut src).cast(), 0, 1, fd) > 0);
+            ops.write_state_regions = Some(refuse);
+            let status = state_file_read(&ops, (&raw mut src).cast(), 1, &fd, 1);
+            libc::close(fd);
+            assert_eq!(
+                status, RESTORE_UNAVAILABLE,
+                "a destination failure must not mark valid rows damaged"
+            );
+        }
     }
 
     #[test]
@@ -2424,7 +2100,7 @@ mod tests {
 
     use crate::engine::kv_pages::{
         KvPageBackend, KvPageTable, kv_page_layout_init, kv_page_table_fork, kv_page_table_free,
-        kv_page_table_init, kv_page_table_prepare_write, kv_page_table_reset_writable,
+        kv_page_table_init, kv_page_table_prepare_restore, kv_page_table_prepare_write,
     };
     use crate::engine::state_growth::StateGrowthPolicy;
 
@@ -2468,24 +2144,16 @@ mod tests {
     /// Region callback exposing a `KvPageTable` for partial copy-on-write reloads.
     unsafe extern "C" fn cow_regions(
         state: *mut ModelState,
-        keep: c_int,
-        positions: c_int,
+        KeptPrefix(keep): KeptPrefix,
+        TotalPositions(positions): TotalPositions,
         fill: c_int,
         out: *mut StateRegion,
     ) -> c_int {
         // SAFETY: Test supplies a live `KvPageTable` and `STATE_REGIONS_MAX` array.
         unsafe {
             let t = state.cast::<KvPageTable>();
-            if fill != 0 {
-                if keep == 0 {
-                    if kv_page_table_reset_writable(t, positions) == 0 {
-                        return 0;
-                    }
-                } else if positions > keep
-                    && kv_page_table_prepare_write(t, keep, positions - keep) == 0
-                {
-                    return 0;
-                }
+            if fill != 0 && !kv_page_table_prepare_restore(t, keep, positions) {
+                return 0;
             }
             let slice_bytes = (*t).layout.slice_bytes;
             for i in 0..PAGED_SLICES {
@@ -2496,6 +2164,7 @@ mod tests {
                     guard: 0,
                     lag: 0,
                     page_rows: PAGED_ROWS as u32,
+                    page_count: (*t).npages as u32,
                     page_offset: i * slice_bytes,
                 });
             }
@@ -2512,6 +2181,97 @@ mod tests {
             (*t.host_ptrs.add(p))
                 .cast::<u8>()
                 .add(slice * t.layout.slice_bytes + in_p * PAGED_UNIT)
+        }
+    }
+
+    /// Exercise the registered callback used by the common file reader. Query
+    /// allocation before copying anything so a broken contract fails safely.
+    fn check_restore_range(keep: c_int, fp8: bool) {
+        use crate::model::qwen4::{
+            params::Q4_KV_PAGE_TOKENS,
+            qwen4_ops,
+            state::{Qwen4State, kv_layout},
+        };
+        let page = Q4_KV_PAGE_TOKENS as c_int;
+        let end = 2 * page + 3;
+        let backend = KvPageBackend {
+            alloc: Some(cow_test_alloc),
+            release: Some(cow_test_release),
+            round_bytes: Some(cow_test_round),
+            ..Default::default()
+        };
+        let layout = kv_layout(end, fp8);
+        // SAFETY: Empty descriptors contain no owned GPU memory. Initialize
+        // every table with the host test allocator before invoking the callback.
+        unsafe {
+            let mut state: Qwen4State = core::mem::zeroed();
+            state.has_mtp = 1;
+            state.fp8_kv = fp8.into();
+            let mut source: KvPageTable = core::mem::zeroed();
+            kv_page_table_init(&raw mut source, backend, &raw const layout);
+            if keep > 0 {
+                assert_eq!(kv_page_table_prepare_write(&raw mut source, 0, keep), 1);
+                *(*source.host_ptrs.add(1)).cast::<u8>() = 42;
+            }
+            for t in state.kv.iter_mut().chain([&mut state.mtp_kv]) {
+                kv_page_table_init(t, backend, &raw const layout);
+                if keep > 0 {
+                    assert_eq!(kv_page_table_fork(t, &raw const source, keep), 1);
+                }
+            }
+            let mut regions = [StateRegion::default(); STATE_REGIONS_MAX];
+            let describe = qwen4_ops.write_state_regions.unwrap();
+            let n = describe(
+                (&raw mut state).cast(),
+                KeptPrefix(keep),
+                TotalPositions(end),
+                1,
+                regions.as_mut_ptr(),
+            );
+            let enough = n > 0
+                && state.pos == end
+                && state
+                    .kv
+                    .iter()
+                    .chain([&state.mtp_kv])
+                    .all(|t| t.npages == 3)
+                && regions[..n as usize]
+                    .iter()
+                    .all(|r| region_has_room(r, end));
+            let kept = keep == 0
+                || (enough
+                    && state.kv.iter().chain([&state.mtp_kv]).all(|t| {
+                        *t.host_ptrs == *source.host_ptrs
+                            && *t.host_ptrs.add(1) != *source.host_ptrs.add(1)
+                            && *(*t.host_ptrs.add(1)).cast::<u8>() == 42
+                    }));
+            let actual = state.pos;
+            for t in state.kv.iter_mut().chain([&mut state.mtp_kv]) {
+                kv_page_table_free(t)
+            }
+            kv_page_table_free(&raw mut source);
+            assert!(
+                enough,
+                "restoring {keep}..{end} only prepared through position {actual}"
+            );
+            assert!(kept, "the partially shared prefix was discarded");
+        }
+    }
+
+    /// Cold restores allocate to the end even when the retained prefix is empty.
+    #[test]
+    fn restore_range_cold() {
+        for fp8 in [false, true] {
+            check_restore_range(0, fp8)
+        }
+    }
+
+    /// Preserve immutable whole pages and detach the first page being filled.
+    #[test]
+    fn restore_range_with_shared_prefix() {
+        use crate::model::qwen4::params::Q4_KV_PAGE_TOKENS;
+        for fp8 in [false, true] {
+            check_restore_range(Q4_KV_PAGE_TOKENS as c_int + 12, fp8)
         }
     }
 
@@ -2714,15 +2474,5 @@ mod tests {
             .output()
             .expect("spawn stop-request child test");
         assert!(output.status.success(), "child failed: {output:?}");
-    }
-
-    /// A non-file shard has the same identity as an unreadable shard.
-    #[test]
-    fn gguf_identity_ignores_non_files() {
-        let dir = make_temp_dir("non-file");
-        let name = "part.gguf";
-        let missing = gguf_set_digest(&dir.path, name);
-        std::fs::create_dir(dir.path.join(name)).unwrap();
-        assert_eq!(gguf_set_digest(&dir.path, name), missing);
     }
 }

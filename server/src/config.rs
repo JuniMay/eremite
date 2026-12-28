@@ -303,7 +303,14 @@ impl ModelConfig {
             "model" => options.model = text()?,
             "id" => self.id = Some(text()?),
             "experts" => options.deepseek_mut()?.experts = Some(text()?),
-            "state_tag" => options.state_tag = Some(text()?),
+            "state_tag" => {
+                let tag = text()?;
+                if !eremite_core::saved::tag::valid(&tag) {
+                    return Err("state_tag requires a short, nonempty name without surrounding spaces".into());
+                }
+                options.state_tag = Some(tag);
+            }
+            "state_sharing" => return Err("state_sharing is obsolete. For separate variants, remove both state_sharing and state_tag. To share, remove state_sharing and use the same explicit state_tag.".into()),
             "text_encoder" => options.minimax_h3_mut()?.text_encoder = Some(text()?),
             "dit" => options.minimax_h3_mut()?.dit = Some(text()?),
             "vae" => options.minimax_h3_mut()?.vae = Some(text()?),
@@ -1245,6 +1252,32 @@ mod tests {
 
     /// A model's entry may name a state tag, which reaches the engine's
     /// settings. An empty tag is refused.
+    /// Obsolete options must never silently give an isolated entry a shared name.
+    #[test]
+    fn single_tag_rejects_obsolete_policy_with_recovery() {
+        for mode in ["separate", "shared"] {
+            let old =
+                json!({"models":[{"model":"fixture","state_tag":"work","state_sharing":mode}]});
+            let message = parse(&old).expect_err("old policy accepted without a deliberate choice");
+            assert!(
+                message.contains("state_sharing")
+                    && message.contains("state_tag")
+                    && message.contains("remove"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn state_tags_are_explicit_and_validated() {
+        for bad in [json!("auto"), json!(true), json!("")] {
+            assert!(parse(&json!({"models":[{"model":"/m","state_sharing":bad}]})).is_err());
+        }
+        for tag in [" ", "\n", " x"] {
+            assert!(parse(&json!({"models":[{"model":"/m","state_tag":tag}]})).is_err())
+        }
+    }
+    /// The model entry passes the selected label through unchanged.
     #[test]
     fn a_model_entry_names_its_state_tag() {
         let models = parse(&json!({"models": [

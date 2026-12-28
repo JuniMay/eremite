@@ -391,8 +391,19 @@ pub const fn engine_is_loaded_moe<M: LiveEngineFamily + MoeModel>() -> EngineIsL
     }
 }
 
+/// Report the persistent row and snapshot requirements for this family's options.
+type StateLayout = unsafe fn(&Options, &mut crate::saved::Layout);
+
+/// The draft head has its own KV pages and rolling buffers in these families.
+fn paged_draft_layout(options: &Options, layout: &mut crate::saved::Layout) {
+    layout.mtp_rows = options.draft > 0;
+    layout.draft_buffers = layout.mtp_rows;
+}
+
 /// Model family registration tying a [`ModelFamily`] implementation to its [`ModelOps`] table.
 struct RegisteredFamily {
+    /// Required for every family that can save rows.
+    state_layout: Option<StateLayout>,
     /// First position beyond the initial sliding attention window.
     attention_window: Option<c_int>,
     /// Human-readable family name declared by [`ModelFamily::FAMILY`].
@@ -406,7 +417,15 @@ struct RegisteredFamily {
 }
 
 /// Validates family metadata shared by dense and MoE registrations in `const` evaluation.
-const fn validate_family_metadata<M: ModelFamily>(ops: &ModelOps) {
+const fn validate_family_metadata<M: ModelFamily>(
+    ops: &ModelOps,
+    state_layout: Option<StateLayout>,
+) {
+    assert!(
+        state_layout.is_some() == ops.write_state_regions.is_some()
+            && state_layout.is_some() == (ops.state_version > 0),
+        "persistent families must register their row layout, writer and format version together"
+    );
     assert!(
         ops.max_drafts == M::MAX_DRAFTS.get() as c_int,
         "draft ceiling disagrees with family metadata"
@@ -444,8 +463,11 @@ const fn validate_family_metadata<M: ModelFamily>(ops: &ModelOps) {
 
 /// Registers a non-MoE family operations table, verifying [`LiveEngineFamily`]
 /// and dense [`EngineLoadEntry`] / [`EngineIdleEntry`] wiring at compile time.
-const fn register_family<M: LiveEngineFamily>(ops: &'static ModelOps) -> RegisteredFamily {
-    validate_family_metadata::<M>(ops);
+const fn register_family<M: LiveEngineFamily>(
+    ops: &'static ModelOps,
+    state_layout: Option<StateLayout>,
+) -> RegisteredFamily {
+    validate_family_metadata::<M>(ops, state_layout);
     assert!(
         matches!(ops.load, Some(entry) if matches!(entry.kind(), EngineLoadKind::Dense)),
         "non-MoE family ModelOps::load must be constructed via engine_load_dense"
@@ -467,6 +489,7 @@ const fn register_family<M: LiveEngineFamily>(ops: &'static ModelOps) -> Registe
         "non-MoE family ModelOps must not set read_routes"
     );
     RegisteredFamily {
+        state_layout,
         attention_window: M::ATTENTION_WINDOW,
         family: M::FAMILY,
         model_types: M::MODEL_TYPES,
@@ -480,8 +503,9 @@ const fn register_family<M: LiveEngineFamily>(ops: &'static ModelOps) -> Registe
 /// and `read_routes` presence at compile time.
 const fn register_moe_family<M: LiveEngineFamily + MoeModel>(
     ops: &'static ModelOps,
+    state_layout: Option<StateLayout>,
 ) -> RegisteredFamily {
-    validate_family_metadata::<M>(ops);
+    validate_family_metadata::<M>(ops, state_layout);
     assert!(
         matches!(ops.load, Some(entry) if matches!(entry.kind(), EngineLoadKind::Moe)),
         "MoE family ModelOps::load must be constructed via engine_load_moe"
@@ -506,6 +530,7 @@ const fn register_moe_family<M: LiveEngineFamily + MoeModel>(
         "MoE family ModelOps must provide read_routes"
     );
     RegisteredFamily {
+        state_layout,
         attention_window: M::ATTENTION_WINDOW,
         family: M::FAMILY,
         model_types: M::MODEL_TYPES,
@@ -531,16 +556,24 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// All registered model families compiled into this engine.
 static REGISTERED_FAMILIES: &[RegisteredFamily] = &[
-    register_moe_family::<deepseek::DeepSeekModel>(&deepseek::deepseek_ops),
-    register_family::<lfm3::Lfm3Model>(&lfm3::lfm3_ops),
+    register_moe_family::<deepseek::DeepSeekModel>(
+        &deepseek::deepseek_ops,
+        Some(deepseek::saved_layout),
+    ),
+    register_family::<lfm3::Lfm3Model>(&lfm3::lfm3_ops, None),
     register_family::<minimax_h3::traits_impl::MinimaxH3ImageModel>(
         &minimax_h3::image_model::minimax_h3_image_ops,
+        None,
     ),
     register_family::<minimax_h3::traits_impl::MinimaxH3VideoModel>(
         &minimax_h3::video_model::minimax_h3_video_ops,
+        None,
     ),
-    register_moe_family::<nemotron::NemotronModel>(&nemotron::nemotron_ops),
-    register_moe_family::<qwen4::Qwen4Model>(&qwen4::qwen4_ops),
+    register_moe_family::<nemotron::NemotronModel>(
+        &nemotron::nemotron_ops,
+        Some(paged_draft_layout),
+    ),
+    register_moe_family::<qwen4::Qwen4Model>(&qwen4::qwen4_ops, Some(paged_draft_layout)),
 ];
 
 const _: () = {
@@ -571,10 +604,37 @@ const _: () = {
 
 /// Returns the family window used to group prefill comparisons, if any.
 pub fn prefill_window(ops: &ModelOps) -> Option<c_int> {
+    registered(ops).and_then(|entry| entry.attention_window)
+}
+
+/// Look up internal metadata without changing the model operations ABI.
+fn registered(ops: &ModelOps) -> Option<&'static RegisteredFamily> {
     REGISTERED_FAMILIES
         .iter()
         .find(|entry| ptr::eq(entry.ops, ops))
-        .and_then(|entry| entry.attention_window)
+}
+
+/// Describe the registered layout before loading any tensors.
+///
+/// # Safety
+/// The family options must belong to the supplied operations table.
+pub(crate) unsafe fn saved_layout(ops: &ModelOps, options: &Options) -> crate::saved::Layout {
+    let Some(entry) = registered(ops) else {
+        return crate::saved::Layout::default();
+    };
+    let mut layout = crate::saved::Layout {
+        family: entry.family.to_owned(),
+        version: ops.state_version,
+        fp8: ops.supports_fp8_kv && options.fp8_kv != 0,
+        ..Default::default()
+    };
+    if let Some(describe) = entry.state_layout {
+        // SAFETY: Registration pairs the callback with the active family.
+        unsafe {
+            describe(options, &mut layout);
+        }
+    }
+    layout
 }
 
 /// Resolves the [`ModelOps`] table matching `dir/config.json` (`model_type`) or

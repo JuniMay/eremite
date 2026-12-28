@@ -316,6 +316,22 @@ impl Server {
         self.terminate();
     }
 
+    /// Wait for shutdown and collect only storage diagnostics for restart tests.
+    pub fn stop_and_report_saves(mut self) -> std::process::ExitStatus {
+        self.terminate();
+        let status = self.child.wait().expect("private server exit");
+        let (lines, updated) = &*self.log;
+        let lines = updated
+            .wait_while(lines.lock().unwrap(), |lines| !lines.ended)
+            .unwrap();
+        for line in lines.lines.iter().filter(|l| {
+            l.contains("states:") || l.contains("not saved") || l.contains("panicked at")
+        }) {
+            eprintln!("Storage: {line}");
+        }
+        status
+    }
+
     /// Sends SIGTERM to the server, unless it exited, and waits for it to exit.
     fn terminate(&mut self) {
         if let Ok(Some(_)) = self.child.try_wait() {
